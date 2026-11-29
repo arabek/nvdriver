@@ -2820,14 +2820,14 @@ impl GpuFacts {
         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
         [architecture, implementation, revision]
     }
-    /// The chip the commands of this module were established for.
+    /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
-    /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100).
+    /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
-        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
+        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -2841,6 +2841,15 @@ impl GpuFacts {
             self.arch()[0],
             0x160 | 0x170 | 0x180 | 0x190 | 0x1a0 | 0x1b0
         )
+    }
+    /// Tegra194 Xavier integrated Volta GPU (`GV11B`, `0x150:0xb` / `0x15b`).
+    pub fn is_gv11b(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation) == (0x150, 0xb)
+    }
+    /// Discrete (`GV100`) or integrated Xavier (`GV11B`) Volta GPU.
+    pub fn is_volta(&self) -> bool {
+        self.is_gv100() || self.is_gv11b()
     }
 }
 
