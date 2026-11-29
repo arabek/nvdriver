@@ -2796,7 +2796,9 @@ impl GpuFacts {
         if !self.swept {
             return Some(Stage::Constructed);
         }
-        let fuse = self.display_fuse?;
+        let fuse = self
+            .display_fuse
+            .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds

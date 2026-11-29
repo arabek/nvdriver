@@ -3656,6 +3656,128 @@ fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
     );
 }
 
+fn gv11b() -> Gpu {
+    let mut facts = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: 0x7_ffff_ffff,
+    });
+    Gpu {
+        card: CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0xb3,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x15b0,
+            },
+            gpu_id: GPU,
+            interrupt_line: 0xd3,
+            reg_address: 0xa900_0000,
+            reg_size: 0x100_0000,
+            fb_address: 0,
+            fb_size: 0x8_0000_0000,
+            minor_number: 0,
+            dev_name: [0; 10],
+        },
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(facts),
+        opens: 0,
+    }
+}
+
+#[test]
+fn gv11b_channel_and_engine_lifecycle_succeeds() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gv11b()).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
+            .0,
+        0
+    );
+
+    let compute_obj = 0x5c00_0050;
+    let copy_obj = 0x5c00_0051;
+    let usermode_obj = 0x5c00_0080;
+    assert_eq!(
+        world
+            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH1, copy_obj, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(SUBDEVICE, usermode_obj, memory::CLASS_USERMODE, &[])
+            .0,
+        0
+    );
+
+    let mut q_comp = vec![0u8; 16];
+    put(&mut q_comp, 0, compute_obj);
+    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &q_comp);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc3c0, 0xc3c0, 1)
+    );
+
+    let mut q_copy = vec![0u8; 16];
+    put(&mut q_copy, 0, copy_obj);
+    let (rc, reply) = world.control(CH1, channel::CMD_CLASS_ENGINE_ID, &q_copy);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc3b5, 0xc3b5, 0xa)
+    );
+
+    let (rc, tok0) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok0, 0)), (0, 0x10));
+    let (rc, tok1) = world.control(CH1, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok1, 0)), (0, 0x11));
+
+    assert_eq!(world.free(usermode_obj), 0);
+    assert_eq!(world.free(copy_obj), 0);
+    assert_eq!(world.free(compute_obj), 0);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]
