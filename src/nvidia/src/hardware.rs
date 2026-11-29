@@ -30,6 +30,60 @@ pub struct ChipTuple {
     pub implementation: u32,
     pub soc: u32,
 }
+/// Ex-mining CMP cards unlocked for full CUDA compute, P2P, and (on CMP 100-210 GV100)
+/// 1107 MHz HBM2 overclocking without mining-only driver locks.
+pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
+    Product {
+        device: 0x1db8,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x20b9,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 170HX (GA100 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x1e09,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 50HX (TU102 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x220d,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 90HX (GA102 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x220a,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 70HX (GA104 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x1f0b,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 40HX (TU106 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x1f0c,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 30HX (TU116 Unlocked)",
+        route: Route::BothGsp,
+    },
+];
+
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
 pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
     let mut generic = None;
@@ -45,7 +99,10 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
             return Some(p);
         }
     }
-    generic
+    if generic.is_some() {
+        return generic;
+    }
+    CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == device)
 }
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
@@ -58,6 +115,9 @@ pub fn pci_admitted(
 ) -> bool {
     if class != 3 || subclass & 0xfd != 0 || vendor != 0x10de || device <= 0x1f {
         return false;
+    }
+    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) {
+        return true;
     }
     !LEGACY.iter().any(|r| {
         r.device == device
@@ -395,6 +455,25 @@ mod tests {
         assert_eq!(
             bounded_register_gate(&mut m, &[false; 113]),
             Err(RegisterGateError::UnsupportedTuple)
+        );
+    }
+    #[test]
+    fn cmp_mining_cards_admitted_and_named() {
+        for device in [
+            0x1db8u16, 0x20b9u16, 0x1e09u16, 0x220du16, 0x220au16, 0x1f0bu16, 0x1f0cu16,
+        ] {
+            assert!(
+                pci_admitted(3, 2, 0x10de, device, 0x10de, 0),
+                "expected CMP card {device:#x} (3D controller) to be admitted"
+            );
+            assert!(
+                product(device, 0, 0).is_some(),
+                "expected CMP card {device:#x} to resolve a product name"
+            );
+        }
+        assert_eq!(
+            product(0x20b9, 0, 0).map(|p| p.name),
+            Some("NVIDIA CMP 170HX (GA100 Unlocked)")
         );
     }
 }

@@ -95,6 +95,11 @@ extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_unlock_ada_tensor() -> bool;
+    fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
+    fn nv_rs_dyn_bar1_p2p() -> bool;
+    fn nv_rs_unpriv_profiling() -> bool;
+    fn nv_rs_disable_ecc() -> bool;
 }
 
 #[inline]
@@ -1209,6 +1214,31 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
+        if unsafe { nv_rs_unlock_ada_tensor() } {
+            use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
+            let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+            match try_unlock_ada_tensor(&mut guard) {
+                AdaUnlockStatus::Unlocked {
+                    ss0_after,
+                    ss1_after,
+                    ..
+                } => unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, 1, 0, ss0_after, ss1_after);
+                },
+                AdaUnlockStatus::AlreadyUnlocked => unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, 2, 0, 0, 0);
+                },
+                AdaUnlockStatus::PlmLocked { plm } => unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, 0, 0);
+                },
+                AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
+                },
+                AdaUnlockStatus::BusError => unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
+                },
+            }
+        }
         let fb_mb = guard.read(REG_PFB_CSTATUS).unwrap_or(0) & 0x00ff_ffff;
         let fb_size = if fb_mb >= 64 {
             u64::from(fb_mb) << 20
@@ -1284,6 +1314,42 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 msgq_dma,
             ) {
                 return Err(e);
+            }
+            // Push Dynamic BAR1 P2P + unprivileged profiling + optional ECC disable registry table.
+            if let Some(session) = pool
+                .sessions
+                .iter_mut()
+                .find(|s| s.active && s.gpu_id == gpu_id)
+            {
+                if !session.workspace.is_null() {
+                    let ws = unsafe { &mut *session.workspace };
+                    let reg_cfg = nv_rs_core::gpu::gsp_rpc::GspUnlockRegistryConfig {
+                        enable_resizable_bar: true,
+                        enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+                        unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
+                        disable_ecc: unsafe { nv_rs_disable_ecc() },
+                    };
+                    if let Ok(reg_len) = nv_rs_core::gpu::gsp_rpc::pack_unlock_registry(
+                        reg_cfg,
+                        &mut ws.tx_payload,
+                    ) {
+                        let mut host = GspPciHost {
+                            pci: session.pci,
+                            reg_save_area: [0; 8],
+                        };
+                        let _ = session.engine.rpc_call(
+                            &mut host,
+                            &mut ws.cmdq,
+                            &ws.msgq,
+                            &mut ws.scratch,
+                            func::SET_REGISTRY,
+                            &ws.tx_payload[..reg_len],
+                            &mut ws.rx_payload,
+                            0,
+                        );
+                        session.sync_cmdq_to_dma();
+                    }
+                }
             }
             Ok(())
         }

@@ -1274,6 +1274,82 @@ pub fn encode_packed_registry(
     Ok(total)
 }
 
+/// Feature-unlock registry configuration sent to GSP-RM in `SET_REGISTRY` (`0x49`).
+///
+/// Matches community `geforce-dynbar1-p2p` / `tinygrad/open-gpu-kernel-modules` unlock keys:
+/// - `EnableResizableBar = 1`
+/// - `RMDynBar1P2PEnable = 1` (dynamic BAR1 P2P even when VRAM > BAR1 aperture)
+/// - `RMDisableFeatureDisablement = 1`
+/// - `RMForceP2PType = 2` (BAR1 P2P)
+/// - `RMRestrictProfilingToAdminUsers = 0` (unprivileged CUPTI / `ncu` / `nsys`)
+/// - `RMEnableEcc = 0` (when `disable_ecc = true`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspUnlockRegistryConfig {
+    pub enable_resizable_bar: bool,
+    pub enable_dyn_bar1_p2p: bool,
+    pub unpriv_profiling: bool,
+    pub disable_ecc: bool,
+}
+
+impl Default for GspUnlockRegistryConfig {
+    fn default() -> Self {
+        Self {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: false,
+        }
+    }
+}
+
+/// Encodes the default `nvdriver` GSP-RM unlock registry table into `out`.
+pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Result<usize, Error> {
+    let mut entries = [RegistryEntry {
+        name: "",
+        value: RegistryValue::Dword(0),
+    }; 6];
+    let mut n = 0usize;
+    if cfg.enable_resizable_bar {
+        entries[n] = RegistryEntry {
+            name: "EnableResizableBar",
+            value: RegistryValue::Dword(1),
+        };
+        n += 1;
+    }
+    if cfg.enable_dyn_bar1_p2p {
+        entries[n] = RegistryEntry {
+            name: "RMDynBar1P2PEnable",
+            value: RegistryValue::Dword(1),
+        };
+        n += 1;
+        entries[n] = RegistryEntry {
+            name: "RMDisableFeatureDisablement",
+            value: RegistryValue::Dword(1),
+        };
+        n += 1;
+        entries[n] = RegistryEntry {
+            name: "RMForceP2PType",
+            value: RegistryValue::Dword(2),
+        };
+        n += 1;
+    }
+    if cfg.unpriv_profiling {
+        entries[n] = RegistryEntry {
+            name: "RMRestrictProfilingToAdminUsers",
+            value: RegistryValue::Dword(0),
+        };
+        n += 1;
+    }
+    if cfg.disable_ecc {
+        entries[n] = RegistryEntry {
+            name: "RMEnableEcc",
+            value: RegistryValue::Dword(0),
+        };
+        n += 1;
+    }
+    encode_packed_registry(&entries[..n], out)
+}
+
 /// Decoded `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm` `[A]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspPostNocatRecord {
@@ -1817,5 +1893,36 @@ mod tests {
         let gmc_rsp = GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 64, 0x1234_5678, 0);
         assert!(gmc_rsp.is_response());
         assert_eq!(gmc_rsp.command_id(), gmcapi_cmd::GSP_INIT);
+    }
+
+    #[test]
+    fn unlock_registry_packs_dynbar1_p2p_unpriv_prof_and_ecc() {
+        let mut buf = [0u8; 512];
+        let default_len =
+            pack_unlock_registry(GspUnlockRegistryConfig::default(), &mut buf).unwrap();
+        assert!(default_len > 64);
+        let default_bytes = &buf[..default_len];
+        assert!(default_bytes
+            .windows(b"RMDynBar1P2PEnable".len())
+            .any(|w| w == b"RMDynBar1P2PEnable"));
+        assert!(default_bytes
+            .windows(b"RMDisableFeatureDisablement".len())
+            .any(|w| w == b"RMDisableFeatureDisablement"));
+        assert!(default_bytes
+            .windows(b"RMRestrictProfilingToAdminUsers".len())
+            .any(|w| w == b"RMRestrictProfilingToAdminUsers"));
+        assert!(!default_bytes
+            .windows(b"RMEnableEcc".len())
+            .any(|w| w == b"RMEnableEcc"));
+
+        let ecc_off = GspUnlockRegistryConfig {
+            disable_ecc: true,
+            ..GspUnlockRegistryConfig::default()
+        };
+        let ecc_len = pack_unlock_registry(ecc_off, &mut buf).unwrap();
+        assert!(ecc_len > default_len);
+        assert!(buf[..ecc_len]
+            .windows(b"RMEnableEcc".len())
+            .any(|w| w == b"RMEnableEcc"));
     }
 }

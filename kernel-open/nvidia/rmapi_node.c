@@ -973,6 +973,20 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         goto out;
     }
     /* The lock was dropped for the user copy: a GPU may have left meanwhile. */
+    if (!admin && nv_rs_unpriv_profiling()) {
+        if (request.command == 0x2a && request.size >= 12) {
+            u32 ctrl_cmd = *(u32 *)(top + 8);
+            u32 cls = ctrl_cmd >> 16;
+            u32 cat = ctrl_cmd >> 8;
+            if (cat == 0x208020u || cat == 0x208030u ||
+                cls == 0xb0ccu || cls == 0xb1ccu || cls == 0xb2ccu)
+                admin = true;
+        } else if (request.command == 0x2b && request.size >= 16) {
+            u32 hclass = *(u32 *)(top + 12);
+            if (hclass == 0xb0ccu || hclass == 0xb1ccu || hclass == 0xb2ccu)
+                admin = true;
+        }
+    }
     gpu_access = nv_rs_rmapi_gpu_access(&access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,

@@ -68,9 +68,9 @@ module_param(live_pci_irq, bool, 0400);
 MODULE_PARM_DESC(live_pci_irq, "Opt-in storm-guarded PGRAPH-only (0x1000) PCI IRQ arming in LiveEngine (default off)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static unsigned int v100_hbm_ndiv = 82;
-module_param(v100_hbm_ndiv, uint, 0444);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (default 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 0=stock 877.5MHz)");
-u32 nv_rs_v100_hbm_ndiv(void) { return v100_hbm_ndiv; }
+module_param(v100_hbm_ndiv, uint, 0644);
+MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 0=stock 877.5MHz)");
+u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
     pr_info("nvidia_rs: GV100 HBM2 clock unlocked: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",
@@ -79,9 +79,9 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             from_ndiv, to_ndiv, lock_us);
 }
 static unsigned int v100_p0_gpc_ndiv = 190;
-module_param(v100_p0_gpc_ndiv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
-u32 nv_rs_v100_p0_gpc_ndiv(void) { return v100_p0_gpc_ndiv; }
+module_param(v100_p0_gpc_ndiv, uint, 0644);
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
 MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
@@ -116,6 +116,27 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
+static bool unlock_ada_tensor;
+module_param(unlock_ada_tensor, bool, 0444);
+MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Ada Lovelace (RTX 40-series) pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)");
+bool nv_rs_unlock_ada_tensor(void) { return unlock_ada_tensor; }
+void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1)
+{
+    pr_info("nvidia_rs: Ada Tensor unlock gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n",
+            gpu_id, status, plm, ss0, ss1);
+}
+static bool dyn_bar1_p2p = true;
+module_param(dyn_bar1_p2p, bool, 0444);
+MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");
+bool nv_rs_dyn_bar1_p2p(void) { return dyn_bar1_p2p; }
+static bool disable_ecc;
+module_param(disable_ecc, bool, 0444);
+MODULE_PARM_DESC(disable_ecc, "Zero-reboot dynamic ECC disable toggle for RMAPI/UVM/GSP-RM without flashing InfoROM (default: 0)");
+bool nv_rs_disable_ecc(void) { return disable_ecc; }
+static bool unpriv_profiling = true;
+module_param(unpriv_profiling, bool, 0444);
+MODULE_PARM_DESC(unpriv_profiling, "Allow non-root userspace CUPTI/ncu/nsys hardware performance counters (RMRestrictProfilingToAdminUsers=0; default: 1)");
+bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)
 {

@@ -2547,9 +2547,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         _ => None,
                                     }
                                 };
+                                let mut applied_gpc_ndiv = target_gpc;
+                                let mut applied_hbm_ndiv =
+                                    unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
                                 let mut live_mclk_khz = 877_500u32;
                                 let hbm_restore = {
-                                    let target_ndiv = unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
+                                    let target_ndiv = applied_hbm_ndiv;
                                     match nv_rs_core::gpu::hbm_clock::unlock_gv100_hbm(
                                         io.registers,
                                         target_ndiv,
@@ -2587,6 +2590,64 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     );
                                 }
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
+                                    // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
+                                    let new_req_gpc =
+                                        unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16;
+                                    let new_gpc = if new_req_gpc > 172 && !volt_raised {
+                                        172
+                                    } else {
+                                        new_req_gpc
+                                    };
+                                    if new_gpc != applied_gpc_ndiv && new_gpc > 0 {
+                                        if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                            gpc_from_khz,
+                                            gpc_to_khz,
+                                            xbar_to_khz,
+                                            ..
+                                        } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                            regs,
+                                            new_gpc,
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
+                                        ) {
+                                            applied_gpc_ndiv = new_gpc;
+                                            if let Some(ref mut st) = p0_restore {
+                                                st.max_gpc_ndiv = new_gpc;
+                                                st.cur_gpc_ndiv = new_gpc;
+                                            }
+                                            unsafe {
+                                                nv_rs_p0_boost_log(
+                                                    gpc_from_khz,
+                                                    gpc_to_khz,
+                                                    xbar_to_khz,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let new_hbm =
+                                        unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
+                                    if new_hbm != applied_hbm_ndiv && new_hbm > 0 {
+                                        if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+                                            from,
+                                            to,
+                                            lock_us,
+                                        } = nv_rs_core::gpu::hbm_clock::unlock_gv100_hbm(
+                                            regs,
+                                            new_hbm,
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
+                                        ) {
+                                            applied_hbm_ndiv = new_hbm;
+                                            live_mclk_khz = to.khz();
+                                            unsafe {
+                                                nv_rs_hbm_clock_log(
+                                                    from.khz(),
+                                                    to.khz(),
+                                                    u32::from(from.ndiv()),
+                                                    u32::from(to.ndiv()),
+                                                    lock_us,
+                                                );
+                                            }
+                                        }
+                                    }
                                     if let Some(ref mut st) = p0_restore {
                                         let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
                                             regs,

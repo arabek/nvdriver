@@ -134,7 +134,16 @@ use protocol::{Device, File};
 #[cfg(not(feature = "host"))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn, nostack))
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("brk #0", options(noreturn, nostack))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    loop {}
 }
 #[no_mangle]
 pub extern "C" fn nv_rs_protocol_version() -> u32 {

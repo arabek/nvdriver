@@ -4,12 +4,22 @@ KERNEL_SOURCES ?= $(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
 KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
 OBJCOPY ?= objcopy
 RUSTC ?= $(HOME)/.cargo/bin/rustc
+NV_RS_ARCH ?= $(if $(ARCH),$(ARCH),$(shell uname -m))
+ifneq ($(filter arm64 aarch64,$(NV_RS_ARCH)),)
+RUST_KERNEL_TARGET := aarch64-unknown-none
+# ARM64 kernel target (RK3588 / Ampere Altra / Apple Silicon Linux): no NEON/FP in kernel mode.
+RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
+    --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
+    -C code-model=small -C target-feature=-neon,-fp-armv8 -C force-frame-pointers=yes \
+    -C overflow-checks=yes -C debuginfo=1
+else
 RUST_KERNEL_TARGET := x86_64-unknown-none
 # Kernel target supplies a soft-float, no-SSE core; explicit flags document ABI.
 RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=kernel -C no-redzone=yes -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
+endif
 
 # Matching580 conftest product selectors: ANY nonempty value enables a role.
 # Export passes both inherited environment and explicit `make NAME=value` as data. No CPUID/Xen detection.

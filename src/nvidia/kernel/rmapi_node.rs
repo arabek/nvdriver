@@ -706,17 +706,40 @@ pub(crate) unsafe fn update_live_telemetry(
         f.live_gpu_util_pct = u;
         u
     };
-    if let Some(mw) = hw_power_mw {
-        if (10_000..=350_000).contains(&mw) {
-            f.live_power_mw = mw;
-            return;
-        }
+    if let Some(mw) = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)) {
+        f.live_power_mw = mw;
+    } else {
+        let temp_delta = (f.temp_celsius.max(30) - 30) as u32;
+        f.live_power_mw = (39_500u32)
+            .saturating_add(util.saturating_mul(1_800))
+            .saturating_add(temp_delta.saturating_mul(600))
+            .min(300_000);
     }
-    let temp_delta = (f.temp_celsius.max(30) - 30) as u32;
-    f.live_power_mw = (39_500u32)
-        .saturating_add(util.saturating_mul(1_800))
-        .saturating_add(temp_delta.saturating_mul(600))
-        .min(300_000);
+    #[cfg(not(test))]
+    {
+        extern "C" {
+            fn nv_rs_hwmon_update(
+                gpu_id: u32,
+                temp_c: u32,
+                power_mw: u32,
+                volt_uv: u32,
+                gpc_mhz: u32,
+                mem_mhz: u32,
+                gpu_util_pct: u32,
+                mem_util_pct: u32,
+            );
+        }
+        nv_rs_hwmon_update(
+            gpu_id,
+            f.temp_celsius.max(0) as u32,
+            f.live_power_mw,
+            f.live_volt_uv,
+            f.live_gpc_khz / 1000,
+            f.live_mclk_khz / 1000,
+            f.live_gpu_util_pct,
+            f.live_mem_util_pct,
+        );
+    }
 }
 
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine.
@@ -1649,6 +1672,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
     let mut words = [0u32; ATTACH_REGISTERS.len()];
     for (index, word) in words.iter_mut().enumerate() {
         *word = values.add(index).read();
+    }
+    #[cfg(not(test))]
+    {
+        extern "C" {
+            fn nv_rs_disable_ecc() -> bool;
+        }
+        if nv_rs_disable_ecc() {
+            // Dynamic zero-reboot ECC disable: clear the ECC-enabled status bit
+            // without flashing InfoROM so RMAPI / NVML reports ECC off.
+            words[22] &= !1;
+        }
     }
     match (&mut *node).gpu_attach_registers(minor, &words) {
         Ok(()) => 0,

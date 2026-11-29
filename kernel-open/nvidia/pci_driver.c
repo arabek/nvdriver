@@ -10,6 +10,7 @@
 #include "pci_driver.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
+#include "hwmon_adapter.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
@@ -105,6 +106,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
+    if (nv_rs_hwmon_register(pdev) < 0)
+        dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");
     return 0;
 fail_lease:
@@ -118,6 +121,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     if (!owner) return;
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
+    nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
