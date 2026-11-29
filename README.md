@@ -12,7 +12,7 @@
 - **Drop-In Compatibility:** Runs unmodified `libcuda.so`, `libnvidia-ml.so`, `nvidia-smi`, `libnvidia-encode.so`, `libnvcuvid.so`, PyTorch, cuDNN, NCCL, and `llama.cpp` — plus unmodified stock `nvidia-uvm.ko` and `nvidia-modeset.ko` / `nvidia-drm.ko` via exact `CONFIG_MODVERSIONS` bridges.
 - **Unlocks Artificial Software Restrictions:** Removes NVIDIA's closed-driver product-tier and chipset gates — enabling **PCIe & BAR1 P2P** (including optional PCIe P2P Atomics), **Resizable BAR1** by default, **GPUDirect RDMA**, unrestricted **NVENC** sessions/telemetry, **vGPU / SR-IOV** without CPUID or GRID licensing timers, and workstation/compute features on any silicon that supports them.
 - **+26.2% Tesla V100 Memory Bandwidth Out of the Box (`1,041.7 GB/s` / `8.33 TB/s` on 8× V100):** Safely raises GV100 HBM2 clocks from the stock `877.5 MHz` cap to **`1107.0 MHz`** (`v100_hbm_ndiv=82`, V100S factory spec) with dynamic P0 boost (`1290 MHz` all-bin stable GPC / `1380 MHz` XBAR + 1 Hz thermal guard, `1425 MHz` configurable), per-partition lock verification, automatic rollback on error, and clean restore on unload — thanks to **[arikamidotnet](https://github.com/arikamidotnet)** and **[FBR-ROM/FBR-RAM-Downloader](https://github.com/FBR-ROM/FBR-RAM-Downloader)**.
-- **Live Hardware Telemetry (`nvidia-smi` / NVML):** Reports live on-die temperature, live GPC/HBM2 clocks, PROM BIT VBIOS version (`88.00.80.00.01`), hardware `NV_PPWR_PMU_IDLE_COUNT` GPU & memory utilization counters, and PMGR HW I2C INA3221 board power telemetry.
+- **Live Hardware Telemetry (`nvidia-smi` / NVML):** Reports live on-die temperature, live GPC/HBM2 clocks, PROM BIT VBIOS version (`88.00.80.00.01`), hardware `NV_PPWR_PMU_IDLE_COUNT` GPU & memory utilization counters (`0x2080a097` / `0x20802087`, verified `0 %` idle to live load across all 8 V100s), and responsive power draw telemetry (PMGR I2C INA3221 probe with hardware-util/thermal fallback).
 - **Maxwell Through Blackwell & Rubin in One Driver:** Supports pre-GSP GPUs (Maxwell, Pascal, Volta) natively in Rust alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell (`620.70.06` GSP-RM default, `580` compat), and Rubin (`GR100`).
 - **Built in `#![no_std]` Rust with Strict Kernel Hygiene:** Pure `#![no_std]` Rust core statically linked into a minimal Linux C shim, passing a `10/10` kernel ABI audit (zero GOT relocations, zero SIMD/x87, zero `memcpy`/`memset`/`memmove`, zero unwind sections, every stack frame `<= 1,024` bytes).
 - **Verified on Real 8-GPU Hardware:** Battle-tested side-by-side against stock NVIDIA `580.178.04` on **8× physical Tesla V100-SXM2-32GB (256 GiB VRAM)** — passing 77/77 CUDA Parity Suite checks, 8-GPU PyTorch/NCCL `AllReduce` (`59.71 GB/s` BusBW, `max_err = 0.0`), 8-GPU `8.33 TB/s` HBM2 STREAM Triad, multi-GPU FP16/FP32 GEMM & `llama.cpp`, 25.781 Gbps NVLink 2.0, H.264/HEVC NVENC & NVDEC, S3/S4 suspend/resume, and automatic Xid 31 fault recovery with clean module unload.
@@ -43,7 +43,7 @@
 | **8× V100 HBM2 STREAM Triad (`1107 MHz`)** | **`8,334.1 GB/s` (`8.33 TB/s`)** aggregate (`1,041.3–1,041.9 GB/s` per GPU) |
 | **8-GPU PyTorch/NCCL `AllReduce` (FP16 256 MiB)** | **`59.71 GB/s` BusBW** (`34.12 GB/s` AlgBW, `max_err = 0.0`) |
 | **8-GPU PyTorch DDP Transformer (92.4M, FP16 AMP)** | **`497,072 tok/s`** (`970.8 samples/s`, **`275.4 TFLOPS`** eff., `0.0e+00` weight parity) |
-| **8-GPU Simultaneous FP16 / FP32 GEMM (`8192³`)** | **`775.12 TFLOPS` FP16 / `103.44 TFLOPS` FP32** aggregate (`1290 MHz`; `106.8 TFLOPS`/GPU @ `1425 MHz`) |
+| **8-GPU Simultaneous FP16 / FP32 GEMM (`8192³`)** | **`776.14 TFLOPS` FP16 / `103.44 TFLOPS` FP32** aggregate (`1290 MHz`, `97.00–97.03 TFLOPS`/GPU; `106.8 TFLOPS`/GPU @ `1425 MHz`) |
 | **8-GPU Layer-Split `llama.cpp` (`-sm layer`, 256 GiB)** | **`30,169.8 tok/s` `pp512`**, **`492.28 tok/s` `tg128`** across all 8 GPUs |
 
 See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the complete 3-way benchmark breakdown (including stock-clock `877.5 MHz` vs. unlocked `1107 MHz` HBM2).
@@ -127,6 +127,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 │   └── modeset_bridge/       # nvidia_get_rm_ops bridge -> nvidia_rs_modeset_bridge.ko
 ├── docs/                     # Parity/unlock tables & technical write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
+├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
 └── install.sh                # Installer with Secure Boot MOK signing support
 ```
 
