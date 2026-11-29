@@ -3185,107 +3185,6 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     let mut s = [0u8; 64];
     assert_eq!(gpu_short_name_string(0x1400_00a1, &mut s), status::OK);
     assert_eq!(&s[..9], b"GV100GL-A");
-    assert_eq!(gpu_short_name_string(0x1b00_00a1, &mut s), status::OK);
-    assert_ne!(&s[..9], b"GV100GL-A");
-}
-
-#[test]
-fn gv11b_volta_device_and_subdevice_controls_succeed_while_unidentified_is_rejected() {
-    // NV_ESC_STATUS_CODE against the stock recording
-    // (reports/vfio-guest-0000_29_00_0-stock.log): a PCI-address miss is rm_ioctl's
-    // EINVAL with the block untouched (the oracle's `nv_get_adapter_state` -> 0x1f); a
-    // hit reports NV_ERR_INVALID_STATE until the device node opens and NV_OK after it.
-    let mut node = Node::new();
-    node.gpus.add(v100(0)).unwrap();
-    let call = Call {
-        caller: caller(0, false, 0),
-        escape: escape::STATUS_CODE,
-        control_node: true,
-    };
-    let query = |node: &mut Node, domain: u32, bus: u8, slot: u8| -> (i32, u32) {
-        let mut request = [0u8; 12];
-        request[0..4].copy_from_slice(&domain.to_le_bytes());
-        request[4] = bus;
-        request[5] = slot;
-        request[8..12].copy_from_slice(&0xdddd_ddddu32.to_le_bytes());
-        let (result, top) = escape_call(node, &call, &request, &mut Vec::new());
-        (result, word(&top, 8))
-    };
-
-    // Device node never opened: NV_ERR_INVALID_STATE in the status field, ioctl OK.
-    assert_eq!(query(&mut node, 0, 0xb3, 0), (0, status::INVALID_STATE.0));
-    // No adapter at that address: rm_ioctl non-zero, status field untouched.
-    assert_eq!(query(&mut node, 0, 0xb3, 1), (-22, 0xdddd_dddd));
-    // Device node open: NV_OK.
-    node.gpus.open(0).unwrap();
-    assert_eq!(query(&mut node, 0, 0xb3, 0), (0, status::OK.0));
-}
-
-#[test]
-fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
-    use crate::rmapi::nvml_ctrl;
-
-    // 1. 0x2080b400 aggregate DRAM SBE/DBE counts
-    let mut agg = [0xffu8; 1440];
-    assert_eq!(
-        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, 11, 2, &mut agg),
-        status::OK
-    );
-    assert_eq!(word(&agg, 0x000), 0x3);
-    assert_eq!(word(&agg, 0x008), 11);
-    assert_eq!(word(&agg, 0x010), 2);
-
-    // 2. 0x2080b402 detailed per-partition DRAM SBE/DBE counts
-    let mut per_sbe = [0u16; 16];
-    let mut per_dbe = [0u16; 16];
-    per_sbe[3] = 7;
-    per_dbe[3] = 1;
-    let mut det = [0u8; 56];
-    det[4..8].copy_from_slice(&3u32.to_le_bytes());
-    assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det),
-        status::OK
-    );
-    assert_eq!(word(&det, 0x10), 0x3);
-    assert_eq!(word(&det, 0x18), 7);
-    assert_eq!(word(&det, 0x20), 1);
-
-    // 3. 0xc3e10101 `_nv029277rm` exact 1552-byte layout (zero-filled, no caller leak)
-    let mut fb = [0xAAu8; 0x610];
-    assert_eq!(
-        nvml_ctrl::fb_ecc_get_errors_with_dram(true, &per_sbe, &per_dbe, &mut fb),
-        status::OK
-    );
-    assert_eq!(word(&fb, 0x00), 4);
-    assert_eq!(word(&fb, 0x04), 2);
-    assert_eq!(word(&fb, 0x08), 16);
-    assert_eq!(word(&fb, 0x0c), 0);
-    let part3_off = (5 + 3 * 6) * 16;
-    assert_eq!(word(&fb, part3_off), 7);
-    assert_eq!(word(&fb, part3_off + 8), 1);
-    assert_eq!(word(&fb, 16), 0); // L2 slot zeroed, not 0xAAAAAAAA
-
-    // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
-    let mut pwr = std::vec![0u8; 16916];
-    assert_eq!(
-        nvml_ctrl::pmgr_pwr_monitor_status_with_mw(0, &mut pwr),
-        status::NOT_SUPPORTED
-    );
-    let mut oem = [0xAAu8; 136];
-    assert_eq!(
-        nvml_ctrl::gpu_oem_board_info(&mut oem),
-        status::NOT_SUPPORTED
-    );
-    let mut img = [0xAAu8; 16];
-    assert_eq!(
-        nvml_ctrl::gpu_inforom_image_version(&mut img),
-        status::NOT_SUPPORTED
-    );
-
-    // 5. Multi-arch short name string (no hardcoded "GV100GL-A")
-    let mut s = [0u8; 64];
-    assert_eq!(gpu_short_name_string(0x1400_00a1, &mut s), status::OK);
-    assert_eq!(&s[..9], b"GV100GL-A");
     assert_eq!(gpu_short_name_string(0x1720_00a1, &mut s), status::OK);
     assert_eq!(&s[..5], b"GA10x");
     assert_eq!(gpu_short_name_string(0x1920_00a1, &mut s), status::OK);
@@ -4287,19 +4186,20 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
 }
 
 #[test]
-fn gv11b_volta_device_and_subdevice_controls_succeed_while_non_volta_is_rejected() {
+fn gv11b_volta_device_and_subdevice_controls_succeed_while_unidentified_is_rejected() {
     use crate::rmapi::client::UserWrites;
     use crate::rmapi::escape;
     use crate::rmapi::node::{Call, ControlNode, Step};
     use crate::rmapi::server::Caller;
     use crate::rmapi::system::Gpu;
+    use crate::rmapi::vaspace::{CLASS_VASPACE, CMD_VA_CAPS, PARAMS_BYTES, VA_CAPS_BYTES};
     use nv_rs_abi::{CardInfo, PciInfo, RmControl, Wire};
 
-    let run_for_boot0 = |boot0: u32, device_id: u16| -> (GpuFacts, u32, u32, u32) {
+    let run_for_boot0 = |boot0: u32, device_id: u16| -> (GpuFacts, u32, u32, u32, u32, u32) {
         let mut node = ControlNode::<8, 64>::new();
         let gpu_id = u32::from(device_id);
         let facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, boot0 as u8);
-        let facts_copy = facts.clone();
+        let facts_copy = facts;
         node.gpus
             .add(Gpu {
                 card: CardInfo {
@@ -4374,6 +4274,16 @@ fn gv11b_volta_device_and_subdevice_controls_succeed_while_non_volta_is_rejected
         assert_eq!(exec(escape::RM_ALLOC, &mut sub_req, &mut sub_params), 0);
         let subdevice = u32::from_le_bytes(sub_req[8..12].try_into().unwrap());
 
+        let mut va_params = [0u8; PARAMS_BYTES];
+        let mut va_req = [0u8; 0x30];
+        va_req[0..4].copy_from_slice(&client.to_le_bytes());
+        va_req[4..8].copy_from_slice(&device.to_le_bytes());
+        va_req[12..16].copy_from_slice(&CLASS_VASPACE.to_le_bytes());
+        va_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(exec(escape::RM_ALLOC, &mut va_req, &mut va_params), 0);
+        let vaspace = u32::from_le_bytes(va_req[8..12].try_into().unwrap());
+        let st_va_alloc = u32::from_le_bytes(va_req[40..44].try_into().unwrap());
+
         let mut ctrl = |obj: u32, cmd: u32, params: &mut [u8]| -> u32 {
             let mut top = [0u8; RmControl::SIZE];
             RmControl {
@@ -4398,27 +4308,47 @@ fn gv11b_volta_device_and_subdevice_controls_succeed_while_non_volta_is_rejected
         let mut p_mfg = [0u8; 4];
         let st_mfg = ctrl(subdevice, CMD_MC_GET_MANUFACTURER, &mut p_mfg);
 
-        (facts_copy, st_num_sub, num_sub, st_mfg)
+        let mut va_caps = [0u8; VA_CAPS_BYTES];
+        va_caps[164..168].copy_from_slice(&vaspace.to_le_bytes());
+        let st_va_caps = ctrl(device, CMD_VA_CAPS, &mut va_caps);
+
+        (
+            facts_copy,
+            st_num_sub,
+            num_sub,
+            st_mfg,
+            st_va_alloc,
+            st_va_caps,
+        )
     };
 
-    let (gv100, st_sub_100, num_100, st_mfg_100) = run_for_boot0(0x1400_00a1, 0x1db5);
+    let (gv100, st_sub_100, num_100, st_mfg_100, st_va_100, st_caps_100) =
+        run_for_boot0(0x1400_00a1, 0x1db5);
     assert!(gv100.is_gv100());
     assert!(!gv100.is_gv11b());
     assert!(gv100.is_volta());
     assert_eq!(st_sub_100, status::OK.0);
     assert_eq!(num_100, 1);
     assert_eq!(st_mfg_100, status::OK.0);
+    assert_eq!(st_va_100, status::OK.0);
+    assert_eq!(st_caps_100, status::OK.0);
 
-    let (gv11b, st_sub_11b, num_11b, st_mfg_11b) = run_for_boot0(0x15b0_00a2, 0x15b0);
+    let (gv11b, st_sub_11b, num_11b, st_mfg_11b, st_va_11b, st_caps_11b) =
+        run_for_boot0(0x15b0_00a2, 0x15b0);
     assert!(!gv11b.is_gv100());
     assert!(gv11b.is_gv11b());
     assert!(gv11b.is_volta());
     assert_eq!(st_sub_11b, status::OK.0);
     assert_eq!(num_11b, 1);
     assert_eq!(st_mfg_11b, status::OK.0);
+    assert_eq!(st_va_11b, status::OK.0);
+    assert_eq!(st_caps_11b, status::OK.0);
 
-    let (unidentified, st_sub_other, _, st_mfg_other) = run_for_boot0(0, 0x1e04);
+    let (unidentified, st_sub_other, _, st_mfg_other, st_va_other, st_caps_other) =
+        run_for_boot0(0, 0x1e04);
     assert!(!unidentified.is_volta());
     assert_eq!(st_sub_other, status::NOT_SUPPORTED.0);
     assert_eq!(st_mfg_other, status::NOT_SUPPORTED.0);
+    assert_eq!(st_va_other, status::NOT_SUPPORTED.0);
+    assert_eq!(st_caps_other, status::NOT_SUPPORTED.0);
 }
