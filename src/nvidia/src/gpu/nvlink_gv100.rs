@@ -920,6 +920,60 @@ pub fn reset_hshub_defaults<R: RegisterIo>(regs: &mut R) {
     wr(regs, HSHUB_CONFIG2, 0);
 }
 
+/// GV100 Copy Engine `NV_CE_GRCE_CONFIG(0..1)`, `NV_CE_PCE2LCE_CONFIG(0..8)`,
+/// clock-gating prod (`0x104200`/`0x104204`), and per-PCE pipelined mode (`0x104414 + pce*0x80`).
+pub const CE_GRCE_CONFIG_0: u32 = 0x0010_4034;
+pub const CE_GRCE_CONFIG_1: u32 = 0x0010_4038;
+pub const CE_PCE2LCE_CONFIG_BASE: u32 = 0x0010_4040;
+pub const CE_GRCE_SHARED: u32 = 0x4000_0000;
+pub const CE_LCE_OPT: u32 = 0x0010_4200;
+pub const CE_PCE_OPT: u32 = 0x0010_4204;
+pub const CE_PCE_PIPELINED_BASE: u32 = 0x0010_4414;
+pub const CE_PCE_PIPELINED_STRIDE: u32 = 0x80;
+
+/// GV100 NVLink PCE-to-LCE auto-config derived from `580.178.04` `_nv039739rm` (`DAT_00f8f4a0`
+/// entry 13, verified against `b3-bar0.txt` and `GV100_CE_CAPS` `presentMask = 0xff`), plus
+/// bonding the otherwise-unassigned 9th physical copy engine (`PCE 8`) onto `LCE 3`:
+/// - PCE 0 -> LCE 2 (PCIe Sysmem Read)
+/// - PCE 1 + PCE 8 -> LCE 3 (2 PCEs bonded so `cudaMemcpyPeerAsync` on LCE 3 saturates NV2 48.5/97 GB/s!)
+/// - PCE 2 + PCE 3 -> LCE 4 (2 PCEs bonded to NVLink P2P LCE 4)
+/// - PCE 4 + PCE 5 -> LCE 5 (2 PCEs bonded to NVLink P2P LCE 5)
+/// - PCE 6 -> LCE 6, PCE 7 -> LCE 7 (NVLink P2P LCEs)
+/// - GRCE 0 shares LCE 4 (`0x4000_0004`), GRCE 1 shares LCE 5 (`0x4000_0005`).
+pub const GV100_NVLINK_PCE2LCE: [u32; 9] = [2, 3, 4, 4, 5, 5, 6, 7, 3];
+pub const GV100_NVLINK_GRCE: [u32; 2] = [CE_GRCE_SHARED | 4, CE_GRCE_SHARED | 5];
+
+/// Programs GV100 `NV_CE_PCE2LCE_CONFIG(0..8)`, `NV_CE_GRCE_CONFIG(0..1)`, and CE prod/pipelined
+/// registers (`0x104204=0x40`, `0x104200=0xc242`, `0x104414+pce*0x80=0xa`) using the exact
+/// `580.178.04` `_nv019124rm` + `b3-bar0.txt` sequence.
+pub fn configure_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) {
+    wr(regs, CE_PCE_OPT, 0x0000_0040);
+    wr(regs, CE_LCE_OPT, 0x0000_c242);
+    for pce in 0u32..9u32 {
+        wr(
+            regs,
+            CE_PCE_PIPELINED_BASE + pce * CE_PCE_PIPELINED_STRIDE,
+            0x0000_000a,
+        );
+    }
+    wr(regs, CE_GRCE_CONFIG_0, 0);
+    wr(regs, CE_GRCE_CONFIG_1, 0);
+    for (pce, &lce) in GV100_NVLINK_PCE2LCE.iter().enumerate() {
+        wr(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, lce);
+    }
+    wr(regs, CE_GRCE_CONFIG_0, GV100_NVLINK_GRCE[0]);
+    wr(regs, CE_GRCE_CONFIG_1, GV100_NVLINK_GRCE[1]);
+}
+
+/// Restores GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` to 1:1 reset defaults.
+pub fn restore_gv100_ce_pce2lce_default<R: RegisterIo>(regs: &mut R) {
+    wr(regs, CE_GRCE_CONFIG_0, 0);
+    wr(regs, CE_GRCE_CONFIG_1, 0);
+    for pce in 0u32..9u32 {
+        wr(regs, CE_PCE2LCE_CONFIG_BASE + pce * 4, pce);
+    }
+}
+
 /// Encodes a unique 64-bit AN0 discovery token for `(gpu_id, link)`.
 #[inline]
 pub const fn make_discovery_token(gpu_id: u32, link: u8) -> u64 {
@@ -1060,5 +1114,51 @@ mod tests {
         clear_hshub_peer(&mut regs, 3);
         assert_eq!(regs.hshub0, HSHUB_CONFIG0_ALL_PCIE);
         assert_eq!(regs.hshub1, 0);
+    }
+
+    #[test]
+    fn gv100_ce_pce2lce_matches_580_sequence() {
+        struct LogRegs {
+            log: [(u32, u32); 32],
+            len: usize,
+        }
+        impl RegisterIo for LogRegs {
+            fn read32(&mut self, _: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                self.log[self.len] = (offset, value);
+                self.len += 1;
+                Ok(())
+            }
+        }
+        let mut regs = LogRegs {
+            log: [(0, 0); 32],
+            len: 0,
+        };
+        configure_gv100_ce_pce2lce(&mut regs);
+        assert_eq!(regs.len, 24);
+        assert_eq!(regs.log[0], (0x10_4204, 0x40));
+        assert_eq!(regs.log[1], (0x10_4200, 0xc242));
+        assert_eq!(regs.log[2], (0x10_4414, 0xa));
+        assert_eq!(regs.log[10], (0x10_4814, 0xa));
+        assert_eq!(
+            &regs.log[11..regs.len],
+            &[
+                (0x10_4034, 0),
+                (0x10_4038, 0),
+                (0x10_4040, 2),
+                (0x10_4044, 3),
+                (0x10_4048, 4),
+                (0x10_404c, 4),
+                (0x10_4050, 5),
+                (0x10_4054, 5),
+                (0x10_4058, 6),
+                (0x10_405c, 7),
+                (0x10_4060, 3),
+                (0x10_4034, 0x4000_0004),
+                (0x10_4038, 0x4000_0005),
+            ]
+        );
     }
 }

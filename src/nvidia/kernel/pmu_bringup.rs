@@ -2781,6 +2781,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     *field!(tmp_io, budget) = saved_budget;
                                     hshub_ok && seq_ok
                                 };
+                                if nvlink_ready {
+                                    nv_rs_core::gpu::nvlink_gv100::configure_gv100_ce_pce2lce(
+                                        io.registers,
+                                    );
+                                }
                                 crate::bar1_bringup::run_runtime_hold(
                                     io.registers,
                                     plan,
@@ -2793,6 +2798,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     &mut on_tick,
                                     &mut on_hshub_update,
                                 );
+                                if nvlink_ready {
+                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
+                                        io.registers,
+                                    );
+                                }
                                 if nvlink_ready
                                     && io.registers.read32(0x001f_bc00).unwrap_or(
                                         nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE,

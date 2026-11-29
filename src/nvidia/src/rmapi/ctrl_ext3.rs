@@ -989,11 +989,42 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GPU_01B0 => zero_and_return(params, 1284, status::OK),
         CMD_GPU_017C => zero_and_return(params, 13316, status::OK),
         CMD_CE_2A08 | CMD_CE_2A09 | CMD_CE_2A0E | CMD_CE_2A0F => status::INSUFFICIENT_RESOURCES,
+        CMD_CE_2A02 => {
+            // `_nv057488rm` (`NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK`, 8 B):
+            // params[0] = NV2080_ENGINE_TYPE_COPY0..COPY19 (9..29), params[1] = pceMask.
+            const GV100_LCE_PCE_MASK: [u32; 8] = [
+                0x0c,  // LCE 0 (GRCE0 shared with LCE 4: PCE 2+3)
+                0x30,  // LCE 1 (GRCE1 shared with LCE 5: PCE 4+5)
+                0x01,  // LCE 2 (PCE 0)
+                0x102, // LCE 3 (PCE 1 + spare PCE 8: 2 PCEs for full NV2 48.5/97 GB/s)
+                0x0c,  // LCE 4 (NVLink P2P #1: PCE 2+3)
+                0x30,  // LCE 5 (NVLink P2P #2: PCE 4+5)
+                0x40,  // LCE 6 (NVLink P2P #3: PCE 6)
+                0x80,  // LCE 7 (NVLink P2P #4: PCE 7)
+            ];
+            if params.len() < 8 {
+                status::INVALID_ARGUMENT
+            } else {
+                let eng = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                if !(9..29).contains(&eng) {
+                    status::INVALID_ARGUMENT
+                } else {
+                    let lce = (eng - 9) as usize;
+                    if lce >= GV100_LCE_PCE_MASK.len() {
+                        status::NOT_SUPPORTED
+                    } else {
+                        params[4..8].copy_from_slice(&GV100_LCE_PCE_MASK[lce].to_le_bytes());
+                        status::OK
+                    }
+                }
+            }
+        }
         CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
         | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D | CMD_INTERNAL_0A4E
-        | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9 | CMD_RC_2204 | CMD_CE_2A02
-        | CMD_CE_2A07 | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 | CMD_HSHUB_3D01
-        | CMD_HSHUB_3D02 => status::INVALID_ARGUMENT,
+        | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9 | CMD_RC_2204 | CMD_CE_2A07
+        | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 | CMD_HSHUB_3D01 | CMD_HSHUB_3D02 => {
+            status::INVALID_ARGUMENT
+        }
         CMD_GR_1124 => status::INVALID_PARAMETER,
         CMD_INTERNAL_0ACE | CMD_INTERNAL_0ACF => status::INVALID_POINTER,
         CMD_INTERNAL_0A1B | CMD_INTERNAL_0A79 | CMD_INTERNAL_0A88 | CMD_INTERNAL_0A8A

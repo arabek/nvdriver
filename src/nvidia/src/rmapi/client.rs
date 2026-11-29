@@ -410,6 +410,9 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         if all_nvlink {
             // Active GV100 NVLink 2.0 P2P: READ (0x01) | WRITE (0x02) | NVLINK (0x08) | ATOMICS (0x10).
             put(params, 0x84, 0x1b);
+            // Optimal 2-PCE NVLink P2P LCEs on GV100 (`LCE 4` = PCE 2+3, `LCE 5` = PCE 4+5).
+            put(params, 0x88, 0x30); // p2pOptimalReadCEs
+            put(params, 0x8c, 0x30); // p2pOptimalWriteCEs
             const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
             for (i, &b) in NVLINK_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
@@ -593,14 +596,23 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                 return status::INVALID_ARGUMENT;
             }
             let idx = a * 8 + b;
-            let peer_caps = 0x47
-                | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
-                    P2P_CAPS_ATOMICS_SUPPORTED
-                } else {
-                    0
-                };
-            let caps = if id_a == id_b { 0x67 } else { peer_caps };
-            put(params, 72 + 4 * idx, caps);
+            if id_a == id_b {
+                put(params, 72 + 4 * idx, 0x67);
+            } else if system.nvlink_link_mask(id_a, id_b) != 0 {
+                // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b)
+                // and optimal 2-PCE NVLink P2P LCEs (LCE 4 = PCE 2+3, LCE 5 = PCE 4+5 -> 0x30).
+                put(params, 72 + 4 * idx, 0x1b);
+                put(params, 328 + 4 * idx, 0x30); // p2pOptimalReadCEs
+                put(params, 584 + 4 * idx, 0x30); // p2pOptimalWriteCEs
+            } else {
+                let peer_caps = 0x47
+                    | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
+                        P2P_CAPS_ATOMICS_SUPPORTED
+                    } else {
+                        0
+                    };
+                put(params, 72 + 4 * idx, peer_caps);
+            }
         }
     }
     status::OK
