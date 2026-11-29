@@ -46,7 +46,11 @@ pub const ADDR_TEN_BIT: u32 = 1 << 10;
 pub const ADDR_RAB_SHIFT: u32 = 11;
 pub const ADDR_RAB_MASK: u32 = 0xff << ADDR_RAB_SHIFT;
 
-/// `NV_PMGR_I2C_OVERRIDE` bits: SCL/SDA lines idle high (`0x33` on active pull-up buses).
+/// `NV_PMGR_I2C_OVERRIDE` bits (`0x0000_d014 + port * 0x20`, `_nv036630rm`).
+pub const OVERRIDE_SCL_OUT: u32 = 1 << 0;
+pub const OVERRIDE_SDA_OUT: u32 = 1 << 1;
+pub const OVERRIDE_SIGNALS_ENABLE: u32 = 1 << 2;
+pub const OVERRIDE_PMU: u32 = 1 << 3;
 pub const OVERRIDE_SCL_IN: u32 = 1 << 4;
 pub const OVERRIDE_SDA_IN: u32 = 1 << 5;
 pub const OVERRIDE_IDLE_HIGH: u32 = OVERRIDE_SCL_IN | OVERRIDE_SDA_IN;
@@ -206,6 +210,147 @@ pub struct Ina3221Reading {
     pub total_mw: u32,
 }
 
+/// Standard-mode (~100 kHz) I2C bit-bang half-period delay (5 us).
+const BB_DELAY_US: u32 = 5;
+
+fn bb_set<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    ovr_reg: u32,
+    scl: bool,
+    sda: bool,
+    delay_us: &mut D,
+) -> Result<(), I2cError> {
+    let v = OVERRIDE_SIGNALS_ENABLE
+        | if scl { OVERRIDE_SCL_OUT } else { 0 }
+        | if sda { OVERRIDE_SDA_OUT } else { 0 };
+    regs.write32(ovr_reg, v).map_err(|_| I2cError::BusError)?;
+    delay_us(BB_DELAY_US);
+    Ok(())
+}
+
+fn bb_wait_scl_high<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    ovr_reg: u32,
+    delay_us: &mut D,
+) -> Result<(), I2cError> {
+    for _ in 0..200 {
+        let v = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+        if is_bad_read(v) {
+            return Err(I2cError::BusError);
+        }
+        if (v & OVERRIDE_SCL_IN) != 0 {
+            return Ok(());
+        }
+        delay_us(5);
+    }
+    Err(I2cError::Timeout)
+}
+
+fn bb_start<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    ovr_reg: u32,
+    delay_us: &mut D,
+) -> Result<(), I2cError> {
+    bb_set(regs, ovr_reg, true, true, delay_us)?;
+    bb_wait_scl_high(regs, ovr_reg, delay_us)?;
+    bb_set(regs, ovr_reg, true, false, delay_us)?;
+    bb_set(regs, ovr_reg, false, false, delay_us)
+}
+
+fn bb_stop<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    ovr_reg: u32,
+    delay_us: &mut D,
+) -> Result<(), I2cError> {
+    bb_set(regs, ovr_reg, false, false, delay_us)?;
+    bb_set(regs, ovr_reg, true, false, delay_us)?;
+    let _ = bb_wait_scl_high(regs, ovr_reg, delay_us);
+    bb_set(regs, ovr_reg, true, true, delay_us)?;
+    // Release bit-bang override cleanly back to HW idle.
+    let _ = regs.write32(ovr_reg, OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT);
+    Ok(())
+}
+
+fn bb_write_byte<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    ovr_reg: u32,
+    byte: u8,
+    delay_us: &mut D,
+) -> Result<(), I2cError> {
+    for bit in (0..8).rev() {
+        let sda = ((byte >> bit) & 1) != 0;
+        bb_set(regs, ovr_reg, false, sda, delay_us)?;
+        bb_set(regs, ovr_reg, true, sda, delay_us)?;
+        bb_wait_scl_high(regs, ovr_reg, delay_us)?;
+        bb_set(regs, ovr_reg, false, sda, delay_us)?;
+    }
+    // Release SDA and clock ACK bit.
+    bb_set(regs, ovr_reg, false, true, delay_us)?;
+    bb_set(regs, ovr_reg, true, true, delay_us)?;
+    bb_wait_scl_high(regs, ovr_reg, delay_us)?;
+    let ack = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+    bb_set(regs, ovr_reg, false, true, delay_us)?;
+    if (ack & OVERRIDE_SDA_IN) != 0 {
+        return Err(I2cError::NoAck);
+    }
+    Ok(())
+}
+
+fn bb_read_byte<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    ovr_reg: u32,
+    send_ack: bool,
+    delay_us: &mut D,
+) -> Result<u8, I2cError> {
+    let mut val = 0u8;
+    for _ in 0..8 {
+        bb_set(regs, ovr_reg, false, true, delay_us)?;
+        bb_set(regs, ovr_reg, true, true, delay_us)?;
+        bb_wait_scl_high(regs, ovr_reg, delay_us)?;
+        let s = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+        val <<= 1;
+        if (s & OVERRIDE_SDA_IN) != 0 {
+            val |= 1;
+        }
+        bb_set(regs, ovr_reg, false, true, delay_us)?;
+    }
+    // ACK = pull SDA low; NACK = leave SDA high.
+    let ack_sda = !send_ack;
+    bb_set(regs, ovr_reg, false, ack_sda, delay_us)?;
+    bb_set(regs, ovr_reg, true, ack_sda, delay_us)?;
+    bb_wait_scl_high(regs, ovr_reg, delay_us)?;
+    bb_set(regs, ovr_reg, false, true, delay_us)?;
+    Ok(val)
+}
+
+/// Reads a big-endian 16-bit register (e.g., INA3221) by bit-banging
+/// `NV_PMGR_I2C_OVERRIDE` (`0x0000_d014 + port * 0x20`).
+pub fn i2c_bitbang_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    port: u32,
+    addr_7bit: u8,
+    reg: u8,
+    mut delay_us: D,
+) -> Result<u16, I2cError> {
+    let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
+    let init = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(init) {
+        return Err(I2cError::BusError);
+    }
+    let res = (|| {
+        bb_start(regs, ovr_reg, &mut delay_us)?;
+        bb_write_byte(regs, ovr_reg, addr_7bit << 1, &mut delay_us)?;
+        bb_write_byte(regs, ovr_reg, reg, &mut delay_us)?;
+        bb_start(regs, ovr_reg, &mut delay_us)?;
+        bb_write_byte(regs, ovr_reg, (addr_7bit << 1) | 1, &mut delay_us)?;
+        let msb = bb_read_byte(regs, ovr_reg, true, &mut delay_us)?;
+        let lsb = bb_read_byte(regs, ovr_reg, false, &mut delay_us)?;
+        Ok((u16::from(msb) << 8) | u16::from(lsb))
+    })();
+    let _ = bb_stop(regs, ovr_reg, &mut delay_us);
+    res
+}
+
 /// Probes and reads a TI INA3221 on `(port, addr_7bit)` with per-channel shunt
 /// resistances in milliohms (`shunt_mohm`, `0` disables a channel).
 ///
@@ -218,8 +363,10 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
     shunt_mohm: [u32; 3],
     mut delay_us: D,
 ) -> Result<Ina3221Reading, I2cError> {
-    let mfg_id = i2c_read_reg16_be(regs, port, addr_7bit, INA3221_REG_MFG_ID, &mut delay_us)?;
-    let die_id = i2c_read_reg16_be(regs, port, addr_7bit, INA3221_REG_DIE_ID, &mut delay_us)?;
+    let mfg_id =
+        i2c_bitbang_read_reg16_be(regs, port, addr_7bit, INA3221_REG_MFG_ID, &mut delay_us)?;
+    let die_id =
+        i2c_bitbang_read_reg16_be(regs, port, addr_7bit, INA3221_REG_DIE_ID, &mut delay_us)?;
     let mut ch_mw = [0u32; 3];
     let mut total_mw = 0u32;
     let regs_pair = [
@@ -231,8 +378,9 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
         if shunt_mohm[i] == 0 {
             continue;
         }
-        let shunt = i2c_read_reg16_be(regs, port, addr_7bit, regs_pair[i].0, &mut delay_us)?;
-        let bus = i2c_read_reg16_be(regs, port, addr_7bit, regs_pair[i].1, &mut delay_us)?;
+        let shunt =
+            i2c_bitbang_read_reg16_be(regs, port, addr_7bit, regs_pair[i].0, &mut delay_us)?;
+        let bus = i2c_bitbang_read_reg16_be(regs, port, addr_7bit, regs_pair[i].1, &mut delay_us)?;
         let mw = ina3221_channel_mw(shunt, bus, shunt_mohm[i]);
         ch_mw[i] = mw;
         total_mw = total_mw.saturating_add(mw);

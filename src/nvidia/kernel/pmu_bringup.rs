@@ -2516,8 +2516,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 };
 
                                 // 3) Probe live hardware board power via GV100 PMGR HW I2C INA3221
-                                //    (V100-SXM2 DCB+0x12 entry 0: port 0, addr 0x40).
-                                let pmgr_live = runtime_ina3221_init(io.registers);
+                                //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43).
+                                let ina3221_loc = runtime_ina3221_init(io.registers);
                                 let target_gpc = if req_gpc > 172 && !volt_raised {
                                     172
                                 } else {
@@ -2575,11 +2575,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         _ => None,
                                     }
                                 };
-                                let init_power_mw = if pmgr_live {
-                                    runtime_ina3221_poll(io.registers)
-                                } else {
-                                    None
-                                };
+                                let init_power_mw = ina3221_loc
+                                    .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr));
                                 unsafe {
                                     crate::rmapi_node::update_live_telemetry(
                                         io.registers.pci_token(),
@@ -2598,11 +2595,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                     let hw_util = pmu_pmgr::sample_hw_idle_utilization(regs);
-                                    let hw_power_mw = if pmgr_live {
-                                        runtime_ina3221_poll(regs)
-                                    } else {
-                                        None
-                                    };
+                                    let hw_power_mw = ina3221_loc
+                                        .and_then(|(port, addr)| runtime_ina3221_poll(regs, port, addr));
                                     unsafe {
                                         crate::rmapi_node::update_live_telemetry(
                                             regs.pci_token(),
@@ -3173,42 +3167,37 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> bool {
+fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-    // Tesla V100-SXM2 DCB+0x12 entry 0 (`4e 80 00 00`) & P[10][0]:
-    // TI INA3221 on PMGR I2C port 0, 7-bit address 0x40, 1 mOhm shunts on ch0 & ch2.
-    match pmgr_i2c::ina3221_read_board_power(regs, 0, 0x40, [1, 0, 1], |us| unsafe {
-        nv_rs_os_busy_us(us)
-    }) {
-        Ok(r) => {
-            let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
-            unsafe {
-                nv_rs_pmgr_power_log(gpu_id, id_word, 0, r.ch_mw[0], r.ch_mw[2]);
+    // Scan active pull-up PMGR I2C ports (0, 2) and standard TI INA3221 7-bit addresses.
+    for port in [0u32, 2u32] {
+        for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
+            if let Ok(r) = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
+                nv_rs_os_busy_us(us)
+            }) {
+                let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+                let loc_word = (port << 8) | u32::from(addr);
+                unsafe {
+                    nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                }
+                if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
+                    && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+                {
+                    return Some((port, addr));
+                }
             }
-            r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
-                && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
-                && (10_000..=350_000).contains(&r.total_mw)
-        }
-        Err(e) => {
-            let code = match e {
-                pmgr_i2c::I2cError::InvalidPort => 1,
-                pmgr_i2c::I2cError::BusError => 2,
-                pmgr_i2c::I2cError::NoAck => 3,
-                pmgr_i2c::I2cError::Timeout => 4,
-                pmgr_i2c::I2cError::BusBusy => 5,
-            };
-            unsafe {
-                nv_rs_pmgr_power_log(gpu_id, 0, code, 0, 0);
-            }
-            false
         }
     }
+    unsafe {
+        nv_rs_pmgr_power_log(gpu_id, 0, 0xdead, 0, 0);
+    }
+    None
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters) -> Option<u32> {
-    let r = pmgr_i2c::ina3221_read_board_power(regs, 0, 0x40, [1, 0, 1], |us| unsafe {
+fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> Option<u32> {
+    let r = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 0, 1], |us| unsafe {
         nv_rs_os_busy_us(us)
     })
     .ok()?;

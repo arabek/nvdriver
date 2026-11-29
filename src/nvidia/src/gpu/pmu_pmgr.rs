@@ -58,7 +58,8 @@ pub const PMU_IDLE_CTRL_BASE: u32 = 0x0010_a50c;
 pub const PMU_IDLE_STRIDE: u32 = 0x10;
 pub const PMU_IDLE_COUNT_RESET: u32 = 0x8000_0000;
 pub const PMU_IDLE_COUNT_MASK: u32 = 0x7fff_ffff;
-pub const PMU_IDLE_CTRL_BUSY: u32 = 0x0000_0001;
+pub const PMU_IDLE_CTRL_IDLE: u32 = 0x0000_0001;
+pub const PMU_IDLE_CTRL_BUSY: u32 = 0x0000_0002;
 pub const PMU_IDLE_CTRL_ALWAYS: u32 = 0x0000_0003;
 
 /// Exact GV100 `IDLE_MASK` bits from `_nv050374rm` (`0x6a5c190`):

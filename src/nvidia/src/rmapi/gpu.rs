@@ -5590,7 +5590,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 12 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                put(params, 4, 0);
+                let engine = get(params, 0);
+                let pct = if engine == 0 {
+                    gpu.live_gpu_util_pct.min(100)
+                } else {
+                    0
+                };
+                put(params, 4, pct);
                 put(params, 8, 166_667);
                 status::OK
             }
@@ -5610,11 +5616,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
-                    let valid = matches!(dom, 0x1 | 0x10 | 0x20 | 0x1000 | 0x10_0000);
-                    if !valid {
-                        return status::INVALID_ARGUMENT;
-                    }
-                    put(params, 8 + 16 * i, 0);
+                    let pct = match dom {
+                        0x1 => gpu.live_gpu_util_pct.min(100),
+                        0x10 => gpu.live_mem_util_pct.min(100),
+                        0x20 | 0x1000 | 0x10_0000 => 0,
+                        _ => return status::INVALID_ARGUMENT,
+                    };
+                    put(params, 8 + 16 * i, pct);
                 }
                 put(params, 0x488, 166_667); // samplingPeriodUs
                 put(params, 0x48c, 1); // bValid
