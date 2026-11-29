@@ -20,7 +20,7 @@ What we uncovered is not a handful of obscure hardware errata. It is a **deliber
 
 **The takeaway is simple:** NVIDIA was artificially limiting what your hardware can do in software — and you can use **[`QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver)** to bypass those limitations. `nvdriver` is a drop-in, clean-room Rust driver that runs unmodified CUDA, PyTorch, cuDNN, NCCL, `llama.cpp`, and H.264/HEVC video encode/decode at **bit-for-bit 0-diff parity** with stock 580.178.04 — with every single one of those artificial software locks removed.
 
-Below are the exact receipts from inside `nv-kernel.o_binary` (every function symbol, memory address, `.rodata` table, and disassembly snippet), followed by how we reversed and verified it side-by-side against NVIDIA's own driver (full technical appendix: [`reports/nvidia-580-artificial-restrictions-rea.md`](../reports/nvidia-580-artificial-restrictions-rea.md)).
+Below are the exact receipts from inside `nv-kernel.o_binary` (every function symbol, memory address, `.rodata` table, and disassembly snippet), followed by how we reversed and verified it side-by-side against NVIDIA's own driver (full technical appendix: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/QuixiAI/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md)).
 
 ---
 
@@ -214,12 +214,12 @@ With modern reverse engineering, CPU-emulated binary oracles, and disposable VFI
 
 ### What You Can Do Today
 - **Try or inspect the code:** Check out **[`github.com/QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver)** — it is live, buildable, and verified end-to-end on 8× Tesla V100-SXM2-32GB (256 GiB VRAM), with Maxwell, Pascal, and Turing–Blackwell HALs & GSP-RM paths ported and verified offline against `nv-kernel.o_binary` in Unicorn.
-- **Read the full forensic audit:** Every hex dump, symbol, and `.rodata` offset is published in [`reports/nvidia-580-artificial-restrictions-rea.md`](../reports/nvidia-580-artificial-restrictions-rea.md).
+- **Read the full forensic audit:** Every hex dump, symbol, and `.rodata` offset is published in [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/QuixiAI/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).
 - **Help bring up more GPUs:** If you have Maxwell, Pascal, Turing, Ampere, Ada, Hopper, or Blackwell silicon (especially RTX 3090 / 4090 / 5090 multi-GPU rigs or display-attached cards), we'd love live hardware test reports and PRs.
 
 If you bought the silicon, you should own what it can do.
 
 ---
 
-*Full REA report with hex dumps and offsets: [`reports/nvidia-580-artificial-restrictions-rea.md`](../reports/nvidia-580-artificial-restrictions-rea.md).*  
+*Full REA report with hex dumps and offsets: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/QuixiAI/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).*  
 *Source code: [github.com/QuixiAI/nvdriver](https://github.com/QuixiAI/nvdriver).*
