@@ -1556,6 +1556,11 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
+    /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
+    fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.
@@ -2123,6 +2128,31 @@ impl<A: RmAlloc> Table<A> {
         if released_scatter != 0 {
             self.free_scatter_id(released_scatter);
         }
+    }
+    /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
+    /// still retained in the table.
+    pub fn has_system_orphan(&self, pages: OsToken) -> bool {
+        pages != 0
+            && self.objects.iter().flatten().any(|object| {
+                object.handle == 0
+                    && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+            })
+    }
+    /// Removes and returns the orphaned (`handle == 0`) system-memory allocation for `pages`
+    /// so the caller can release its OS pages once the last channel exits.
+    pub fn take_system_orphan(&mut self, pages: OsToken) -> Option<Object> {
+        if pages == 0 {
+            return None;
+        }
+        self.objects
+            .iter_mut()
+            .find(|slot| {
+                slot.is_some_and(|object| {
+                    object.handle == 0
+                        && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
+                })
+            })
+            .and_then(Option::take)
     }
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or

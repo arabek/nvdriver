@@ -50,6 +50,7 @@
 //!
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
+use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
 use crate::rmapi::control_table::ControlMethod;
@@ -4086,6 +4087,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             _ => handle,
         };
         self.memory.find(client, resolved).map(|object| MemoryInfo {
+            handle: resolved,
             size: object.size,
             backing: object.backing,
         })
@@ -4901,6 +4903,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
+        let allow_sysmem_userd = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|facts| facts.is_gv11b());
         let parent_is_group = self
             .classes
             .find(object.client, object.parent)
@@ -4915,6 +4921,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let owner = (scope.isolation_of)(object.client).unwrap_or(scope.caller.owner);
         let result = classes.channels.channel_alloc(
             &mut *self.engine,
+            &mut *self.os,
             &view,
             scope.isolation_of,
             &mut channel::ChannelRequest {
@@ -4926,6 +4933,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 va_mode: device.va_mode,
                 gpu: device.gpu_id,
                 admin: scope.caller.admin,
+                allow_sysmem_userd,
                 owner,
                 params,
                 internal: scope.internal,
@@ -5389,15 +5397,35 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
-                if let Some(channel) = channel.filter(|channel| channel.userd_memory == 0) {
-                    if !self
-                        .classes
-                        .channels
-                        .userd_orphan(channel.gpu, channel.userd_base)
-                    {
-                        self.classes
-                            .memory
-                            .drop_video_orphan(channel.gpu, channel.userd_base);
+                if let Some(channel) = channel {
+                    match channel.userd_aperture {
+                        Aperture::Video if channel.userd_memory == 0 => {
+                            if !self
+                                .classes
+                                .channels
+                                .userd_orphan(channel.gpu, channel.userd_base)
+                            {
+                                self.classes
+                                    .memory
+                                    .drop_video_orphan(channel.gpu, channel.userd_base);
+                            }
+                        }
+                        Aperture::SystemCoherent
+                            if !self.classes.channels.has_sysmem_userd(channel.userd_pages) =>
+                        {
+                            if let Some(orphan) =
+                                self.classes.memory.take_system_orphan(channel.userd_pages)
+                            {
+                                if !self
+                                    .classes
+                                    .memory
+                                    .has_backing_ref(orphan.gpu, orphan.backing)
+                                {
+                                    memory::release(&orphan, self.os);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5445,7 +5473,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // A video memory object that still holds the USERD of a live channel: the frames
         // Freeing a USERD memory object immediately returns its frames to the allocator
         // (verified against the executed original in chan-channel-free line 38818).
-        self.classes
+        let held_by_channel = self
+            .classes
             .channels
             .userd_released(object.client, object.handle);
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
@@ -5461,6 +5490,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         _ => {}
                     }
                 });
+            if let Backing::System { pages, .. } = memory.backing {
+                let keep_orphan = (held_by_channel
+                    || !self
+                        .classes
+                        .memory
+                        .has_backing_ref(memory.gpu, memory.backing))
+                    && self.classes.channels.has_sysmem_userd(pages);
+                if keep_orphan && !self.classes.memory.has_system_orphan(pages) {
+                    let mut orphan = memory;
+                    orphan.client = 0;
+                    orphan.handle = 0;
+                    let _ = self.classes.memory.insert(orphan);
+                }
+            }
             if !self
                 .classes
                 .memory

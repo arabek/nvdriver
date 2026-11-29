@@ -747,6 +747,8 @@ pub struct SpaceInfo {
 /// A memory object as the channel classes see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryInfo {
+    /// Resolved underlying memory handle (dereferenced past any `ContextDma` alias).
+    pub handle: u32,
     pub size: u64,
     pub backing: Backing,
 }
@@ -857,6 +859,9 @@ pub struct Channel {
     pub userd_memory: u32,
     pub userd_base: u64,
     pub userd: u64,
+    pub userd_aperture: Aperture,
+    /// Backing OS page token for `Aperture::SystemCoherent` USERD (0 otherwise).
+    pub userd_pages: OsToken,
     pub instance: Instance,
     pub gpfifo: u64,
     pub entries: u32,
@@ -980,6 +985,8 @@ pub struct ChannelRequest<'a> {
     pub gpu: u32,
     /// Caller has admin / kernel privilege (`NVOS04_FLAGS_PRIVILEGED_CHANNEL`).
     pub admin: bool,
+    /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
+    pub allow_sysmem_userd: bool,
     /// Isolation id of the caller's channel ids. The original uses (domain, process id,
     /// subprocess id) of the client; here the file the client was allocated through.
     pub owner: u64,
@@ -1037,12 +1044,12 @@ impl<A: RmAlloc> Table<A> {
             .copied()
     }
     #[inline]
-    pub fn channel_userd(&self, client: u32, handle: u32) -> Option<(u32, u64)> {
+    pub fn channel_userd(&self, client: u32, handle: u32) -> Option<(u32, u64, Aperture)> {
         self.channels
             .iter()
             .flatten()
             .find(|c| c.client == client && c.handle == handle)
-            .map(|c| (c.gpu, c.userd))
+            .map(|c| (c.gpu, c.userd, c.userd_aperture))
     }
 
     #[inline(always)]
@@ -1396,6 +1403,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn channel_alloc(
         &mut self,
         engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
         resolver: &dyn Resolver,
         owner_of: &dyn Fn(u32) -> Option<u64>,
         request: &mut ChannelRequest,
@@ -1620,10 +1628,12 @@ impl<A: RmAlloc> Table<A> {
         // Maxwell/Pascal allocate 512-byte BAR1 USERD slots internally when hUserdMemory == 0).
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
-        let (base, userd) = if userd_memory == 0 {
+        let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) = if userd_memory
+            == 0
+        {
             if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                 let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                (slot_off, slot_off)
+                (slot_off, slot_off, Aperture::Video, 0, 0, None)
             } else {
                 cleanup_rm_group(self, engine);
                 return status::NOT_SUPPORTED;
@@ -1633,27 +1643,68 @@ impl<A: RmAlloc> Table<A> {
                 cleanup_rm_group(self, engine);
                 return status::OBJECT_NOT_FOUND;
             };
-            let Backing::Video {
-                offset: base,
-                scatter_id: 0,
-                ..
-            } = memory.backing
-            else {
-                cleanup_rm_group(self, engine);
-                // USERD in system memory or non-contiguous video memory is not supported.
-                return status::NOT_SUPPORTED;
-            };
-            let Some(addr) = base.checked_add(userd_offset).filter(|_| {
-                (userd_offset & !0x1ff)
-                    .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= memory.size)
-            }) else {
-                cleanup_rm_group(self, engine);
-                return status::INVALID_ADDRESS;
-            };
-            (base, addr)
+            let slot_offset = userd_offset & !0x1ff;
+            let in_bounds = slot_offset
+                .checked_add(fifo::USERD_BYTES as u64)
+                .is_some_and(|end| end <= memory.size);
+            match memory.backing {
+                Backing::Video {
+                    offset: base,
+                    scatter_id: 0,
+                    ..
+                } => {
+                    let Some(addr) = base.checked_add(userd_offset).filter(|_| in_bounds) else {
+                        cleanup_rm_group(self, engine);
+                        return status::INVALID_ADDRESS;
+                    };
+                    (base, addr, Aperture::Video, memory.handle, 0, None)
+                }
+                Backing::System {
+                    pages,
+                    kernel_mapped,
+                    ..
+                } if request.allow_sysmem_userd => {
+                    if !in_bounds {
+                        cleanup_rm_group(self, engine);
+                        return status::INVALID_ADDRESS;
+                    }
+                    let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
+                        Ok(dma) => dma,
+                        Err(status) => {
+                            cleanup_rm_group(self, engine);
+                            return status;
+                        }
+                    };
+                    if page_dma & 0xfff != 0 {
+                        cleanup_rm_group(self, engine);
+                        return status::INVALID_ADDRESS;
+                    }
+                    let Some(addr) = page_dma.checked_add(userd_offset & 0xfff) else {
+                        cleanup_rm_group(self, engine);
+                        return status::INVALID_ADDRESS;
+                    };
+                    (
+                        0,
+                        addr,
+                        Aperture::SystemCoherent,
+                        memory.handle,
+                        pages,
+                        Some(SysmemUserd {
+                            pages,
+                            offset: slot_offset,
+                            size: memory.size,
+                            kernel_mapped,
+                        }),
+                    )
+                }
+                _ => {
+                    cleanup_rm_group(self, engine);
+                    // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
+                    return status::NOT_SUPPORTED;
+                }
+            }
         };
-        let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, Aperture::Video) else {
+        let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, userd_aperture) else {
             cleanup_rm_group(self, engine);
             return status::INVALID_ADDRESS;
         };
@@ -1700,6 +1751,7 @@ impl<A: RmAlloc> Table<A> {
             .map_or(0, |group| group.subcontexts);
         let built = self.build_channel(
             engine,
+            os,
             resolver,
             &Physical {
                 client: request.client,
@@ -1716,6 +1768,8 @@ impl<A: RmAlloc> Table<A> {
                 subcontexts,
                 legacy,
                 userd,
+                userd_aperture,
+                userd_sysmem,
                 userd_words,
                 acquire_timeout: flags & CHANNEL_FLAG_ACQUIRE_TIMEOUT != 0,
                 privileged: request.admin,
@@ -1745,6 +1799,8 @@ impl<A: RmAlloc> Table<A> {
             userd_memory,
             userd_base: base,
             userd,
+            userd_aperture,
+            userd_pages,
             instance,
             gpfifo,
             entries,
@@ -1818,6 +1874,7 @@ impl<A: RmAlloc> Table<A> {
     fn build_channel(
         &self,
         engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
         resolver: &dyn Resolver,
         physical: &Physical,
     ) -> NvStatus {
@@ -1890,10 +1947,28 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
-        // `_nv040419rm`: never skipped for USERD in video memory.
-        let result = engine.userd_clear(gpu, physical.userd, fifo::USERD_BYTES as u32);
-        if result != status::OK {
-            return result;
+        // `_nv040419rm`: never skipped for USERD in video memory; integrated sysmem USERD has no
+        // BAR2 window so zero its slot via the kernel mapping before scheduling.
+        if physical.userd_aperture == Aperture::Video {
+            let result = engine.userd_clear(gpu, physical.userd, fifo::USERD_BYTES as u32);
+            if result != status::OK {
+                return result;
+            }
+        } else if let Some(sysmem) = physical.userd_sysmem {
+            static ZERO_USERD: [u8; fifo::USERD_BYTES] = [0u8; fifo::USERD_BYTES];
+            let temp_map = !sysmem.kernel_mapped;
+            if temp_map {
+                if let Err(err) = os.kernel_map(gpu, sysmem.pages, sysmem.size) {
+                    return err;
+                }
+            }
+            let result = os.kernel_write(gpu, sysmem.pages, sysmem.offset, &ZERO_USERD);
+            if temp_map {
+                os.kernel_unmap(gpu, sysmem.pages);
+            }
+            if result != status::OK {
+                return result;
+            }
         }
         // `_nv027749rm`.
         let result = engine.instance_begin(gpu, instance, Phase::Userd);
@@ -2198,8 +2273,9 @@ impl<A: RmAlloc> Table<A> {
                     break;
                 };
                 prev_ch = Some(channel.id);
-                let Some(entry) = image::runlist_entry(
+                let Some(entry) = image::runlist_entry_with_aperture(
                     channel.userd,
+                    channel.userd_aperture,
                     channel.instance,
                     channel.id,
                     channel.runqueue,
@@ -3130,11 +3206,21 @@ impl<A: RmAlloc> Table<A> {
         }
         held
     }
-    /// Whether a channel still holds the frames of a freed memory object at `base`.
+    /// Whether a channel still holds the video frames of a freed memory object at `base`.
     pub fn userd_orphan(&self, gpu: u32, base: u64) -> bool {
         self.channels.iter().flatten().any(|channel| {
-            channel.gpu == gpu && channel.userd_memory == 0 && channel.userd_base == base
+            channel.gpu == gpu
+                && channel.userd_aperture == Aperture::Video
+                && channel.userd_memory == 0
+                && channel.userd_base == base
         })
+    }
+    /// Whether any live channel still uses system-memory USERD pages `pages`.
+    pub fn has_sysmem_userd(&self, pages: OsToken) -> bool {
+        pages != 0
+            && self.channels.iter().flatten().any(|channel| {
+                channel.userd_aperture == Aperture::SystemCoherent && channel.userd_pages == pages
+            })
     }
 
     /// `bIsContextBound`: `nvGpuOpsBindChannelResources` sets it, `nvGpuOpsStopChannel`
@@ -3184,6 +3270,14 @@ fn apply(engine: &mut dyn Engine, gpu: u32, instance: Instance, op: Op) -> NvSta
 }
 
 /// Inputs of the physical channel construction.
+#[derive(Clone, Copy)]
+struct SysmemUserd {
+    pages: OsToken,
+    offset: u64,
+    size: u64,
+    kernel_mapped: bool,
+}
+
 struct Physical<'a> {
     client: u32,
     group: &'a Group,
@@ -3200,6 +3294,8 @@ struct Physical<'a> {
     subcontexts: u64,
     legacy: bool,
     userd: u64,
+    userd_aperture: Aperture,
+    userd_sysmem: Option<SysmemUserd>,
     userd_words: [u32; 2],
     acquire_timeout: bool,
     privileged: bool,
@@ -3449,6 +3545,8 @@ mod unit_tests {
                 userd_memory: 0,
                 userd_base: 0,
                 userd: 0,
+                userd_aperture: Aperture::Video,
+                userd_pages: 0,
                 gpfifo: 0,
                 entries: 16,
                 notifier: None,
