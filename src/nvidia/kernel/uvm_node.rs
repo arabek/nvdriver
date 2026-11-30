@@ -67,6 +67,12 @@ struct SysmemPageTree {
     gpu_id: u32,
     root_phys: u64,
     pages: KernelVec<PtPage>,
+    /// Last child found under a parent of each level. A hint only: `find_child`
+    /// re-checks index, parent and slot, so a stale entry (after `clear_and_free`)
+    /// just misses. Without it every PTE write scanned the whole page list four
+    /// times, quadratic in the mapping size (a 72 GiB cudaHostRegister held the UVM
+    /// lock for tens of minutes).
+    last_child: core::cell::Cell<[u32; 5]>,
 }
 
 impl SysmemPageTree {
@@ -77,6 +83,7 @@ impl SysmemPageTree {
             gpu_id: 0,
             root_phys: 0,
             pages: KernelVec::new(),
+            last_child: core::cell::Cell::new([0; 5]),
         }
     }
 
@@ -129,7 +136,28 @@ impl SysmemPageTree {
 
     fn find_child(&self, parent: usize, slot: u16) -> Option<usize> {
         let slice = self.pages.as_slice();
-        (1..slice.len()).find(|&i| slice[i].parent == parent as u32 && slice[i].slot == slot)
+        let is_child = |i: usize| {
+            i > 0 && i < slice.len() && slice[i].parent == parent as u32 && slice[i].slot == slot
+        };
+        let level = slice
+            .get(parent)
+            .map_or(0, |p| usize::from(p._level))
+            .min(4);
+        let mut last = self.last_child.get();
+        let hint = last[level] as usize;
+        // Sequential VAs: the same child again, or the one allocated right after it.
+        let found = if is_child(hint) {
+            Some(hint)
+        } else if is_child(hint + 1) {
+            Some(hint + 1)
+        } else {
+            (1..slice.len()).find(|&i| is_child(i))
+        };
+        if let Some(i) = found {
+            last[level] = i as u32;
+            self.last_child.set(last);
+        }
+        found
     }
 
     fn find_or_alloc_child(&mut self, parent: usize, slot: u16, level: u8) -> Option<usize> {
@@ -137,6 +165,9 @@ impl SysmemPageTree {
             return Some(i);
         }
         let child = self.alloc_page(parent as u32, slot, level)?;
+        let mut last = self.last_child.get();
+        last[usize::from(level.saturating_sub(1)).min(4)] = child as u32;
+        self.last_child.set(last);
         let slice = self.pages.as_slice();
         let child_phys = slice[child].phys;
         let parent_cpu = slice[parent].cpu;
