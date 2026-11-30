@@ -197,6 +197,8 @@ static LIST_HEAD(nv_rs_rmapi_allocs);
 static u64 nv_rs_rmapi_alloc_token;
 /* Pages of all records that still exist, including those only a file context holds. */
 static u64 nv_rs_rmapi_alloc_total;
+/* Pages of nv_rs_rmapi_alloc_total that are pinned user memory (class 0x71). */
+static u64 nv_rs_rmapi_user_pinned_total;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
@@ -480,6 +482,8 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
         }
     }
     nv_rs_rmapi_alloc_total -= alloc->count;
+    if (alloc->user_pinned)
+        nv_rs_rmapi_user_pinned_total -= alloc->count;
     kvfree(alloc);
 }
 
@@ -494,8 +498,16 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 
     if (!count || !token || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    if (count > nv_rs_rmapi_memory_max_pages() - nv_rs_rmapi_alloc_total)
-        return NV_RS_STATUS_NO_MEMORY;
+    /* The pages are the caller's own memory, not allocations of this driver, so they do
+     * not count against the RAM/2 budget of nv_rs_rmapi_memory_max_pages(). That budget
+     * made cudaHostRegister of a 72 GiB host arena on a 125 GiB host fail with NO_MEMORY,
+     * where the stock driver registers it. Only 1/8 of RAM is kept out of reach. */
+    {
+        u64 ram = (u64)totalram_pages();
+        u64 user_max = ram - ram / 8;
+        if (count > user_max || nv_rs_rmapi_user_pinned_total > user_max - count)
+            return NV_RS_STATUS_NO_MEMORY;
+    }
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
@@ -521,6 +533,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     alloc->user_pinned = true;
     alloc->writable = writable;
     nv_rs_rmapi_alloc_total += count;
+    nv_rs_rmapi_user_pinned_total += count;
     list_add_tail(&alloc->link, &nv_rs_rmapi_allocs);
     *token = alloc->token;
     return 0;
@@ -545,7 +558,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         return NV_RS_STATUS_INVALID_ARGUMENT;
     if (page != PAGE_SIZE || (contiguous && count != 1))
         return NV_RS_STATUS_NOT_SUPPORTED;
-    if (count > nv_rs_rmapi_memory_max_pages() - nv_rs_rmapi_alloc_total)
+    if (count > nv_rs_rmapi_memory_max_pages() -
+                    (nv_rs_rmapi_alloc_total - nv_rs_rmapi_user_pinned_total))
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
