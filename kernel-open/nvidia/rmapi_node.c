@@ -177,6 +177,13 @@ static u64 nv_rs_rmapi_memory_max_pages(void)
     }
     return base_pages;
 }
+/* Ceiling for every page this file holds, allocated or pinned user memory together: 7/8 of
+ * RAM, so the two budgets cannot add up past what the host has. */
+static u64 nv_rs_rmapi_total_max_pages(void)
+{
+    u64 ram = (u64)totalram_pages();
+    return ram - ram / 8;
+}
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
 #define NV_RS_STATUS_NO_MEMORY 0x51
@@ -501,13 +508,10 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     /* The pages are the caller's own memory, not allocations of this driver, so they do
      * not count against the RAM/2 budget of nv_rs_rmapi_memory_max_pages(). That budget
      * made cudaHostRegister of a 72 GiB host arena on a 125 GiB host fail with NO_MEMORY,
-     * where the stock driver registers it. Only 1/8 of RAM is kept out of reach. */
-    {
-        u64 ram = (u64)totalram_pages();
-        u64 user_max = ram - ram / 8;
-        if (count > user_max || nv_rs_rmapi_user_pinned_total > user_max - count)
-            return NV_RS_STATUS_NO_MEMORY;
-    }
+     * where the stock driver registers it. They stay under the combined ceiling. */
+    if (count > nv_rs_rmapi_total_max_pages() ||
+        nv_rs_rmapi_alloc_total > nv_rs_rmapi_total_max_pages() - count)
+        return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
@@ -560,6 +564,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         return NV_RS_STATUS_NOT_SUPPORTED;
     if (count > nv_rs_rmapi_memory_max_pages() -
                     (nv_rs_rmapi_alloc_total - nv_rs_rmapi_user_pinned_total))
+        return NV_RS_STATUS_NO_MEMORY;
+    if (count > nv_rs_rmapi_total_max_pages() ||
+        nv_rs_rmapi_alloc_total > nv_rs_rmapi_total_max_pages() - count)
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
