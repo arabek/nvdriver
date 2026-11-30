@@ -554,6 +554,7 @@ impl LiveEngine {
             return None;
         }
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(FAULT_BATCH_SCRATCH) };
+        mapper.set_faulting_gpu(self.gpu_id);
         let res = ring.service_batch(self, entries, scratch, mapper).ok();
         self.fault_ring = ring;
         res

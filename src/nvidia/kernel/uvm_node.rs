@@ -1228,9 +1228,15 @@ fn free_managed_ranges_for_owner(owner: usize) {
 
 /// On-demand `FaultPageMapper` bridging GV100 replayable MMU faults to `MANAGED_RANGES`
 /// and active `PAGE_TREES`.
-struct ManagedFaultMapper;
+struct ManagedFaultMapper {
+    faulting_gpu_id: u32,
+}
 
 impl FaultPageMapper for ManagedFaultMapper {
+    fn set_faulting_gpu(&mut self, gpu_id: u32) {
+        self.faulting_gpu_id = gpu_id;
+    }
+
     fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
         let va = fault.page_va;
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
@@ -1252,11 +1258,14 @@ impl FaultPageMapper for ManagedFaultMapper {
 
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let mut mapped_any = false;
+        let mut mapped_faulting = false;
         let mut target_pdb = 0u64;
         let mut active_trees = 0u32;
         for tree in trees.iter_mut() {
             if tree.active {
                 active_trees += 1;
+                let is_faulting =
+                    self.faulting_gpu_id != 0 && tree.gpu_id == self.faulting_gpu_id;
                 // Finding A (integrated / unified-memory THP preservation): if the
                 // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
                 // pages are DMA-contiguous and 2 MiB-aligned on this GPU, install a single
@@ -1288,6 +1297,9 @@ impl FaultPageMapper for ManagedFaultMapper {
                                 );
                                 if tree.write_pte_2m(aligned_va, pte) == HugeMapResult::Mapped {
                                     mapped_any = true;
+                                    if is_faulting {
+                                        mapped_faulting = true;
+                                    }
                                     target_pdb = tree.root_phys;
                                     continue;
                                 }
@@ -1300,11 +1312,19 @@ impl FaultPageMapper for ManagedFaultMapper {
                     && tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
                 {
                     mapped_any = true;
+                    if is_faulting {
+                        mapped_faulting = true;
+                    }
                     target_pdb = tree.root_phys;
                 }
             }
         }
-        if !mapped_any {
+        let ok = if self.faulting_gpu_id != 0 {
+            mapped_faulting
+        } else {
+            mapped_any
+        };
+        if !ok {
             return FaultMapResult::Cancel;
         }
         let pdb_phys = if active_trees == 1 { target_pdb } else { 0 };
@@ -1334,7 +1354,7 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     if !cancelled_va_out.is_null() {
         ptr::write(cancelled_va_out, 0);
     }
-    let mut mapper = ManagedFaultMapper;
+    let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
     if let Some((summary, cancelled_gpu_id)) = rmapi_node::service_replayable_faults(&mut mapper) {
         if !pages_mapped_out.is_null() {
             ptr::write(pages_mapped_out, summary.pages_mapped);

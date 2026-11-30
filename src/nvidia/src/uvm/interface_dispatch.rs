@@ -1280,7 +1280,9 @@ impl UvmInterfaceRegistry {
     pub fn set_gpu_pma_base(&mut self, uuid: &[u8; 16], base: u64) {
         if let Some(idx) = self.find_gpu_index(uuid) {
             if let Some(gpu) = self.gpus[idx].as_mut() {
-                gpu.pma_next_phys = base;
+                if gpu.pma_next_phys < base {
+                    gpu.pma_next_phys = base;
+                }
             }
         }
     }
@@ -2462,5 +2464,10 @@ mod tests {
         assert_eq!(reg.pma_alloc_pages(h32, 0x20_0000, &mut p32), NvStatus::OK);
         assert_eq!(p16[0], 0x2_0000_0000);
         assert_eq!(p32[0], 0x4_0000_0000);
+
+        // Re-applying the base on re-registration must not rewind past allocated pages.
+        reg.set_gpu_pma_base(&uuid16, 0x2_0000_0000);
+        assert_eq!(reg.pma_alloc_pages(h16, 0x20_0000, &mut p16), NvStatus::OK);
+        assert_eq!(p16[0], 0x2_0020_0000);
     }
 }

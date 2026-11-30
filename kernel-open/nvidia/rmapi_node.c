@@ -30,6 +30,7 @@
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
+#include "pci_adapter.h"
 #include "rmapi_node.h"
 
 struct nv_rs_rmapi_gpu {
@@ -489,6 +490,30 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
     return dev;
 }
 
+/* Negotiate the device DMA mask through the PCI adapter's access lock so active
+ * DMA leases and `dma_bits` bookkeeping stay consistent across callers. */
+void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
+{
+    unsigned long flags;
+    struct nv_rs_pci *pci = NULL;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].owner) {
+            pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[i].owner);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (pci) {
+        (void)nv_rs_pci_negotiate_dma(pci, bits);
+        nv_rs_pci_put(pci);
+    }
+}
+
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
 {
     struct nv_rs_rmapi_dma_map *dm, *tmp;
@@ -751,8 +776,8 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     if (!dma_out)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
-    if (dev && dma_get_mask(dev) < DMA_BIT_MASK(47))
-        (void)dma_set_mask_and_coherent(dev, DMA_BIT_MASK(47));
+    if (dev)
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
@@ -1614,7 +1639,10 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
                                   pdev->bus->number, PCI_SLOT(pdev->devfn));
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].owner = owner;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         minor = 0;
     } else {
         minor = -ENOENT;
@@ -1644,15 +1672,15 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
         nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;
+        owner = nv_rs_rmapi_gpu_nodes[minor].owner;
+        nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].generation++;
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
-        owner = nv_rs_rmapi_gpu_nodes[minor].owner;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
         nv_rs_rmapi_gpu_nodes[minor].release = NULL;
         nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
-        nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
     } else {
         minor = -1;
     }

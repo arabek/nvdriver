@@ -126,8 +126,8 @@ static DEFINE_SPINLOCK(nv_rs_uvm_cpu_dma_lock);
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
-    if (dev && dma_get_mask(dev) < DMA_BIT_MASK(47))
-        (void)dma_set_mask_and_coherent(dev, DMA_BIT_MASK(47));
+    if (dev)
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
     return dev;
 }
 
