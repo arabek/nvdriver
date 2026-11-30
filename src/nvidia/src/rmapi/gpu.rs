@@ -4107,6 +4107,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(granted) => granted,
             Err(status) => return status,
         };
+        self.engine
+            .scrub_video_memory(device.gpu_id, granted.offset, granted.size);
         self.memory_entry(
             object,
             memory::Object {
