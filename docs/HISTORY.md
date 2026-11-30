@@ -30,3 +30,15 @@ instruction at the addend; the same endbr64/zero-addend checks apply, non-code t
 unresolved. Proven on synthetic objects in tmp/gate-verify: mid-function target -> check fails,
 entry target with endbr64 -> passes. The current object has no section-symbol relocations, so the
 real-object numbers are unchanged (357/0/0, gate green). Docs: gate-law section updated.
+
+## 2026-11-30 17:55 — PR #10 review fix 3: endbr64 requirement gated to x86_64 objects
+
+PR #10 review (CodeRabbit, comment 4741785482, major): the endbr64 + zero-addend relocation rule
+applied to every object with no ELF machine check, so any data relocation to a function in an
+ARM64 object fails the gate and make modules exits non-zero on ARM64 hosts (the aarch64 build
+path in utils.mk is unchanged by the PR, so this failure mode is new in the PR). Verified valid
+against the code. Fixed: readelf -h machine field is read and the endbr64 + zero-addend rule is
+enforced only for x86_64 objects; all other checks stay active on ARM64. elf_machine added to
+the report. Proven: current x86 object unchanged (gate green); synthetic AArch64 object with a
+data relocation to a non-endbr entry — gated passes, forced-x86 control on the same object fails.
+Docs: gate-law section updated.
