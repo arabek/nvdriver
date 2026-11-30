@@ -2576,6 +2576,9 @@ pub struct GpuProps {
     pub preempt: crate::gpu::cilp_preempt::PreemptController,
     pub fan: crate::gpu::fan_cooler::FanCoolerState,
     pub pcie_bif: crate::gpu::pcie_bif::PcieBifState,
+    /// Per-GPU RC watchdog (`rc_watchdog`) and eDP panel power sequencer (`edp_power`).
+    pub rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog,
+    pub edp_power: crate::gpu::edp_power::EdpPowerSequencer,
 }
 
 impl GpuProps {
@@ -2613,6 +2616,8 @@ impl GpuProps {
             pcie_bif: crate::gpu::pcie_bif::PcieBifState::new(
                 crate::gpu::pcie_bif::PcieSpeed::Gen3,
             ),
+            rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog::new(),
+            edp_power: crate::gpu::edp_power::EdpPowerSequencer::new(),
         }
     }
 
