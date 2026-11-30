@@ -28,7 +28,7 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
-        gsp_boot::{reset_gsp_falcon, GspFirmwareChipFamily, GspFwWprMeta},
+        gsp_boot::{reset_gsp_falcon, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, PageRun},
         gsp_image,
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
@@ -53,6 +53,13 @@ pub const GSP_MAX_RPC_PAYLOAD: usize = 4 * MSG_PAGE_BYTES;
 /// every packet fits in one 4 KiB ring slot and larger payloads exercise `CONTINUATION_RECORD`.
 pub const GSP_PACKET_MAX_RPC_BYTES: usize = MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES;
 const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
+/// Size of one radix3 firmware-data run. 580.178.04 asks `memdescCreate` for
+/// `NV_MEMORY_NONCONTIGUOUS` and fills the level-2 entries from `memdescGetPhysAddrs`, so the
+/// run size is only an allocator choice: this keeps the ~30 MB `.fwimage` from ever needing a
+/// single contiguous allocation while staying far below the per-context DMA slot count.
+const GSP_RADIX3_CHUNK_BYTES: u64 = 0x20_0000;
+/// Runs needed to cover 64 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
+const GSP_RADIX3_MAX_CHUNKS: usize = 32;
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
@@ -205,7 +212,12 @@ pub(crate) struct GspWorkspace {
     scratch: [u8; GSP_SCRATCH_BYTES],
     payload_page: [u8; 0x1000],
     // Boot payload buffers live on the heap so `boot_gsp_rm`'s frame stays under 1 KiB.
+    /// Page tables only; the firmware data pages are the chunks below.
     radix3_dma: Option<DmaBuffer>,
+    /// `.fwimage` data pages, allocated as [`GSP_RADIX3_CHUNK_BYTES`] runs.
+    radix3_data: [Option<DmaBuffer>; GSP_RADIX3_MAX_CHUNKS],
+    /// Device address and length of each `radix3_data` run, for the level-2 PTEs.
+    radix3_runs: [PageRun; GSP_RADIX3_MAX_CHUNKS],
     signature_dma: Option<DmaBuffer>,
     crash_report_dma: Option<DmaBuffer>,
     bootloader_dma: Option<DmaBuffer>,
@@ -263,6 +275,16 @@ impl DmaBuffer {
     }
 }
 
+/// Releases the scattered firmware-data pages.
+#[inline(never)]
+fn release_radix3_data(chunks: &mut [Option<DmaBuffer>], dma: &mut LinuxDma) {
+    for chunk in chunks.iter_mut() {
+        if let Some(b) = chunk.take() {
+            b.release(dma);
+        }
+    }
+}
+
 /// Allocates the radix3, signature and crash-report buffers into the heap workspace and
 /// fills them (`kgspCreateRadix3`, `_kgspCreateSignatureMemdesc`, CrashCat queue).
 #[inline(never)]
@@ -274,10 +296,42 @@ fn prepare_boot_payload_dma(
 ) -> Result<(), i32> {
     let sizes = gsp_transport::boot_payload_sizes(fw_bytes, boot_id, false)
         .map_err(status_errno)?;
-    let radix3 = DmaBuffer::allocate(dma, sizes.radix3_total_bytes)?;
+    let layout = GspRadix3Layout::compute(sizes.fwimage_bytes).ok_or(-22)?;
+    // Page tables stay one small contiguous allocation; only the firmware data pages are
+    // scattered, and the level-2 entries carry each page's real address.
+    let radix3 = DmaBuffer::allocate(dma, layout.pt_bytes)?;
+    // The run list lives in the heap workspace: 32 entries on this frame would blow the
+    // 1 KiB budget, and moving an array of them lowers to `memcpy`, which the module gate
+    // rejects.
+    for chunk in ws.radix3_data.iter_mut() {
+        *chunk = None;
+    }
+    let mut run_count = 0usize;
+    let mut remaining = layout.num_pages * 0x1000;
+    while remaining != 0 {
+        if run_count == GSP_RADIX3_MAX_CHUNKS {
+            release_radix3_data(&mut ws.radix3_data, dma);
+            radix3.release(dma);
+            return Err(-12);
+        }
+        let bytes = remaining.min(GSP_RADIX3_CHUNK_BYTES);
+        let chunk = match DmaBuffer::allocate(dma, bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                release_radix3_data(&mut ws.radix3_data, dma);
+                radix3.release(dma);
+                return Err(e);
+            }
+        };
+        ws.radix3_runs[run_count] = PageRun::new(chunk.mapping.address, bytes);
+        ws.radix3_data[run_count] = Some(chunk);
+        run_count += 1;
+        remaining -= bytes;
+    }
     let signature = match DmaBuffer::allocate(dma, sizes.signature_alloc_bytes) {
         Ok(b) => b,
         Err(e) => {
+            release_radix3_data(&mut ws.radix3_data, dma);
             radix3.release(dma);
             return Err(e);
         }
@@ -286,6 +340,7 @@ fn prepare_boot_payload_dma(
         Ok(b) => b,
         Err(e) => {
             signature.release(dma);
+            release_radix3_data(&mut ws.radix3_data, dma);
             radix3.release(dma);
             return Err(e);
         }
@@ -304,6 +359,7 @@ fn prepare_boot_payload_dma(
                 Err(e) => {
                     crash_report.release(dma);
                     signature.release(dma);
+                    release_radix3_data(&mut ws.radix3_data, dma);
                     radix3.release(dma);
                     return Err(e);
                 }
@@ -318,10 +374,13 @@ fn prepare_boot_payload_dma(
         boot_id,
         false,
         radix3_addr,
+        &ws.radix3_runs[..run_count],
         &mut ws.payload_page,
         &mut KernelPayloadSink {
             dma,
             radix3: &radix3,
+            radix3_chunks: &ws.radix3_data,
+            radix3_runs: &ws.radix3_runs[..run_count],
             signature: &signature,
             crash_report: &crash_report,
             bootloader: bootloader.as_ref(),
@@ -332,6 +391,20 @@ fn prepare_boot_payload_dma(
     .and_then(|_| dma.flush_backing(&radix3.backing).map_err(|e| e.0))
     .and_then(|_| dma.flush_backing(&signature.backing).map_err(|e| e.0))
     .and_then(|_| dma.flush_backing(&crash_report.backing).map_err(|e| e.0));
+
+    // Every data chunk received part of the image, so each one needs its own write-back.
+    let res = if res.is_ok() {
+        let mut flushed: Result<(), i32> = Ok(());
+        for chunk in ws.radix3_data.iter().flatten() {
+            if let Err(e) = dma.flush_backing(&chunk.backing) {
+                flushed = Err(e.0);
+                break;
+            }
+        }
+        flushed
+    } else {
+        res
+    };
 
     let res = match (&bootloader, res) {
         (Some(b), Ok(())) => dma.flush_backing(&b.backing).map_err(|e| e.0),
@@ -344,6 +417,7 @@ fn prepare_boot_payload_dma(
         }
         crash_report.release(dma);
         signature.release(dma);
+        release_radix3_data(&mut ws.radix3_data, dma);
         radix3.release(dma);
         return Err(e);
     }
@@ -400,6 +474,8 @@ fn stop_gsp_engine(lease: &GpuLease) -> bool {
 struct KernelPayloadSink<'a> {
     dma: &'a mut LinuxDma,
     radix3: &'a DmaBuffer,
+    radix3_chunks: &'a [Option<DmaBuffer>],
+    radix3_runs: &'a [PageRun],
     signature: &'a DmaBuffer,
     crash_report: &'a DmaBuffer,
     bootloader: Option<&'a DmaBuffer>,
@@ -414,6 +490,9 @@ impl gsp_transport::GspPayloadSink for KernelPayloadSink<'_> {
     ) -> Result<(), NvStatus> {
         let target = match buffer {
             gsp_transport::GspPayloadBuffer::Radix3 => self.radix3,
+            gsp_transport::GspPayloadBuffer::Radix3Data => {
+                return self.write_radix3_data(offset, bytes)
+            }
             gsp_transport::GspPayloadBuffer::Signature => self.signature,
             gsp_transport::GspPayloadBuffer::CrashReport => self.crash_report,
             gsp_transport::GspPayloadBuffer::Bootloader => match self.bootloader {
@@ -425,6 +504,46 @@ impl gsp_transport::GspPayloadSink for KernelPayloadSink<'_> {
             self.dma
                 .write_backing(&target.backing, offset, bytes)
                 .map_err(|_| NvStatus(0x40))
+        }
+    }
+}
+
+impl KernelPayloadSink<'_> {
+    /// Scatters one contiguous payload slice across the firmware data runs, so a 30 MB
+    /// `.fwimage` can land in several physically separate chunks.
+    fn write_radix3_data(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus> {
+        let dma = &mut *self.dma;
+        let runs = self.radix3_runs;
+        let chunks = self.radix3_chunks;
+        let mut written = 0usize;
+        let mut base = 0u64;
+        for (index, run) in runs.iter().enumerate() {
+            if written == bytes.len() {
+                return Ok(());
+            }
+            let end = base.checked_add(run.bytes).ok_or(NvStatus(0x40))?;
+            let at = offset.checked_add(written as u64).ok_or(NvStatus(0x40))?;
+            if at >= end {
+                base = end;
+                continue;
+            }
+            let start = at - base;
+            let take = ((run.bytes - start) as usize).min(bytes.len() - written);
+            let chunk = chunks
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or(NvStatus(0x40))?;
+            unsafe {
+                dma.write_backing(&chunk.backing, start, &bytes[written..written + take])
+                    .map_err(|_| NvStatus(0x40))?;
+            }
+            written += take;
+            base = end;
+        }
+        if written == bytes.len() {
+            Ok(())
+        } else {
+            Err(NvStatus(0x40))
         }
     }
 }
@@ -1010,8 +1129,10 @@ struct LiveGspSession {
     wpr_dma: Option<DmaBuffer>,
     cmdq_dma: Option<DmaBuffer>,
     msgq_dma: Option<DmaBuffer>,
-    /// `kgspCreateRadix3` buffer: page tables followed by the `.fwimage` data pages.
+    /// `kgspCreateRadix3` page tables; the `.fwimage` data pages are the chunks below.
     radix3_dma: Option<DmaBuffer>,
+    /// `.fwimage` data pages, allocated as [`GSP_RADIX3_CHUNK_BYTES`] runs.
+    radix3_data: [Option<DmaBuffer>; GSP_RADIX3_MAX_CHUNKS],
     /// `_kgspCreateSignatureMemdesc` buffer (`.fwsignature_<chip>`, 256-byte aligned).
     signature_dma: Option<DmaBuffer>,
     /// CrashCat sysmem queue handed to GSP-RM as `sysmemAddrOfCrashReportQueue`.
@@ -1033,6 +1154,7 @@ impl LiveGspSession {
             cmdq_dma: None,
             msgq_dma: None,
             radix3_dma: None,
+            radix3_data: [const { None }; GSP_RADIX3_MAX_CHUNKS],
             signature_dma: None,
             crash_report_dma: None,
             bootloader_dma: None,
@@ -1105,6 +1227,7 @@ impl LiveGspSession {
                 if let Some(b) = self.radix3_dma.take() {
                     b.release(&mut dma);
                 }
+                release_radix3_data(&mut self.radix3_data, &mut dma);
                 if let Some(b) = self.msgq_dma.take() {
                     b.release(&mut dma);
                 }
@@ -1211,6 +1334,7 @@ impl GspSessionPool {
                 if let Some(b) = state.radix3_dma.take() {
                     b.release(&mut dma);
                 }
+                release_radix3_data(&mut state.radix3_data, &mut dma);
                 msgq_dma.release(&mut dma);
                 cmdq_dma.release(&mut dma);
                 wpr_dma.release(&mut dma);
@@ -1226,6 +1350,9 @@ impl GspSessionPool {
         {
             let state = workspace.as_mut();
             slot.radix3_dma = state.radix3_dma.take();
+            for (dst, src) in slot.radix3_data.iter_mut().zip(state.radix3_data.iter_mut()) {
+                *dst = src.take();
+            }
             slot.signature_dma = state.signature_dma.take();
             slot.crash_report_dma = state.crash_report_dma.take();
             slot.bootloader_dma = state.bootloader_dma.take();
@@ -1731,6 +1858,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 if let Some(b) = state.radix3_dma.take() {
                     b.release(&mut dma);
                 }
+                release_radix3_data(&mut state.radix3_data, &mut dma);
                 msgq_dma.release(&mut dma);
                 cmdq_dma.release(&mut dma);
                 wpr_dma.release(&mut dma);
