@@ -17,7 +17,7 @@ pre-existing on master, not part of this PR, left alone). Scope check: only thes
 builds compile guarded sources; pci_adapter.c's guard is inside a fixture-excluded #if block.
 Docs: docs/KERNEL_COMPAT.md fixture-mock bullet updated.
 
-## 2026-11-30 17:45 — PR #10 review fix 2: section-symbol relocations in the gate check
+## 2026-11-30 17:20 — PR #10 review fix 2: section-symbol relocations in the gate check
 
 PR #10 review (CodeRabbit, comment 4741785469, minor): tools/check_kernel_module.py resolved a
 relocation target only as a function label or a .text.<fn> name, so a section-symbol data
@@ -31,7 +31,7 @@ unresolved. Proven on synthetic objects in tmp/gate-verify: mid-function target 
 entry target with endbr64 -> passes. The current object has no section-symbol relocations, so the
 real-object numbers are unchanged (357/0/0, gate green). Docs: gate-law section updated.
 
-## 2026-11-30 17:55 — PR #10 review fix 3: endbr64 requirement gated to x86_64 objects
+## 2026-11-30 17:21 — PR #10 review fix 3: endbr64 requirement gated to x86_64 objects
 
 PR #10 review (CodeRabbit, comment 4741785482, major): the endbr64 + zero-addend relocation rule
 applied to every object with no ELF machine check, so any data relocation to a function in an
@@ -42,3 +42,14 @@ enforced only for x86_64 objects; all other checks stay active on ARM64. elf_mac
 the report. Proven: current x86 object unchanged (gate green); synthetic AArch64 object with a
 data relocation to a non-endbr entry — gated passes, forced-x86 control on the same object fails.
 Docs: gate-law section updated.
+
+## 2026-11-30 17:22 — PR #10 review fix 4: pin the nightly by date
+
+PR #10 review (CodeRabbit nitpick at rust-toolchain.toml line 2, the one nitpick in the review body): channel = "nightly" selects an
+updateable channel, not a fixed compiler build, so the ENDBR/jump-table codegen the gate measures
+can drift between runs. Pinned to nightly-2026-11-29 - the dated archived nightly that produced
+reports/kernel-module-codegen-validation.json on this box (rustc 1.102.0-nightly, commit-hash
+2be539647feed020b47ddbf897b8533d2d8d4c46, commit-date 2026-11-29). Unstable-flag support is kept
+(dated nightlies are nightlies); the tree will fetch the dated toolchain on the next build
+(rustup auto-install or rustup toolchain install nightly-2026-11-29). Docs: toolchain paragraph
+updated.
