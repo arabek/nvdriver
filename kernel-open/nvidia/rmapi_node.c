@@ -23,6 +23,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "rmapi_node.h"
@@ -80,6 +81,8 @@ static void *nv_rs_rmapi_state;
 #define NV_RS_ESC_REGISTER_FD 0xc9
 #define NV_RS_ESC_ALLOC_OS_EVENT 0xce
 #define NV_RS_ESC_FREE_OS_EVENT 0xcf
+#define NV_RS_ESC_EXPORT_TO_DMABUF_FD 0xd9
+#define NV_RS_DMABUF_EXPORT_IOCTL_SIZE 2608U
 /* The opened file is the owner of the clients allocated through it. `gpu` is the device
  * node's minor number in the Rust GPU table, or -1 for the control node. `control` is the
  * control file NV_ESC_REGISTER_FD associated with this file; the reference is held until
@@ -117,6 +120,7 @@ struct nv_rs_rmapi_gpu_node {
     void (*release)(void *cookie);
     void *cookie;
     struct nv_rs_gpu_owner *owner;
+    struct pci_dev *pdev;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *proc_dir;
 #endif
@@ -882,6 +886,61 @@ static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
     return status ? -EINVAL : 0;
 }
 
+/* NV_ESC_EXPORT_TO_DMABUF_FD (0xd9): stock-ABI dma-buf export backed by BAR1 P2PDMA.
+ * Layout verified against stock 580.178.04 nv_ioctl_export_to_dma_buf_fd_t (2608 bytes):
+ *   off 0:    s32 fd (OUT)
+ *   off 24:   u64 totalSize (IN)
+ *   off 552:  u64 offsets[128] (IN)
+ *   off 1576: u64 sizes[128] (IN)
+ *   off 2600: u32 status (OUT) */
+static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
+{
+    struct nv_rs_rmapi_file *context = file->private_data;
+    struct pci_dev *pdev = NULL;
+    u64 total_size = 0, offset0 = 0, size0 = 0, export_size;
+    s32 fd = -1;
+    u32 status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
+    int gpu;
+
+    if (size != NV_RS_DMABUF_EXPORT_IOCTL_SIZE)
+        return -EINVAL;
+
+    memcpy(&total_size, top + 24, sizeof(total_size));
+    memcpy(&offset0, top + 552, sizeof(offset0));
+    memcpy(&size0, top + 1576, sizeof(size0));
+    export_size = size0 ? size0 : total_size;
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    gpu = context->gpu;
+    if (gpu >= 0 && gpu < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[gpu].live) {
+        pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
+    } else {
+        for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++) {
+            if (nv_rs_rmapi_gpu_nodes[gpu].live && nv_rs_rmapi_gpu_nodes[gpu].pdev) {
+                pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
+                break;
+            }
+        }
+    }
+    if (pdev)
+        pci_dev_get(pdev);
+    mutex_unlock(&nv_rs_rmapi_lock);
+
+    if (pdev && export_size > 0) {
+        int res = nv_rs_dmabuf_export_bar1_fd(pdev, offset0, export_size);
+        if (res >= 0) {
+            fd = res;
+            status = 0;
+        }
+    }
+    if (pdev)
+        pci_dev_put(pdev);
+
+    memcpy(top, &fd, sizeof(fd));
+    memcpy(top + 2600, &status, sizeof(status));
+    return 0;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -916,6 +975,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (request.command == NV_RS_ESC_REGISTER_FD) {
         result = nv_rs_rmapi_register(file, top, request.size);
+        goto copy_top;
+    }
+    if (request.command == NV_RS_ESC_EXPORT_TO_DMABUF_FD) {
+        result = nv_rs_rmapi_export_dmabuf(file, top, request.size);
         goto copy_top;
     }
     iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
@@ -1182,6 +1245,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     node->read32 = NULL;
     node->release = NULL;
     node->cookie = NULL;
+    node->pdev = pdev;
     node->live = true;
     mutex_unlock(&nv_rs_rmapi_lock);
     result = misc_register(&node->misc);

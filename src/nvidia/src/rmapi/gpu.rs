@@ -84,6 +84,21 @@ pub const CLASS_SUBDEVICE: u32 = 0x2080;
 pub const CLASS_BINARY_API: u32 = 0x2081;
 pub const CLASS_P2P: u32 = 0x503b;
 pub const CLASS_DEBUGGER: u32 = 0x83de;
+pub const CLASS_DEBUGGER_V2: u32 = 0x83df;
+pub const CLASS_GF100_PROFILER: u32 = 0x90cc;
+pub const CLASS_MAXWELL_PROFILER: u32 = 0xb0cc;
+pub const CLASS_MAXWELL_PROFILER_CONTEXT: u32 = 0xb1cc;
+pub const CLASS_MAXWELL_PROFILER_DEVICE: u32 = 0xb2cc;
+pub const CLASS_ACCESS_COUNTER_NOTIFY_BUFFER: u32 = 0xc365;
+pub const CLASS_MAXWELL_SEC2: u32 = 0xb6b9;
+pub const CLASS_NVENC_SW_SESSION: u32 = 0xa0bc;
+pub const CLASS_NVFBC_SW_SESSION: u32 = 0xa0bd;
+pub const CLASS_GF100_TIMED_SEMAPHORE_SW: u32 = 0x9074;
+pub const CLASS_SUBDEVICE_DIAG: u32 = 0x208f;
+pub const CLASS_NV40_I2C: u32 = 0x402c;
+pub const CLASS_GF100_DISP_SF_USER: u32 = 0x9072;
+pub const CLASS_AMPERE_SMC_PARTITION_REF: u32 = 0xc637;
+pub const CLASS_AMPERE_SMC_EXEC_PARTITION_REF: u32 = 0xc638;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
@@ -4708,9 +4723,31 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 st
             }
-            CLASS_BINARY_API | CLASS_DEBUGGER | 0x70 | 0x90e7 | 0xc3e0 | 0xc3e1 => {
-                self.child(object, Kind::BinaryApi)
-            }
+            CLASS_BINARY_API
+            | CLASS_DEBUGGER
+            | CLASS_DEBUGGER_V2
+            | CLASS_GF100_PROFILER
+            | CLASS_MAXWELL_PROFILER
+            | CLASS_MAXWELL_PROFILER_CONTEXT
+            | CLASS_MAXWELL_PROFILER_DEVICE
+            | CLASS_ACCESS_COUNTER_NOTIFY_BUFFER
+            | CLASS_MAXWELL_SEC2
+            | CLASS_NVENC_SW_SESSION
+            | CLASS_NVFBC_SW_SESSION
+            | CLASS_GF100_TIMED_SEMAPHORE_SW
+            | CLASS_SUBDEVICE_DIAG
+            | CLASS_NV40_I2C
+            | CLASS_GF100_DISP_SF_USER
+            | CLASS_AMPERE_SMC_PARTITION_REF
+            | CLASS_AMPERE_SMC_EXEC_PARTITION_REF
+            | 0x70
+            | 0x90e0
+            | 0x90e1
+            | 0x90e7
+            | 0x90e8
+            | 0x90ec
+            | 0xc3e0
+            | 0xc3e1 => self.child(object, Kind::BinaryApi),
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
             vaspace::CLASS_VASPACE => self.va_space(object, params),
             CLASS_P2P => self.p2p_object(object, params),
