@@ -2551,6 +2551,14 @@ pub struct GpuProps {
     /// Latest Xid 31 MMU fault status (`_nv041130rm` -> `0x83de030c` `mmuFaultInfo`).
     pub last_mmu_fault_valid: bool,
     pub last_mmu_fault_info: u32,
+    /// Per-GPU HWPM & SM debugger (`0x83de`/`0x83df`/`0xb0cc`) state.
+    pub hwpm: crate::gpu::hwpm::HwpmState,
+    /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
+    pub inforom_valid: bool,
+    pub inforom_build_date: u32,
+    pub inforom_img_version: [u8; 16],
+    pub inforom_serial: [u8; 16],
+    pub inforom_part: [u8; 20],
 }
 
 impl GpuProps {
@@ -2576,6 +2584,26 @@ impl GpuProps {
             perf_flag_337: false,
             last_mmu_fault_valid: false,
             last_mmu_fault_info: 0,
+            hwpm: crate::gpu::hwpm::HwpmState::new(),
+            inforom_valid: false,
+            inforom_build_date: 0,
+            inforom_img_version: [0; 16],
+            inforom_serial: [0; 16],
+            inforom_part: [0; 20],
+        }
+    }
+
+    /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache.
+    pub fn apply_inforom(&mut self, ir: &crate::gpu::inforom_spi::LiveInfoRom) {
+        if !ir.valid {
+            return;
+        }
+        self.inforom_valid = true;
+        let _ = ir.format_image_version(&mut self.inforom_img_version);
+        if let Some(obd) = ir.obd {
+            self.inforom_build_date = obd.build_date;
+            self.inforom_serial = obd.serial_number;
+            self.inforom_part = obd.part_number;
         }
     }
 }
@@ -5213,12 +5241,46 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
-            CMD_GPU_GET_OEM_BOARD_INFO => crate::rmapi::nvml_ctrl::gpu_oem_board_info(params),
+            CMD_GPU_GET_OEM_BOARD_INFO => {
+                let st = crate::rmapi::nvml_ctrl::gpu_oem_board_info(params);
+                if st == status::OK && gpu.props.inforom_valid {
+                    if gpu.props.inforom_build_date != 0 {
+                        put(params, 0x00, gpu.props.inforom_build_date);
+                    }
+                    if gpu.props.inforom_serial[0] != 0 {
+                        let mut i = 0usize;
+                        while i < 16 {
+                            params[0x1c + i] = gpu.props.inforom_serial[i];
+                            i += 1;
+                        }
+                    }
+                    if gpu.props.inforom_part[0] != 0 {
+                        let mut i = 0usize;
+                        while i < 20 {
+                            params[0x44 + i] = gpu.props.inforom_part[i];
+                            i += 1;
+                        }
+                    }
+                }
+                st
+            }
             CMD_GPU_GET_INFOROM_OBJECT_VERSION => {
                 crate::rmapi::nvml_ctrl::gpu_inforom_object_version(params)
             }
             CMD_GPU_GET_INFOROM_IMAGE_VERSION => {
-                crate::rmapi::nvml_ctrl::gpu_inforom_image_version(params)
+                if gpu.props.inforom_valid
+                    && gpu.props.inforom_img_version[0] != 0
+                    && params.len() >= 16
+                {
+                    let mut i = 0usize;
+                    while i < 16 {
+                        params[i] = gpu.props.inforom_img_version[i];
+                        i += 1;
+                    }
+                    status::OK
+                } else {
+                    crate::rmapi::nvml_ctrl::gpu_inforom_image_version(params)
+                }
             }
             CMD_GPU_VALIDATE_INFOROM => status::OK,
             CMD_GPU_GET_ENGINES_V2 | CMD_GPU_GET_FABRIC_PROBE_STATE => {
@@ -5303,7 +5365,36 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            CMD_PERF_BOOST | CMD_DEBUG_SET_EXCEPTION_MASK => status::OK,
+            CMD_PERF_BOOST => status::OK,
+            CMD_DEBUG_SET_EXCEPTION_MASK => {
+                gpu.props.hwpm.sm_debugger_attached = true;
+                status::OK
+            }
+            0x83de_0301 => {
+                gpu.props.hwpm.sm_debugger_attached = true;
+                gpu.props.hwpm.sm_stop_on_any_warp = true;
+                status::OK
+            }
+            0x83de_0302 => {
+                gpu.props.hwpm.sm_stop_on_any_warp = false;
+                status::OK
+            }
+            0x83de_0307 => {
+                if params.len() < 4 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    gpu.props.hwpm.sm_debugger_attached = get(params, 0) != 0;
+                    status::OK
+                }
+            }
+            0x83de_0308 => {
+                if params.len() < 4 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    put(params, 0, u32::from(gpu.props.hwpm.sm_debugger_attached));
+                    status::OK
+                }
+            }
             // 0x83de030c `_nv042288rm` -> `_nv056718rm` -> `_nv016059rm` -> `_nv041130rm`:
             // NV83DE_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES (4824 = 0x12d8 bytes).
             CMD_DEBUG_READ_ALL_SM_ERROR_STATES => {
