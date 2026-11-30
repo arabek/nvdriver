@@ -170,6 +170,9 @@ pub fn send_rpc(
         &scratch[..total_len],
     )
     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    // The device must see the new command pages before the producer index
+    // publishes them. A host without a DMA backing keeps the no-op default.
+    io.publish_cmdq(cmdq_ring)?;
     io.write32(head_reg, new_head)?;
     indices.tx_head = new_head;
     indices.next_seq = seq.wrapping_add(1);
@@ -187,7 +190,7 @@ pub fn recv_rpc(
     io: &mut impl RegisterIo,
     indices: &mut RingIndices,
     queue_id: u32,
-    msgq_ring: &[u8],
+    msgq_ring: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
     let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
@@ -197,6 +200,9 @@ pub fn recv_rpc(
     if pending == 0 {
         return Ok(None);
     }
+    // The producer index is visible before the payload in this protocol. Pull
+    // the device-written pages into the CPU ring before decoding them.
+    io.refresh_msgq(msgq_ring)?;
     // Read first page to inspect `elem_count` at +0x28.
     read_ring_pages(msgq_ring, indices.ring_pages, indices.rx_tail, 1, scratch)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -258,6 +264,9 @@ pub fn send_rpc_620(
         &scratch[..total_len],
     )
     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    // The device must see the new command pages before the producer index
+    // publishes them. A host without a DMA backing keeps the no-op default.
+    io.publish_cmdq(cmdq_ring)?;
     io.write32(head_reg, new_head)?;
     indices.tx_head = new_head;
     indices.next_seq = seq.wrapping_add(1);
@@ -274,7 +283,7 @@ pub fn recv_rpc_620(
     io: &mut impl RegisterIo,
     indices: &mut RingIndices,
     queue_id: u32,
-    msgq_ring: &[u8],
+    msgq_ring: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<Option<(u8, RpcHeader, usize)>, NvStatus> {
     let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
@@ -284,6 +293,8 @@ pub fn recv_rpc_620(
     if pending == 0 {
         return Ok(None);
     }
+    // Same producer/consumer rule as the R580 receive path.
+    io.refresh_msgq(msgq_ring)?;
     read_ring_pages(msgq_ring, indices.ring_pages, indices.rx_tail, 1, scratch)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     // 620.70.06: `mctpPayloadSize` at +0x04 determines element count.
@@ -394,7 +405,7 @@ pub fn recv_rpc_reassembled(
     io: &mut impl RegisterIo,
     indices: &mut RingIndices,
     queue_id: u32,
-    msgq_ring: &[u8],
+    msgq_ring: &mut [u8],
     scratch: &mut [u8],
     expected_func: u32,
     start_seq: u32,
@@ -428,7 +439,7 @@ pub fn wait_for_rm_init_done<H: SequencerHost>(
     host: &mut H,
     indices: &mut RingIndices,
     queue_id: u32,
-    msgq_ring: &[u8],
+    msgq_ring: &mut [u8],
     scratch: &mut [u8],
     max_polls: u32,
 ) -> Result<InitDoneSummary, NvStatus> {
@@ -792,6 +803,221 @@ mod tests {
         }
     }
 
+    /// A host whose CPU queues and DMA queues are deliberately separate, so a
+    /// queue update is only observable to the device through the publish hook
+    /// and a device reply is only observable to the CPU through the refresh
+    /// hook.
+    struct SplitQueueHost {
+        regs: BTreeMap<u32, u32>,
+        cmdq_dma: std::vec::Vec<u8>,
+        msgq_dma: std::vec::Vec<u8>,
+        publishes: u32,
+        refreshes: u32,
+        head_writes: u32,
+        published_head_writes: u32,
+    }
+
+    impl SplitQueueHost {
+        fn new(ring_pages: u32) -> Self {
+            Self {
+                regs: BTreeMap::new(),
+                cmdq_dma: vec![0u8; (ring_pages as usize) * MSG_PAGE_BYTES],
+                msgq_dma: vec![0u8; (ring_pages as usize) * MSG_PAGE_BYTES],
+                publishes: 0,
+                refreshes: 0,
+                head_writes: 0,
+                published_head_writes: 0,
+            }
+        }
+    }
+
+    impl RegisterIo for SplitQueueHost {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(*self.regs.get(&offset).unwrap_or(&0))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_PGSP_QUEUE_HEAD_0 {
+                self.head_writes += 1;
+                if self.publishes > 0 {
+                    self.published_head_writes += 1;
+                }
+            }
+            self.regs.insert(offset, value);
+            Ok(())
+        }
+        fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
+            self.cmdq_dma.copy_from_slice(ring);
+            self.publishes += 1;
+            Ok(())
+        }
+        fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
+            ring.copy_from_slice(&self.msgq_dma);
+            self.refreshes += 1;
+            Ok(())
+        }
+    }
+
+    impl SequencerHost for SplitQueueHost {
+        fn delay_us(&mut self, _us: u32) {}
+        fn store_reg(&mut self, _index: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn send_publishes_cmdq_to_dma_before_doorbell() {
+        const RING_PAGES: u32 = 4;
+        let mut host = SplitQueueHost::new(RING_PAGES);
+        let mut indices = RingIndices::new(RING_PAGES);
+        let mut cmdq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+
+        send_rpc(
+            &mut host,
+            &mut indices,
+            PRIMARY_QUEUE_ID,
+            &mut cmdq,
+            &mut scratch,
+            func::GSP_SET_SYSTEM_INFO,
+            &[0u8; 16],
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(host.publishes, 1);
+        assert_eq!(host.head_writes, 1);
+        assert_eq!(host.published_head_writes, 1);
+        assert_eq!(host.cmdq_dma, cmdq);
+        assert_ne!(host.cmdq_dma, vec![0u8; host.cmdq_dma.len()]);
+    }
+
+    #[test]
+    fn send_rpc_620_publishes_cmdq_to_dma_before_doorbell() {
+        const RING_PAGES: u32 = 4;
+        let mut host = SplitQueueHost::new(RING_PAGES);
+        let mut indices = RingIndices::new(RING_PAGES);
+        let mut cmdq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+
+        send_rpc_620(
+            &mut host,
+            &mut indices,
+            PRIMARY_QUEUE_ID,
+            &mut cmdq,
+            &mut scratch,
+            func::GSP_SET_SYSTEM_INFO,
+            &[0u8; 16],
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(host.publishes, 1);
+        assert_eq!(host.head_writes, 1);
+        assert_eq!(host.published_head_writes, 1);
+        assert_eq!(host.cmdq_dma, cmdq);
+    }
+
+    #[test]
+    fn recv_refreshes_msgq_from_dma_before_decode() {
+        const RING_PAGES: u32 = 4;
+        let mut host = SplitQueueHost::new(RING_PAGES);
+        let mut indices = RingIndices::new(RING_PAGES);
+        let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let mut cpu_msgq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
+
+        let mut frame = vec![0u8; MSG_PAGE_BYTES];
+        let rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 7, 0);
+        let (len, _) = pack_message(&mut frame, 7, &rpc, &[]).unwrap();
+        let head = write_ring_pages(&mut host.msgq_dma, RING_PAGES, 0, &frame[..len]).unwrap();
+        host.regs.insert(msgq_head_reg(0).unwrap(), head);
+
+        let (seq, decoded, _) = recv_rpc(&mut host, &mut indices, 0, &mut cpu_msgq, &mut scratch)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(seq, 7);
+        assert_eq!(decoded.function, event::GSP_INIT_DONE);
+        assert_eq!(host.refreshes, 1);
+        assert_eq!(cpu_msgq, host.msgq_dma);
+    }
+
+    #[test]
+    fn full_gsp_boot_uses_split_cpu_and_dma_queues() {
+        const RING_PAGES: u32 = 8;
+        let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
+        let elf = build_sim_gsp_elf(b"580.178.04\0", ".fwsignature_tu10x", 0x1_0000);
+        let mut host = SplitQueueHost::new(RING_PAGES);
+        let mut cmdq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
+        let mut msgq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let mut wpr_meta = GspFwWprMeta::zeroed();
+
+        let mut seq_payload = vec![0u8; 0x28 + 12];
+        seq_payload[0..4].copy_from_slice(&4u32.to_le_bytes());
+        seq_payload[4..8].copy_from_slice(&3u32.to_le_bytes());
+        seq_payload[0x28..0x2c].copy_from_slice(&opcode::REG_WRITE.to_le_bytes());
+        seq_payload[0x2c..0x30].copy_from_slice(&0x0011_0040u32.to_le_bytes());
+        seq_payload[0x30..0x34].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        let mut gsp_head = 0u32;
+        let mut frame = vec![0u8; MSG_PAGE_BYTES];
+        let mut rpc =
+            RpcHeader::request(event::GSP_RUN_CPU_SEQUENCER, seq_payload.len() as u32, 0, 0);
+        rpc.rpc_result = 0;
+        rpc.rpc_result_private = 0;
+        let (len, _) = pack_message(&mut frame, 0, &rpc, &seq_payload).unwrap();
+        gsp_head =
+            write_ring_pages(&mut host.msgq_dma, RING_PAGES, gsp_head, &frame[..len]).unwrap();
+        let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 1, 0);
+        rpc.rpc_result = 0;
+        rpc.rpc_result_private = 0;
+        let (len, _) = pack_message(&mut frame, 1, &rpc, &[]).unwrap();
+        gsp_head =
+            write_ring_pages(&mut host.msgq_dma, RING_PAGES, gsp_head, &frame[..len]).unwrap();
+        host.regs.insert(msgq_head_reg(0).unwrap(), gsp_head);
+
+        let cfg = GspBootConfig {
+            boot_id,
+            fb_size: 16 << 30,
+            wpr_meta_dma: 0x0000_0001_2345_6000,
+            radix3_elf_dma: 0x0000_0002_0000_0000,
+            bootloader_dma: 0x0000_0002_1000_0000,
+            bootloader_size: 0x1_0000,
+            signature_dma: 0x0000_0002_2000_0000,
+            crash_report_dma: 0x0000_0002_3000_0000,
+            crash_report_size: 0x1000,
+            ring_pages: RING_PAGES,
+            max_poll_iters: 16,
+            confidential_compute: false,
+        };
+        let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta).expect("split-queue plan");
+        let outcome = match execute_gsp_boot(
+            &mut host,
+            plan,
+            &cfg,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+        ) {
+            Ok(outcome) => outcome,
+            Err(status) => panic!(
+                "split-queue boot failed {status:?}: publishes {} refreshes {} heads {} published-heads {}",
+                host.publishes, host.refreshes, host.head_writes, host.published_head_writes
+            ),
+        };
+
+        assert!(outcome.init_done_received);
+        assert_eq!(outcome.indices.phase, BootPhase::Ready);
+        assert_eq!(outcome.sequencer_cmds_executed, 1);
+        assert_eq!(host.publishes, 4);
+        assert_eq!(host.published_head_writes, 4);
+        assert_eq!(host.head_writes, 5); // execute_gsp_boot resets the head once.
+        assert!(host.refreshes >= 2);
+        assert_ne!(host.cmdq_dma, vec![0u8; host.cmdq_dma.len()]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_gsp_to_cpu(
         io: &mut MockGspBar0,
@@ -873,7 +1099,7 @@ mod tests {
             &seq_payload,
         );
 
-        let (_, rpc, plen) = recv_rpc(&mut io, &mut idx, 0, &msgq, &mut scratch)
+        let (_, rpc, plen) = recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
         let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
@@ -892,7 +1118,7 @@ mod tests {
             0,
             &[],
         );
-        recv_rpc(&mut io, &mut idx, 0, &msgq, &mut scratch)
+        recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
         assert_eq!(idx.phase, BootPhase::InitDoneReceived);
@@ -960,7 +1186,7 @@ mod tests {
             0,
             &ctrl_buf,
         );
-        let (rseq, rrpc, _) = recv_rpc(&mut io, &mut idx, 0, &msgq, &mut scratch)
+        let (rseq, rrpc, _) = recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
         assert_eq!(rseq, seq);
@@ -1155,9 +1381,10 @@ mod tests {
             0,
             &ctrl_buf,
         );
-        let (rseq, rrpc, plen) = recv_rpc(&mut io, &mut outcome.indices, 0, &msgq, &mut scratch)
-            .unwrap()
-            .unwrap();
+        let (rseq, rrpc, plen) =
+            recv_rpc(&mut io, &mut outcome.indices, 0, &mut msgq, &mut scratch)
+                .unwrap()
+                .unwrap();
         assert_eq!(rseq, seq);
         assert_eq!(rrpc.function, func::GSP_RM_CONTROL);
         assert_eq!(rrpc.status(), NvStatus::OK);
@@ -1359,7 +1586,7 @@ mod tests {
             &mut io,
             &mut idx,
             0,
-            &msgq,
+            &mut msgq,
             &mut scratch,
             func::SET_REGISTRY,
             first_seq,
@@ -1395,7 +1622,8 @@ mod tests {
             0,
             &[],
         );
-        let summary = wait_for_rm_init_done(&mut io, &mut idx, 0, &msgq, &mut scratch, 8).unwrap();
+        let summary =
+            wait_for_rm_init_done(&mut io, &mut idx, 0, &mut msgq, &mut scratch, 8).unwrap();
         assert_eq!(summary.nocat_records_seen, 1);
         assert_eq!(summary.last_nocat.unwrap().timestamp, 0x1234_5678);
         assert_eq!(summary.last_nocat.unwrap().error_code, 0x55);
