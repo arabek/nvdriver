@@ -63,3 +63,14 @@ rom-fw fixture C stage compiles (-Wall -Wextra -Werror); check_kernel_module.py 
 object: gate green, numbers unchanged (357/0/0, 1332 informational); regenerated
 reports/kernel-module-codegen-validation.json committed (elf_machine now present; module_sha256
 reflects the .ko currently on disk). tmp/ added to .gitignore so scratch stays untracked.
+
+## 2026-11-30 2026-11-30 17:38 — PR #10 round-2 comment 4742226583: MAX_ORDER/NR_PAGE_ORDERS is not an identical test
+
+CodeRabbit round 2 (minor, docs/KERNEL_COMPAT.md line 66): the bullet claimed `order >=
+NR_PAGE_ORDERS` was the identical test to `order >= MAX_ORDER`. Verified against the tags
+(v6.7 and v6.8 mmzone.h, v6.7 page_alloc.c): with default configs v6.7 `MAX_ORDER = 10` so the
+old guard rejects order 10, while v6.8 `NR_PAGE_ORDERS = 11` admits order 10. The claim was
+wrong; the bullet now states the difference and which side matches which kernel limit. Code
+unchanged — the new side is correct for kernels >= 6.8; the old side keeps the exclusive
+MAX_ORDER semantics from the MAX_ORDER = 11 era and is one order stricter than stock v6.7's own
+allocator check. Docs-only commit.
