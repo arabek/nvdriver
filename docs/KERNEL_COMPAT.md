@@ -40,6 +40,18 @@ Boundaries be the tag where the old name disappears, not a guess:
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | **6.10** (LEGACY through v6.9, gone at v6.10; INTX exists from v6.8, same bit `1 << 0`) | `irq_adapter.c` x2, via `NV_RS_PCI_IRQ_INTX` |
 | `MODULE_IMPORT_NS` argument | **6.13** (v6.12 `__stringify(ns)` takes an identifier; v6.13 `MODULE_INFO(import_ns, ns)` needs a **string literal**) | `dmabuf_p2p.c` |
 - The host-fixture builds (`NV_RS_*_HOST_FIXTURE`) don't pull `<linux/version.h>`, so every guard falls to the old-name side there — the mocks must keep `PCI_IRQ_LEGACY` (and the other old names) available.
+
+## ENDBR / IBT — why the build still fails after the guards
+
+The 7.3.6 config has `CONFIG_X86_KERNEL_IBT=y` and `CONFIG_OBJTOOL_WERROR=y`, so objtool errors any object with a function that can be an indirect-call target but lacks `ENDBR64`; `nvidia_rs.o` is deleted and no `.ko` is produced, so the validation gate cannot be satisfied.
+
+Measured on this tree:
+- C shim objects carry ENDBR64 at every entry (kernel CFLAGS `-fcf-protection`): 21 in `uvm_node.o`, 37 in `rmapi_node.o`, 9 in `diagnostic.o`, 58 in `gpu_owner.o`.
+- `kernel-open/nvidia/nv-rust.o_binary` has 1674 function entries and **zero** ENDBR64. rustc 1.100.0 (pinned in `rust-toolchain.toml`, stable) exposes no `-Z cf-protection` and no `-C` codegen option for it, so the codegen must emit the instruction itself.
+- Parity points the same way: the original driver's entries ARE `ENDBR64` (own byte asserts, e.g. `tools/check_bar2_bind_binary.py` asserts `f30f1efac3` = ENDBR64; RET). Emitting ENDBR at our entries be more faithful, not less.
+- Runtime trap only for genuine indirect dispatch: direct calls and linker-resolved cross-module calls do not trap; ops-table/callback dispatch does (`owner->callback(...)` in `nano_timer_adapter.c`, `ops->mask(context)` in `irq_adapter.c`). This box's CPU has no `cet` flag in `/proc/cpuinfo`, so nothing traps here today — objtool be the gate that fails.
+
+Three fix paths, no choice made yet: nightly `-Z cf-protection` (toolchain change), a post-link pass prepending `f3 0f 1e fa` at each `.text.<symbol>` entry (each function is its own section, so the pass is bounded, but relocations and `st_value` must shift by 4), or `OBJECT_FILES_NON_STANDARD := y` for the Rust object to skip objtool (build passes, IBT protection lost for Rust targets). The gate's own check list in `tools/check_kernel_module.py` has no ENDBR check at all.
 - `NR_PAGE_ORDERS` be `MAX_PAGE_ORDER + 1`, so `order >= NR_PAGE_ORDERS` be the identical test to the old `order >= MAX_ORDER` — no off-by-one sneaked in.
 
 - Reading `vma->vm_flags` stays fine on a const member; only writes need the helpers, so `vm_get_page_prot(vma->vm_flags)` be untouched.
