@@ -103,6 +103,11 @@ pub const CLASS_KEPLER_DEVICE_VGPU: u32 = 0xa080;
 pub const CLASS_HOST_VGPU_DEVICE: u32 = 0xa082;
 pub const CLASS_GRID_DISPLAYLESS: u32 = 0xa083;
 pub const CLASS_HOST_VGPU_DEVICE_KERNEL: u32 = 0xa084;
+pub const CLASS_AMP_OFA: u32 = 0xc6fa;
+pub const CLASS_ADA_OFA: u32 = 0xc7fa;
+pub const CLASS_HOPPER_OFA: u32 = 0xc9fa;
+pub const CLASS_AMP_NVJPG: u32 = 0xc4d1;
+pub const CLASS_HOPPER_NVJPG: u32 = 0xc9d1;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
@@ -4788,6 +4793,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_HOST_VGPU_DEVICE
             | CLASS_GRID_DISPLAYLESS
             | CLASS_HOST_VGPU_DEVICE_KERNEL
+            | CLASS_AMP_OFA
+            | CLASS_ADA_OFA
+            | CLASS_HOPPER_OFA
+            | CLASS_AMP_NVJPG
+            | CLASS_HOPPER_NVJPG
             | 0x70
             | 0x90e0
             | 0x90e1
