@@ -3014,11 +3014,24 @@ pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes).
 pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) -> NvStatus {
+    fb_info_v2_with_usable(bars, 0, allocated_vram_bytes, params)
+}
+
+/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit hardware-detected VRAM size
+/// (for cards where BAR1 is smaller than total framebuffer size, e.g. PCIe V100-16GB).
+pub fn fb_info_v2_with_usable(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 128 {
         return status::INVALID_ARGUMENT;
     }
-    let ram_kib = if bars.bar1_size >= (1u64 << 30) {
+    let ram_kib = if usable_vram_bytes >= (1u64 << 30) {
+        (usable_vram_bytes >> 10) as u32
+    } else if bars.bar1_size >= (1u64 << 30) {
         (bars.bar1_size >> 10) as u32
     } else {
         0x200_0000 // 32 GiB in KiB
@@ -5378,11 +5391,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
             CMD_GR_ECC_GET_ERRORS | CMD_FB_ECC_GET_ERRORS => status::OK,
             CMD_FB_INFO_V2 => match &gpu.bars {
-                Some(bars) => fb_info_v2(
-                    bars,
-                    self.classes.memory.video_allocated_bytes(entry.gpu_id),
-                    params,
-                ),
+                Some(bars) => {
+                    let usable_vram = gpu
+                        .video
+                        .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+                    fb_info_v2_with_usable(
+                        bars,
+                        usable_vram,
+                        self.classes.memory.video_allocated_bytes(entry.gpu_id),
+                        params,
+                    )
+                }
                 None => status::NOT_SUPPORTED,
             },
             CMD_GPU_GID_INFO => gpu_gid_info(entry.gpu_id, gpu, params),

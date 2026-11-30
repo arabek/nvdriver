@@ -2034,6 +2034,34 @@ fn execute(
         service: 0,
     };
 
+    // Program a live coherent DMA sysmem flush page in `NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM_ADDR`
+    // (`0x100c10`) before ACR load and keep it mapped through runtime and ACR unload (restored
+    // and released in `cleanup()`). On strict-IOMMU hosts (without `iommu=pt`), a stale unmapped
+    // IOVA left in `0x100c10` causes DMAR read faults on every `SYS_MEMBAR` / `NV_UFLUSH_FB_FLUSH`.
+    if let Ok(found) = io.register_read(inputs::FLUSH_ADDRESS_REGISTER) {
+        if let Some(memory) = io.system_memory(inputs::FLUSH_BYTES) {
+            let bus_addr = memory.1.address;
+            if io
+                .register_write(
+                    inputs::FLUSH_ADDRESS_REGISTER,
+                    (bus_addr >> inputs::FLUSH_ADDRESS_SHIFT) as u32,
+                )
+                .is_ok()
+            {
+                io.flush_saved = Some(found);
+                io.flush = Some(memory);
+                io.flush_address = Some(bus_addr);
+                io.notes.note(NOTE_FLUSH_SAVED, found);
+                io.notes.note(
+                    NOTE_FLUSH_PAGE,
+                    (bus_addr >> inputs::FLUSH_ADDRESS_SHIFT) as u32,
+                );
+            } else {
+                io.system_release(memory);
+            }
+        }
+    }
+
     // The gate: with region 1 already set the original does not load, it
     // clears (OBJACR PreInitLocked). So does this level.
     let set_at_entry = acr_unload::region_set(&mut io, unload.acr).unwrap_or(true);

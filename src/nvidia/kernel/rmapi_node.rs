@@ -524,13 +524,14 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
     }
 }
 
-/// Activates the live GV100 engine and exposes the 31.5 GiB usable VRAM heap when
+/// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
     main_ctx_size: u64,
     bar1_base: u64,
+    vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
 ) {
@@ -547,13 +548,21 @@ pub(crate) unsafe fn activate_runtime(
     if gpu_id == u32::MAX {
         return;
     }
+    let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(vram_usable);
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
-            last: 0x7_dfff_ffff,
+            last: video_last,
         });
     }
-    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(gpu_id, pci, main_ctx_size, bar1_base, golden);
+    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
+        gpu_id,
+        pci,
+        main_ctx_size,
+        bar1_base,
+        vram_usable,
+        golden,
+    );
     if nvlink_ready {
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         engines.set_nvlink_ready_and_train(gpu_id);
@@ -609,6 +618,8 @@ pub(crate) unsafe fn activate_runtime(
         crate::uvm_interface_ffi::register_live_gv100(
             gpu_id,
             uuid,
+            f.pci_device_id,
+            vram_usable,
             nv_rs_pci_pdev(pci) as usize,
             bar0_mapped as usize,
             fault_ring_cpu,
