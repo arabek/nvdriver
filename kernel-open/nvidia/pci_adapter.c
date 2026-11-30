@@ -66,6 +66,11 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 {
     return p ? &p->pdev->dev : NULL;
 }
+void __iomem *nv_rs_pci_bar0_iomem(struct nv_rs_pci *p);
+void __iomem *nv_rs_pci_bar0_iomem(struct nv_rs_pci *p)
+{
+    return p ? p->bar0 : NULL;
+}
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;

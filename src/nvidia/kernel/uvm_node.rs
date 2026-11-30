@@ -210,6 +210,7 @@ impl SysmemPageTree {
         }
         let slot_off = u32::from(i0) * 16;
         let p0_cpu = self.pages.as_slice()[p0].cpu;
+        let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
         unsafe {
             nv_rs_uvm_write64(p0_cpu, slot_off, pte);
             nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
@@ -235,6 +236,7 @@ impl SysmemPageTree {
             return false;
         };
         let pt_cpu = self.pages.as_slice()[pt].cpu;
+        let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
         unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, pte) };
         true
     }
@@ -609,6 +611,38 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
+        // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window, system-memory
+        // PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR, as DRMShare does; no mailbox.
+        if is_peer_vram {
+            if let Some(bus) = unsafe { crate::gsp_route::ga10x_peer_bar1(tree.gpu_id, mem_gpu_id, token_or_vram + offset, length) } {
+                let (p, _) = mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
+                let p = if matches!(p, Protection::ReadWriteAtomic) { Protection::ReadWrite } else { p };
+                // 2 MiB PTEs where the VA, the bus address and the rest allow (as nvdriver's own video-memory path
+                // and NVIDIA's UVM for external memory); 4 KiB only for the edges. With 4 KiB tables for 20 GiB of
+                // peer memory the V100's SM stores into it ran at a quarter speed ().
+                let mut cur = 0u64;
+                while cur < length {
+                    if (base + cur) & (PAGE_2M - 1) == 0 && (bus + cur) & (PAGE_2M - 1) == 0 && length - cur >= PAGE_2M {
+                        let pte = mmu_v2::make_pte_4k_kind(bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH);
+                        match tree.write_pte_2m(base + cur, pte) {
+                            HugeMapResult::Mapped => {
+                                cur += PAGE_2M;
+                                continue;
+                            }
+                            HugeMapResult::NoMemory => return Ok(status::NO_MEMORY),
+                            HugeMapResult::HasSubtable => {}
+                        }
+                    }
+                    if !tree.map_page_4k_kind(base + cur, bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH) {
+                        return Ok(status::NO_MEMORY);
+                    }
+                    cur += PAGE_4K;
+                }
+                crate::gsp_route::ga10x_log(0x9292, (base >> 12) as u32, (bus >> 12) as u32, length as u32);
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                return Ok(status::OK);
+            }
+        }
         let peer_id = if is_peer_vram {
             let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
             else {
@@ -714,6 +748,10 @@ impl Backend for KernelUvmBackend {
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
+        // a GA10x channel lives in GSP-RM; its context buffers come from ga102_glue.c.
+        if unsafe { crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) } {
+            return Ok(status::OK);
+        }
         let Some((runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size)) =
             (unsafe { rmapi_node::lookup_channel(channel.client, channel.object) })
         else {
@@ -752,12 +790,15 @@ impl Backend for KernelUvmBackend {
         if resource.descriptor == 0 || resource.size == 0 {
             return Ok(status::OK);
         }
+        // bit 63 of a GA10x resource address marks system memory (the FECS event buffer).
+        let (base, video) = (resource.descriptor & !(1u64 << 63), resource.descriptor >> 63 == 0);
+        crate::gsp_route::ga10x_log(resource.id, (va >> 12) as u32, (base >> 12) as u32, resource.size as u32);
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
             if !tree.map_page_4k(
                 va + i * PAGE_4K,
-                resource.descriptor + i * PAGE_4K,
-                true,
+                base + i * PAGE_4K,
+                video,
                 Protection::ReadWriteAtomic,
                 true,
             ) {
@@ -789,6 +830,10 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
+        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place.
+        if let Some((st, _gpu)) = unsafe { crate::gsp_route::ga10x_bind(client, handle, resources) } {
+            return Ok(NvStatus(st));
+        }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)

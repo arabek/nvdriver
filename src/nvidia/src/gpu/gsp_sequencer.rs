@@ -125,6 +125,16 @@ impl Command {
 /// Platform callbacks for sequencer execution beyond raw BAR0 `RegisterIo`.
 pub trait SequencerHost: RegisterIo {
     fn delay_us(&mut self, us: u32);
+    /// External RPC transport (nvidia_rs on GA10x: kernel-open/nvidia/ga102_gsp.c). `Some((rpc_result, reply payload
+    /// bytes))` when this host sent the RPC itself; `None` to use the engine's own queues.
+    fn external_rpc(
+        &mut self,
+        _function: u32,
+        _tx: &[u8],
+        _rx: &mut [u8],
+    ) -> Option<Result<(NvStatus, usize), NvStatus>> {
+        None
+    }
     fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus>;
     fn core_op(&mut self, op: u32) -> Result<(), NvStatus>;
 }

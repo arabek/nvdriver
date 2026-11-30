@@ -211,6 +211,35 @@ static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
+/// the user video-memory range of a GA10x GPU (ga102_rm.c's split of GSP-RM's client heap); its BAR1
+/// window is 1:1 (identity base 0, the value `bar1_identity_base` gives a GPU without a LiveEngine).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_video_region(gpu_id: u32, base: u64, last: u64) {
+    extern "C" {
+        fn nv_rs_gsp_route_log(kind: u32, a: u32, b: u32, c: u32, d: u32);
+    }
+    let node_ptr = RMAPI_NODE_PTR;
+    let mut ok = 0;
+    if !node_ptr.is_null() {
+        if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            ok = 1;
+        }
+    }
+    nv_rs_gsp_route_log(7, gpu_id, (base >> 16) as u32, (last >> 16) as u32, ok);
+}
+
+/// the UUID of a GA10x GPU as GSP-RM reports it (the UVM node finds GPUs by UUID).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_uuid(gpu_id: u32, uuid: [u8; 16]) {
+    let node_ptr = RMAPI_NODE_PTR;
+    if !node_ptr.is_null() {
+        if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
+            facts.uuid = uuid;
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     unsafe {
@@ -407,7 +436,14 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
         entries,
         sysmem,
     });
-    (&mut *ptr).classes.set_page_directory(client, handle, dir)
+    let st = (&mut *ptr).classes.set_page_directory(client, handle, dir);
+    // on a GA10x GPU GSP-RM binds channels to the directory (SET / UNSET_PAGE_DIRECTORY).
+    if st == nv_rs_core::rmapi::status::OK {
+        if let Some(gsp) = crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem) {
+            return gsp;
+        }
+    }
+    st
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -508,6 +544,10 @@ pub(crate) unsafe fn bind_channel_context(
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
+    // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there.
+    if crate::gsp_route::ga10x_stop_channel(client, handle) {
+        return;
+    }
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
         return;
@@ -554,6 +594,19 @@ pub(crate) unsafe fn activate_runtime(
         });
     }
     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(gpu_id, pci, main_ctx_size, bar1_base, golden);
+    // the BAR1 identity window over all of the user video memory [0, 0x7_e000_0000).
+    {
+        extern "C" {
+            fn nv_rs_pci_bar1_bytes(pci: *mut core::ffi::c_void, bytes: *mut u64) -> i32;
+        }
+        let mut aperture = 0u64;
+        if nv_rs_pci_bar1_bytes(pci, &mut aperture) == 0 {
+            if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+                let mapped = eng.extend_bar1_identity(0x7_e000_0000, aperture);
+                crate::gsp_route::v100_set_identity(gpu_id, mapped);
+            }
+        }
+    }
     if nvlink_ready {
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         engines.set_nvlink_ready_and_train(gpu_id);
@@ -779,9 +832,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
     }
     let gpu_id = nv_rs_pci_gpu_id(pci);
     if gpu_id != u32::MAX {
-        if crate::gsp_bringup::has_active_session(gpu_id) {
+        if crate::gsp_bringup::has_active_session(gpu_id) && !crate::gsp_route::ga10x_gpu(gpu_id) {
             crate::gsp_bringup::teardown_gsp_rm(gpu_id);
         }
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.shrink_bar1_identity();
+        }
+        crate::gsp_route::v100_set_identity(gpu_id, 0);
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
         if !node_ptr.is_null() {
@@ -797,6 +854,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 /// on `gpu_id` (or all active GPUs if `gpu_id == 0`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
+    if crate::gsp_route::ga10x_flush(gpu_id) {
+        return;
+    }
     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
 }
 
@@ -1228,6 +1288,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         return EINVAL;
     }
     let gpu_id = (domain & 0xffff) << 16 | u32::from(bus) << 8 | u32::from(slot);
+    // a live GSP-RM session ends while the PCI lease (BAR0, DMA) still exists.
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::gsp_bringup::has_active_session(gpu_id) {
+        crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::gsp_route::forget_gpu(gpu_id);
     // Devices bound to the GPU go first, whoever owns them.
     (&mut *node).detach_with(&mut KernelOs, gpu_id);
     match (&mut *node).gpus.remove(gpu_id) {
@@ -1498,12 +1565,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     #[cfg(not(nv_rs_edu_guest))]
     {
         let params_slice = block(params, params_length);
-        // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`).
-        if crate::gsp_bringup::any_active_session()
-            && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
-            && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
-        {
-            return 0;
+        // GA10x GSP-RM sessions run by ga102_gsp.c are routed per GPU (gsp_route.rs); nvdriver's own GSP-RM
+        // sessions keep the blanket forward when no such session exists.
+        if crate::gsp_bringup::any_active_session() {
+            if let Some(v) = crate::gsp_route::pre(escape, top, params_slice, block(nested, nested_length)) {
+                return v;
+            }
+            if !crate::gsp_bringup::any_external_session()
+                && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
+                && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
+            {
+                return 0;
+            }
         }
         if escape == 0x2a && top.len() >= 32 {
             let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
@@ -1543,6 +1616,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         block(nested, nested_length),
         &mut pending,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::gsp_bringup::any_active_session() {
+        crate::gsp_route::post(&mut *node, escape, top, block(params, params_length), owner, value);
+    }
     #[cfg(nv_rs_edu_guest)]
     let value = (&mut *node).execute_full(
         &mut KernelOs,
@@ -1592,6 +1669,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
 pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
     if !valid(node) {
         return EINVAL;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if owner != CLOSE_SHUTDOWN_OWNER {
+        crate::gsp_route::close(owner);
+        extern "C" {
+            fn nv_rs_gv100_events_report();
+        }
+        nv_rs_gv100_events_report();
     }
     if owner == CLOSE_SHUTDOWN_OWNER {
         #[cfg(not(nv_rs_edu_guest))]
@@ -1756,7 +1841,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
     #[cfg(not(nv_rs_edu_guest))]
     if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
-        if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
+        if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) && !crate::gsp_route::ga10x_gpu(gpu_id) {
             crate::gsp_bringup::teardown_gsp_rm(gpu_id);
         }
     }

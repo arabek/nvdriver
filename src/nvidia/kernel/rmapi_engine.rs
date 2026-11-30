@@ -500,9 +500,136 @@ impl LiveEngine {
         res
     }
 
+    fn pramin_read64(&self, phys: u64) -> u64 {
+        u64::from(self.pramin_read32(phys)) | u64::from(self.pramin_read32(phys + 4)) << 32
+    }
+
+    /// the BAR1 directory's PD1 (from the bound instance block: NV_PBUS_BAR1_BLOCK 0x1704 -> PTR 27:0,
+    /// TARGET 29:28 video, MODE 31 virtual; NV_RAMIN_PAGE_DIR_BASE at +0x200 / +0x204) for VAs below 256 GiB, and
+    /// the root. MMU v2 PDE: aperture 2:1 (1 = video memory), address 53:8 = pa >> 4.
+    fn bar1_pd1(&self) -> Option<(u64, u64)> {
+        const ADDR: u64 = ((1u64 << 54) - 1) & !0xff;
+        let blk = self.rd32(0x1704);
+        if blk & 0x8000_0000 == 0 || (blk >> 28) & 3 != 0 {
+            return None;
+        }
+        let inst = u64::from(blk & 0x0fff_ffff) << 12;
+        let lo = self.pramin_read32(inst + 0x200);
+        if lo & 3 != 0 {
+            return None;
+        }
+        let root = u64::from(self.pramin_read32(inst + 0x204)) << 32 | u64::from(lo & 0xffff_f000);
+        let e3 = self.pramin_read64(root);
+        if (e3 >> 1) & 3 != 1 {
+            return None;
+        }
+        let e2 = self.pramin_read64((e3 & ADDR) << 4);
+        if (e2 >> 1) & 3 != 1 {
+            return None;
+        }
+        Some(((e2 & ADDR) << 4, root))
+    }
+
+    /// nvdriver's BAR1 bring-up maps VRAM [0, 0x7fe0_0000) at `bar1_identity_base` with 2 MiB pages: four
+    /// PD0s, what its fixed level pool and BAR2 slots allow. This extends the same window to `bytes` (the user
+    /// video memory) below `aperture`: new PD0 pages from this engine's kernel area, entries written through the
+    /// BAR0 window with the flag bits of nvdriver's own (checked to be 1:1 first), then a TLB invalidate. Returns
+    /// the bytes mapped from VRAM 0.
+    #[inline(never)]
+    pub fn extend_bar1_identity(&mut self, bytes: u64, aperture: u64) -> u64 {
+        const HAVE: u64 = 0x7fe0_0000;
+        const HUGE: u64 = 0x20_0000;
+        const ADDR: u64 = ((1u64 << 54) - 1) & !0xff;
+        const PTE_ADDR: u64 = ((1u64 << 36) - 1) & !0xff;
+        let base = self.bar1_identity_base;
+        if self.pci.is_null() || base == 0 || bytes <= HAVE || base + bytes > aperture {
+            return HAVE.min(bytes);
+        }
+        let Some((pd1, root)) = self.bar1_pd1() else {
+            return HAVE;
+        };
+        let pte_at = |e: &Self, va: u64| -> Option<u64> {
+            let e1 = e.pramin_read64(pd1 + 8 * ((va >> 29) & 0x1ff));
+            ((e1 >> 1) & 3 == 1).then(|| ((e1 & ADDR) << 4) + 16 * ((va >> 21) & 0xff))
+        };
+        let (Some(first), Some(last)) = (pte_at(self, base), pte_at(self, base + HAVE - HUGE)) else {
+            return HAVE;
+        };
+        let (p0, p1) = (self.pramin_read64(first), self.pramin_read64(last));
+        if p0 & 1 == 0 || p1 & 1 == 0 || (p0 & PTE_ADDR) << 4 != 0 || (p1 & PTE_ADDR) << 4 != HAVE - HUGE {
+            return HAVE;
+        }
+        let pde_flags = self.pramin_read64(pd1 + 8 * ((base >> 29) & 0x1ff)) & !ADDR;
+        let pte_flags = p0 & !PTE_ADDR;
+        let (mut off, mut index, mut pd0) = (HAVE, u64::MAX, 0u64);
+        while off < bytes {
+            let va = base + off;
+            if (va >> 29) & 0x1ff != index {
+                index = (va >> 29) & 0x1ff;
+                let e1 = self.pramin_read64(pd1 + 8 * index);
+                pd0 = if (e1 >> 1) & 3 == 1 {
+                    (e1 & ADDR) << 4
+                } else {
+                    let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
+                        break;
+                    };
+                    self.pramin_zero(page, 0x1000);
+                    self.pramin_write64(pd1 + 8 * index, pde_flags | page >> 4);
+                    page
+                };
+            }
+            self.pramin_write64(pd0 + 16 * ((va >> 21) & 0xff), pte_flags | off >> 4);
+            off += HUGE;
+        }
+        self.flush_bus();
+        self.flush_tlb(root);
+        off
+    }
+
+    /// takes out what `extend_bar1_identity` added (PD1 entries whose PD0 is in this engine's kernel area)
+    /// before nvdriver unmaps its own window and destroys the BAR1 space.
+    #[inline(never)]
+    pub fn shrink_bar1_identity(&mut self) {
+        const ADDR: u64 = ((1u64 << 54) - 1) & !0xff;
+        if self.pci.is_null() {
+            return;
+        }
+        let Some((pd1, root)) = self.bar1_pd1() else {
+            return;
+        };
+        let mut cleared = false;
+        for index in 0..512u64 {
+            let e1 = self.pramin_read64(pd1 + 8 * index);
+            let child = (e1 & ADDR) << 4;
+            if (e1 >> 1) & 3 == 1 && child >= self.vram_floor && child < 0x7_fd00_0000 {
+                self.pramin_write64(pd1 + 8 * index, 0);
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.flush_bus();
+            self.flush_tlb(root);
+        }
+    }
+
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
     #[inline(never)]
     pub fn arm_pgraph_irq(&mut self) {
+        // with nvdriver's own interrupt service off (live_pci_irq), the GV100's engine non-stall
+        // interrupts still become RM events: ga102_glue.c binds its callbacks to this GPU's IRQ owner.
+        if self.active
+            && !self.pci.is_null()
+            && !unsafe { nv_rs_live_pci_irq() }
+            && self.irq_handle.is_null()
+            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+        {
+            extern "C" {
+                fn nv_rs_gv100_events_bind(irq: *mut c_void, pci: *mut c_void, gpu: u32) -> *mut c_void;
+            }
+            let raw = COLD_IRQ_HANDLE.load(Ordering::Acquire);
+            self.irq_handle = unsafe { nv_rs_gv100_events_bind(raw, self.pci, self.gpu_id) };
+            return;
+        }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
@@ -514,7 +641,30 @@ impl LiveEngine {
         if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
             let raw = COLD_IRQ_HANDLE.load(Ordering::Acquire);
             if !raw.is_null() {
-                let err = unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) };
+                // on a GV100, ga102_glue.c's callbacks wrap these and add RM events from the engines' non-stall
+                // interrupts
+                let err = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+                    extern "C" {
+                        fn nv_rs_gv100_events_chain(
+                            irq: *mut c_void,
+                            pci: *mut c_void,
+                            gpu: u32,
+                            inner: *const IrqCallbacks,
+                            context: *mut c_void,
+                        ) -> i32;
+                    }
+                    unsafe {
+                        nv_rs_gv100_events_chain(
+                            raw,
+                            self.pci,
+                            self.gpu_id,
+                            &LIVE_IRQ_OPS,
+                            (self as *mut Self).cast(),
+                        )
+                    }
+                } else {
+                    unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                };
                 // -EBUSY (-16) means already bound to this LiveEngine.
                 if err == 0 || err == -16 {
                     self.irq_handle = raw;
@@ -2630,11 +2780,20 @@ impl Engine for LiveEngine {
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        for _ in 0..50_000 {
+        let mut spins = 0u32;
+        while spins < 50_000 {
             if self.rd32(eng_rl_reg) & (1 << 20) == 0 {
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
+            spins += 1;
+        }
+        {
+            extern "C" {
+                fn nv_rs_gv100_trace(what: u32, a: u32, b: u32, c: u32, d: u32);
+            }
+            let r = self.rd32(eng_rl_reg);
+            unsafe { nv_rs_gv100_trace(2, runlist, self.runlist_entries, spins, r) };
         }
         self.runlist_flip[rl] ^= 1;
         status::OK
@@ -2680,14 +2839,23 @@ impl Engine for LiveEngine {
             }
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        let mut spins = 0u32;
         if wait {
-            for _ in 0..50_000 {
+            while spins < 50_000 {
                 if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
                     break;
                 }
                 unsafe { nv_rs_os_busy_us(1) };
+                spins += 1;
             }
             self.flush_bus();
+        }
+        {
+            extern "C" {
+                fn nv_rs_gv100_trace(what: u32, a: u32, b: u32, c: u32, d: u32);
+            }
+            let (p, e) = (self.rd32(TSG_PREEMPT_REG), self.rd32(0x2640));
+            unsafe { nv_rs_gv100_trace(1, group | u32::from(wait) << 31, spins, p, e) };
         }
         status::OK
     }
@@ -2819,6 +2987,13 @@ impl Engine for LiveEngine {
     }
 
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
+        {
+            extern "C" {
+                fn nv_rs_gv100_trace(what: u32, a: u32, b: u32, c: u32, d: u32);
+            }
+            let e = self.rd32(0x2640);
+            unsafe { nv_rs_gv100_trace(3, group, channel, (instance.address >> 12) as u32, e) };
+        }
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.

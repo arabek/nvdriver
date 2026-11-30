@@ -100,6 +100,25 @@ extern "C" {
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
+    fn nv_rs_ga102_enabled() -> bool;
+    fn nv_rs_ga102_active(pci: *mut c_void) -> bool;
+    fn nv_rs_ga102_boot(pci: *mut c_void) -> i32;
+    fn nv_rs_ga102_rpc(
+        pci: *mut c_void,
+        function: u32,
+        tx: *const u8,
+        tx_len: u32,
+        rx: *mut u8,
+        rx_cap: u32,
+        rx_len: *mut u32,
+        rpc_result: *mut u32,
+    ) -> i32;
+    fn nv_rs_ga102_fini(pci: *mut c_void);
+    fn nv_rs_ga102_video_region(pci: *mut c_void, base: *mut u64, last: *mut u64) -> i32;
+    fn nv_rs_ga102_uuid(pci: *mut c_void, uuid: *mut u8) -> i32;
+    fn nv_rs_runtime_park(pci: *mut c_void);
+    fn nv_rs_rm_api_lock();
+    fn nv_rs_rm_api_unlock();
 }
 
 #[inline]
@@ -322,6 +341,35 @@ impl RegisterIo for GspPciHost {
 }
 
 impl SequencerHost for GspPciHost {
+    fn external_rpc(
+        &mut self,
+        function: u32,
+        tx: &[u8],
+        rx: &mut [u8],
+    ) -> Option<Result<(NvStatus, usize), NvStatus>> {
+        if self.pci.is_null() || !unsafe { nv_rs_ga102_active(self.pci) } {
+            return None;
+        }
+        let (mut len, mut res) = (0u32, 0u32);
+        let rc = unsafe {
+            nv_rs_ga102_rpc(
+                self.pci,
+                function,
+                tx.as_ptr(),
+                tx.len() as u32,
+                rx.as_mut_ptr(),
+                rx.len() as u32,
+                &mut len,
+                &mut res,
+            )
+        };
+        Some(if rc == 0 {
+            Ok((NvStatus(res), (len as usize).min(rx.len())))
+        } else {
+            Err(NvStatus(0x65))
+        })
+    }
+
     fn delay_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
     }
@@ -409,6 +457,12 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), NvStatus> {
+        {
+            let cap = expected_rx_len.min(rx_out.len());
+            if let Some(r) = host.external_rpc(function, tx_payload, &mut rx_out[..cap]) {
+                return r;
+            }
+        }
         let (start_seq, _packets) = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
                 host,
@@ -808,6 +862,20 @@ impl LiveGspSession {
 
     #[inline(never)]
     fn teardown(&mut self) {
+        if !self.pci.is_null() && unsafe { nv_rs_ga102_active(self.pci) } {
+            // GA102 path: GSP-RM unload, FWSEC-SB and Booter Unload in ga102_gsp.c
+            unsafe { nv_rs_ga102_fini(self.pci) };
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, 0x6a10_2000) };
+            if !self.workspace.is_null() {
+                let raw = self.workspace;
+                self.workspace = ptr::null_mut();
+                let _ = unsafe { nv_rs_clock_store_free(raw.cast()) };
+            }
+            self.active = false;
+            self.gpu_id = 0;
+            self.pci = ptr::null_mut();
+            return;
+        }
         if self.active && !self.pci.is_null() && !self.workspace.is_null() {
             let mut host = GspPciHost {
                 pci: self.pci,
@@ -925,6 +993,94 @@ impl GspSessionPool {
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
+
+/// the PCI lease of `gpu_id`'s live session when its RPCs go through ga102_gsp.c.
+pub fn external_session_pci(gpu_id: u32) -> Option<*mut c_void> {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions
+        .iter()
+        .find(|s| s.active && s.gpu_id == gpu_id && !s.pci.is_null())
+        .map(|s| s.pci)
+        .filter(|p| unsafe { nv_rs_ga102_active(*p) })
+}
+
+/// Whether any live session's RPCs go through ga102_gsp.c (GA10x).
+pub fn any_external_session() -> bool {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions
+        .iter()
+        .any(|s| s.active && !s.pci.is_null() && unsafe { nv_rs_ga102_active(s.pci) })
+}
+
+/// GA102 path: a live session whose RPCs go through ga102_gsp.c (no queues of nvdriver's own).
+fn install_external_session(
+    gpu_id: u32,
+    pci: *mut c_void,
+    family: ArchFamily,
+    workspace: HeapWorkspace,
+) -> Result<(), i32> {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(slot) = pool.sessions.iter_mut().find(|s| !s.active) else {
+        return Err(-12);
+    };
+    slot.active = true;
+    slot.gpu_id = gpu_id;
+    slot.pci = pci;
+    slot.family = family;
+    slot.engine = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), GSP_RPC_POLL_ITERS);
+    slot.workspace = workspace.into_raw();
+    slot.dma = None;
+    slot.wpr_dma = None;
+    slot.cmdq_dma = None;
+    slot.msgq_dma = None;
+    Ok(())
+}
+
+/// GA102 path: FWSEC-FRTS, Booter, bootloader and GSP-RM 580.178.04 in ga102_gsp.c.
+fn boot_ga102_external(pci: *mut c_void, family: ArchFamily, level: u32) -> Result<(), i32> {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    // GSP-RM stays up across closes (the session ends at GPU removal); a later open only parks again.
+    let already = unsafe { nv_rs_ga102_active(pci) } && has_active_session(gpu_id);
+    if already {
+        {
+            let (mut base, mut last) = (0u64, 0u64);
+            if unsafe { nv_rs_ga102_video_region(pci, &mut base, &mut last) } == 0 {
+                unsafe { crate::rmapi_node::ga10x_video_region(gpu_id, base, last) };
+            }
+            let mut uuid = [0u8; 16];
+            if unsafe { nv_rs_ga102_uuid(pci, uuid.as_mut_ptr()) } == 0 {
+                unsafe { crate::rmapi_node::ga10x_uuid(gpu_id, uuid) };
+            }
+        }
+        if level >= 9 {
+            unsafe { nv_rs_rm_api_lock() };
+            unsafe { nv_rs_runtime_park(pci) };
+            unsafe { nv_rs_rm_api_unlock() };
+        }
+        return Ok(());
+    }
+    let rc = unsafe { nv_rs_ga102_boot(pci) };
+    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, if rc == 0 { 3 } else { 0xe2 }) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    if level >= 9 {
+        let ws = HeapWorkspace::allocate()?;
+        install_external_session(gpu_id, pci, family, ws)?;
+        {
+            let (mut base, mut last) = (0u64, 0u64);
+            if unsafe { nv_rs_ga102_video_region(pci, &mut base, &mut last) } == 0 {
+                unsafe { crate::rmapi_node::ga10x_video_region(gpu_id, base, last) };
+            }
+        }
+        // Park like the GV100 runtime thread (bar1_bringup): the open succeeds and the session lives until GPU
+        // removal (which ends it in nv_rs_rmapi_gpu_remove) or a suspend (ended here).
+        unsafe { nv_rs_rm_api_lock() };
+        unsafe { nv_rs_runtime_park(pci) };
+        unsafe { nv_rs_rm_api_unlock() };
+    }
+    Ok(())
+}
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
@@ -1177,6 +1333,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // Preserve software-only no-write gate when bringup=0.
     if level == 0 {
         return Err(-95);
+    }
+    if fw_family == GspFirmwareChipFamily::Ga10x && unsafe { nv_rs_ga102_enabled() } {
+        return boot_ga102_external(pci, family, level);
     }
 
     // Request firmware in sleepable process context before locking registers.

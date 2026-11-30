@@ -65,6 +65,7 @@ mod bar1_bringup;
 mod fifo_bringup;
 mod gr_bringup;
 mod gsp_bringup;
+mod gsp_route;
 mod kernel_vec;
 mod nvdec_bringup;
 mod pmu_bringup;

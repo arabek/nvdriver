@@ -77,6 +77,22 @@ extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
+/* for the UVM node (uvm_node.c), which must hold this lock too while it changes GPU state */
+void nv_rs_rmapi_node_lock(void);
+void nv_rs_rmapi_node_lock(void)
+{
+    mutex_lock(&nv_rs_rmapi_lock);
+}
+int nv_rs_rmapi_node_trylock(void);
+int nv_rs_rmapi_node_trylock(void)
+{
+    return mutex_trylock(&nv_rs_rmapi_lock);
+}
+void nv_rs_rmapi_node_unlock(void);
+void nv_rs_rmapi_node_unlock(void)
+{
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
 static void *nv_rs_rmapi_state;
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_REGISTER_FD 0xc9
@@ -98,6 +114,8 @@ struct nv_rs_rmapi_file {
     unsigned int generation;
     struct file *control;
     wait_queue_head_t wait;
+    /* bit 0 = a dataless event was posted to this file (nv_rs_rmapi_file_post) */
+    unsigned long events;
     /* The mapping context NV_ESC_RM_MAP_MEMORY attached to this (control) file. Written
      * once under nv_rs_rmapi_lock and published through `valid`; it then stays for the
      * life of the file, as the original's nv_alloc_mapping_context_t does, and holds one
@@ -1202,6 +1220,26 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count);
     mutex_unlock(&nv_rs_rmapi_lock);
+    {
+        extern bool nv_rs_rmapi_trace_on(void);
+        if (nv_rs_rmapi_trace_on()) {
+            u32 t0 = request.size >= 4 ? *(u32 *)(top + 0) : 0, t1 = request.size >= 8 ? *(u32 *)(top + 4) : 0;
+            u32 t2 = request.size >= 12 ? *(u32 *)(top + 8) : 0, t3 = request.size >= 16 ? *(u32 *)(top + 12) : 0;
+            u32 st = request.command == 0x2b ? (request.size >= 0x30 ? *(u32 *)(top + 40) : request.size >= 0x20 ? *(u32 *)(top + 28) : 0)
+                   : request.command == 0x2a && request.size >= 0x20 ? *(u32 *)(top + 28)
+                   : request.command == 0x29 && request.size >= 16 ? *(u32 *)(top + 12) : 0;
+            pr_info("nvidia_rs: trace esc %02x %08x %08x %08x %08x len %x -> rc %d status %x\n",
+                    request.command, t0, t1, t2, t3, length, result, st);
+            if (request.command == 0x2a && params && length >= 4) {
+                const u32 *w = (const u32 *)params; u32 n = min_t(u32, length / 4, 64), i;
+                for (i = 0; i < n; i += 8)
+                    pr_info("nvidia_rs: trace out %08x %08x %08x +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            t2, t1, st, i * 4, w[i], i + 1 < n ? w[i + 1] : 0, i + 2 < n ? w[i + 2] : 0,
+                            i + 3 < n ? w[i + 3] : 0, i + 4 < n ? w[i + 4] : 0, i + 5 < n ? w[i + 5] : 0,
+                            i + 6 < n ? w[i + 6] : 0, i + 7 < n ? w[i + 7] : 0);
+            }
+        }
+    }
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
                             request.command, request.size, result);
@@ -1334,11 +1372,41 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 /* OS events can be allocated and event objects registered on them (rmapi::event), but
  * nothing posts an event yet, so nothing is ever pending: like the original's nvidia_poll
  * with an empty queue, the caller is queued and no bit is reported. */
+/* an OS-event file gets a dataless event (nv_post_event without data). Called under nv_rs_rmapi_lock,
+ * which keeps the file's context alive (a release purges its OS-event records under the lock before the free). */
+void nv_rs_rmapi_file_post(u64 owner);
+void nv_rs_rmapi_file_post(u64 owner)
+{
+    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+
+    set_bit(0, &context->events);
+    wake_up_interruptible(&context->wait);
+}
+
+/* ga102_glue.c's non-stall watcher. -EBUSY when the node is busy (the watcher keeps the interrupts and
+ * tries again on its next tick; it never waits for the lock, so stopping it under the lock cannot deadlock);
+ * otherwise the number of non-stall events registered on the GPU (nv_rs_gpu_events). */
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask);
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
+{
+    extern u32 nv_rs_gpu_events(void *node, u32 gpu, u32 mask);
+    int n;
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock))
+        return -EBUSY;
+    n = nv_rs_rmapi_state ? (int)nv_rs_gpu_events(nv_rs_rmapi_state, gpu, mask) : 0;
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return n;
+}
+
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     if (!(file->f_flags & O_NONBLOCK))
         poll_wait(file, &context->wait, wait);
+    /* a posted dataless event is reported once, as nvidia_poll does */
+    if (test_and_clear_bit(0, &context->events))
+        return EPOLLPRI | EPOLLIN;
     return 0;
 }
 

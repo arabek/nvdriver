@@ -2714,6 +2714,11 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// an Ampere GA10x (GA102..GA107), driven through GSP-RM.
+    pub fn is_ga10x(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        architecture == 0x170 && implementation >= 2
+    }
 }
 
 /// System-wide inputs of the commands above.
@@ -3848,9 +3853,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
         {
-            // The format constants of `vaspace` are a GV100's.
+            // The format constants of `vaspace` are a GV100's (GA10x has the same MMU v2 ones).
             return status::NOT_SUPPORTED;
         }
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
@@ -4044,7 +4049,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
         {
             return status::NOT_SUPPORTED;
         }
@@ -4075,7 +4080,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.is_gv100() => facts.video,
+            Some(facts) if facts.is_gv100() || facts.is_ga10x() => facts.video,
             _ => None,
         };
         let Some(region) = region else {
@@ -4767,6 +4772,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         params: &mut [u8],
         scope: &Scope,
     ) -> NvStatus {
+        // on a GA10x GPU these live in GSP-RM (gsp_route.rs); nvdriver keeps a plain child for the handle.
+        if object.class == 0x79
+            && self.classes.find(object.client, object.parent).is_some_and(|p| matches!(p.kind, Kind::BinaryApi))
+        {
+            if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
+                if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_ga10x()) {
+                    return self.child(object, Kind::BinaryApi);
+                }
+            }
+        }
+        if matches!(object.class, 0xa06c | 0x9067 | 0xc56f | 0xc7c0 | 0xc7b5) {
+            if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
+                if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_ga10x()) {
+                    return self.child(object, Kind::BinaryApi);
+                }
+            }
+        }
         match object.class {
             CLASS_DEVICE => self.device(object, params, scope),
             CLASS_SUBDEVICE => self.subdevice(object, params),
@@ -4824,6 +4846,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
+            // Turing / Ampere usermode window (NV_VIRTUAL_FUNCTION + 0x30000).
+            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
+            // RM_USER_SHARED_DATA; GSP-RM's polled data is not fed into it yet (all fields invalid).
+            0xde => {
+                let mut synth = [0u8; memory::PARAMS];
+                put(&mut synth, 0, 0x4e56_5253);
+                put(&mut synth, 24, 0x2a00_0000);
+                put(&mut synth, 64, 0x4000);
+                self.system_memory(object, &mut synth)
+            }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
