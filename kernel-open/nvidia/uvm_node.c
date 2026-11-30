@@ -307,6 +307,32 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    unsigned long flags;
+    struct nv_rs_uvm_cpu_dma_entry *e;
+    struct hlist_node *tmp;
+    HLIST_HEAD(dead);
+    unsigned int bkt;
+
+    if (!dev)
+        return;
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_safe(nv_rs_uvm_cpu_dma_ht, bkt, tmp, e, node) {
+        if (e->dev == dev) {
+            hash_del(&e->node);
+            hlist_add_head(&e->node, &dead);
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+
+    hlist_for_each_entry_safe(e, tmp, &dead, node) {
+        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_device(e->dev);
+        kfree(e);
+    }
+}
+
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
 {
     if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u32)) {

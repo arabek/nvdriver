@@ -1584,7 +1584,7 @@ NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext,
 }
 EXPORT_SYMBOL(nvUvmInterfaceCslLogEncryption);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 /* Stock 580.178.04+ exports nv_vma_start_write() from nvidia.ko when the kernel's
  * __vma_start_write() is GPL-only (Linux 6.19+/7.0). Both stock nvidia-uvm.ko
  * and stock nvidia-drm.ko import it. Exported here once so uvm_bridge and

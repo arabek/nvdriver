@@ -37,7 +37,7 @@ unbind_one() {
 
 case "$MODE" in
     --bind)
-        if lsmod | grep -q '^nvidia '; then
+        if [ -d /sys/module/nvidia ]; then
             echo "ABORT: stock nvidia.ko is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
@@ -52,7 +52,7 @@ case "$MODE" in
             idx="${src#/dev/nvidia-rs-rmapi-gpu}"
             bind_one "$src" "/dev/nvidia${idx}"
         done
-        if [ -c /dev/nvidia-rs-modeset ] && ! lsmod | grep -q '^nvidia_modeset '; then
+        if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
             bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset
         fi
         ;;

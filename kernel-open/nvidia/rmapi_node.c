@@ -32,6 +32,7 @@
 #include "ioctl_policy.h"
 #include "pci_adapter.h"
 #include "rmapi_node.h"
+#include "uvm_node.h"
 
 struct nv_rs_rmapi_gpu {
     u32 domain;
@@ -530,6 +531,35 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
         put_device(dm->dev);
         kvfree(dm);
     }
+}
+
+/* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
+ * tears down the device's DMA context on removal. */
+static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_rmapi_dma_map *dm, *tmp;
+    u64 i;
+
+    if (!dev)
+        return;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    list_for_each_entry(alloc, &nv_rs_rmapi_allocs, link) {
+        list_for_each_entry_safe(dm, tmp, &alloc->dma_maps, link) {
+            if (dm->dev != dev)
+                continue;
+            for (i = 0; i < dm->count; i++) {
+                if (dm->encoded[i]) {
+                    dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                                   PAGE_SIZE, DMA_BIDIRECTIONAL);
+                }
+            }
+            list_del(&dm->link);
+            put_device(dm->dev);
+            kvfree(dm);
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
@@ -1202,6 +1232,11 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
     u32 status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
     int gpu;
 
+    /* Raw BAR1 range export bypasses per-client RM allocation ownership checks,
+     * so require CAP_SYS_ADMIN now that RMAPI device nodes are 0666. */
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+
     if (size != NV_RS_DMABUF_EXPORT_IOCTL_SIZE)
         return -EINVAL;
 
@@ -1687,6 +1722,8 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (owner)
         nv_rs_gpu_owner_runtime_stop(owner);
+    nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
+    nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
     if (minor >= 0) {
 #ifdef CONFIG_PROC_FS
         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {
