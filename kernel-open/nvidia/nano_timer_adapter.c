@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/interrupt.h>
+#include <linux/version.h>
 #include "nano_timer_adapter.h"
 struct nv_rs_nano_timer {
     struct hrtimer timer;
@@ -38,7 +39,11 @@ static enum hrtimer_restart fire(struct hrtimer *timer)
 }
 static void fire_jiffy(struct timer_list *timer)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+    struct nv_rs_nano_timer *owner=timer_container_of(owner,timer,jiffy_timer);
+#else
     struct nv_rs_nano_timer *owner=from_timer(owner,timer,jiffy_timer);
+#endif
     owner->callback(owner->payload);
 }
 static int create(nv_rs_nano_callback callback,void *payload,
@@ -56,7 +61,11 @@ static int create(nv_rs_nano_callback callback,void *payload,
     owner->callback=callback;owner->payload=payload;
     owner->jiffy=jiffy;
     if(jiffy)timer_setup(&owner->jiffy_timer,fire_jiffy,0);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+    else hrtimer_setup(&owner->timer,fire,CLOCK_MONOTONIC,HRTIMER_MODE_REL);
+#else
     else {hrtimer_init(&owner->timer,CLOCK_MONOTONIC,HRTIMER_MODE_REL);owner->timer.function=fire;}
+#endif
     *out=owner;return 0;
 }
 int nv_rs_nano_create(nv_rs_nano_callback callback,void *payload,struct nv_rs_nano_timer **out)

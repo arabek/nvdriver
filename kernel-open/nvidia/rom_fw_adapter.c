@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
+#include <linux/version.h>
 #include <asm/set_memory.h>
 #include <asm/pgtable.h>
 #include "pci_adapter.h"
@@ -181,7 +182,11 @@ int nv_rs_rom_fw_allocate(struct nv_rs_rom_fw *c, u64 token)
     if (!d || d->page) { mutex_unlock(&c->lock); return -EINVAL; }
     if (nv_rs_pci_is_removed(c->pci)) { mutex_unlock(&c->lock); return -ENODEV; }
     d->order = get_order(max_t(u64, d->spec.bytes, c->alignment));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+    if (d->order >= NR_PAGE_ORDERS) { mutex_unlock(&c->lock); return -ENOMEM; }
+#else
     if (d->order >= MAX_ORDER) { mutex_unlock(&c->lock); return -ENOMEM; }
+#endif
     d->allocated = PAGE_SIZE << d->order;
     d->page = alloc_pages(GFP_KERNEL | __GFP_ZERO, d->order);
     if (!d->page) { mutex_unlock(&c->lock); return -ENOMEM; }

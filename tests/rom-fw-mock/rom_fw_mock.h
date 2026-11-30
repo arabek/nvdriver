@@ -4,6 +4,8 @@
 typedef uint8_t u8;
 #define PAGE_SHIFT 12
 #define MAX_ORDER 11
+#define LINUX_VERSION_CODE 0
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define __GFP_ZERO 1
 #define DMA_TO_DEVICE 1
 struct page {void *cpu;size_t bytes;unsigned order;u64 pfn,dma;bool mapped,cpu_owned;u8 cache[128];};

@@ -25,3 +25,4 @@ __pycache__/
 /reports/vfio-guest-*.log
 
 /_stage/
+/tmp/

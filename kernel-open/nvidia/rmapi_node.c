@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
+#include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -1282,24 +1283,40 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         if (!size || size > mapping->io_bytes)
             return -ERANGE;
         if (!(mapping->protection & 2)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+            vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
+#else
             vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
+#endif
             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
         }
         if (mapping->caching == 2)
             vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+#else
         vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
+#endif
         return remap_pfn_range(vma, vma->vm_start, mapping->io_phys >> PAGE_SHIFT,
                                size, vma->vm_page_prot);
     }
     if (mapping->page_index + pages > mapping->alloc->count)
         return -ERANGE;
     if (!(mapping->protection & 2)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
+#else
         vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
+#endif
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+#else
     vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+#endif
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
     for (index = mapping->page_index; index < mapping->page_index + pages; index++) {
         /* On failure the caller removes the area and with it the pages inserted so far. */
@@ -1328,7 +1345,11 @@ static const struct file_operations nv_rs_rmapi_operations = {
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
     .llseek = no_llseek,
+#else
+    .llseek = noop_llseek,
+#endif
 };
 static const struct file_operations nv_rs_rmapi_gpu_operations = {
     .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file, .release = nv_rs_rmapi_release,
@@ -1337,7 +1358,11 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
     .llseek = no_llseek,
+#else
+    .llseek = noop_llseek,
+#endif
 };
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",

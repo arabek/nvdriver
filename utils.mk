@@ -3,7 +3,11 @@ KERNEL_UNAME ?= $(shell uname -r)
 KERNEL_SOURCES ?= $(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
 KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
 OBJCOPY ?= objcopy
-RUSTC ?= $(HOME)/.cargo/bin/rustc
+# Explicit so the toolchain pinned in rust-toolchain.toml is the one that runs: a system stable
+# rustc earlier in PATH (this box: /usr/bin/rustc 1.100.0) rejects -Z cf-protection.
+# rustup's resolver honours the pin; boxes with no rustup fall back to PATH rustc, where the
+# nightly flag still fails - that be a limit, not a fix. Override with RUSTC=... as before.
+RUSTC ?= $(or $(shell rustup which rustc 2>/dev/null),$(shell command -v rustc))
 NV_RS_ARCH ?= $(if $(ARCH),$(ARCH),$(shell uname -m))
 ifneq ($(filter arm64 aarch64,$(NV_RS_ARCH)),)
 RUST_KERNEL_TARGET := aarch64-unknown-none
@@ -15,10 +19,16 @@ RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARG
 else
 RUST_KERNEL_TARGET := x86_64-unknown-none
 # Kernel target supplies a soft-float, no-SSE core; explicit flags document ABI.
+# -Z cf-protection=branch emits ENDBR64 at function entries: objtool IBT (CONFIG_X86_KERNEL_IBT)
+# errors any indirect-call target without it, so the instruction must be emitted by the compiler.
+# Needs nightly (unstable flag). The ARM64 branch be left alone - no BTI was asked for.
+# -C jump-tables=no: objtool cannot find rustc's switch tables in the per-function .rodata.<symbol>
+# sections, so it errors 'data relocation to !ENDBR' on every table entry (tools/objtool/check.c:2083,
+# :4611). No jump tables means nothing for objtool to resolve - dispatch becomes decision trees.
 RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=kernel -C no-redzone=yes -C force-frame-pointers=yes \
-    -C overflow-checks=yes -C debuginfo=1
+    -C overflow-checks=yes -C debuginfo=1 -Z cf-protection=branch -C jump-tables=no
 endif
 
 # Matching580 conftest product selectors: ANY nonempty value enables a role.
