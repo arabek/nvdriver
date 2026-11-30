@@ -1,5 +1,5 @@
 [toolchain]
-channel = "1.100.0"
+channel = "nightly"  # -Z cf-protection is an unstable flag; see docs/KERNEL_COMPAT.md
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 targets = ["x86_64-unknown-none"]
