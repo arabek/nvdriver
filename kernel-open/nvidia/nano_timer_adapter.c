@@ -39,11 +39,8 @@ static enum hrtimer_restart fire(struct hrtimer *timer)
 }
 static void fire_jiffy(struct timer_list *timer)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
-    struct nv_rs_nano_timer *owner=timer_container_of(owner,timer,jiffy_timer);
-#else
-    struct nv_rs_nano_timer *owner=from_timer(owner,timer,jiffy_timer);
-#endif
+    /* Match stock 580.178.04 common/inc/nv-timer.h: container_of works on all kernel versions. */
+    struct nv_rs_nano_timer *owner=container_of(timer,struct nv_rs_nano_timer,jiffy_timer);
     owner->callback(owner->payload);
 }
 static int create(nv_rs_nano_callback callback,void *payload,

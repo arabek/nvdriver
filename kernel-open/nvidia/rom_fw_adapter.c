@@ -182,8 +182,9 @@ int nv_rs_rom_fw_allocate(struct nv_rs_rom_fw *c, u64 token)
     if (!d || d->page) { mutex_unlock(&c->lock); return -EINVAL; }
     if (nv_rs_pci_is_removed(c->pci)) { mutex_unlock(&c->lock); return -ENODEV; }
     d->order = get_order(max_t(u64, d->spec.bytes, c->alignment));
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-    if (d->order >= NR_PAGE_ORDERS) { mutex_unlock(&c->lock); return -ENOMEM; }
+#if defined(MAX_PAGE_ORDER)
+    /* Match stock 580.178.04 common/inc/nv-linux.h: MAX_PAGE_ORDER is inclusive (>= 6.8). */
+    if (d->order > MAX_PAGE_ORDER) { mutex_unlock(&c->lock); return -ENOMEM; }
 #else
     if (d->order >= MAX_ORDER) { mutex_unlock(&c->lock); return -ENOMEM; }
 #endif

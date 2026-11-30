@@ -3,11 +3,9 @@ KERNEL_UNAME ?= $(shell uname -r)
 KERNEL_SOURCES ?= $(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
 KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
 OBJCOPY ?= objcopy
-# Explicit so the toolchain pinned in rust-toolchain.toml is the one that runs: a system stable
-# rustc earlier in PATH (this box: /usr/bin/rustc 1.100.0) rejects -Z cf-protection.
-# rustup's resolver honours the pin; boxes with no rustup fall back to PATH rustc, where the
-# nightly flag still fails - that be a limit, not a fix. Override with RUSTC=... as before.
-RUSTC ?= $(or $(shell rustup which rustc 2>/dev/null),$(shell command -v rustc))
+# Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
+# falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.
+RUSTC ?= $(or $(shell PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))
 NV_RS_ARCH ?= $(if $(ARCH),$(ARCH),$(shell uname -m))
 ifneq ($(filter arm64 aarch64,$(NV_RS_ARCH)),)
 RUST_KERNEL_TARGET := aarch64-unknown-none
@@ -19,16 +17,18 @@ RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARG
 else
 RUST_KERNEL_TARGET := x86_64-unknown-none
 # Kernel target supplies a soft-float, no-SSE core; explicit flags document ABI.
-# -Z cf-protection=branch emits ENDBR64 at function entries: objtool IBT (CONFIG_X86_KERNEL_IBT)
-# errors any indirect-call target without it, so the instruction must be emitted by the compiler.
-# Needs nightly (unstable flag). The ARM64 branch be left alone - no BTI was asked for.
-# -C jump-tables=no: objtool cannot find rustc's switch tables in the per-function .rodata.<symbol>
-# sections, so it errors 'data relocation to !ENDBR' on every table entry (tools/objtool/check.c:2083,
-# :4611). No jump tables means nothing for objtool to resolve - dispatch becomes decision trees.
 RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=kernel -C no-redzone=yes -C force-frame-pointers=yes \
-    -C overflow-checks=yes -C debuginfo=1 -Z cf-protection=branch -C jump-tables=no
+    -C overflow-checks=yes -C debuginfo=1
+# Auto-enable IBT flags when the target kernel has CONFIG_X86_KERNEL_IBT=y (override with NV_RS_KERNEL_IBT=0/1).
+# -Z cf-protection=branch emits ENDBR64 on indirect-call targets (matching stock nv-kernel.o_binary);
+# -C jump-tables=no avoids .rodata.<fn> switch tables that objtool rejects with CONFIG_OBJTOOL_WERROR=y.
+# Requires a nightly toolchain (e.g. RUSTUP_TOOLCHAIN=nightly-2026-11-29).
+NV_RS_KERNEL_IBT ?= $(if $(shell grep -q '^CONFIG_X86_KERNEL_IBT=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_IBT),1)
+RUST_KERNEL_FLAGS += -Z cf-protection=branch -C jump-tables=no
+endif
 endif
 
 # Matching580 conftest product selectors: ANY nonempty value enables a role.

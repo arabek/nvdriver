@@ -558,11 +558,7 @@ static int open_gpu(struct inode *inode, struct file *file)
 static const struct file_operations gpu_open_operations = {
     .owner = THIS_MODULE,
     .open = open_gpu,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-    .llseek = no_llseek,
-#else
-    .llseek = NULL,
-#endif
+    /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)

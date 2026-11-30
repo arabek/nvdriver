@@ -504,6 +504,10 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     u64 pinned = 0;
     u64 pool;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
+#ifdef FOLL_LONGTERM
+    /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
+    gup_flags |= FOLL_LONGTERM;
+#endif
 
     if (!count || !token || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -1345,11 +1349,7 @@ static const struct file_operations nv_rs_rmapi_operations = {
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-    .llseek = no_llseek,
-#else
-    .llseek = noop_llseek,
-#endif
+    /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 static const struct file_operations nv_rs_rmapi_gpu_operations = {
     .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file, .release = nv_rs_rmapi_release,
@@ -1358,11 +1358,7 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-    .llseek = no_llseek,
-#else
-    .llseek = noop_llseek,
-#endif
+    /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",

@@ -1,5 +1,5 @@
 [toolchain]
-channel = "nightly-2026-11-29"  # dated archived nightly = the compiler that produced reports/kernel-module-codegen-validation.json (commit 2be539647feed, commit-date 2026-11-29); -Z cf-protection is unstable, so the channel must stay a nightly build. Pinned by date so codegen comparisons reproduce - the moving 'nightly' alias can change the instruction shape between runs. See docs/KERNEL_COMPAT.md.
+channel = "1.100.0"  # Default stable toolchain; for CONFIG_X86_KERNEL_IBT=y kernels build with RUSTUP_TOOLCHAIN=nightly-2026-11-29 (needed for -Z cf-protection=branch). See docs/KERNEL_COMPAT.md.
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 targets = ["x86_64-unknown-none"]
