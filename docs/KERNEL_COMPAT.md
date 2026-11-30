@@ -1,7 +1,7 @@
 # Kernel-version compat guards
 
 Conditional compile guards in the `kernel-open` C shims for symbols newer kernels removed.
-Branch: `no_llseek_conditional`. All claims below verified against the upstream kernel git + the headers at the tags.
+Branches: `no_llseek_conditional` (the `llseek` law, landed), `kernel_7.3.6_compat` (the rest). All claims below verified against the upstream kernel git + the headers fetched at the tags.
 
 ## `llseek` guard
 
@@ -27,4 +27,12 @@ Stock's `file_operations` carry **no `llseek` field at all** → NULL → `-ESPI
 
 Gotcha: `U no_llseek` in `reports/kernel-module-codegen-validation.json` be **our own** module's undefined-symbol list, NOT stock evidence — it proves nothing about what stock used.
 
-The other kernel-version breakages found on the same 7.3.6 build (`vm_flags` read-only, `MAX_ORDER`, `from_timer`/`hrtimer_init`, `PCI_IRQ_LEGACY`, `DMA_BUF` static assert) are NOT guarded yet — untouched work, see the build.
+## Other 7.3.6 breakages (`kernel_7.3.6_compat`)
+
+Boundaries be the tag where the old name disappears, not a guess:
+
+| Symbol | Boundary | Site |
+|---|---|---|
+| `vma->vm_flags` be const | **6.3** (`vm_flags_set`/`vm_flags_clear` absent at v6.2, present at v6.3) | `rmapi_node.c` x4, `uvm_node.c` x1 |
+
+- Reading `vma->vm_flags` stays fine on a const member; only writes need the helpers, so `vm_get_page_prot(vma->vm_flags)` be untouched.
