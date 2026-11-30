@@ -501,6 +501,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 {
     struct nv_rs_rmapi_alloc *alloc;
     u64 pinned = 0;
+    u64 pool;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
 
     if (!count || !token || (address & (PAGE_SIZE - 1)))
@@ -509,8 +510,11 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
      * not count against the RAM/2 budget of nv_rs_rmapi_memory_max_pages(). That budget
      * made cudaHostRegister of a 72 GiB host arena on a 125 GiB host fail with NO_MEMORY,
      * where the stock driver registers it. They stay under the combined ceiling. */
+    /* Pages retained in the sysmem pool (system_memory_pool_retain_mb=-1) are still held by
+     * the driver and a pin cannot reuse them, so they count in the held total. */
+    pool = READ_ONCE(nv_rs_sysmem_pool_pages);
     if (count > nv_rs_rmapi_total_max_pages() ||
-        nv_rs_rmapi_alloc_total > nv_rs_rmapi_total_max_pages() - count)
+        nv_rs_rmapi_alloc_total + pool > nv_rs_rmapi_total_max_pages() - count)
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
@@ -558,6 +562,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
 {
     struct nv_rs_rmapi_alloc *alloc;
     u64 index;
+    u64 pool;
     if (!count || cache > 2)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     if (page != PAGE_SIZE || (contiguous && count != 1))
@@ -565,8 +570,11 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     if (count > nv_rs_rmapi_memory_max_pages() -
                     (nv_rs_rmapi_alloc_total - nv_rs_rmapi_user_pinned_total))
         return NV_RS_STATUS_NO_MEMORY;
+    /* Driver pages held after this call: the pool is reused first, so it counts once, as
+     * max(pool, count) beside the live allocations. */
+    pool = READ_ONCE(nv_rs_sysmem_pool_pages);
     if (count > nv_rs_rmapi_total_max_pages() ||
-        nv_rs_rmapi_alloc_total > nv_rs_rmapi_total_max_pages() - count)
+        nv_rs_rmapi_alloc_total + (pool > count ? pool : count) > nv_rs_rmapi_total_max_pages())
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
