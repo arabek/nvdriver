@@ -39,7 +39,7 @@ Boundaries be the tag where the old name disappears, not a guess:
 | `from_timer` → `timer_container_of` | **6.16** (`from_timer` through v6.15, `timer_container_of` first at v6.16) | `nano_timer_adapter.c` |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | **6.10** (LEGACY through v6.9, gone at v6.10; INTX exists from v6.8, same bit `1 << 0`) | `irq_adapter.c` x2, via `NV_RS_PCI_IRQ_INTX` |
 | `MODULE_IMPORT_NS` argument | **6.13** (v6.12 `__stringify(ns)` takes an identifier; v6.13 `MODULE_INFO(import_ns, ns)` needs a **string literal**) | `dmabuf_p2p.c` |
-- The host-fixture builds (`NV_RS_*_HOST_FIXTURE`) don't pull `<linux/version.h>`, so every guard falls to the old-name side there — the mocks must keep `PCI_IRQ_LEGACY` (and the other old names) available.
+- The host-fixture builds (`NV_RS_*_HOST_FIXTURE`) don't pull `<linux/version.h>`, so every guard falls to the old-name side there — the mocks must keep `PCI_IRQ_LEGACY` (and the other old names) available, AND must define `LINUX_VERSION_CODE` + `KERNEL_VERSION(a,b,c)` or the `#if` guard fails to preprocess before any branch is chosen (a bare undefined function-like macro in an `#if` is a compile error, not a silent 0). `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` now define `LINUX_VERSION_CODE 0` + `KERNEL_VERSION`, which keeps the old-name branch. Gotcha: a guard inside a `#if !defined(NV_RS_..._HOST_FIXTURE)` block — `pci_adapter.c:172` — is never evaluated in fixture builds, so it needs no mock macros.
 
 ## ENDBR / IBT — the codegen gate after the guards
 

@@ -19,6 +19,8 @@ typedef int irqreturn_t;
 #define PCI_IRQ_MSI 2
 #define PCI_IRQ_LEGACY 4
 #define GFP_KERNEL 0
+#define LINUX_VERSION_CODE 0
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define THIS_MODULE ((void*)1)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
