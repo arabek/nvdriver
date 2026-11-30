@@ -8,6 +8,7 @@
 //! VF/base _nv030234/_nv031220/_nv031217 are not substitutes.
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
+pub mod acpi_nbci;
 pub mod acr_image;
 pub mod acr_inputs;
 pub mod acr_load;
@@ -37,8 +38,10 @@ pub mod clock_pool;
 pub mod clock_preinit;
 pub mod clock_registry;
 pub mod clock_resources;
+pub mod crashcat;
 pub mod display;
 pub mod display_kms;
+pub mod dp_aux;
 pub mod drm_peermem;
 pub mod engine_bodies;
 pub mod engine_bodies_more;
