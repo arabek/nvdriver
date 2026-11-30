@@ -491,6 +491,26 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
     return dev;
 }
 
+static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+{
+    unsigned long flags;
+    bool live = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].pdev &&
+            &nv_rs_rmapi_gpu_nodes[i].pdev->dev == dev) {
+            live = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return live;
+}
+
 /* Negotiate the device DMA mask through the PCI adapter's access lock so active
  * DMA leases and `dma_bits` bookkeeping stay consistent across callers. */
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
@@ -821,6 +841,11 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         *dma_out = (u64)page_to_phys(alloc->pages[page_index]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
+    }
+    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(dev);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     list_for_each_entry(cur, &alloc->dma_maps, link) {
         if (cur->gpu_id == gpu_id && cur->dev == dev) {

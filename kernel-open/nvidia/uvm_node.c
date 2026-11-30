@@ -115,6 +115,7 @@ void nv_rs_uvm_fault_poll_stop(void)
 struct nv_rs_uvm_cpu_dma_entry {
     struct hlist_node node;
     void *cpu_ptr;
+    struct page *page;
     u32 gpu_id;
     struct device *dev;
     dma_addr_t dma;
@@ -231,6 +232,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     unsigned long flags;
     struct nv_rs_uvm_cpu_dma_entry *e, *fresh;
     struct device *dev;
+    struct page *page;
     dma_addr_t dma;
     u64 key;
 
@@ -248,21 +250,28 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     }
     spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
 
+    page = virt_to_page(cpu_ptr);
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (!dev)
-        return (u64)PFN_PHYS(page_to_pfn(virt_to_page(cpu_ptr)));
-    dma = dma_map_page(dev, virt_to_page(cpu_ptr), 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        return (u64)PFN_PHYS(page_to_pfn(page));
+    /* Hold a page reference across the lifetime of the DMA mapping so concurrent
+     * page release cannot reuse the page before dma_unmap_page() completes. */
+    get_page(page);
+    dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
     if (dma_mapping_error(dev, dma)) {
+        put_page(page);
         put_device(dev);
         return 0;
     }
     fresh = kmalloc(sizeof(*fresh), GFP_KERNEL);
     if (!fresh) {
         dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(page);
         put_device(dev);
         return 0;
     }
     fresh->cpu_ptr = cpu_ptr;
+    fresh->page = page;
     fresh->gpu_id = gpu_id;
     fresh->dev = dev;
     fresh->dma = dma;
@@ -273,6 +282,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
             dma_addr_t existing = e->dma;
             spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
             dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(page);
             put_device(dev);
             kfree(fresh);
             return (u64)existing;
@@ -302,6 +312,7 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 
     hlist_for_each_entry_safe(e, tmp, &dead, node) {
         dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(e->page);
         put_device(e->dev);
         kfree(e);
     }
@@ -328,6 +339,7 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 
     hlist_for_each_entry_safe(e, tmp, &dead, node) {
         dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(e->page);
         put_device(e->dev);
         kfree(e);
     }
