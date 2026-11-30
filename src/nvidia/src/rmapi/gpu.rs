@@ -279,6 +279,7 @@ pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
+pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT: u32 = 0x2080_a61d;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET: u32 = 0x2080_a61f;
 pub const CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_b400;
 pub const CMD_ECC_GET_DETAILED_ERROR_COUNTS: u32 = 0x2080_b402;
@@ -473,6 +474,7 @@ pub const IMPLEMENTED: [u32; 2077] = [
     CMD_PMGR_PWR_MONITOR_GET_STATUS,
     CMD_PMGR_PWR_POLICY_GET_INFO,
     CMD_PMGR_PWR_POLICY_GET_CONTROL,
+    CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT,
     CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET,
     CMD_ECC_GET_AGGREGATE_ERROR_COUNTS,
     CMD_ECC_GET_DETAILED_ERROR_COUNTS,
@@ -1007,7 +1009,6 @@ pub const IMPLEMENTED: [u32; 2077] = [
     ctrl_ext4::CMD_PMGR_A616,
     ctrl_ext4::CMD_PMGR_A619,
     ctrl_ext4::CMD_PMGR_A61C,
-    ctrl_ext4::CMD_PMGR_A61D,
     ctrl_ext4::CMD_PMGR_A620,
     ctrl_ext4::CMD_PMGR_A621,
     ctrl_ext4::CMD_PMGR_A624,
@@ -5384,6 +5385,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(params),
             CMD_PMGR_PWR_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(params)
+            }
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(params)
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get(params)

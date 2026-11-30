@@ -1816,7 +1816,7 @@ fn nvml_complete_parity_controls() {
         31 << 8
     );
 
-    // 6. Power limits (0x2080a618 / 0x2080a61f) & draw (0x2080a613)
+    // 6. Power limits (0x2080a618 / 0x2080a61d / 0x2080a61f) & draw (0x2080a613)
     let mut ppol = std::vec![0u8; 8620];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_info(&mut ppol), status::OK);
     assert_eq!(
@@ -1826,6 +1826,21 @@ fn nvml_complete_parity_controls() {
     assert_eq!(
         u32::from_le_bytes(ppol[0x3f4..0x3f8].try_into().unwrap()),
         300_000
+    );
+    let mut plim_client = [0u8; 12];
+    plim_client[1] = 0xfd;
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(&mut plim_client),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(plim_client[4..8].try_into().unwrap()),
+        300_000
+    );
+    let mut plim_short = [0u8; 8];
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(&mut plim_short),
+        status::INVALID_PARAM_STRUCT
     );
     let mut plim = [0u8; 8];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get(&mut plim), status::OK);
