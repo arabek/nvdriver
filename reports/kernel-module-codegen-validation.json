@@ -19,8 +19,9 @@
   "data_relocations_to_code": 357,
   "data_relocation_targets_without_endbr": 0,
   "data_relocations_pointing_inside_a_function": 0,
+  "elf_machine": "Advanced Micro Devices X86-64",
   "object_sha256": "5d56363bbfa603ca66321465d9cbd4f2e38ed14f3665d8a84e7a8f5018514a0f",
-  "module_sha256": "84c0a56fabdcbd93ea42e4cbc6cec37b3d38eb1dbc074f7c83c05e80df0bbe0a",
+  "module_sha256": "91d0e2a8d7bf81ba421bded405136545b046b4523072b4abc73a42b36722d23e",
   "undefined_kernel_symbols": [
     "                 U ___ratelimit",
     "                 U __check_object_size",

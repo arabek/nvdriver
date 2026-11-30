@@ -53,3 +53,13 @@ reports/kernel-module-codegen-validation.json on this box (rustc 1.102.0-nightly
 (dated nightlies are nightlies); the tree will fetch the dated toolchain on the next build
 (rustup auto-install or rustup toolchain install nightly-2026-11-29). Docs: toolchain paragraph
 updated.
+
+## 2026-11-30 17:24 — Gate follow-up: elf_machine from the Machine line + full verification
+
+Gotcha in the fix 3 implementation: readelf -h prints Magic before Machine, so splitting on the
+first colon captured the Magic line as elf_machine. Fixed to match the Machine line. Full
+verification pass for the four review fixes: py_compile clean; tools/check_irq_mock.sh 20/20;
+rom-fw fixture C stage compiles (-Wall -Wextra -Werror); check_kernel_module.py on the current
+object: gate green, numbers unchanged (357/0/0, 1332 informational); regenerated
+reports/kernel-module-codegen-validation.json committed (elf_machine now present; module_sha256
+reflects the .ko currently on disk). tmp/ added to .gitignore so scratch stays untracked.
