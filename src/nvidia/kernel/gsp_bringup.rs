@@ -203,6 +203,11 @@ pub(crate) struct GspWorkspace {
     cmdq: [u8; GSP_RING_BYTES],
     msgq: [u8; GSP_RING_BYTES],
     scratch: [u8; GSP_SCRATCH_BYTES],
+    payload_page: [u8; 0x1000],
+    // Boot payload buffers live on the heap so `boot_gsp_rm`'s frame stays under 1 KiB.
+    radix3_dma: Option<DmaBuffer>,
+    signature_dma: Option<DmaBuffer>,
+    crash_report_dma: Option<DmaBuffer>,
     tx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
     rx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
 }
@@ -254,6 +259,109 @@ impl DmaBuffer {
     fn release(self, dma: &mut LinuxDma) {
         let _ = dma.unmap(&self.backing, &self.mapping);
         let _ = dma.release(&self.backing);
+    }
+}
+
+/// Allocates the radix3, signature and crash-report buffers into the heap workspace and
+/// fills them (`kgspCreateRadix3`, `_kgspCreateSignatureMemdesc`, CrashCat queue).
+#[inline(never)]
+fn prepare_boot_payload_dma(
+    ws: &mut GspWorkspace,
+    dma: &mut LinuxDma,
+    fw_bytes: &[u8],
+    boot_id: nv_rs_core::gpu::chip_arch::BootId,
+) -> Result<(), i32> {
+    let sizes = gsp_transport::boot_payload_sizes(fw_bytes, boot_id, false)
+        .map_err(status_errno)?;
+    let radix3 = DmaBuffer::allocate(dma, sizes.radix3_total_bytes)?;
+    let signature = match DmaBuffer::allocate(dma, sizes.signature_alloc_bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            radix3.release(dma);
+            return Err(e);
+        }
+    };
+    let crash_report = match DmaBuffer::allocate(dma, gsp_transport::GSP_CRASH_REPORT_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            signature.release(dma);
+            radix3.release(dma);
+            return Err(e);
+        }
+    };
+
+    let radix3_addr = radix3.mapping.address;
+    let res = gsp_transport::write_boot_payloads(
+        fw_bytes,
+        boot_id,
+        false,
+        radix3_addr,
+        &mut ws.payload_page,
+        &mut KernelPayloadSink {
+            dma,
+            radix3: &radix3,
+            signature: &signature,
+            crash_report: &crash_report,
+        },
+    )
+    .map_err(status_errno)
+    .and_then(|_| dma.flush_backing(&radix3.backing).map_err(|e| e.0))
+    .and_then(|_| dma.flush_backing(&signature.backing).map_err(|e| e.0))
+    .and_then(|_| dma.flush_backing(&crash_report.backing).map_err(|e| e.0));
+
+    if let Err(e) = res {
+        crash_report.release(dma);
+        signature.release(dma);
+        radix3.release(dma);
+        return Err(e);
+    }
+
+    ws.radix3_dma = Some(radix3);
+    ws.signature_dma = Some(signature);
+    ws.crash_report_dma = Some(crash_report);
+    Ok(())
+}
+
+/// Device addresses of the three boot payload buffers held by the workspace.
+#[inline(never)]
+fn payload_boot_dma(ws: &mut GspWorkspace) -> Result<(u64, u64, u64), i32> {
+    match (
+        ws.radix3_dma.as_ref(),
+        ws.signature_dma.as_ref(),
+        ws.crash_report_dma.as_ref(),
+    ) {
+        (Some(r), Some(s), Some(c)) => {
+            Ok((r.mapping.address, s.mapping.address, c.mapping.address))
+        }
+        _ => Err(-12),
+    }
+}
+
+/// Streams the GSP boot payloads into their own DMA buffers, one page at a time.
+struct KernelPayloadSink<'a> {
+    dma: &'a mut LinuxDma,
+    radix3: &'a DmaBuffer,
+    signature: &'a DmaBuffer,
+    crash_report: &'a DmaBuffer,
+}
+
+impl gsp_transport::GspPayloadSink for KernelPayloadSink<'_> {
+    fn write(
+        &mut self,
+        buffer: gsp_transport::GspPayloadBuffer,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), NvStatus> {
+        let target = match buffer {
+            gsp_transport::GspPayloadBuffer::Radix3 => self.radix3,
+            gsp_transport::GspPayloadBuffer::Signature => self.signature,
+            gsp_transport::GspPayloadBuffer::CrashReport => self.crash_report,
+        };
+        unsafe {
+            self.dma
+                .write_backing(&target.backing, offset, bytes)
+                .map_err(|_| NvStatus(0x40))
+        }
     }
 }
 
@@ -777,6 +885,12 @@ struct LiveGspSession {
     wpr_dma: Option<DmaBuffer>,
     cmdq_dma: Option<DmaBuffer>,
     msgq_dma: Option<DmaBuffer>,
+    /// `kgspCreateRadix3` buffer: page tables followed by the `.fwimage` data pages.
+    radix3_dma: Option<DmaBuffer>,
+    /// `_kgspCreateSignatureMemdesc` buffer (`.fwsignature_<chip>`, 256-byte aligned).
+    signature_dma: Option<DmaBuffer>,
+    /// CrashCat sysmem queue handed to GSP-RM as `sysmemAddrOfCrashReportQueue`.
+    crash_report_dma: Option<DmaBuffer>,
 }
 
 impl LiveGspSession {
@@ -792,6 +906,9 @@ impl LiveGspSession {
             wpr_dma: None,
             cmdq_dma: None,
             msgq_dma: None,
+            radix3_dma: None,
+            signature_dma: None,
+            crash_report_dma: None,
         }
     }
 
@@ -833,6 +950,15 @@ impl LiveGspSession {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, note_val) };
         }
         if let Some(mut dma) = self.dma.take() {
+            if let Some(b) = self.crash_report_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.signature_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.radix3_dma.take() {
+                b.release(&mut dma);
+            }
             if let Some(b) = self.msgq_dma.take() {
                 b.release(&mut dma);
             }
@@ -894,11 +1020,11 @@ impl GspSessionPool {
         pci: *mut c_void,
         family: ArchFamily,
         indices: RingIndices,
-        workspace: HeapWorkspace,
         dma: LinuxDma,
         wpr_dma: DmaBuffer,
         cmdq_dma: DmaBuffer,
         msgq_dma: DmaBuffer,
+        mut workspace: HeapWorkspace,
     ) -> Result<(), i32> {
         if let Some(existing) = self
             .sessions
@@ -915,6 +1041,12 @@ impl GspSessionPool {
         slot.pci = pci;
         slot.family = family;
         slot.engine = GspRpcEngine::new(indices, GSP_RPC_POLL_ITERS);
+        {
+            let state = workspace.as_mut();
+            slot.radix3_dma = state.radix3_dma.take();
+            slot.signature_dma = state.signature_dma.take();
+            slot.crash_report_dma = state.crash_report_dma.take();
+        }
         slot.workspace = workspace.into_raw();
         slot.dma = Some(dma);
         slot.wpr_dma = Some(wpr_dma);
@@ -1212,6 +1344,17 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         }
     };
 
+    // `kgspCreateRadix3` / `_kgspCreateSignatureMemdesc` / CrashCat each get their own
+    // sysmem buffer; none of them may alias the command or message queue. The buffers are
+    // owned by the heap workspace, which also keeps this frame small.
+    if let Err(e) = prepare_boot_payload_dma(ws.as_mut(), &mut dma, loaded.bytes(), boot_id) {
+        msgq_dma.release(&mut dma);
+        cmdq_dma.release(&mut dma);
+        wpr_dma.release(&mut dma);
+        let _ = dma.close_in_place();
+        return Err(e);
+    }
+
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
         if unsafe { nv_rs_unlock_ada_tensor() } {
@@ -1245,16 +1388,19 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         } else {
             GSP_DEFAULT_FB_SIZE
         };
+        let state = ws.as_mut();
+        let payload = payload_boot_dma(state)?;
         let cfg = GspBootConfig {
             boot_id,
             fb_size,
             wpr_meta_dma: wpr_dma.mapping.address,
-            radix3_elf_dma: cmdq_dma.mapping.address,
+            radix3_elf_dma: payload.0,
+            // Still the command queue until the separate bootloader ucode image lands (PR #23).
             bootloader_dma: cmdq_dma.mapping.address,
             bootloader_size: 0x1_0000,
-            signature_dma: msgq_dma.mapping.address,
-            crash_report_dma: msgq_dma.mapping.address,
-            crash_report_size: 0x1000,
+            signature_dma: payload.1,
+            crash_report_dma: payload.2,
+            crash_report_size: gsp_transport::GSP_CRASH_REPORT_BYTES as u32,
             ring_pages: GSP_RING_PAGES,
             max_poll_iters: GSP_BOOT_POLL_ITERS,
             confidential_compute: false,
@@ -1307,11 +1453,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 pci,
                 family,
                 outcome.indices,
-                ws,
                 dma,
                 wpr_dma,
                 cmdq_dma,
                 msgq_dma,
+                ws,
             ) {
                 return Err(e);
             }
@@ -1354,6 +1500,16 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             Ok(())
         }
         res => {
+            let state = ws.as_mut();
+            if let Some(b) = state.crash_report_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = state.signature_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = state.radix3_dma.take() {
+                b.release(&mut dma);
+            }
             msgq_dma.release(&mut dma);
             cmdq_dma.release(&mut dma);
             wpr_dma.release(&mut dma);

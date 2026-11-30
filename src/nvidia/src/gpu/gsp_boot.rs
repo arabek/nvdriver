@@ -457,6 +457,112 @@ impl GspRadix3Layout {
             pt_bytes,
         })
     }
+
+    /// Offset of the level-1 page directory inside the radix3 buffer (`radix3[1].offset`).
+    pub const fn lvl1_offset(&self) -> u64 {
+        self.lvl0_pages * 0x1000
+    }
+
+    /// Offset of the level-2 page directory (`radix3[2].offset`).
+    pub const fn lvl2_offset(&self) -> u64 {
+        (self.lvl0_pages + self.lvl1_pages) * 0x1000
+    }
+
+    /// Offset of the first data page (`radix3[3].offset`), equal to `pt_bytes`.
+    pub const fn data_offset(&self) -> u64 {
+        self.pt_bytes
+    }
+
+    /// Total sysmem this layout needs: page tables plus the firmware data pages.
+    pub const fn total_bytes(&self) -> u64 {
+        self.pt_bytes + self.num_pages * 0x1000
+    }
+
+    /// Fills the three page-table levels with the device addresses of the pages they map,
+    /// matching `kgspCreateRadix3_IMPL` (`nv-kernel.o` 580.178.04).
+    ///
+    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
+    /// and level 2 maps the data pages that follow the page tables. `base_dma` is the device
+    /// address of `buf[0]`; the pages are assumed physically contiguous, so each entry is
+    /// `base_dma + page_offset`. Returns `None` when `buf` is not exactly [`Self::total_bytes`]
+    /// long or `base_dma` is not page aligned.
+    pub fn build(&self, buf: &mut [u8], base_dma: u64) -> Option<()> {
+        if (buf.len() as u64) != self.total_bytes() || (base_dma & 0xfff) != 0 {
+            return None;
+        }
+        for level in 0..3u8 {
+            let pages = match level {
+                0 => self.lvl0_pages,
+                1 => self.lvl1_pages,
+                _ => self.lvl2_pages,
+            };
+            let table = self.level_offset(level as usize);
+            for page in 0..pages {
+                let at = (table + page * 0x1000) as usize;
+                self.pte_page(level as usize, page, base_dma, &mut buf[at..at + 0x1000])?;
+            }
+        }
+        Some(())
+    }
+
+    /// Byte offset of page-table `level` (0, 1 or 2) inside the radix3 buffer.
+    pub const fn level_offset(&self, level: usize) -> u64 {
+        match level {
+            0 => 0,
+            1 => self.lvl1_offset(),
+            _ => self.lvl2_offset(),
+        }
+    }
+
+    /// Number of entries in page-table `level`.
+    pub const fn level_pages(&self, level: usize) -> u64 {
+        match level {
+            0 => self.lvl0_pages,
+            1 => self.lvl1_pages,
+            _ => self.lvl2_pages,
+        }
+    }
+
+    /// Fills one 4 KiB page-table page with the device addresses it maps.
+    ///
+    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
+    /// and level 2 maps the data pages. Entries beyond the mapped count stay zero.
+    pub fn pte_page(&self, level: usize, page: u64, base_dma: u64, out: &mut [u8]) -> Option<()> {
+        if level > 2 || out.len() != 0x1000 || (base_dma & 0xfff) != 0 {
+            return None;
+        }
+        let total = self.level_pages(level);
+        if page >= total {
+            return None;
+        }
+        // Zero with 64-bit stores: a `fill` would emit a `memset` call, which the
+        // kernel-module codegen gate rejects.
+        // `black_box` stops the compiler folding this loop into a `memset` call, which the
+        // kernel-module codegen gate rejects.
+        let (words, _) = out.as_chunks_mut::<8>();
+        for word in words {
+            *word = core::hint::black_box(0u64).to_le_bytes();
+        }
+
+        // Each entry in this page points at the next level down; level 2 points at data.
+        let (first, count, next_offset) = if level == 2 {
+            let first = page * 512;
+            let count = self.num_pages.saturating_sub(first).min(512);
+            (first, count, self.data_offset())
+        } else {
+            let first = page * 512;
+            let count = self.level_pages(level + 1).saturating_sub(first).min(512);
+            (first, count, self.level_offset(level + 1))
+        };
+        for i in 0..count {
+            let addr = base_dma
+                .checked_add(next_offset)?
+                .checked_add((first + i) * 0x1000)?;
+            let at = (i as usize) * 8;
+            out[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        Some(())
+    }
 }
 
 #[repr(u8)]
@@ -528,6 +634,8 @@ impl LibosMemoryRegionInitArgument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::vec;
 
     #[test]
     fn tu102_wpr_layout_matches_nv041392rm_alignments() {
@@ -635,6 +743,42 @@ mod tests {
         assert_eq!(r3.lvl2_pages, 24);
         assert_eq!(r3.pt_bytes, 26 * 0x1000);
         assert!(GspRadix3Layout::compute(0).is_none());
+    }
+
+    #[test]
+    fn radix3_build_links_levels_and_spans_lvl2_pages() {
+        // 600 data pages -> lvl0=1, lvl1=1, lvl2=2, three PDE pages then the data.
+        let r3 = GspRadix3Layout::compute(600 * 0x1000).unwrap();
+        assert_eq!((r3.lvl0_pages, r3.lvl1_pages, r3.lvl2_pages), (1, 1, 2));
+        assert_eq!(r3.pt_bytes, 4 * 0x1000);
+        assert_eq!(r3.total_bytes(), 4 * 0x1000 + 600 * 0x1000);
+
+        let base = 0x0000_0002_0000_0000u64;
+        let mut buf = vec![0xffu8; r3.total_bytes() as usize];
+        r3.build(&mut buf, base).unwrap();
+
+        let entry = |buf: &[u8], index: usize| {
+            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+        };
+        assert_eq!(entry(&buf, 0), base + 0x1000);
+        assert_eq!(entry(&buf[0x1000..], 0), base + 0x2000);
+        assert_eq!(entry(&buf[0x1000..], 1), base + 0x3000);
+        // First lvl2 page maps data pages 0..512, the second maps the last 88.
+        assert_eq!(entry(&buf[0x2000..], 0), base + 0x4000);
+        assert_eq!(entry(&buf[0x2000..], 511), base + 0x4000 + 511 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 0), base + 0x4000 + 512 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 87), base + 0x4000 + 599 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 88), 0);
+    }
+
+    #[test]
+    fn radix3_build_rejects_misaligned_or_wrong_sized_buffers() {
+        let r3 = GspRadix3Layout::compute(0x4000).unwrap();
+        let mut ok = vec![0u8; r3.total_bytes() as usize];
+        assert!(r3.build(&mut ok, 0x1_0000).is_some());
+        assert!(r3.build(&mut ok, 0x1_0800).is_none());
+        let mut short = vec![0u8; r3.total_bytes() as usize - 1];
+        assert!(r3.build(&mut short, 0x1_0000).is_none());
     }
 
     #[test]
