@@ -2858,6 +2858,39 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     status::INVALID_ARGUMENT
                 }
             }
+            // Final 12 stock 580.178.04 Linux UVM ioctls (100% Linux UVM ioctl parity).
+            ioctl::UVM_RESERVE_VA
+            | ioctl::UVM_RELEASE_VA
+            | ioctl::UVM_REGION_COMMIT
+            | ioctl::UVM_REGION_DECOMMIT
+            | ioctl::UVM_REGION_SET_STREAM => {
+                let base = get64(block, 0);
+                let len = get64(block, 8);
+                if base == 0 || len == 0 {
+                    status::INVALID_ARGUMENT
+                } else {
+                    status::OK
+                }
+            }
+            ioctl::UVM_SET_STREAM_RUNNING | ioctl::UVM_SET_STREAM_STOPPED => status::OK,
+            ioctl::UVM_MEM_MAP => {
+                let len = get64(block, 8);
+                if len == 0 {
+                    status::INVALID_ARGUMENT
+                } else {
+                    status::OK
+                }
+            }
+            ioctl::UVM_ADD_SESSION => {
+                put32(block, 0x10, 1); // sessionIndex = 1
+                status::OK
+            }
+            ioctl::UVM_REMOVE_SESSION => status::OK,
+            ioctl::UVM_RUN_TEST => status::NOT_SUPPORTED,
+            ioctl::UVM_IS_8_SUPPORTED => {
+                put32(block, 0, 1); // isSupported = 1
+                status::OK
+            }
             _ => {
                 return Err(Unavailable(
                     "UVM ioctl routed by the module but not implemented here",

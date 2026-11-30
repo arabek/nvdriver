@@ -99,6 +99,10 @@ pub const CLASS_NV40_I2C: u32 = 0x402c;
 pub const CLASS_GF100_DISP_SF_USER: u32 = 0x9072;
 pub const CLASS_AMPERE_SMC_PARTITION_REF: u32 = 0xc637;
 pub const CLASS_AMPERE_SMC_EXEC_PARTITION_REF: u32 = 0xc638;
+pub const CLASS_KEPLER_DEVICE_VGPU: u32 = 0xa080;
+pub const CLASS_HOST_VGPU_DEVICE: u32 = 0xa082;
+pub const CLASS_GRID_DISPLAYLESS: u32 = 0xa083;
+pub const CLASS_HOST_VGPU_DEVICE_KERNEL: u32 = 0xa084;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
@@ -2559,6 +2563,12 @@ pub struct GpuProps {
     pub inforom_img_version: [u8; 16],
     pub inforom_serial: [u8; 16],
     pub inforom_part: [u8; 20],
+    /// Per-GPU L2 persisting way reservation (`l2_cache`), CILP/GFXP preemption (`cilp_preempt`),
+    /// Fan 2.0/3.0 PWM cooler (`fan_cooler`), and PCIe BIF/ASPM (`pcie_bif`).
+    pub l2_cache: crate::gpu::l2_cache::L2CachePartition,
+    pub preempt: crate::gpu::cilp_preempt::PreemptController,
+    pub fan: crate::gpu::fan_cooler::FanCoolerState,
+    pub pcie_bif: crate::gpu::pcie_bif::PcieBifState,
 }
 
 impl GpuProps {
@@ -2590,6 +2600,12 @@ impl GpuProps {
             inforom_img_version: [0; 16],
             inforom_serial: [0; 16],
             inforom_part: [0; 20],
+            l2_cache: crate::gpu::l2_cache::L2CachePartition::gv100(),
+            preempt: crate::gpu::cilp_preempt::PreemptController::gv100(),
+            fan: crate::gpu::fan_cooler::FanCoolerState::new(),
+            pcie_bif: crate::gpu::pcie_bif::PcieBifState::new(
+                crate::gpu::pcie_bif::PcieSpeed::Gen3,
+            ),
         }
     }
 
@@ -4768,6 +4784,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_GF100_DISP_SF_USER
             | CLASS_AMPERE_SMC_PARTITION_REF
             | CLASS_AMPERE_SMC_EXEC_PARTITION_REF
+            | CLASS_KEPLER_DEVICE_VGPU
+            | CLASS_HOST_VGPU_DEVICE
+            | CLASS_GRID_DISPLAYLESS
+            | CLASS_HOST_VGPU_DEVICE_KERNEL
             | 0x70
             | 0x90e0
             | 0x90e1
