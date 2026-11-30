@@ -36,6 +36,7 @@ Boundaries be the tag where the old name disappears, not a guess:
 | `vma->vm_flags` be const | **6.3** (`vm_flags_set`/`vm_flags_clear` absent at v6.2, present at v6.3) | `rmapi_node.c` x4, `uvm_node.c` x1 |
 | `MAX_ORDER` → `NR_PAGE_ORDERS` | **6.8** (`mmzone.h`: `MAX_ORDER` at v6.7, gone at v6.8) | `rom_fw_adapter.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** (`hrtimer_init` through v6.14; `hrtimer_setup` exists from v6.13) | `nano_timer_adapter.c` |
+| `from_timer` → `timer_container_of` | **6.16** (`from_timer` through v6.15, `timer_container_of` first at v6.16) | `nano_timer_adapter.c` |
 - `NR_PAGE_ORDERS` be `MAX_PAGE_ORDER + 1`, so `order >= NR_PAGE_ORDERS` be the identical test to the old `order >= MAX_ORDER` — no off-by-one sneaked in.
 
 - Reading `vma->vm_flags` stays fine on a const member; only writes need the helpers, so `vm_get_page_prot(vma->vm_flags)` be untouched.
