@@ -37,6 +37,8 @@ Boundaries be the tag where the old name disappears, not a guess:
 | `MAX_ORDER` → `NR_PAGE_ORDERS` | **6.8** (`mmzone.h`: `MAX_ORDER` at v6.7, gone at v6.8) | `rom_fw_adapter.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** (`hrtimer_init` through v6.14; `hrtimer_setup` exists from v6.13) | `nano_timer_adapter.c` |
 | `from_timer` → `timer_container_of` | **6.16** (`from_timer` through v6.15, `timer_container_of` first at v6.16) | `nano_timer_adapter.c` |
+| `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | **6.10** (LEGACY through v6.9, gone at v6.10; INTX exists from v6.8, same bit `1 << 0`) | `irq_adapter.c` x2, via `NV_RS_PCI_IRQ_INTX` |
+- The host-fixture builds (`NV_RS_*_HOST_FIXTURE`) don't pull `<linux/version.h>`, so every guard falls to the old-name side there — the mocks must keep `PCI_IRQ_LEGACY` (and the other old names) available.
 - `NR_PAGE_ORDERS` be `MAX_PAGE_ORDER + 1`, so `order >= NR_PAGE_ORDERS` be the identical test to the old `order >= MAX_ORDER` — no off-by-one sneaked in.
 
 - Reading `vma->vm_flags` stays fine on a const member; only writes need the helpers, so `vm_get_page_prot(vma->vm_flags)` be untouched.

@@ -8,9 +8,17 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
+#include <linux/version.h>
 #endif
 #include "pci_adapter.h"
 #include "irq_adapter.h"
+
+/* PCI_IRQ_LEGACY was renamed to PCI_IRQ_INTX in 6.10; both be the same bit (1 << 0). */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+#define NV_RS_PCI_IRQ_INTX PCI_IRQ_INTX
+#else
+#define NV_RS_PCI_IRQ_INTX PCI_IRQ_LEGACY
+#endif
 struct nv_rs_irq_vector { struct nv_rs_irq *owner; unsigned int index; int linux_irq; bool requested; };
 struct nv_rs_irq {
     struct nv_rs_pci *pci;
@@ -74,7 +82,7 @@ static int nv_rs_irq_alloc_cold(struct nv_rs_irq *owner, unsigned int allowed,
             return result;
     }
     if (allowed & NV_RS_IRQ_INTX)
-        return pci_alloc_irq_vectors(owner->pdev, 1, 1, PCI_IRQ_LEGACY);
+        return pci_alloc_irq_vectors(owner->pdev, 1, 1, NV_RS_PCI_IRQ_INTX);
     return -EIO;
 }
 
@@ -110,7 +118,7 @@ static int nv_rs_irq_prepare_internal(struct nv_rs_pci *pci, unsigned int allowe
     }
     if (allowed & NV_RS_IRQ_MSIX) flags |= PCI_IRQ_MSIX;
     if (allowed & NV_RS_IRQ_MSI) flags |= PCI_IRQ_MSI;
-    if (allowed & NV_RS_IRQ_INTX) flags |= PCI_IRQ_LEGACY;
+    if (allowed & NV_RS_IRQ_INTX) flags |= NV_RS_PCI_IRQ_INTX;
     if (cold_pci)
         error = nv_rs_irq_alloc_cold(owner, allowed, max_vectors);
     else
