@@ -2259,19 +2259,9 @@ impl LiveEngine {
             self.clear_pfifo_pbdma_intrs();
         }
         for _ in 0..64 {
-            let mut gr_intr = self.rd32(0x40_0100);
+            let gr_intr = self.rd32(0x40_0100);
             if gr_intr == 0 {
-                // Wait briefly for the next channel in the TSG to hit its SW method trap.
-                for _ in 0..50 {
-                    unsafe { nv_rs_os_busy_us(10) };
-                    gr_intr = self.rd32(0x40_0100);
-                    if gr_intr != 0 {
-                        break;
-                    }
-                }
-                if gr_intr == 0 {
-                    break;
-                }
+                break;
             }
             if (gr_intr & 0x10) != 0 {
                 let trap_addr = self.rd32(0x40_0704);
