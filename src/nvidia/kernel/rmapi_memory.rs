@@ -11,7 +11,7 @@
 use core::ffi::c_void;
 use core::ptr;
 use nv_rs_abi::NvStatus;
-use nv_rs_core::rmapi::alloc_registry::{AllocLedger, AllocRecord};
+use nv_rs_core::rmapi::alloc_registry::{AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord};
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
@@ -356,4 +356,60 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pop_any() -> *mut c_void {
 pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
     slots.clear_and_free();
+    let dma_slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    dma_slots.clear_and_free();
+}
+
+static mut DMA_MAP_SLOTS: KernelVec<Option<DmaMapRecord>> = KernelVec::new();
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_find(
+    alloc_ptr: *mut c_void,
+    gpu_id: u32,
+    dev_ptr: *mut c_void,
+) -> *mut c_void {
+    let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
+    DmaMapLedger::find(slots.as_slice(), alloc_ptr as usize, gpu_id, dev_ptr as usize)
+        as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_insert(
+    alloc_ptr: *mut c_void,
+    gpu_id: u32,
+    dev_ptr: *mut c_void,
+    dm_ptr: *mut c_void,
+) -> bool {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    if DmaMapLedger::insert(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+        dm_ptr as usize,
+    ) {
+        return true;
+    }
+    if slots.push(None).is_none() {
+        return false;
+    }
+    DmaMapLedger::insert(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+        dm_ptr as usize,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    DmaMapLedger::pop_for_alloc(slots.as_mut_slice(), alloc_ptr as usize) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    DmaMapLedger::pop_for_dev(slots.as_mut_slice(), dev_ptr as usize) as *mut c_void
 }

@@ -238,6 +238,84 @@ impl AllocLedger {
     }
 }
 
+/// One per-GPU DMA mapping record attached to an `AllocRecord` (replaces C's
+/// `struct list_head dma_maps` / `struct list_head link` in `rmapi_node.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaMapRecord {
+    pub alloc_ptr: usize,
+    pub gpu_id: u32,
+    pub dev_ptr: usize,
+    pub dm_ptr: usize,
+}
+
+/// Pure slice-backed DMA-map registry keyed by `(alloc_ptr, gpu_id, dev_ptr)`.
+pub struct DmaMapLedger;
+
+impl DmaMapLedger {
+    pub fn find(
+        slots: &[Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+    ) -> usize {
+        if alloc_ptr == 0 || dev_ptr == 0 {
+            return 0;
+        }
+        for rec in slots.iter().flatten() {
+            if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                return rec.dm_ptr;
+            }
+        }
+        0
+    }
+
+    pub fn insert(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+        dm_ptr: usize,
+    ) -> bool {
+        if alloc_ptr == 0 || dev_ptr == 0 || dm_ptr == 0 {
+            return false;
+        }
+        let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {
+            return false;
+        };
+        *slot = Some(DmaMapRecord {
+            alloc_ptr,
+            gpu_id,
+            dev_ptr,
+            dm_ptr,
+        });
+        true
+    }
+
+    pub fn pop_for_alloc(slots: &mut [Option<DmaMapRecord>], alloc_ptr: usize) -> usize {
+        if alloc_ptr == 0 {
+            return 0;
+        }
+        for slot in slots.iter_mut() {
+            if slot.is_some_and(|r| r.alloc_ptr == alloc_ptr) {
+                return slot.take().map_or(0, |r| r.dm_ptr);
+            }
+        }
+        0
+    }
+
+    pub fn pop_for_dev(slots: &mut [Option<DmaMapRecord>], dev_ptr: usize) -> usize {
+        if dev_ptr == 0 {
+            return 0;
+        }
+        for slot in slots.iter_mut() {
+            if slot.is_some_and(|r| r.dev_ptr == dev_ptr) {
+                return slot.take().map_or(0, |r| r.dm_ptr);
+            }
+        }
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +390,26 @@ mod tests {
         assert_eq!(ledger.pop_any(&mut slots), 0);
         assert_eq!(ledger.total_pages(), 0);
         assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
+    fn dma_map_ledger_tracks_per_alloc_and_hot_unplug_dev_teardown() {
+        let mut slots = [None; 8];
+        assert!(DmaMapLedger::insert(&mut slots, 0x1000, 1, 0xd1, 0xa1));
+        assert!(DmaMapLedger::insert(&mut slots, 0x1000, 2, 0xd2, 0xa2));
+        assert!(DmaMapLedger::insert(&mut slots, 0x2000, 1, 0xd1, 0xb1));
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 1, 0xd1), 0xa1);
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 2, 0xd2), 0xa2);
+
+        // Hot-unplug of device 0xd1 drains both allocations' maps for 0xd1 without touching 0xd2.
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 0xd1), 0xa1);
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 0xd1), 0xb1);
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 0xd1), 0);
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 1, 0xd1), 0);
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 2, 0xd2), 0xa2);
+
+        // Allocation destroy drains remaining map for 0x1000 (0xd2).
+        assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0xa2);
+        assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0);
     }
 }

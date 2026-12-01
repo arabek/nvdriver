@@ -237,16 +237,18 @@ void nv_rs_alloc_reg_for_each(void (*cb)(void *alloc_ptr, void *ctx), void *ctx)
 u64 nv_rs_alloc_reg_total_pages(void);
 void *nv_rs_alloc_reg_pop_any(void);
 void nv_rs_alloc_reg_release_storage(void);
+void *nv_rs_dma_reg_find(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
+bool nv_rs_dma_reg_insert(void *alloc_ptr, u32 gpu_id, void *dev_ptr, void *dm_ptr);
+void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr);
+void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr);
 
 struct nv_rs_rmapi_dma_map {
-    struct list_head link;
     struct device *dev;
     u32 gpu_id;
     u64 count;
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_rmapi_alloc {
-    struct list_head dma_maps;
     u64 token, count;
     u32 cache;
     bool user_pinned;
@@ -582,55 +584,47 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
     }
 }
 
+static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
+{
+    u64 i;
+    for (i = 0; i < dm->count; i++) {
+        if (dm->encoded[i]) {
+            dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+        }
+    }
+    put_device(dm->dev);
+    kvfree(dm);
+}
+
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
 {
-    struct nv_rs_rmapi_dma_map *dm, *tmp;
-    u64 i;
-
-    list_for_each_entry_safe(dm, tmp, &alloc->dma_maps, link) {
-        for (i = 0; i < dm->count; i++) {
-            if (dm->encoded[i]) {
-                dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                               PAGE_SIZE, DMA_BIDIRECTIONAL);
-            }
-        }
-        list_del(&dm->link);
-        put_device(dm->dev);
-        kvfree(dm);
+    struct nv_rs_rmapi_dma_map *dm;
+    for (;;) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        dm = nv_rs_dma_reg_pop_for_alloc(alloc);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (!dm)
+            break;
+        nv_rs_rmapi_dma_map_destroy(dm);
     }
 }
 
 /* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
  * tears down the device's DMA context on removal. */
-static void nv_rs_rmapi_alloc_unmap_dev_cb(void *alloc_ptr, void *ctx)
-{
-    struct nv_rs_rmapi_alloc *alloc = alloc_ptr;
-    struct device *dev = ctx;
-    struct nv_rs_rmapi_dma_map *dm, *tmp;
-    u64 i;
-
-    list_for_each_entry_safe(dm, tmp, &alloc->dma_maps, link) {
-        if (dm->dev != dev)
-            continue;
-        for (i = 0; i < dm->count; i++) {
-            if (dm->encoded[i]) {
-                dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                               PAGE_SIZE, DMA_BIDIRECTIONAL);
-            }
-        }
-        list_del(&dm->link);
-        put_device(dm->dev);
-        kvfree(dm);
-    }
-}
-
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {
+    struct nv_rs_rmapi_dma_map *dm;
     if (!dev)
         return;
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    nv_rs_alloc_reg_for_each(nv_rs_rmapi_alloc_unmap_dev_cb, dev);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    for (;;) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        dm = nv_rs_dma_reg_pop_for_dev(dev);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (!dm)
+            break;
+        nv_rs_rmapi_dma_map_destroy(dm);
+    }
 }
 
 static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
@@ -720,7 +714,6 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
         pinned += (u64)got;
     }
 
-    INIT_LIST_HEAD(&alloc->dma_maps);
     alloc->count = count;
     alloc->cache = 0;
     alloc->user_pinned = true;
@@ -784,7 +777,6 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
-    INIT_LIST_HEAD(&alloc->dma_maps);
     alloc->count = count;
     alloc->cache = cache;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -878,7 +870,7 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 {
     struct nv_rs_rmapi_alloc *alloc;
-    struct nv_rs_rmapi_dma_map *dm = NULL, *cur;
+    struct nv_rs_rmapi_dma_map *dm = NULL;
     struct device *dev;
     dma_addr_t dma;
     u32 rc = 0;
@@ -907,12 +899,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
-    list_for_each_entry(cur, &alloc->dma_maps, link) {
-        if (cur->gpu_id == gpu_id && cur->dev == dev) {
-            dm = cur;
-            break;
-        }
-    }
+    dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     if (dm) {
         put_device(dev);
     } else {
@@ -925,7 +912,12 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         dm->dev = dev;
         dm->gpu_id = gpu_id;
         dm->count = alloc->count;
-        list_add_tail(&dm->link, &alloc->dma_maps);
+        if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            put_device(dev);
+            kvfree(dm);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
     }
     if (!dm->encoded[page_index]) {
         dma = dma_map_page(dm->dev, alloc->pages[page_index], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);

@@ -210,6 +210,37 @@ impl LoadedGspFirmware {
         }
     }
 
+    #[inline(never)]
+    unsafe fn request_path(pci: *mut c_void, path: &str) -> Result<Self, i32> {
+        let raw = path.as_bytes();
+        if raw.is_empty() || raw.len() >= 96 {
+            return Err(-22);
+        }
+        let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
+        let dst = buf.as_mut_ptr().cast::<u8>();
+        for (i, &b) in raw.iter().enumerate() {
+            unsafe { ptr::write_volatile(dst.add(i), b) };
+        }
+        unsafe { ptr::write_volatile(dst.add(raw.len()), 0) };
+        let mut data = ptr::null();
+        let mut size = 0usize;
+        let mut handle = ptr::null_mut();
+        let err = unsafe {
+            nv_rs_firmware_request(pci, dst.cast_const(), &mut data, &mut size, &mut handle)
+        };
+        if err != 0 {
+            return Err(err);
+        }
+        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+        else {
+            if !handle.is_null() {
+                unsafe { nv_rs_firmware_release(handle) };
+            }
+            return Err(-5);
+        };
+        Ok(Self { handle, data, size })
+    }
+
     fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
     }
@@ -314,15 +345,14 @@ fn prepare_boot_payload_dma(
     dma: &mut LinuxDma,
     fw_bytes: &[u8],
     boot_id: nv_rs_core::gpu::chip_arch::BootId,
+    ext_bootloader: Option<&[u8]>,
 ) -> Result<(), i32> {
-    // The bootloader is its own ucode image (`kgspPrepareBootBinaryImage_IMPL`). 580.178.04
-    // always gets one from `kgspGetGspRmBootUcodeStorage_HAL`, and without it the RISC-V
-    // core would execute whatever happens to be at the address we hand it, so a family with
-    // no bundled image is refused here instead of booting with the command queue as ucode.
-    let Some(ucode) = nv_rs_core::gpu::gsp_ucode::bootloader_for(
-        nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(&boot_id),
-    ) else {
-        return Err(-95);
+    let fw_family = nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(&boot_id);
+    let bundled_ucode = nv_rs_core::gpu::gsp_ucode::bootloader_for(fw_family);
+    let bootloader_len = match (bundled_ucode, ext_bootloader) {
+        (Some(u), _) => u.image.len(),
+        (None, Some(bytes)) if !bytes.is_empty() => bytes.len(),
+        _ => return Err(-2), // -ENOENT: bootloader firmware file missing
     };
     let sizes = gsp_transport::boot_payload_sizes(fw_bytes, boot_id, false, gsp_abi())
         .map_err(status_errno)?;
@@ -377,7 +407,7 @@ fn prepare_boot_payload_dma(
     };
 
     // The bootloader is never a section of the firmware container and never a queue alias.
-    let bootloader_alloc_bytes = (ucode.image.len() as u64 + 0xfff) & !0xfff;
+    let bootloader_alloc_bytes = (bootloader_len as u64 + 0xfff) & !0xfff;
     let bootloader = match DmaBuffer::allocate(dma, bootloader_alloc_bytes) {
         Ok(b) => b,
         Err(e) => {
@@ -407,9 +437,17 @@ fn prepare_boot_payload_dma(
             crash_report: &crash_report,
             bootloader: &bootloader,
         },
-        Some(ucode),
+        bundled_ucode,
     )
     .map_err(status_errno)
+    .and_then(|_| {
+        if bundled_ucode.is_none() {
+            if let Some(bytes) = ext_bootloader {
+                unsafe { dma.write_backing(&bootloader.backing, 0, bytes) }.map_err(|e| e.0)?;
+            }
+        }
+        Ok(())
+    })
     .and_then(|_| dma.flush_backing(&radix3.backing).map_err(|e| e.0))
     .and_then(|_| dma.flush_backing(&signature.backing).map_err(|e| e.0))
     .and_then(|_| dma.flush_backing(&crash_report.backing).map_err(|e| e.0));
@@ -448,7 +486,7 @@ fn prepare_boot_payload_dma(
     ws.bootloader_dma = Some(bootloader);
     // `sizeOfBootloader` is `pKernelGsp->gspRmBootUcodeSize`: the image length, not the
     // page-aligned allocation `kgspPrepareBootBinaryImage_IMPL` maps it into.
-    ws.bootloader_bytes = ucode.image.len() as u64;
+    ws.bootloader_bytes = bootloader_len as u64;
     Ok(())
 }
 
@@ -488,10 +526,46 @@ fn payload_boot_dma(ws: &mut GspWorkspace) -> Result<(u64, u64, u64, (u64, u64))
 /// reads) report `false`, so their buffers stay allocated rather than being freed on a
 /// reset that does not prove the engine stopped.
 #[inline(never)]
-fn stop_gsp_engine(lease: &GpuLease, family: ArchFamily) -> bool {
-    if !reset_gsp_falcon_applies_to(family) {
-        return false;
+fn run_sec2_booter_load(
+    guard: &mut crate::gpu::LockedGpuRegisters,
+    dma: &mut LinuxDma,
+    blob: &[u8],
+    wpr_meta_dma: u64,
+) {
+    let Ok(parsed) = nv_rs_core::gpu::ga10x_gsp::parse_booter(blob) else {
+        return;
+    };
+    let start = parsed.data_off as usize;
+    let end = start.saturating_add(parsed.ucode.image_len as usize);
+    if end > blob.len() || parsed.ucode.image_len == 0 {
+        return;
     }
+    let img_bytes = &blob[start..end];
+    let alloc_len = (img_bytes.len() as u64 + 0xfff) & !0xfff;
+    let Ok(booter_dma) = DmaBuffer::allocate(dma, alloc_len) else {
+        return;
+    };
+    let write_ok = unsafe { dma.write_backing(&booter_dma.backing, 0, img_bytes) }
+        .and_then(|_| dma.flush_backing(&booter_dma.backing))
+        .is_ok();
+    if write_ok {
+        let desc = nv_rs_core::gpu::gsp_boot::Sec2BooterLoadDesc {
+            image_dma: booter_dma.mapping.address,
+            imem_size: parsed.ucode.imem_size,
+            imem_offset: parsed.ucode.imem_base_img,
+            sec_imem_offset: parsed.ucode.imem_base,
+            dmem_size: parsed.ucode.dmem_size,
+            dmem_offset: parsed.ucode.dmem_base_img,
+            wpr_meta_dma,
+            max_poll_iters: GSP_BOOT_POLL_ITERS,
+        };
+        let _ = nv_rs_core::gpu::gsp_boot::execute_sec2_booter_load(guard, &desc);
+    }
+    booter_dma.release(dma);
+}
+
+#[inline(never)]
+fn stop_gsp_engine(lease: &GpuLease, family: ArchFamily) -> bool {
     unsafe { lease.lock_register_io() }
         .map(|mut guard| {
             nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut guard, family).is_ok()
@@ -1691,6 +1765,22 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         }
     };
 
+    // Request external bootloader firmware when this family doesn't carry a bundled image
+    // (GA100, AD10x, GH100, GB10x, GB20x) — never refuse a supported family at boot.
+    let loaded_bl = if nv_rs_core::gpu::gsp_ucode::bootloader_for(fw_family).is_none() {
+        let bl_name = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(fw_family);
+        if !bl_name.is_empty() {
+            unsafe { LoadedGspFirmware::request_path(pci, bl_name) }.ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // Request SEC2 HS Booter Load firmware on Turing (TU10x/TU11x), GA100, GA10x, and AD10x.
+    let loaded_booter = nv_rs_core::gpu::gsp_ucode::booter_firmware_names(fw_family)
+        .and_then(|(load_name, _)| unsafe { LoadedGspFirmware::request_path(pci, load_name) }.ok());
+
     let mut ws = HeapWorkspace::allocate()?;
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
     let wpr_dma = DmaBuffer::allocate(&mut dma, GSP_WPR_META_DMA_BYTES)?;
@@ -1715,7 +1805,13 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // `kgspCreateRadix3` / `_kgspCreateSignatureMemdesc` / CrashCat each get their own
     // sysmem buffer; none of them may alias the command or message queue. The buffers are
     // owned by the heap workspace, which also keeps this frame small.
-    if let Err(e) = prepare_boot_payload_dma(ws.as_mut(), &mut dma, loaded.bytes(), boot_id) {
+    if let Err(e) = prepare_boot_payload_dma(
+        ws.as_mut(),
+        &mut dma,
+        loaded.bytes(),
+        boot_id,
+        loaded_bl.as_ref().map(|b| b.bytes()),
+    ) {
         msgq_dma.release(&mut dma);
         cmdq_dma.release(&mut dma);
         wpr_dma.release(&mut dma);
@@ -1797,6 +1893,16 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 .map_err(|e| e.0)?;
         }
         dma.flush_backing(&wpr_dma.backing).map_err(|e| e.0)?;
+        // Run SEC2 HS Booter Load on Turing (TU10x/TU11x), GA100, GA10x, and AD10x when
+        // booter_load firmware is present so SEC2 establishes WPR2 before GSP boots (#74).
+        if let Some(ref booter_fw) = loaded_booter {
+            run_sec2_booter_load(
+                &mut guard,
+                &mut dma,
+                booter_fw.bytes(),
+                wpr_dma.mapping.address,
+            );
+        }
         unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 2) };
 
         let mut host = KernelSequencerHost {

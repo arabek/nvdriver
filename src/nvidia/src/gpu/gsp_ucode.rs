@@ -97,9 +97,13 @@ pub const fn booter_firmware_names(
     family: GspFirmwareChipFamily,
 ) -> Option<(&'static str, &'static str)> {
     match family {
-        GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => Some((
+        GspFirmwareChipFamily::Tu10x => Some((
             "nvidia/tu102/gsp/booter_load-580.bin",
             "nvidia/tu102/gsp/booter_unload-580.bin",
+        )),
+        GspFirmwareChipFamily::Tu11x => Some((
+            "nvidia/tu116/gsp/booter_load-580.bin",
+            "nvidia/tu116/gsp/booter_unload-580.bin",
         )),
         GspFirmwareChipFamily::Ga100 => Some((
             "nvidia/ga100/gsp/booter_load-580.bin",

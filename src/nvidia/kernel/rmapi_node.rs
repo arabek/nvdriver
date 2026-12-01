@@ -1804,12 +1804,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     return v;
                 }
             }
-            // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`).
+            // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`),
+            // routed strictly per-GPU so mixed Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts
+            // never misroute Pre-GSP escapes into a GSP-RM session (#127).
             if crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
-                && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
             {
-                return 0;
+                if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params_slice) {
+                    if crate::gsp_bringup::has_session_for(target_gpu)
+                        && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params_slice)
+                            .is_some()
+                    {
+                        return 0;
+                    }
+                }
             }
             if escape == 0x2a && top.len() >= 32 {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);

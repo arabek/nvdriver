@@ -306,6 +306,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Resolves the target `gpu_id` for a GPU-scoped RM escape (`0x29`/`0x2a`/`0x2b`/`0x34`/`0x57`)
+    /// so mixed Pre-GSP (e.g. GV100) + GSP-RM (e.g. Blackwell) hosts only forward escapes
+    /// belonging to a GPU with an active GSP-RM session (#127).
+    pub fn escape_target_gpu_id(&self, escape: u32, top: &[u8], params: &[u8]) -> Option<u32> {
+        if top.len() < 12 {
+            return None;
+        }
+        let client = word(top, 0);
+        match escape {
+            // NV_ESC_RM_ALLOC (0x2b): [0]=hRoot, [4]=hParent, [8]=hObjectNew, [12]=hClass.
+            0x2b if top.len() >= 16 => {
+                let parent = word(top, 4);
+                let class = word(top, 12);
+                if class == 0x80 && params.len() >= 4 {
+                    let instance = word(params, 0);
+                    return self
+                        .gpus
+                        .gpu_id_of_instance(instance)
+                        .or_else(|| self.gpus.gpu_id_of_minor(instance));
+                }
+                self.classes.find(client, parent).map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_FREE (0x29): [0]=hRoot, [4]=hParent, [8]=hObjectOld.
+            0x29 => {
+                let obj = word(top, 8);
+                let parent = word(top, 4);
+                self.classes
+                    .find(client, obj)
+                    .or_else(|| self.classes.find(client, parent))
+                    .map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_CONTROL (0x2a): [0]=hClient, [4]=hObject.
+            0x2a => {
+                let obj = word(top, 4);
+                self.classes.find(client, obj).map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_DUP_OBJECT (0x34): [0]=hClient, [4]=hParent, [12]=hClientSrc, [16]=hObjectSrc.
+            0x34 if top.len() >= 20 => {
+                let parent = word(top, 4);
+                let src_client = word(top, 12);
+                let src_obj = word(top, 16);
+                self.classes
+                    .find(client, parent)
+                    .or_else(|| self.classes.find(src_client, src_obj))
+                    .map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_MAP_MEMORY_DMA (0x57): [0]=hClient, [4]=hDevice.
+            0x57 => {
+                let dev = word(top, 4);
+                self.classes.find(client, dev).map(|e| e.gpu_id)
+            }
+            _ => None,
+        }
+    }
+
     /// The cache key of a request the cache may answer or keep: the command is cacheable
     /// in the current mode and the request passed what `_nv015942rm` checks before the
     /// lookup (not a NULL command, `flags & 3` clear, an existing client, the table's size
