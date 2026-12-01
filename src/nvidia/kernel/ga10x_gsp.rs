@@ -1244,6 +1244,20 @@ impl Ga10xGsp {
         loop {
             let left = end.saturating_sub(now_ns()) / 1000;
             if left == 0 {
+                // which side stalled: GSP-RM not consuming commands, or replies not arriving
+                let q = self.queues;
+                let cmd_r = u64::from(self.shm.rd32(&self.dma, q.cmdq_read_ptr()));
+                let cmd_w = u64::from(self.shm.rd32(&self.dma, q.cmdq_write_ptr()));
+                let msg_r = u64::from(self.shm.rd32(&self.dma, q.msgq_read_ptr()));
+                let msg_w = u64::from(self.shm.rd32(&self.dma, q.msgq_write_ptr()));
+                self.error(
+                    b"rpc timeout (fn, seq, cmdq r|w, msgq r|w)\0",
+                    u64::from(function),
+                    u64::from(seq),
+                    (cmd_r << 32) | cmd_w,
+                    (msg_r << 32) | msg_w,
+                );
+                self.dump(b"rpc timeout regs\0");
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
@@ -1284,6 +1298,17 @@ impl Ga10xGsp {
                 return Ok((m.result, n));
             }
             if self.take_stale(m.function, m.sequence) {
+                // a reply to a request sent without waiting (GSP_SET_SYSTEM_INFO, SET_REGISTRY) or given up on:
+                // dropped, but an error in it is worth seeing
+                if m.result != 0 {
+                    self.error(
+                        b"rpc: dropped reply carried an error (function, result, private, seq)\0",
+                        u64::from(m.function),
+                        u64::from(m.result),
+                        u64::from(m.result_private),
+                        u64::from(m.sequence),
+                    );
+                }
                 continue;
             }
             if let Err(e) = self.event(&m) {
@@ -1882,20 +1907,28 @@ impl Ga10xGsp {
             &mut none,
             INIT_DONE_TIMEOUT_MS,
         ) {
-            Ok(_) => {}
+            Ok((res, _)) => {
+                self.note(
+                    b"GSP-RM up: ms after booter-load, result\0",
+                    (now_ns() - t0) / 1_000_000,
+                    u64::from(res),
+                    0,
+                    0,
+                );
+                // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
+                // no RPC afterwards, so the first one would only time out
+                if res != 0 {
+                    self.running = false;
+                    self.dump(b"GSP_INIT_DONE reported an error\0");
+                    return Err(EIO);
+                }
+            }
             Err(e) => {
                 self.running = false;
                 self.dump(b"no GSP_INIT_DONE\0");
                 return Err(e);
             }
         }
-        self.note(
-            b"GSP-RM up: ms after booter-load\0",
-            (now_ns() - t0) / 1_000_000,
-            0,
-            0,
-            0,
-        );
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
@@ -2038,6 +2071,12 @@ impl Ga10xGsp {
             if self.bus_master {
                 unsafe { nv_rs_pci_bus_master(self.pci, false) };
                 self.bus_master = false;
+            }
+            // the falcons are stopped: point the flush registers away from the page before it is freed, so no stale
+            // IOVA is left for a later flush (a fault under a translating IOMMU)
+            if self.sysmem_flush.live && self.rd(0) != u32::MAX {
+                self.wr(0x10_0c10, 0);
+                self.wr(0x10_0c40, 0);
             }
             self.free_all();
             if self.dma_open && self.dma.close_in_place().is_ok() {
