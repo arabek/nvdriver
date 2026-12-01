@@ -508,6 +508,160 @@ pub struct GspBootConfig {
     pub confidential_compute: bool,
 }
 
+/// Signature sysmem alignment: `_kgspCreateSignatureMemdesc` aligns the buffer to 256 bytes
+/// "because that's the alignment needed for Booter DMA".
+pub const GSP_SIGNATURE_DMA_ALIGN: u64 = 256;
+/// CrashCat sysmem queue size handed to GSP-RM as `sizeOfCrashReportQueue`
+/// (`kgspGetCrashcatSysmemBufferSize`, 4096 bytes on CrashCat-capable chips).
+pub const GSP_CRASH_REPORT_BYTES: u64 = 0x1000;
+
+/// Sizes of the sysmem payloads that GSP boot needs in buffers of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspBootPayloadSizes {
+    /// `.fwimage` length (also `sizeOfRadix3Elf` in the WPR metadata).
+    pub fwimage_bytes: u64,
+    /// Page tables plus firmware data pages: the `kgspCreateRadix3` allocation.
+    pub radix3_total_bytes: u64,
+    /// `.fwsignature_<chip>` length (`sizeOfSignature`).
+    pub signature_bytes: u64,
+    /// Signature buffer size (`NV_ALIGN_UP(signatureSize, 256)`).
+    pub signature_alloc_bytes: u64,
+}
+
+/// Parses the GSP container and returns the exact sizes of the radix3, signature and
+/// crash-report payloads, so the caller can allocate them before building
+/// [`GspBootConfig`]. Mirrors `_kgspFwContainerGetSection` + `kgspCreateRadix3` sizing.
+pub fn boot_payload_sizes(
+    fw_bytes: &[u8],
+    boot_id: BootId,
+    confidential_compute: bool,
+) -> Result<GspBootPayloadSizes, NvStatus> {
+    let profile = boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
+    let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
+    if !fw.validate_version(EXPECTED_FW_VERSION) {
+        return Err(NvStatus(0x25));
+    }
+    let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;
+    let signature = fw
+        .signature_for(&profile, confidential_compute)
+        .ok_or(NvStatus(0x25))?;
+    let radix3 = GspRadix3Layout::compute(fwimage.len() as u64).ok_or(NvStatus(0x5b))?;
+    Ok(GspBootPayloadSizes {
+        fwimage_bytes: fwimage.len() as u64,
+        radix3_total_bytes: radix3.total_bytes(),
+        signature_bytes: signature.len() as u64,
+        signature_alloc_bytes: align_up(signature.len() as u64, GSP_SIGNATURE_DMA_ALIGN),
+    })
+}
+
+/// Which boot payload buffer a [`GspPayloadSink::write`] call targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspPayloadBuffer {
+    Radix3,
+    Signature,
+    CrashReport,
+}
+
+/// Destination for the boot payload writes, so a caller can stream them into DMA
+/// buffers without staging the whole image in memory. `offset` is relative to the
+/// buffer's base device address.
+pub trait GspPayloadSink {
+    fn write(
+        &mut self,
+        buffer: GspPayloadBuffer,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), NvStatus>;
+}
+
+/// Writes the three boot payload buffers exactly as 580.178.04 does:
+///
+/// - radix3: page tables from [`GspRadix3Layout::pte_page`], then `.fwimage` at the data
+///   offset (the tail of the last page is left zero, matching `kgspCreateRadix3`);
+/// - signature: the per-chip `.fwsignature_*` bytes, zero padded to 256 bytes
+///   (`_kgspCreateSignatureMemdesc`);
+/// - crash report: zeroed, 4096 bytes (`kgspGetCrashcatSysmemBufferSize`).
+///
+/// `scratch` must be at least 4096 bytes and is used one page at a time.
+pub fn write_boot_payloads(
+    fw_bytes: &[u8],
+    boot_id: BootId,
+    confidential_compute: bool,
+    radix3_dma: u64,
+    scratch: &mut [u8],
+    sink: &mut impl GspPayloadSink,
+) -> Result<GspBootPayloadSizes, NvStatus> {
+    if scratch.len() < 0x1000 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let sizes = boot_payload_sizes(fw_bytes, boot_id, confidential_compute)?;
+    let profile = boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
+    let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
+    let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;
+    let signature_src = fw
+        .signature_for(&profile, confidential_compute)
+        .ok_or(NvStatus(0x25))?;
+    let layout = GspRadix3Layout::compute(sizes.fwimage_bytes).ok_or(NvStatus(0x5b))?;
+
+    for level in 0..3usize {
+        for page in 0..layout.level_pages(level) {
+            layout
+                .pte_page(level, page, radix3_dma, &mut scratch[..0x1000])
+                .ok_or(NvStatus(0x5b))?;
+            sink.write(
+                GspPayloadBuffer::Radix3,
+                layout.level_offset(level) + page * 0x1000,
+                &scratch[..0x1000],
+            )?;
+        }
+    }
+
+    sink.write(GspPayloadBuffer::Radix3, layout.data_offset(), fwimage)?;
+    let tail = sizes.radix3_total_bytes - layout.data_offset() - sizes.fwimage_bytes;
+    zero_words(&mut scratch[..0x1000]);
+    if tail != 0 {
+        sink.write(
+            GspPayloadBuffer::Radix3,
+            layout.data_offset() + sizes.fwimage_bytes,
+            &scratch[..tail as usize],
+        )?;
+    }
+
+    sink.write(GspPayloadBuffer::Signature, 0, signature_src)?;
+    let pad = sizes.signature_alloc_bytes - sizes.signature_bytes;
+    if pad != 0 {
+        sink.write(
+            GspPayloadBuffer::Signature,
+            sizes.signature_bytes,
+            &scratch[..pad as usize],
+        )?;
+    }
+
+    sink.write(
+        GspPayloadBuffer::CrashReport,
+        0,
+        &scratch[..GSP_CRASH_REPORT_BYTES as usize],
+    )?;
+
+    Ok(sizes)
+}
+
+/// Zeroes a page with 64-bit stores; `fill` would lower to a `memset` call that the
+/// kernel-module codegen gate rejects.
+fn zero_words(buf: &mut [u8]) {
+    // `black_box` stops the compiler folding this loop into a `memset` call, which the
+    // kernel-module codegen gate rejects.
+    let (words, _) = buf.as_chunks_mut::<8>();
+    for word in words {
+        *word = core::hint::black_box(0u64).to_le_bytes();
+    }
+}
+
+const fn align_up(value: u64, align: u64) -> u64 {
+    let mask = align - 1;
+    (value + mask) & !mask
+}
+
 /// Validated pre-boot plan produced by [`prepare_gsp_boot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspBootPlan {
@@ -1191,6 +1345,88 @@ mod tests {
             .unwrap();
         assert_eq!(rseq, seq);
         assert_eq!(rrpc.status(), NvStatus::OK);
+    }
+
+    /// Sparse in-memory payload destination mirroring the kernel DMA sink.
+    #[derive(Default)]
+    struct VecPayloadSink {
+        radix3: std::vec::Vec<u8>,
+        signature: std::vec::Vec<u8>,
+        crash: std::vec::Vec<u8>,
+    }
+
+    impl GspPayloadSink for VecPayloadSink {
+        fn write(
+            &mut self,
+            buffer: GspPayloadBuffer,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<(), NvStatus> {
+            let target = match buffer {
+                GspPayloadBuffer::Radix3 => &mut self.radix3,
+                GspPayloadBuffer::Signature => &mut self.signature,
+                GspPayloadBuffer::CrashReport => &mut self.crash,
+            };
+            let at = offset as usize;
+            if target.len() < at + bytes.len() {
+                target.resize(at + bytes.len(), 0);
+            }
+            target[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn boot_payloads_build_radix3_tables_and_copy_sections() {
+        let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
+        let fwimage_len = 0x2000;
+        let elf = build_sim_gsp_elf(b"580.178.04\0", ".fwsignature_tu10x", fwimage_len);
+        let sizes = boot_payload_sizes(&elf, boot_id, false).unwrap();
+        assert_eq!(sizes.fwimage_bytes, fwimage_len as u64);
+        assert_eq!(sizes.radix3_total_bytes, 5 * 0x1000);
+        assert_eq!(sizes.signature_bytes, 64);
+        assert_eq!(sizes.signature_alloc_bytes, 256);
+
+        let base = 0x0000_0002_0000_0000u64;
+        let mut sink = VecPayloadSink::default();
+        let mut scratch = vec![0xffu8; 0x1000];
+        let written = write_boot_payloads(&elf, boot_id, false, base, &mut scratch, &mut sink)
+            .expect("payloads");
+        assert_eq!(written, sizes);
+
+        let entry = |buf: &[u8], index: usize| {
+            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+        };
+        // Level 0 maps the level-1 page, level 1 the level-2 page, level 2 the data pages.
+        assert_eq!(entry(&sink.radix3, 0), base + 0x1000);
+        assert_eq!(entry(&sink.radix3[0x1000..], 0), base + 0x2000);
+        let lvl2 = &sink.radix3[0x2000..0x3000];
+        assert_eq!(entry(lvl2, 0), base + 0x3000);
+        assert_eq!(entry(lvl2, 1), base + 0x4000);
+        assert_eq!(entry(lvl2, 2), 0);
+
+        // `.fwimage` lands at the data offset; the rest of the buffer stays zero.
+        assert_eq!(
+            &sink.radix3[0x3000..0x3000 + fwimage_len],
+            vec![0x5au8; fwimage_len]
+        );
+        assert!(sink.radix3[0x3000 + fwimage_len..].iter().all(|b| *b == 0));
+
+        // Signature is copied and zero padded to the 256-byte Booter DMA alignment.
+        assert_eq!(sink.signature.len(), 256);
+        assert_eq!(&sink.signature[..64], &[0xa5u8; 64]);
+        assert!(sink.signature[64..].iter().all(|b| *b == 0));
+        assert_eq!(sink.crash, vec![0u8; GSP_CRASH_REPORT_BYTES as usize]);
+    }
+
+    #[test]
+    fn boot_payload_sizes_reject_wrong_firmware_version() {
+        let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
+        let elf = build_sim_gsp_elf(b"620.73.04\0", ".fwsignature_tu10x", 0x2000);
+        assert_eq!(
+            boot_payload_sizes(&elf, boot_id, false),
+            Err(NvStatus(0x25))
+        );
     }
 
     fn build_sim_gsp_elf(
