@@ -22,6 +22,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #ifdef CONFIG_COMPAT
@@ -1611,6 +1612,31 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     mutex_unlock(&nv_rs_rmapi_lock);
     return n;
 }
+
+/* An IRQ thread ran out of tries (the node busy for ~200 ms in one go): the slots stay pending in the event code and
+ * this work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It
+ * only tries the lock too (again every 5 ms), so a teardown holding the lock never waits for it; cancelled at node
+ * exit. */
+static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_retry, nv_rs_rmapi_events_retry_fn);
+static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
+{
+    extern void nv_rs_gpu_events_retry(void *node);
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock)) {
+        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(5));
+        return;
+    }
+    if (nv_rs_rmapi_state)
+        nv_rs_gpu_events_retry(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
+
+void nv_rs_rmapi_engine_events_later(void);
+void nv_rs_rmapi_engine_events_later(void)
+{
+    schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+}
 #endif
 
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
@@ -1942,6 +1968,10 @@ void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)
         return;
+#ifndef NV_RS_PCI_TEST_EDU
+    /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
+    cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+#endif
     /* Deregistration waits for no one: open files pin the module, so none exist here. The
      * PCI driver removes its GPUs' device nodes before this runs; a node that is still
      * live is removed here. */

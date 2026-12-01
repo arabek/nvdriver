@@ -902,6 +902,15 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 
 // ---- RM events (GA10x and GV100) ----
 
+/// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
+/// could not post because the node stayed busy is posted now.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
+    crate::ga10x_events::retry(|gpu, mask| {
+        unsafe { nv_rs_gpu_events(node, gpu, mask) };
+    });
+}
+
 /// The non-stall interrupts of nvdriver's GPU `gpu` whose slots are in `mask` happened: every OS-event file with a
 /// non-stall event registered for one of them on a subdevice of `gpu` (nvdriver's own object table says which GPU) is
 /// posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it). Returns the number

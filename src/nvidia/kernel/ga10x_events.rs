@@ -18,7 +18,9 @@
 //! GPU's one MSI when `live_pci_irq` is on, or run alone on its cold IRQ owner when it is off.
 //!
 //! The top halves only read and clear interrupt registers; the posting runs in the IRQ thread, where it tries the
-//! RM API node's lock (rmapi_node.c `nv_rs_rmapi_engine_events`) and never waits for it.
+//! RM API node's lock (rmapi_node.c `nv_rs_rmapi_engine_events`) and never waits for it. When the node stays busy
+//! past the thread's tries, a deferred work item (rmapi_node.c `nv_rs_rmapi_engine_events_later`) posts what is
+//! still pending once the lock is free ([`retry`]), so delivery never waits for another interrupt.
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
@@ -42,6 +44,7 @@ extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
+    fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
 }
 
@@ -60,7 +63,8 @@ fn wr(pci: *mut c_void, a: u32, v: u32) {
 }
 
 /// Posts the event slots in `pending` of nvdriver's GPU `gpu` from the IRQ thread: the RM API node's lock is only
-/// tried, about every 50-100 us while `on`, for up to about 200 ms; slots not posted stay pending for the next run.
+/// tried, about every 50-100 us while `on`, for up to about 200 ms (the thread also runs nvdriver's own stall service
+/// on a V100); slots not posted stay pending, and the deferred retry ([`retry`]) is scheduled for them.
 fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy: &AtomicU64) {
     let mut tries = 0u32;
     loop {
@@ -76,7 +80,11 @@ fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy:
         pending.fetch_or(p, Ordering::AcqRel);
         busy.fetch_add(1, Ordering::Relaxed);
         tries += 1;
-        if !on.load(Ordering::Acquire) || tries > 2000 {
+        if !on.load(Ordering::Acquire) {
+            return;
+        }
+        if tries > 2000 {
+            unsafe { nv_rs_rmapi_engine_events_later() };
             return;
         }
         ga10x_gsp::sleep_us(75);
@@ -312,6 +320,32 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
         );
     }
     e.armed.store(false, Ordering::Release);
+}
+
+/// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x
+/// GPU or a V100 whose events are on is posted through `post_now(gpu, slots)`.
+pub(crate) fn retry(mut post_now: impl FnMut(u32, u32)) {
+    crate::ga10x::each_active(|g| {
+        let e = &g.ev;
+        if e.on.load(Ordering::Acquire) {
+            let p = e.pending.swap(0, Ordering::AcqRel);
+            if p != 0 {
+                post_now(e.gpu.load(Ordering::Relaxed), p);
+                e.posts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    for cell in GV100.0.iter() {
+        let e = unsafe { &*cell.get() };
+        if e.pci.load(Ordering::Acquire).is_null() || !e.on.load(Ordering::Acquire) {
+            continue;
+        }
+        let p = e.pending.swap(0, Ordering::AcqRel);
+        if p != 0 {
+            post_now(e.gpu, p);
+            e.posts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.

@@ -387,6 +387,18 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
+pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                f(unsafe { &mut *p });
+            }
+        }
+    }
+}
+
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
 pub(crate) fn gsp_enabled() -> bool {
     unsafe { nv_rs_ga10x_gsp_enabled() }
