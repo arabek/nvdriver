@@ -4,7 +4,8 @@ import hashlib,json,os,re,struct,subprocess,sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 args=sys.argv[1:];obj=Path(args[0]) if args else root/'kernel-open/nvidia/nv-rust.o_binary';module=Path(args[1]) if len(args)>1 else root/'kernel-open/nvidia_rs.ko';object_only='--object-only' in args;committed_run=not args
-def run(*args):return subprocess.check_output(args,text=True)
+# Binutils headings are parsed below; keep their output independent of the user locale.
+def run(*args):return subprocess.check_output(args,text=True,env=dict(os.environ,LC_ALL="C"))
 EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF,SHN_LORESERVE,SHN_XINDEX,SHT_SYMTAB_SHNDX=4,2,2,4,9,0,0xff00,0xffff,18
 # A relocation target's identity comes from the ELF tables, not from the names a tool prints: a
 # printed string can be another entity's 256-character truncation, so it attributes nothing. objdump

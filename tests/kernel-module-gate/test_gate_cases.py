@@ -2,6 +2,8 @@
 """Assemble each gate fixture and assert what the checker reports for that case alone."""
 import json
 import os
+import shutil
+import tempfile
 import struct
 import subprocess
 import sys
@@ -200,6 +202,44 @@ def observed_printing(fixture, object_path):
 
 
 class KernelModuleGate(unittest.TestCase):
+    def test_localized_binutils_preserve_gate_results(self):
+        # Real binutils process real ELF fixtures. Translate only their headings
+        # when the caller requests a foreign locale, so this regression does not
+        # depend on installed locale definitions or translation packages.
+        with tempfile.TemporaryDirectory() as directory:
+            for tool in ("readelf", "objdump"):
+                wrapper = Path(directory) / tool
+                real_tool = shutil.which(tool)
+                self.assertIsNotNone(real_tool)
+                wrapper.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, subprocess, sys\n"
+                    f"result = subprocess.run([{real_tool!r}, *sys.argv[1:]], "
+                    "capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))\n"
+                    "output = result.stdout\n"
+                    "if os.environ.get('LC_ALL') != 'C':\n"
+                    "    output = output.replace('Machine:', 'Машина:')\n"
+                    "    output = output.replace('Disassembly of section', 'Дизассемблирование раздела')\n"
+                    "sys.stdout.write(output)\n"
+                    "sys.stderr.write(result.stderr)\n"
+                    "sys.exit(result.returncode)\n"
+                )
+                wrapper.chmod(0o755)
+            for name in ("entry", "no-endbr-entry"):
+                obj = case_object(name)
+                args = [sys.executable, str(CHECKER), str(obj), "--object-only"]
+                reference = subprocess.run(args, capture_output=True, text=True,
+                                           env=dict(os.environ, LC_ALL="C", NV_RS_KERNEL_IBT="1"))
+                expected = json.loads(reference.stdout)
+                for lc_all in ("ru_RU.UTF-8", ""):
+                    with self.subTest(name=name, lc_all=lc_all):
+                        env = dict(os.environ, LC_ALL=lc_all, LANG="ru_RU.UTF-8", LANGUAGE="ru",
+                                   NV_RS_KERNEL_IBT="1", PATH=directory + os.pathsep + os.environ["PATH"])
+                        result = subprocess.run(args, capture_output=True, text=True, env=env)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertEqual(result.returncode, reference.returncode, result.stderr)
+                        self.assertEqual(json.loads(result.stdout), expected)
+
     def test_cases_that_do_not_depend_on_name_printing(self):
         for name, want in CASES.items():
             with self.subTest(case=name):
