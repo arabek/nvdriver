@@ -39,6 +39,8 @@ use nv_rs_core::uvm::replayable_faults::{
 extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_live_pci_irq() -> bool;
@@ -46,11 +48,13 @@ extern "C" {
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_uvm_alloc_fault_ring(
-        phys_out: *mut u64,
+        gpu_id: u32,
+        dma_out: *mut u64,
         cpu_out: *mut *mut c_void,
+        dev_out: *mut *mut c_void,
         entries_out: *mut u32,
     ) -> i32;
-    fn nv_rs_uvm_free_fault_ring(cpu_ptr: *mut c_void);
+    fn nv_rs_uvm_free_fault_ring(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
@@ -61,7 +65,7 @@ extern "C" {
         cfg2: u32,
         cfg6: u32,
     ) -> i32;
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_nvlink_link_log(
         gpu_a: u32,
         link_a: u32,
@@ -109,6 +113,31 @@ pub(crate) fn set_cold_irq_handle(handle: *mut c_void) {
     COLD_IRQ_HANDLE.store(handle, Ordering::Release);
 }
 
+/// Lockless BAR0 register accessor safe in hard-IRQ context (`nv_rs_pci_read32_irq` /
+/// `nv_rs_pci_write32_irq` never acquire the sleeping `p->access` mutex).
+struct IrqTopIo(*mut c_void);
+
+impl RegisterIo for IrqTopIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let mut val = 0u32;
+        if !self.0.is_null() {
+            unsafe {
+                let _ = nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val);
+            }
+        }
+        Ok(val)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = nv_rs_pci_write32_irq(self.0, u64::from(offset), value);
+            }
+        }
+        Ok(())
+    }
+}
+
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
     if ctx.is_null() {
         return -22;
@@ -116,7 +145,8 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
     let eng = &mut *ctx.cast::<LiveEngine>();
     eng.irq_armed = false;
     if !eng.pci.is_null() {
-        let _ = StormGuardedServicer::mask_all(eng);
+        let mut irq_io = IrqTopIo(eng.pci);
+        let _ = StormGuardedServicer::mask_all(&mut irq_io);
     }
     0
 }
@@ -129,8 +159,9 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
     if eng.pci.is_null() || eng.irq_servicer.active_mask == 0 || eng.irq_servicer.stuck_mask != 0 {
         return -5;
     }
-    eng.wr32(u64::from(XVE_EOI), 0);
-    eng.wr32(u64::from(PMC_INTR_EN_SET_0), eng.irq_servicer.active_mask);
+    let mut irq_io = IrqTopIo(eng.pci);
+    let _ = irq_io.write32(XVE_EOI, 0);
+    let _ = irq_io.write32(PMC_INTR_EN_SET_0, eng.irq_servicer.active_mask);
     eng.irq_armed = true;
     0
 }
@@ -253,6 +284,25 @@ impl EngineArchMode {
     }
 }
 
+/// Computes `(vram_cursor, vram_floor, video_last)` from the GPU's real hardware usable VRAM
+/// (`placement::Placement::usable`, read from `0x100ce0`):
+/// - Top 48 MiB (`0x0300_0000`) holds first-open reserved/placement/WPR/PMU surfaces + NVENC ucode.
+/// - `[usable - 512 MiB .. usable - 48 MiB)` is the downward `LiveEngine` allocator window.
+/// - `[0 .. usable - 512 MiB)` is the RM user video heap.
+///
+/// On 32 GiB V100 (`0x8_0000_0000`) this yields `(0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)`.
+/// On 16 GiB V100 (`0x4_0000_0000`) this yields `(0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)`.
+pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
+    let top = if vram_usable >= 0x4000_0000 {
+        vram_usable
+    } else {
+        0x8_0000_0000
+    };
+    let cursor = top - 0x0300_0000;
+    let floor = top - 0x2000_0000;
+    (cursor, floor, floor - 1)
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -302,6 +352,7 @@ pub struct LiveEngine {
     pub fault_ring: ReplayableFaultRing,
     pub fault_ring_phys: u64,
     pub fault_ring_cpu: *mut c_void,
+    pub fault_ring_dev: *mut c_void,
     pub fault_ring_entries: u32,
     /// Persistent kernel UVM CE channel entries per runlist so RM user runlist
     /// rebuilds (`runlist_begin`) preserve stock `nvidia-uvm.ko`'s paging channels.
@@ -362,6 +413,7 @@ impl LiveEngine {
             fault_ring: ReplayableFaultRing::new(),
             fault_ring_phys: 0,
             fault_ring_cpu: core::ptr::null_mut(),
+            fault_ring_dev: core::ptr::null_mut(),
             fault_ring_entries: 0,
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
             p2p_peers: [P2pPeerSlot::empty(); 8],
@@ -423,8 +475,11 @@ impl LiveEngine {
         }
         let mut phys = 0u64;
         let mut cpu: *mut c_void = core::ptr::null_mut();
+        let mut dev: *mut c_void = core::ptr::null_mut();
         let mut entries = 0u32;
-        if unsafe { nv_rs_uvm_alloc_fault_ring(&mut phys, &mut cpu, &mut entries) } != 0 {
+        if unsafe { nv_rs_uvm_alloc_fault_ring(self.gpu_id, &mut phys, &mut cpu, &mut dev, &mut entries) }
+            != 0
+        {
             return;
         }
         let mut ring = self.fault_ring;
@@ -432,10 +487,11 @@ impl LiveEngine {
             self.fault_ring = ring;
             self.fault_ring_phys = phys;
             self.fault_ring_cpu = cpu;
+            self.fault_ring_dev = dev;
             self.fault_ring_entries = entries;
             unsafe { nv_rs_uvm_fault_poll_start() };
         } else {
-            unsafe { nv_rs_uvm_free_fault_ring(cpu) };
+            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
         }
     }
 
@@ -458,12 +514,15 @@ impl LiveEngine {
         } else {
             self.fault_ring.enabled = false;
         }
-        if !self.fault_ring_cpu.is_null() {
+        if !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null() {
+            let dev = self.fault_ring_dev;
             let cpu = self.fault_ring_cpu;
+            let phys = self.fault_ring_phys;
+            self.fault_ring_dev = core::ptr::null_mut();
             self.fault_ring_cpu = core::ptr::null_mut();
             self.fault_ring_phys = 0;
             self.fault_ring_entries = 0;
-            unsafe { nv_rs_uvm_free_fault_ring(cpu) };
+            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
         }
     }
 
@@ -495,6 +554,7 @@ impl LiveEngine {
             return None;
         }
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(FAULT_BATCH_SCRATCH) };
+        mapper.set_faulting_gpu(self.gpu_id);
         let res = ring.service_batch(self, entries, scratch, mapper).ok();
         self.fault_ring = ring;
         res
@@ -549,13 +609,15 @@ impl LiveEngine {
     }
 
     /// Hardirq top-half entry for `StormGuardedServicer` (masks `0x1000` in `0x180`).
+    /// Uses `IrqTopIo` (`nv_rs_pci_*_irq`) so hard-IRQ context never acquires `p->access`.
     #[inline(never)]
     pub fn irq_top_half(&mut self) -> bool {
         if !self.irq_armed || self.pci.is_null() {
             return false;
         }
+        let mut irq_io = IrqTopIo(self.pci);
         let servicer = self.irq_servicer;
-        matches!(servicer.top_half(self), Ok(true))
+        matches!(servicer.top_half(&mut irq_io), Ok(true))
     }
 
     /// Threaded bottom-half entry for `StormGuardedServicer` with storm-breaker telemetry.
@@ -950,8 +1012,9 @@ impl LiveEngine {
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
                 let mut phys = 0u64;
-                if unsafe { nv_rs_rmapi_os_page_phys(os_token, start_page + idx + i, &mut phys) }
-                    != 0
+                if unsafe {
+                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + idx + i, &mut phys)
+                } != 0
                 {
                     return None;
                 }
@@ -1390,6 +1453,7 @@ impl LiveEngine {
         pci: *mut c_void,
         main_ctx_size: u64,
         bar1_base: u64,
+        vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     ) {
         self.gpu_id = gpu_id;
@@ -1397,8 +1461,9 @@ impl LiveEngine {
         self.arch_mode = EngineArchMode::VoltaGv100;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
-        self.vram_cursor = 0x7_fd00_0000;
-        self.vram_floor = 0x7_e000_0000;
+        let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
+        self.vram_cursor = vram_cursor;
+        self.vram_floor = vram_floor;
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -2194,19 +2259,9 @@ impl LiveEngine {
             self.clear_pfifo_pbdma_intrs();
         }
         for _ in 0..64 {
-            let mut gr_intr = self.rd32(0x40_0100);
+            let gr_intr = self.rd32(0x40_0100);
             if gr_intr == 0 {
-                // Wait briefly for the next channel in the TSG to hit its SW method trap.
-                for _ in 0..50 {
-                    unsafe { nv_rs_os_busy_us(10) };
-                    gr_intr = self.rd32(0x40_0100);
-                    if gr_intr != 0 {
-                        break;
-                    }
-                }
-                if gr_intr == 0 {
-                    break;
-                }
+                break;
             }
             if (gr_intr & 0x10) != 0 {
                 let trap_addr = self.rd32(0x40_0704);
@@ -2908,6 +2963,7 @@ impl LiveEnginePool {
         pci: *mut c_void,
         main_ctx_size: u64,
         bar1_base: u64,
+        vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     ) {
         let slot = self
@@ -2916,7 +2972,14 @@ impl LiveEnginePool {
             .position(|e| e.active && e.gpu_id == gpu_id)
             .or_else(|| self.engines.iter().position(|e| !e.active));
         if let Some(idx) = slot {
-            self.engines[idx].activate(gpu_id, pci, main_ctx_size, bar1_base, golden);
+            self.engines[idx].activate(
+                gpu_id,
+                pci,
+                main_ctx_size,
+                bar1_base,
+                vram_usable,
+                golden,
+            );
         }
     }
 

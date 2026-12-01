@@ -17,16 +17,24 @@ use nv_rs_core::uvm::va_space::{
 };
 
 extern "C" {
+    fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
+    fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
+    fn nv_rs_uvm_alloc_pt_page_for_dev(
+        dev_ptr: *mut c_void,
+        dma_out: *mut u64,
+        cpu_out: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
-    fn nv_rs_uvm_cpu_to_phys(cpu_ptr: *mut c_void) -> u64;
+    fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
 const MAX_RANGES: usize = 4096;
@@ -65,6 +73,7 @@ struct SysmemPageTree {
     active: bool,
     token: u64,
     gpu_id: u32,
+    dev: *mut c_void,
     root_phys: u64,
     pages: KernelVec<PtPage>,
     /// Last child found under a parent of each level. A hint only: `find_child`
@@ -81,6 +90,7 @@ impl SysmemPageTree {
             active: false,
             token: 0,
             gpu_id: 0,
+            dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
             last_child: core::cell::Cell::new([0; 5]),
@@ -90,7 +100,7 @@ impl SysmemPageTree {
     fn alloc_page(&mut self, parent: u32, slot: u16, level: u8) -> Option<usize> {
         let mut phys = 0u64;
         let mut cpu: *mut c_void = ptr::null_mut();
-        if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
             return None;
         }
         let Some(idx) = self.pages.push(PtPage {
@@ -100,7 +110,7 @@ impl SysmemPageTree {
             slot,
             _level: level,
         }) else {
-            unsafe { nv_rs_uvm_free_pt_page(cpu) };
+            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
             return None;
         };
         Some(idx)
@@ -110,6 +120,7 @@ impl SysmemPageTree {
         if self.active && self.token == token {
             return true;
         }
+        self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         if let Some(root) = self.alloc_page(u32::MAX, 0, 0) {
             self.token = token;
             self.gpu_id = gpu_id;
@@ -117,17 +128,26 @@ impl SysmemPageTree {
             self.active = true;
             true
         } else {
+            if !self.dev.is_null() {
+                unsafe { nv_rs_uvm_dev_put(self.dev) };
+                self.dev = ptr::null_mut();
+            }
             false
         }
     }
 
     fn destroy(&mut self) {
+        let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(page.cpu) };
+                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
             }
         }
         self.pages.clear_and_free();
+        if !dev.is_null() {
+            unsafe { nv_rs_uvm_dev_put(dev) };
+            self.dev = ptr::null_mut();
+        }
         self.token = 0;
         self.gpu_id = 0;
         self.root_phys = 0;
@@ -391,7 +411,6 @@ impl SemPool {
 
 #[derive(Clone, Copy)]
 struct SemPage {
-    phys: u64,
     cpu: *mut c_void,
     pool: u32,
     index: u32,
@@ -400,7 +419,6 @@ struct SemPage {
 impl SemPage {
     const fn empty() -> Self {
         Self {
-            phys: 0,
             cpu: ptr::null_mut(),
             pool: u32::MAX,
             index: 0,
@@ -443,14 +461,13 @@ impl SemaphorePoolTable {
         let pool_id = pool_idx as u32;
         let mut search = 0usize;
         for allocated in 0..count {
-            let mut phys = 0u64;
+            let mut _phys = 0u64;
             let mut cpu: *mut c_void = ptr::null_mut();
-            if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+            if unsafe { nv_rs_uvm_alloc_pt_page(&mut _phys, &mut cpu) } != 0 {
                 self.free_pool_pages(pool_id);
                 return status::NO_MEMORY;
             }
             let entry = SemPage {
-                phys,
                 cpu,
                 pool: pool_id,
                 index: allocated as u32,
@@ -671,8 +688,9 @@ impl Backend for KernelUvmBackend {
                 tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
             } else {
                 let mut p = 0u64;
-                if unsafe { nv_rs_rmapi_os_page_phys(token_or_vram, start_page + page_idx, &mut p) }
-                    != 0
+                if unsafe {
+                    nv_rs_rmapi_os_page_dma(tree.gpu_id, token_or_vram, start_page + page_idx, &mut p)
+                } != 0
                 {
                     return Ok(status::INVALID_ARGUMENT);
                 }
@@ -856,7 +874,8 @@ impl Backend for KernelUvmBackend {
         for slot in table.pages.iter() {
             if slot.pool == pool_idx as u32 {
                 let va = base + u64::from(slot.index) * PAGE_4K;
-                if !tree.map_page_4k(va, slot.phys, false, protection, cached) {
+                let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, slot.cpu) };
+                if dma == 0 || !tree.map_page_4k(va, dma, false, protection, cached) {
                     return Ok(status::NO_MEMORY);
                 }
             }
@@ -993,11 +1012,14 @@ impl Backend for KernelUvmBackend {
             }
             if !on_demand {
                 for tree in trees.iter_mut() {
-                    if tree.active
-                        && !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false)
-                    {
-                        failed = true;
-                        break;
+                    if tree.active {
+                        let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                        if dma == 0
+                            || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
+                        {
+                            failed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1107,7 +1129,7 @@ impl Backend for KernelUvmBackend {
             if cpu.is_null() {
                 return Ok(status::INVALID_ADDRESS);
             }
-            let phys = unsafe { nv_rs_uvm_cpu_to_phys(cpu) };
+            let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
             if phys == 0 {
                 return Ok(status::INVALID_ADDRESS);
             }
@@ -1206,9 +1228,15 @@ fn free_managed_ranges_for_owner(owner: usize) {
 
 /// On-demand `FaultPageMapper` bridging GV100 replayable MMU faults to `MANAGED_RANGES`
 /// and active `PAGE_TREES`.
-struct ManagedFaultMapper;
+struct ManagedFaultMapper {
+    faulting_gpu_id: u32,
+}
 
 impl FaultPageMapper for ManagedFaultMapper {
+    fn set_faulting_gpu(&mut self, gpu_id: u32) {
+        self.faulting_gpu_id = gpu_id;
+    }
+
     fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
         let va = fault.page_va;
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
@@ -1225,70 +1253,78 @@ impl FaultPageMapper for ManagedFaultMapper {
         if cpu.is_null() {
             return FaultMapResult::Cancel;
         }
-        let phys = unsafe { nv_rs_uvm_cpu_to_phys(cpu) };
-        if phys == 0 {
-            return FaultMapResult::Cancel;
-        }
-
-        // Finding A (integrated / unified-memory THP preservation): if the
-        // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
-        // pages are physically contiguous and 2 MiB-aligned, install a single
-        // 2 MiB PDE0 entry instead of splitting into 512 x 4 KiB PTEs.
-        let mut huge_2m: Option<(u64, u64)> = None;
-        if let Some(aligned_va) =
-            nv_rs_core::uvm::replayable_faults::coalesce_2m_pmd_base(va, range.base, range.pages)
-        {
-            let base_idx = ((aligned_va - range.base) / PAGE_4K) as usize;
-            let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
-            if !base_cpu.is_null() {
-                let base_phys = unsafe { nv_rs_uvm_cpu_to_phys(base_cpu) };
-                if base_phys != 0 && (base_phys & (PAGE_2M - 1)) == 0 {
-                    let mut contiguous = true;
-                    for i in 1..512usize {
-                        let c = unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
-                        if c.is_null()
-                            || unsafe { nv_rs_uvm_cpu_to_phys(c) }
-                                != base_phys + (i as u64) * PAGE_4K
-                        {
-                            contiguous = false;
-                            break;
-                        }
-                    }
-                    if contiguous {
-                        huge_2m = Some((aligned_va, base_phys));
-                    }
-                }
-            }
-        }
+        let aligned_va_opt =
+            nv_rs_core::uvm::replayable_faults::coalesce_2m_pmd_base(va, range.base, range.pages);
 
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let mut mapped_any = false;
+        let mut mapped_faulting = false;
         let mut target_pdb = 0u64;
         let mut active_trees = 0u32;
         for tree in trees.iter_mut() {
             if tree.active {
                 active_trees += 1;
-                if let Some((aligned_va, base_phys)) = huge_2m {
-                    let pte = mmu_v2::make_pte_4k_kind(
-                        base_phys,
-                        false,
-                        Protection::ReadWriteAtomic,
-                        false,
-                        mmu_v2::PTE_KIND_PITCH,
-                    );
-                    if tree.write_pte_2m(aligned_va, pte) == HugeMapResult::Mapped {
-                        mapped_any = true;
-                        target_pdb = tree.root_phys;
-                        continue;
+                let is_faulting =
+                    self.faulting_gpu_id != 0 && tree.gpu_id == self.faulting_gpu_id;
+                // Finding A (integrated / unified-memory THP preservation): if the
+                // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
+                // pages are DMA-contiguous and 2 MiB-aligned on this GPU, install a single
+                // 2 MiB PDE0 entry instead of splitting into 512 x 4 KiB PTEs.
+                if let Some(aligned_va) = aligned_va_opt {
+                    let base_idx = ((aligned_va - range.base) / PAGE_4K) as usize;
+                    let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
+                    if !base_cpu.is_null() {
+                        let base_dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, base_cpu) };
+                        if base_dma != 0 && (base_dma & (PAGE_2M - 1)) == 0 {
+                            let mut contiguous = true;
+                            for i in 1..512usize {
+                                let c = unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
+                                if c.is_null()
+                                    || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, c) }
+                                        != base_dma + (i as u64) * PAGE_4K
+                                {
+                                    contiguous = false;
+                                    break;
+                                }
+                            }
+                            if contiguous {
+                                let pte = mmu_v2::make_pte_4k_kind(
+                                    base_dma,
+                                    false,
+                                    Protection::ReadWriteAtomic,
+                                    false,
+                                    mmu_v2::PTE_KIND_PITCH,
+                                );
+                                if tree.write_pte_2m(aligned_va, pte) == HugeMapResult::Mapped {
+                                    mapped_any = true;
+                                    if is_faulting {
+                                        mapped_faulting = true;
+                                    }
+                                    target_pdb = tree.root_phys;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
-                if tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+                let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                if dma != 0
+                    && tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
+                {
                     mapped_any = true;
+                    if is_faulting {
+                        mapped_faulting = true;
+                    }
                     target_pdb = tree.root_phys;
                 }
             }
         }
-        if !mapped_any {
+        let ok = if self.faulting_gpu_id != 0 {
+            mapped_faulting
+        } else {
+            mapped_any
+        };
+        if !ok {
             return FaultMapResult::Cancel;
         }
         let pdb_phys = if active_trees == 1 { target_pdb } else { 0 };
@@ -1318,7 +1354,7 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     if !cancelled_va_out.is_null() {
         ptr::write(cancelled_va_out, 0);
     }
-    let mut mapper = ManagedFaultMapper;
+    let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
     if let Some((summary, cancelled_gpu_id)) = rmapi_node::service_replayable_faults(&mut mapper) {
         if !pages_mapped_out.is_null() {
             ptr::write(pages_mapped_out, summary.pages_mapped);

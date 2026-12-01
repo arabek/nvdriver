@@ -14,6 +14,7 @@ MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
 MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
 INSTALL_DIR=/lib/modules/$KREL/updates/nvdriver
 BUILD_BRIDGES=${BUILD_BRIDGES:-1}
+BIND_DEV_NODES=${BIND_DEV_NODES:-0}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1"}
 
 sb_enabled() { mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; }
@@ -53,7 +54,7 @@ fi
 
 echo "== unload =="
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm; do
+for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
@@ -94,6 +95,9 @@ sudo modprobe nvidia_rs $MODPROBE_ARGS
 if [ "$BUILD_BRIDGES" = "1" ]; then
   sudo modprobe nvidia_rs_uvm_bridge || true
   sudo modprobe nvidia_rs_modeset_bridge || true
+fi
+if [ "$BIND_DEV_NODES" = "1" ]; then
+  sudo bash tools/bind_dev_nodes.sh --bind
 fi
 
 echo "== verify =="
