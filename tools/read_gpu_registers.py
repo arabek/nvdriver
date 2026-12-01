@@ -47,8 +47,11 @@ def refusal(error):
         return SystemExit(f"{resource}: permission denied; run this with sudo")
     level = lockdown_level()
     state = f" (lockdown is {level})" if level else ""
+    detail = getattr(error, "strerror", None) or error
+    if getattr(error, "errno", None) != errno.EPERM or not level or "[none]" in level:
+        return SystemExit(f"cannot map {resource}: {detail}{state}")
     return SystemExit(
-        f"cannot map {resource}: {getattr(error, 'strerror', None) or error}{state}."
+        f"cannot map {resource}: {detail}{state}."
         "\nThe kernel refuses direct PCI resource access from userspace "
         "(pci_mmap_resource -> security_locked_down(LOCKDOWN_PCI_ACCESS)) before a driver "
         "is involved, so this is lockdown, not GPU exclusivity: the same access fails for "

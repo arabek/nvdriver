@@ -973,7 +973,7 @@ if (report["regions_cleared_after_unload"] is False
         or "unload_failed_or_regions_still_set" in acr
         or (loaded and report["regions_cleared_after_unload"] is not True)):
     report["passed"] = False
-    report["error"] = (f"{failure}; " if failure else "") + (
+    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
         "LEVEL 8: PROTECTED REGIONS NOT CONFIRMED CLEARED AFTER THE UNLOAD "
         "(regions_cleared_after_unload is not true). Do not start another level; see "
         "acr-load-implementation-notes.md sections 8.2 and 8.6.")
