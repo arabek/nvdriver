@@ -1765,6 +1765,18 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
+    // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots GSP-RM 580.178.04
+    // (its .fwversion is checked) and speaks that ABI whatever `gsp_abi` says, so userspace must be 580.178.04
+    if crate::gsp_bringup::gsp_abi() != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
+        note(
+            pci,
+            b"GSP-RM 580.178.04 (gsp_abi is for gsp_bringup's path, not this one: userspace must be 580.178.04)\0",
+            0,
+            0,
+            0,
+            0,
+        );
+    }
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
     // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context
