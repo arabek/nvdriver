@@ -291,6 +291,25 @@ class KernelModuleGate(unittest.TestCase):
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
 
+    def test_rethunk_checks_compiler_builtin_names(self):
+        # The name must not exempt code emitted by an unhardened compiler_builtins.
+        OUT.mkdir(parents=True, exist_ok=True)
+        for name in ("strlen", "memcmp", "bcmp"):
+            for hardened in (False, True):
+                with self.subTest(name=name, hardened=hardened):
+                    path = OUT / f"{name}-{hardened}.o"
+                    instruction = "jmp __x86_return_thunk" if hardened else "ret"
+                    source = f".text\n.globl {name}\n.type {name}, @function\n{name}:\n {instruction}\n"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = subprocess.run(
+                        [sys.executable, str(CHECKER), str(path), "--object-only"],
+                        capture_output=True, text=True,
+                        env=dict(os.environ, NV_RS_KERNEL_IBT="0", NV_RS_KERNEL_RETHUNK="1"),
+                    )
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["checks"]["no_naked_ret_under_rethunk"], hardened)
+                    CASES_RUN.append(f"rethunk-{name}-{hardened}")
+
     def test_rethunk_and_sls_static_mitigation_gates(self):
         # Synthetic case_object("entry") contains a naked `ret` without `int3`:
         # under NV_RS_KERNEL_RETHUNK=1 it must fail `no_naked_ret_under_rethunk`,
