@@ -457,6 +457,209 @@ impl GspRadix3Layout {
             pt_bytes,
         })
     }
+
+    /// Offset of the level-1 page directory inside the radix3 buffer (`radix3[1].offset`).
+    pub const fn lvl1_offset(&self) -> u64 {
+        self.lvl0_pages * 0x1000
+    }
+
+    /// Offset of the level-2 page directory (`radix3[2].offset`).
+    pub const fn lvl2_offset(&self) -> u64 {
+        (self.lvl0_pages + self.lvl1_pages) * 0x1000
+    }
+
+    /// Offset of the first data page (`radix3[3].offset`), equal to `pt_bytes`.
+    pub const fn data_offset(&self) -> u64 {
+        self.pt_bytes
+    }
+
+    /// Total sysmem this layout needs: page tables plus the firmware data pages.
+    pub const fn total_bytes(&self) -> u64 {
+        self.pt_bytes + self.num_pages * 0x1000
+    }
+
+    /// Fills the three page-table levels with the device addresses of the pages they map,
+    /// matching `kgspCreateRadix3_IMPL` (`nv-kernel.o` 580.178.04).
+    ///
+    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
+    /// and level 2 maps the data pages that follow the page tables. `base_dma` is the device
+    /// address of `buf[0]`; the pages are assumed physically contiguous, so each entry is
+    /// `base_dma + page_offset`. Returns `None` when `buf` is not exactly [`Self::total_bytes`]
+    /// long or `base_dma` is not page aligned.
+    pub fn build(&self, buf: &mut [u8], base_dma: u64) -> Option<()> {
+        if (buf.len() as u64) != self.total_bytes() {
+            return None;
+        }
+        let data = PageRun::new(
+            base_dma.checked_add(self.data_offset())?,
+            self.num_pages.checked_mul(0x1000)?,
+        );
+        let pt_bytes = self.pt_bytes as usize;
+        self.build_page_tables(&mut buf[..pt_bytes], base_dma, &[data])
+    }
+
+    /// Fills only the page-table region (`pt_bytes`, everything before [`Self::data_offset`])
+    /// from explicitly supplied address of the data pages.
+    ///
+    /// 580.178.04 backs radix3 with one `NV_MEMORY_NONCONTIGUOUS` descriptor and fills every
+    /// entry with `memdescGetPhysAddrs`, so a level-2 entry is the real address of that data
+    /// page. [`PageRun`] is that descriptor's page addresses coalesced into the runs the
+    /// allocator returned, which is why the firmware image never has to be contiguous.
+    pub fn build_page_tables(
+        &self,
+        out: &mut [u8],
+        pte_base_dma: u64,
+        data_runs: &[PageRun],
+    ) -> Option<()> {
+        if (out.len() as u64) != self.pt_bytes || (pte_base_dma & 0xfff) != 0 {
+            return None;
+        }
+        if page_run_bytes(data_runs) < self.num_pages.checked_mul(0x1000)? {
+            return None;
+        }
+        for level in 0..3usize {
+            let pages = self.level_pages(level);
+            let table = self.level_offset(level);
+            for page in 0..pages {
+                let at = (table + page * 0x1000) as usize;
+                self.pte_page_paged(
+                    level,
+                    page,
+                    pte_base_dma,
+                    data_runs,
+                    &mut out[at..at + 0x1000],
+                )?;
+            }
+        }
+        Some(())
+    }
+
+    /// Byte offset of page-table `level` (0, 1 or 2) inside the radix3 buffer.
+    pub const fn level_offset(&self, level: usize) -> u64 {
+        match level {
+            0 => 0,
+            1 => self.lvl1_offset(),
+            _ => self.lvl2_offset(),
+        }
+    }
+
+    /// Number of entries in page-table `level`.
+    pub const fn level_pages(&self, level: usize) -> u64 {
+        match level {
+            0 => self.lvl0_pages,
+            1 => self.lvl1_pages,
+            _ => self.lvl2_pages,
+        }
+    }
+
+    /// Fills one 4 KiB page-table page with the device addresses it maps.
+    ///
+    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
+    /// and level 2 maps the data pages. Entries beyond the mapped count stay zero.
+    pub fn pte_page(&self, level: usize, page: u64, base_dma: u64, out: &mut [u8]) -> Option<()> {
+        let data = PageRun::new(
+            base_dma.checked_add(self.data_offset())?,
+            self.num_pages.checked_mul(0x1000)?,
+        );
+        self.pte_page_paged(level, page, base_dma, &[data], out)
+    }
+
+    /// Fills one page-table page from per-page device addresses.
+    ///
+    /// The page tables themselves stay one contiguous allocation, so levels 0 and 1 map them
+    /// arithmetically from `pte_base_dma`. Level 2 maps the firmware data pages and takes each
+    /// entry from `data_runs`, exactly as `kgspCreateRadix3_IMPL` gets them from
+    /// `memdescGetPhysAddrs` over a `NV_MEMORY_NONCONTIGUOUS` descriptor.
+    pub fn pte_page_paged(
+        &self,
+        level: usize,
+        page: u64,
+        pte_base_dma: u64,
+        data_runs: &[PageRun],
+        out: &mut [u8],
+    ) -> Option<()> {
+        if level > 2 || out.len() != 0x1000 || (pte_base_dma & 0xfff) != 0 {
+            return None;
+        }
+        let total = self.level_pages(level);
+        if page >= total {
+            return None;
+        }
+        // Zero with 64-bit stores: a `fill` would emit a `memset` call, which the
+        // kernel-module codegen gate rejects.
+        // `black_box` stops the compiler folding this loop into a `memset` call, which the
+        // kernel-module codegen gate rejects.
+        let (words, _) = out.as_chunks_mut::<8>();
+        for word in words {
+            *word = core::hint::black_box(0u64).to_le_bytes();
+        }
+
+        // Each entry in this page points at the next level down; level 2 points at data.
+        let (first, count, next_offset) = if level == 2 {
+            let first = page * 512;
+            let count = self.num_pages.saturating_sub(first).min(512);
+            (first, count, self.data_offset())
+        } else {
+            let first = page * 512;
+            let count = self.level_pages(level + 1).saturating_sub(first).min(512);
+            (first, count, self.level_offset(level + 1))
+        };
+        for i in 0..count {
+            let addr = if level == 2 {
+                page_run_address(data_runs, first + i)?
+            } else {
+                pte_base_dma
+                    .checked_add(next_offset)?
+                    .checked_add((first + i) * 0x1000)?
+            };
+            let at = (i as usize) * 8;
+            out[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        Some(())
+    }
+}
+
+/// One physically contiguous run of 4 KiB pages backing part of a linear buffer.
+///
+/// 580.178.04 hands GSP one `NV_MEMORY_NONCONTIGUOUS` radix3 descriptor and fills every entry
+/// with the page's own address from `memdescGetPhysAddrs`, so nothing about the layout
+/// requires the buffer to be physically contiguous. A run list is that descriptor's page
+/// addresses collapsed into the contiguous pieces the allocator actually returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRun {
+    /// Device address of this run's first byte; 4 KiB aligned.
+    pub dma: u64,
+    /// Length in bytes; a multiple of 4 KiB.
+    pub bytes: u64,
+}
+
+impl PageRun {
+    pub const fn new(dma: u64, bytes: u64) -> Self {
+        Self { dma, bytes }
+    }
+}
+
+/// Total bytes covered by `runs`.
+pub fn page_run_bytes(runs: &[PageRun]) -> u64 {
+    runs.iter()
+        .fold(0u64, |total, run| total.saturating_add(run.bytes))
+}
+
+/// Device address of linear 4 KiB page `page` within `runs`.
+///
+/// Returns `None` when the runs do not reach that page, so a short page list fails closed
+/// instead of writing a PTE that points outside the allocation.
+pub fn page_run_address(runs: &[PageRun], page: u64) -> Option<u64> {
+    let byte = page.checked_mul(0x1000)?;
+    let mut base = 0u64;
+    for run in runs {
+        let end = base.checked_add(run.bytes)?;
+        if byte < end {
+            return run.dma.checked_add(byte - base);
+        }
+        base = end;
+    }
+    None
 }
 
 #[repr(u8)]
@@ -528,6 +731,8 @@ impl LibosMemoryRegionInitArgument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::vec;
 
     #[test]
     fn tu102_wpr_layout_matches_nv041392rm_alignments() {
@@ -635,6 +840,89 @@ mod tests {
         assert_eq!(r3.lvl2_pages, 24);
         assert_eq!(r3.pt_bytes, 26 * 0x1000);
         assert!(GspRadix3Layout::compute(0).is_none());
+    }
+
+    #[test]
+    fn radix3_build_links_levels_and_spans_lvl2_pages() {
+        // 600 data pages -> lvl0=1, lvl1=1, lvl2=2, three PDE pages then the data.
+        let r3 = GspRadix3Layout::compute(600 * 0x1000).unwrap();
+        assert_eq!((r3.lvl0_pages, r3.lvl1_pages, r3.lvl2_pages), (1, 1, 2));
+        assert_eq!(r3.pt_bytes, 4 * 0x1000);
+        assert_eq!(r3.total_bytes(), 4 * 0x1000 + 600 * 0x1000);
+
+        let base = 0x0000_0002_0000_0000u64;
+        let mut buf = vec![0xffu8; r3.total_bytes() as usize];
+        r3.build(&mut buf, base).unwrap();
+
+        let entry = |buf: &[u8], index: usize| {
+            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+        };
+        assert_eq!(entry(&buf, 0), base + 0x1000);
+        assert_eq!(entry(&buf[0x1000..], 0), base + 0x2000);
+        assert_eq!(entry(&buf[0x1000..], 1), base + 0x3000);
+        // First lvl2 page maps data pages 0..512, the second maps the last 88.
+        assert_eq!(entry(&buf[0x2000..], 0), base + 0x4000);
+        assert_eq!(entry(&buf[0x2000..], 511), base + 0x4000 + 511 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 0), base + 0x4000 + 512 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 87), base + 0x4000 + 599 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 88), 0);
+    }
+
+    #[test]
+    fn radix3_build_rejects_misaligned_or_wrong_sized_buffers() {
+        let r3 = GspRadix3Layout::compute(0x4000).unwrap();
+        let mut ok = vec![0u8; r3.total_bytes() as usize];
+        assert!(r3.build(&mut ok, 0x1_0000).is_some());
+        assert!(r3.build(&mut ok, 0x1_0800).is_none());
+        let mut short = vec![0u8; r3.total_bytes() as usize - 1];
+        assert!(r3.build(&mut short, 0x1_0000).is_none());
+    }
+
+    #[test]
+    fn radix3_level2_entries_use_scattered_data_page_addresses() {
+        // 600 data pages in three runs, deliberately out of address order and not aligned to
+        // the 512-entry level-2 page span, so run boundaries fall mid-table.
+        let r3 = GspRadix3Layout::compute(600 * 0x1000).unwrap();
+        assert_eq!((r3.lvl1_pages, r3.lvl2_pages), (1, 2));
+        let mut pt = vec![0xffu8; r3.pt_bytes as usize];
+        let runs = [
+            PageRun::new(0x10_0000_0000, 200 * 0x1000),
+            PageRun::new(0x40_0000_0000, 300 * 0x1000),
+            PageRun::new(0x20_0000_0000, 100 * 0x1000),
+        ];
+        r3.build_page_tables(&mut pt, 0x2_0000_0000, &runs).unwrap();
+
+        let entry = |buf: &[u8], index: usize| {
+            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+        };
+        // The directories map their own contiguous pages arithmetically.
+        assert_eq!(entry(&pt, 0), 0x2_0000_1000);
+        assert_eq!(entry(&pt[0x1000..], 0), 0x2_0000_2000);
+        assert_eq!(entry(&pt[0x1000..], 1), 0x2_0000_3000);
+
+        // Level 2 follows the page list across every run boundary.
+        let lvl2 = &pt[0x2000..];
+        assert_eq!(entry(lvl2, 0), 0x10_0000_0000);
+        assert_eq!(entry(lvl2, 199), 0x10_0000_0000 + 199 * 0x1000);
+        assert_eq!(entry(lvl2, 200), 0x40_0000_0000);
+        assert_eq!(entry(lvl2, 499), 0x40_0000_0000 + 299 * 0x1000);
+        // The third run starts mid-table, at data page 500.
+        assert_eq!(entry(lvl2, 500), 0x20_0000_0000);
+        assert_eq!(entry(lvl2, 511), 0x20_0000_0000 + 11 * 0x1000);
+        let lvl2b = &pt[0x3000..];
+        assert_eq!(entry(lvl2b, 0), 0x20_0000_0000 + 12 * 0x1000);
+        assert_eq!(entry(lvl2b, 87), 0x20_0000_0000 + 99 * 0x1000);
+        assert_eq!(entry(lvl2b, 88), 0);
+
+        // A page list that cannot reach the last data page fails closed instead of
+        // emitting a PTE that points outside the allocation.
+        let short = [PageRun::new(0x10_0000_0000, 599 * 0x1000)];
+        assert!(r3
+            .build_page_tables(&mut pt, 0x2_0000_0000, &short)
+            .is_none());
+        assert!(page_run_address(&short, 599).is_none());
+        assert_eq!(page_run_address(&runs, 500), Some(0x20_0000_0000));
+        assert_eq!(page_run_bytes(&runs), 600 * 0x1000);
     }
 
     #[test]
@@ -789,6 +1077,59 @@ mod tests {
     }
 
     #[test]
+    fn reset_gsp_falcon_matches_kflcn_reset_tu102() {
+        extern crate std;
+        use std::collections::BTreeMap;
+        struct MockIo {
+            regs: BTreeMap<u32, u32>,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl crate::gpu::registers::RegisterIo for MockIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                Ok(self.regs.get(&offset).copied().unwrap_or(0))
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                self.regs.insert(offset, value);
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+
+        // A scrubber that never finishes must fail: the caller frees device-visible buffers
+        // only when this returns Ok.
+        let mut stuck = MockIo {
+            regs: BTreeMap::new(),
+            writes: std::vec::Vec::new(),
+        };
+        stuck.regs.insert(riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2);
+        stuck.regs.insert(
+            riscv_reg::NV_PGSP_FALCON_DMACTL,
+            riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING,
+        );
+        assert_eq!(reset_gsp_falcon(&mut stuck), Err(nv_rs_abi::NvStatus(0x65)));
+
+        // RESET_READY then scrubbers done: exactly two `ENGINE.RESET` writes, assert then
+        // release, with the other bits preserved.
+        let mut io = MockIo {
+            regs: BTreeMap::new(),
+            writes: std::vec::Vec::new(),
+        };
+        io.regs.insert(
+            riscv_reg::NV_PGSP_FALCON_HWCFG2,
+            riscv_reg::FALCON_HWCFG2_RESET_READY,
+        );
+        io.regs.insert(riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2);
+        assert_eq!(reset_gsp_falcon(&mut io), Ok(()));
+        assert_eq!(
+            io.writes,
+            std::vec::Vec::from([
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0x3),
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2),
+            ])
+        );
+    }
+
+    #[test]
     fn libos_log_ring_decode_and_format_match_nv042398_and_nv042399() {
         // 8-qword ring (put + 7 data slots = 64 bytes).
         let mut buf = [0u8; 64];
@@ -934,8 +1275,18 @@ pub mod riscv_reg {
     pub const BCR_CTRL_RISCV_BRFETCH: u32 = 0x0000_0111;
     /// `NV_PRISCV_RISCV_CPUCTL` start bit (`STARTCPU=1`).
     pub const RISCV_CPUCTL_STARTCPU: u32 = 0x0000_0001;
-    /// `NV_PGSP_FALCON_HWCFG2` bit 13 (`RISCV_BR_PRIV_LOCKDOWN` / `MEM_SCRUBBING`, `_nv013979rm`).
-    pub const FALCON_HWCFG2_MEM_SCRUBBING: u32 = 1 << 13;
+    pub const NV_PGSP_FALCON_DMACTL: u32 = 0x0011_010c;
+
+    /// `NV_PGSP_FALCON_HWCFG2` bit 13: `RISCV_BR_PRIV_LOCKDOWN`, which `_nv013979rm` tests
+    /// to decide the BCR boot finished. Published `dev_falcon_v4.h` puts `MEM_SCRUBBING` at
+    /// 12:12, so this bit is *not* a scrub status; the reset path polls `DMACTL` for that.
+    pub const FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN: u32 = 1 << 13;
+    /// `NV_PGSP_FALCON_HWCFG2` bit 31: `RESET_READY`, the pre-reset handshake.
+    pub const FALCON_HWCFG2_RESET_READY: u32 = 1 << 31;
+    /// `NV_PGSP_FALCON_DMACTL` bit 1: DMEM scrubbing still running while set.
+    pub const FALCON_DMACTL_DMEM_SCRUBBING: u32 = 1 << 1;
+    /// `NV_PGSP_FALCON_DMACTL` bit 2: IMEM scrubbing still running while set.
+    pub const FALCON_DMACTL_IMEM_SCRUBBING: u32 = 1 << 2;
 
     /// WPR2 & FRTS verification registers (`_nv041253rm` `[A]`).
     pub const NV_PBUS_VBIOS_SCRATCH_FRTS_ERR: u32 = 0x0000_1438;
@@ -990,22 +1341,83 @@ pub struct GspRiscvBootstrapArgs {
     pub cc_scratch_val: u32,
 }
 
-/// Resets GSP Falcon/RISC-V engine via `NV_PGSP_FALCON_ENGINE` (`0x1103c0` bit 0),
-/// matching `_nv041420rm` (`kgspResetHw_TU102` `[A]`).
+/// Upper bound on the pre-reset handshake poll: `PRE_RESET_TIMEOUT_US` in
+/// `kernel_falcon_ga102.c`. Each iteration is one MMIO read of `HWCFG2`.
+const GSP_PRE_RESET_POLL_ITERS: u32 = 150;
+/// `FLCN_RESET_PROPAGATION_DELAY_COUNT` (`falcon_common.h`): read cycles the reset signal
+/// needs to propagate after each `ENGINE.RESET` write.
+const GSP_RESET_PROPAGATION_DELAY_READS: u32 = 10;
+/// Upper bound on the post-reset scrubber poll, matching the boot/RPC poll budget used by
+/// this driver.
+const GSP_RESET_SCRUB_POLL_ITERS: u32 = 100_000;
+/// `NV_ERR_TIMEOUT`.
+const NV_ERR_TIMEOUT: nv_rs_abi::NvStatus = nv_rs_abi::NvStatus(0x65);
+
+/// Whether [`reset_gsp_falcon`] is the reference sequence for `family`.
+///
+/// `kflcnReset_HAL` selects `kflcnReset_TU102` for every silicon chip, but its inner
+/// `kflcnResetHw` is virtual and implemented per family: `kgspResetHw_TU102` (Turing,
+/// Ampere, Ada) toggles `ENGINE.RESET` with propagation reads, while `kgspResetHw_GH100`
+/// and `kgspResetHw_GB100` also poll `ENGINE.RESET_STATUS` for ASSERTED and then
+/// DEASSERTED. Only the Turing sequence is implemented here, so a caller must treat any
+/// other family as "engine state unknown" and keep its GSP-visible buffers allocated
+/// rather than freeing them on a reset that does not prove the engine stopped.
+pub const fn reset_gsp_falcon_applies_to(family: super::chip_arch::ArchFamily) -> bool {
+    matches!(family, super::chip_arch::ArchFamily::Turing)
+}
+
+/// Resets and quiesces the GSP Falcon/RISC-V engine exactly as `kflcnReset_TU102` does —
+/// the primitive `kgspTeardown_TU102` reaches through `kflcnReset_HAL`, and the reason the
+/// reference can hand these buffers back to the allocator afterwards:
+///
+/// 1. `kflcnPreResetWait_GA102`: poll `HWCFG2[31]` (`RESET_READY`) for up to
+///    `PRE_RESET_TIMEOUT_US` (150 us) before asserting reset. The reference keeps going
+///    even when the bit never sets (bug 3419321), so a timeout here is not an error.
+/// 2. `kgspResetHw_TU102`: `ENGINE[0] = 1`, `FLCN_RESET_PROPAGATION_DELAY_COUNT` (10) read
+///    cycles, `ENGINE[0] = 0`, 10 more read cycles.
+/// 3. `kflcnWaitForResetToFinish_TU102`: poll `DMACTL[2:1]` until the IMEM and DMEM scrubbers
+///    both report done, returning `NV_ERR_TIMEOUT` otherwise. This is what proves the core
+///    is no longer issuing memory traffic, so a caller may free device-visible buffers only
+///    after this returns `Ok`.
+///
+/// `kflcnReset_TU102` finishes by writing `NV_PFALCON_FALCON_RM` (`0x110084`) with `chipId0`.
+/// That register is consumed by the FWSEC-SB and Booter Unload ucodes that follow teardown,
+/// which this driver does not execute, so it is deliberately not written here.
 pub fn reset_gsp_falcon(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    for _ in 0..GSP_PRE_RESET_POLL_ITERS {
+        if io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)? & riscv_reg::FALCON_HWCFG2_RESET_READY != 0
+        {
+            break;
+        }
+    }
+
     let v = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
-    for _ in 0..10 {
+    for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
         let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     }
     let v2 = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
-    for _ in 0..10 {
+    for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
         let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
     }
-    Ok(())
+
+    for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
+        let dmactl = io.read32(riscv_reg::NV_PGSP_FALCON_DMACTL)?;
+        // A card that has fallen off the bus reads all ones; stop instead of spinning the
+        // full poll budget on a register that cannot change.
+        if dmactl == u32::MAX {
+            break;
+        }
+        let scrubbing =
+            riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
+        if dmactl & scrubbing == 0 {
+            return Ok(());
+        }
+    }
+    Err(NV_ERR_TIMEOUT)
 }
 
 /// Programs `NV_PGSP_FALCON_MAILBOX0/1` (`0x110040`/`0x110044`) with the 64-bit DMA address
@@ -1071,7 +1483,7 @@ pub fn poll_gh100_bcr_boot_done(
     let mb0 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
     if mb0 == 0 {
         let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_MEM_SCRUBBING) == 0);
+        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0);
     }
     if mb0 == (wpr_meta_dma as u32) {
         let mb1 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX1)?;

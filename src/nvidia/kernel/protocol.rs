@@ -1,6 +1,6 @@
 //! Safe copied-buffer control protocol. Never dereferences wire pointers.
 use nv_rs_abi::{
-    AllocOsEvent, FreeOsEvent, NvStatus, RmApiVersion, RmControl, Wire, DRIVER_VERSION,
+    AllocOsEvent, FreeOsEvent, NvStatus, RmApiVersion, RmControl, Wire,
 };
 use nv_rs_core::events::{EventError, EventTable, FileHandle};
 pub const OUTER_MAX: usize = 16_384;
@@ -141,9 +141,12 @@ pub fn version_check(bytes: &mut [u8]) -> i32 {
     request.reply = 1;
     let relaxed = request.cmd == u32::from(b'1');
     let query = request.cmd == u32::from(b'2');
+    let mut ver_buf = [0u8; 64];
+    let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
+    let active_ver = &ver_buf[..ver_len];
     let mut matched = false;
     if !query {
-        for (i, &expected) in DRIVER_VERSION
+        for (i, &expected) in active_ver
             .iter()
             .chain(core::iter::once(&0))
             .enumerate()
@@ -170,8 +173,12 @@ pub fn version_check(bytes: &mut [u8]) -> i32 {
         }
     }
     if query || !matched {
-        request.version_string[..DRIVER_VERSION.len()].copy_from_slice(DRIVER_VERSION);
-        request.version_string[DRIVER_VERSION.len()] = 0;
+        let mut i = 0usize;
+        while i < ver_len {
+            request.version_string[i] = core::hint::black_box(active_ver[i]);
+            i += 1;
+        }
+        request.version_string[ver_len] = 0;
     }
     if request.encode(bytes).is_err() {
         return EINVAL;

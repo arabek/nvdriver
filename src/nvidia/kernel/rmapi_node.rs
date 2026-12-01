@@ -211,35 +211,6 @@ static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
-/// the user video-memory range of a GA10x GPU (ga102_rm.c's split of GSP-RM's client heap); its BAR1
-/// window is 1:1 (identity base 0, the value `bar1_identity_base` gives a GPU without a LiveEngine).
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_video_region(gpu_id: u32, base: u64, last: u64) {
-    extern "C" {
-        fn nv_rs_gsp_route_log(kind: u32, a: u32, b: u32, c: u32, d: u32);
-    }
-    let node_ptr = RMAPI_NODE_PTR;
-    let mut ok = 0;
-    if !node_ptr.is_null() {
-        if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
-            ok = 1;
-        }
-    }
-    nv_rs_gsp_route_log(7, gpu_id, (base >> 16) as u32, (last >> 16) as u32, ok);
-}
-
-/// the UUID of a GA10x GPU as GSP-RM reports it (the UVM node finds GPUs by UUID).
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_uuid(gpu_id: u32, uuid: [u8; 16]) {
-    let node_ptr = RMAPI_NODE_PTR;
-    if !node_ptr.is_null() {
-        if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
-            facts.uuid = uuid;
-        }
-    }
-}
-
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     unsafe {
@@ -436,14 +407,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
         entries,
         sysmem,
     });
-    let st = (&mut *ptr).classes.set_page_directory(client, handle, dir);
-    // on a GA10x GPU GSP-RM binds channels to the directory (SET / UNSET_PAGE_DIRECTORY).
-    if st == nv_rs_core::rmapi::status::OK {
-        if let Some(gsp) = crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem) {
-            return gsp;
-        }
-    }
-    st
+    (&mut *ptr).classes.set_page_directory(client, handle, dir)
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -458,21 +422,30 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `(runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size)`.
+/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
+/// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Option<(u32, u32, u32, u64, u64, u64)> {
+) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
-        return None;
+        return Err(nv_rs_core::rmapi::status::INVALID_STATE);
     }
-    let info = (&*ptr).classes.channels.channel_info(client, handle)?;
-    let (ctx_vram, ctx_size) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-        .by_gpu_mut(info.gpu)
-        .map_or((0, 0), |eng| eng.gr_context_buffer_for_group(info.group_id));
-    Some((
+    let node = &*ptr;
+    let Some(info) = node.classes.channels.channel_info(client, handle) else {
+        return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+    };
+    let (ctx_vram, ctx_size) = if info.runlist == 0 {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
+            Some(eng) => eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?,
+            None => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+    Ok((
         info.runlist,
         info.group_id,
         info.id,
@@ -489,6 +462,19 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     (&*ptr::addr_of!(LIVE_ENGINES))
         .by_gpu(gpu_id)
         .map_or([(0, 0, 0); 3], |eng| eng.global_ctx_buffers_phys())
+}
+
+/// Resolves the GPU id of a channel object without mutating its context-bound state.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+    let ptr = RMAPI_NODE_PTR;
+    if ptr.is_null() {
+        return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+    }
+    let Some(info) = (&*ptr).classes.channels.channel_info(client, handle) else {
+        return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+    };
+    Ok(info.gpu)
 }
 
 /// Marks a channel context-bound (`bIsContextBound`) and promotes its virtual context
@@ -544,10 +530,6 @@ pub(crate) unsafe fn bind_channel_context(
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
-    // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there.
-    if crate::gsp_route::ga10x_stop_channel(client, handle) {
-        return;
-    }
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
         return;
@@ -564,13 +546,14 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
     }
 }
 
-/// Activates the live GV100 engine and exposes the 31.5 GiB usable VRAM heap when
+/// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
     main_ctx_size: u64,
     bar1_base: u64,
+    vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
 ) {
@@ -587,26 +570,22 @@ pub(crate) unsafe fn activate_runtime(
     if gpu_id == u32::MAX {
         return;
     }
+    let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(vram_usable);
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
-            last: 0x7_dfff_ffff,
+            last: video_last,
         });
     }
-    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(gpu_id, pci, main_ctx_size, bar1_base, golden);
-    // the BAR1 identity window over all of the user video memory [0, 0x7_e000_0000).
-    {
-        extern "C" {
-            fn nv_rs_pci_bar1_bytes(pci: *mut core::ffi::c_void, bytes: *mut u64) -> i32;
-        }
-        let mut aperture = 0u64;
-        if nv_rs_pci_bar1_bytes(pci, &mut aperture) == 0 {
-            if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-                let mapped = eng.extend_bar1_identity(0x7_e000_0000, aperture);
-                crate::gsp_route::v100_set_identity(gpu_id, mapped);
-            }
-        }
-    }
+    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
+        gpu_id,
+        pci,
+        main_ctx_size,
+        bar1_base,
+        vram_usable,
+        golden,
+        &node.classes.channels,
+    );
     if nvlink_ready {
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         engines.set_nvlink_ready_and_train(gpu_id);
@@ -662,6 +641,8 @@ pub(crate) unsafe fn activate_runtime(
         crate::uvm_interface_ffi::register_live_gv100(
             gpu_id,
             uuid,
+            f.pci_device_id,
+            vram_usable,
             nv_rs_pci_pdev(pci) as usize,
             bar0_mapped as usize,
             fault_ring_cpu,
@@ -832,13 +813,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
     }
     let gpu_id = nv_rs_pci_gpu_id(pci);
     if gpu_id != u32::MAX {
-        if crate::gsp_bringup::has_active_session(gpu_id) && !crate::gsp_route::ga10x_gpu(gpu_id) {
+        if crate::gsp_bringup::has_active_session(gpu_id) {
             crate::gsp_bringup::teardown_gsp_rm(gpu_id);
         }
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.shrink_bar1_identity();
-        }
-        crate::gsp_route::v100_set_identity(gpu_id, 0);
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
         if !node_ptr.is_null() {
@@ -854,9 +831,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 /// on `gpu_id` (or all active GPUs if `gpu_id == 0`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
-    if crate::gsp_route::ga10x_flush(gpu_id) {
-        return;
-    }
     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
 }
 
@@ -1288,13 +1262,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         return EINVAL;
     }
     let gpu_id = (domain & 0xffff) << 16 | u32::from(bus) << 8 | u32::from(slot);
-    // a live GSP-RM session ends while the PCI lease (BAR0, DMA) still exists.
-    #[cfg(not(nv_rs_edu_guest))]
-    if crate::gsp_bringup::has_active_session(gpu_id) {
-        crate::gsp_bringup::teardown_gsp_rm(gpu_id);
-    }
-    #[cfg(not(nv_rs_edu_guest))]
-    crate::gsp_route::forget_gpu(gpu_id);
     // Devices bound to the GPU go first, whoever owns them.
     (&mut *node).detach_with(&mut KernelOs, gpu_id);
     match (&mut *node).gpus.remove(gpu_id) {
@@ -1565,18 +1532,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     #[cfg(not(nv_rs_edu_guest))]
     {
         let params_slice = block(params, params_length);
-        // GA10x GSP-RM sessions run by ga102_gsp.c are routed per GPU (gsp_route.rs); nvdriver's own GSP-RM
-        // sessions keep the blanket forward when no such session exists.
-        if crate::gsp_bringup::any_active_session() {
-            if let Some(v) = crate::gsp_route::pre(escape, top, params_slice, block(nested, nested_length)) {
-                return v;
-            }
-            if !crate::gsp_bringup::any_external_session()
-                && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
-                && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
-            {
-                return 0;
-            }
+        // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`).
+        if crate::gsp_bringup::any_active_session()
+            && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
+            && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
+        {
+            return 0;
         }
         if escape == 0x2a && top.len() >= 32 {
             let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
@@ -1616,10 +1577,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         block(nested, nested_length),
         &mut pending,
     );
-    #[cfg(not(nv_rs_edu_guest))]
-    if crate::gsp_bringup::any_active_session() {
-        crate::gsp_route::post(&mut *node, escape, top, block(params, params_length), owner, value);
-    }
     #[cfg(nv_rs_edu_guest)]
     let value = (&mut *node).execute_full(
         &mut KernelOs,
@@ -1631,12 +1588,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         &mut pending,
     );
     for (index, write) in pending.writes[..pending.count].iter().enumerate() {
+        let (data, length) = if write.text.as_ptr()
+            == nv_rs_core::rmapi::client::DRIVER_VERSION_Z.as_ptr()
+            && DRIVER_VERSION_Z_LEN != 0
+        {
+            (
+                ptr::addr_of!(DRIVER_VERSION_Z_BUF).cast::<u8>(),
+                DRIVER_VERSION_Z_LEN + 1,
+            )
+        } else {
+            (write.text.as_ptr(), write.text.len())
+        };
         ptr::write(
             writes.add(index),
             RmapiWrite {
                 address: write.address,
-                data: write.text.as_ptr(),
-                length: write.text.len(),
+                data,
+                length,
             },
         );
     }
@@ -1669,14 +1637,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
 pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
     if !valid(node) {
         return EINVAL;
-    }
-    #[cfg(not(nv_rs_edu_guest))]
-    if owner != CLOSE_SHUTDOWN_OWNER {
-        crate::gsp_route::close(owner);
-        extern "C" {
-            fn nv_rs_gv100_events_report();
-        }
-        nv_rs_gv100_events_report();
     }
     if owner == CLOSE_SHUTDOWN_OWNER {
         #[cfg(not(nv_rs_edu_guest))]
@@ -1809,22 +1769,56 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     0
 }
 
+static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
+static mut DRIVER_VERSION_Z_LEN: usize = 0;
+
+/// Sets an optional runtime override for the reported NVIDIA driver version string
+/// (default `580.178.04`, e.g. `driver_version=580.196.07` on newer 580.x userspace).
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        nv_rs_core::rmapi::client::set_driver_version_override(&[]);
+        DRIVER_VERSION_Z_LEN = 0;
+        return;
+    }
+    let bytes = slice::from_raw_parts(ptr, len.min(63));
+    nv_rs_core::rmapi::client::set_driver_version_override(bytes);
+    let mut buf = [0u8; 64];
+    let out_len = nv_rs_core::rmapi::client::copy_driver_version(&mut buf);
+    let dst = ptr::addr_of_mut!(DRIVER_VERSION_Z_BUF).cast::<u8>();
+    let mut i = 0usize;
+    while i <= out_len {
+        ptr::write_volatile(dst.add(i), buf[i]);
+        i += 1;
+    }
+    DRIVER_VERSION_Z_LEN = out_len;
+}
+
 /// Sets the GSP-RM wire protocol ABI version (`620` = 620.70.06 MCTP+NVDM default,
 /// `580` = 580.178.04 legacy).
+///
+/// Returns `false` when `gsp_abi_ver` is neither `580` nor `620`; the active ABI is
+/// then left unchanged, so an out-of-range `gsp_abi` module parameter keeps the
+/// default framing instead of silently selecting the 620 wire protocol.
 #[no_mangle]
-pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) {
+pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let abi = if gsp_abi_ver == 580 {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
-        } else {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
-        };
-        crate::gsp_bringup::set_gsp_abi(abi);
+        match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
+            Some(abi) => {
+                crate::gsp_bringup::set_gsp_abi(abi);
+                true
+            }
+            None => false,
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = gsp_abi_ver;
+        true
     }
 }
 
@@ -1841,7 +1835,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
     #[cfg(not(nv_rs_edu_guest))]
     if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
-        if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) && !crate::gsp_route::ga10x_gpu(gpu_id) {
+        if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
             crate::gsp_bringup::teardown_gsp_rm(gpu_id);
         }
     }

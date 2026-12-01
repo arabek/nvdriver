@@ -80,6 +80,8 @@ pub const IMPLEMENTED: [u32; 20] = [
     CMD_SET_INHERITED_SHARE_POLICY,
 ];
 
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
 /// Strings the original returns for 0x13e and 0x101 (read from its replies under emulation).
 /// A driver that presents the 580.178.04 interface has to report this identity: the
 /// userspace libraries compare the driver version string with their own.
@@ -92,6 +94,49 @@ pub const CHANGELIST: u32 = 0x024a_e753;
 pub const DRIVER_VERSION_Z: &[u8] = b"580.178.04\0";
 pub const VERSION_Z: &[u8] = b"rel/gpu_drv/r580/r582_73-627\0";
 pub const TITLE_Z: &[u8] = b"Private r582_73 rel/gpu_drv/r580/r582_73-627 unknown\0";
+
+const MAX_DRIVER_VERSION_LEN: usize = 63;
+static DRIVER_VERSION_OVERRIDE: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
+static DRIVER_VERSION_OVERRIDE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets an optional runtime override for the reported driver version string (e.g.
+/// `driver_version=580.196.07` for hosts running newer 580.x userspace). Pass an empty
+/// slice to revert to the default `580.178.04`.
+pub fn set_driver_version_override(version: &[u8]) {
+    let mut len = 0usize;
+    for &b in version.iter().take(MAX_DRIVER_VERSION_LEN) {
+        if b == 0 {
+            break;
+        }
+        DRIVER_VERSION_OVERRIDE[len].store(b, Ordering::Relaxed);
+        len += 1;
+    }
+    DRIVER_VERSION_OVERRIDE[len].store(0, Ordering::Relaxed);
+    DRIVER_VERSION_OVERRIDE_LEN.store(len, Ordering::Release);
+}
+
+/// Copies the active driver version string (with trailing NUL) into `out` and returns
+/// its byte length excluding the NUL terminator.
+pub fn copy_driver_version(out: &mut [u8; 64]) -> usize {
+    let len = DRIVER_VERSION_OVERRIDE_LEN.load(Ordering::Acquire);
+    if len == 0 {
+        let mut i = 0usize;
+        while i < DRIVER_VERSION.len() {
+            out[i] = core::hint::black_box(DRIVER_VERSION[i]);
+            i += 1;
+        }
+        out[DRIVER_VERSION.len()] = 0;
+        return DRIVER_VERSION.len();
+    }
+    let clamped = len.min(MAX_DRIVER_VERSION_LEN);
+    let mut i = 0usize;
+    while i < clamped {
+        out[i] = core::hint::black_box(DRIVER_VERSION_OVERRIDE[i].load(Ordering::Relaxed));
+        i += 1;
+    }
+    out[clamped] = 0;
+    clamped
+}
 
 /// One entry of the GPU manager's probed table (`gpumgr+0x48`, 0x48 bytes each, 32 slots).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,7 +693,9 @@ pub fn build_version_v2(params: &mut [u8]) -> NvStatus {
     for byte in params.iter_mut() {
         *byte = core::hint::black_box(0);
     }
-    put_string(params, 0, DRIVER_VERSION);
+    let mut ver = [0u8; 64];
+    let ver_len = copy_driver_version(&mut ver);
+    put_string(params, 0, &ver[..ver_len]);
     put_string(params, 256, VERSION);
     put_string(params, 512, DRIVER_BRANCH);
     put_string(params, 768, TITLE);
