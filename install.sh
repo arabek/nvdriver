@@ -19,8 +19,11 @@ MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
 MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
 INSTALL_DIR=/lib/modules/$KREL/updates/nvdriver
 BUILD_BRIDGES=${BUILD_BRIDGES:-1}
-BIND_DEV_NODES=${BIND_DEV_NODES:-0}
-MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1"}
+BIND_DEV_NODES=${BIND_DEV_NODES:-1}
+CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
+CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
+MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -175,6 +178,23 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
 fi
 
 echo "== install =="
+# Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
+# 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
+if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
+  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+    for cand in \
+      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
+      if [ -r "$cand" ]; then
+        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
+        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
+          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
+        break
+      fi
+    done
+  fi
+fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes
 # under target/firmware) so first-open PMU/SEC2 bring-up finds them.
 if [ -d target/firmware/nvidia-rs ]; then
@@ -185,11 +205,65 @@ if [ -d target/firmware/nvidia-rs ]; then
     sudo install -m 0644 "$fw" "/lib/firmware/$rel"
   done
 fi
+# Copy GSP firmware blobs into /lib/firmware/nvidia/<ver>/ if found under /usr/src/nvidia*
+# and not already installed.
+for fwdir in /usr/src/nvidia*/firmware; do
+  [ -d "$fwdir" ] || continue
+  for gsp in "$fwdir"/gsp_*.bin; do
+    [ -r "$gsp" ] || continue
+    ver=$(basename "$(dirname "$fwdir")" | sed -E 's/^nvidia(-srv)?-//')
+    if [ -n "$ver" ] && [ ! -f "/lib/firmware/nvidia/$ver/$(basename "$gsp")" ]; then
+      sudo install -d -m 0755 "/lib/firmware/nvidia/$ver"
+      sudo install -m 0644 "$gsp" "/lib/firmware/nvidia/$ver/$(basename "$gsp")"
+    fi
+  done
+done
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
 done
 sudo depmod -a "$KREL"
+
+if [ "$CONFIGURE_MODPROBE" = "1" ]; then
+  echo "== configure modprobe & autoload =="
+  sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null <<'EOF'
+# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)
+blacklist nouveau
+blacklist nvidia
+blacklist nvidia_drm
+blacklist nvidia_modeset
+blacklist nvidia_uvm
+install nvidia /bin/false
+install nvidia_drm /bin/false
+install nvidia_modeset /bin/false
+install nvidia_uvm /bin/false
+alias char-major-195-* nvidia_rs
+options nvidia_rs runtime_engines=1 pci_target=*
+EOF
+  if [ "$BUILD_BRIDGES" = "1" ]; then
+    sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null <<'EOF'
+nvidia_rs
+nvidia_rs_uvm_bridge
+nvidia_rs_modeset_bridge
+EOF
+  else
+    sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null <<'EOF'
+nvidia_rs
+EOF
+  fi
+fi
+
+if [ "$CONFIGURE_UDEV" = "1" ]; then
+  echo "== configure udev drop-in /dev/nvidia* symlinks =="
+  sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
+# Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="nvidiactl"
+KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="nvidia%n"
+EOF
+  sudo udevadm control --reload-rules 2>/dev/null || true
+fi
 
 echo "== reload =="
 # shellcheck disable=SC2086

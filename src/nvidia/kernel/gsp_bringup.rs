@@ -1737,21 +1737,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     if level == 0 {
         return Err(-95);
     }
-    // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x) boot through the unified
-    // VBIOS PROM -> FWSEC-FRTS -> SEC2 Booter Load -> RISC-V bootloader -> split-RM path
-    // (`ga10x*.rs` + `gsp_route.rs`) so every RTX 20/30/40 and A100 gets full CPU-side
-    // VAS/TSG/channel/UVM/event support for CUDA, P2P, and NCCL.
-    // Hopper (GH100) and Blackwell (GB10x/GB20x) continue below through FMC boot.
+    // Every GSP-RM family (Turing through Blackwell) boots through the unified split-RM
+    // runtime (`ga10x*.rs` + `gsp_route.rs`), selecting FWSEC+SEC2 Booter or Hopper/Blackwell
+    // FMC directly from `fw_family.boot_mode()`.
     #[cfg(not(nv_rs_edu_guest))]
-    if matches!(
-        fw_family,
-        GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100
-            | GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-    ) && crate::ga10x::gsp_enabled()
-    {
+    if fw_family.boot_mode().is_some() && crate::ga10x::gsp_enabled() {
         return crate::ga10x::open(pci, level);
     }
 

@@ -53,6 +53,25 @@ unsafe extern "C" {
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
 }
 
+/// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
+struct PciRegIo(*mut c_void);
+
+impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        let mut v = 0u32;
+        if unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut v) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(v)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        if unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) const EIO: i32 = -5;
 pub(crate) const E2BIG: i32 = -7;
 pub(crate) const ENOMEM: i32 = -12;
@@ -1572,14 +1591,7 @@ impl Ga10xGsp {
         self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        if !matches!(
-            self.fw_family,
-            GspFirmwareChipFamily::Tu10x
-                | GspFirmwareChipFamily::Tu11x
-                | GspFirmwareChipFamily::Ga100
-                | GspFirmwareChipFamily::Ga10x
-                | GspFirmwareChipFamily::Ad10x
-        ) {
+        if self.fw_family.boot_mode().is_none() {
             self.error(
                 b"PMC_BOOT_0: unsupported GSP booter family\0",
                 u64::from(boot0),
@@ -1601,7 +1613,9 @@ impl Ga10xGsp {
             return Err(ENOMEM);
         }
         self.elem = e;
-        self.vbios_load()?;
+        if !self.is_fmc_boot() {
+            self.vbios_load()?;
+        }
         let fb_mb = self
             .boot_id
             .arch_family()
@@ -1620,11 +1634,13 @@ impl Ga10xGsp {
             );
             fw_errno(e)
         })?;
-        self.booter_build(0)?;
-        self.booter_build(1)?;
-        self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
-        // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
-        self.hs_patch(2)?;
+        if !self.is_fmc_boot() {
+            self.booter_build(0)?;
+            self.booter_build(1)?;
+            self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
+            // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
+            self.hs_patch(2)?;
+        }
         Ok(())
     }
     #[inline(never)]
@@ -1658,6 +1674,11 @@ impl Ga10xGsp {
         let n = fw::write_registry(r.get()).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
     }
+    #[inline]
+    fn is_fmc_boot(&self) -> bool {
+        self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
+    }
+
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
         self.bootloader_load()?;
@@ -1702,31 +1723,76 @@ impl Ga10xGsp {
         self.wpr_meta.alloc_into(&mut self.dma, GSP_PAGE)?;
         self.wpr_meta.write(&mut self.dma, 0, bytes)?;
 
-        self.fwsec_frts()?;
-        self.reset_riscv().map_err(|e| {
-            self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
-            e
-        })?;
-        self.fwr(GSP, 0x040, self.libos.addr() as u32);
-        self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
         let t0 = now_ns();
         let meta_dma = self.wpr_meta.addr();
-        let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
-        if m0 != 0 {
-            self.error(
-                b"booter-load: mailbox (mbox0, mbox1)\0",
-                u64::from(m0),
-                u64::from(m1),
-                0,
-                0,
-            );
-            self.dump(b"booter-load failed\0");
-            return Err(EIO);
-        }
-        self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-        if self.frd(GSP, RV + 0x388) & 0x80 == 0 {
-            self.dump(b"RISC-V not active after booter-load\0");
-            return Err(EIO);
+        if self.is_fmc_boot() {
+            // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
+            let mut io = PciRegIo(self.pci);
+            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).map_err(|_| EIO)?;
+            let args = nv_rs_core::gpu::gsp_boot::GspRiscvBootstrapArgs {
+                class: nv_rs_core::gpu::gsp_boot::GspBootstrapClass::Gh100Blackwell,
+                wpr_meta_dma: meta_dma,
+                libos_args_dma: self.libos.addr(),
+                bootloader_dma: boot,
+                bootloader_code_offset: self.boot_code,
+                bootloader_data_offset: self.boot_data,
+                bootloader_manifest_offset: self.boot_manifest,
+                os_version: 0,
+                cc_scratch_val: 0,
+            };
+            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args)
+                .map_err(|_| EIO)?;
+            let mut fmc_ok = false;
+            let fmc_end = now_ns() + 5_000_000_000;
+            loop {
+                match nv_rs_core::gpu::gsp_boot::poll_gh100_bcr_boot_done(&mut io, meta_dma) {
+                    Ok(true) => {
+                        fmc_ok = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        self.dump(b"FMC boot error\0");
+                        return Err(EIO);
+                    }
+                }
+                if now_ns() > fmc_end {
+                    break;
+                }
+                sleep_us(1000);
+            }
+            if !fmc_ok {
+                self.dump(b"FMC boot timed out\0");
+                return Err(ETIMEDOUT);
+            }
+            self.fwr(GSP, 0x040, self.libos.addr() as u32);
+            self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+            self.fwr(GSP, 0x080, 0);
+        } else {
+            self.fwsec_frts()?;
+            self.reset_riscv().map_err(|e| {
+                self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
+                e
+            })?;
+            self.fwr(GSP, 0x040, self.libos.addr() as u32);
+            self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+            let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
+            if m0 != 0 {
+                self.error(
+                    b"booter-load: mailbox (mbox0, mbox1)\0",
+                    u64::from(m0),
+                    u64::from(m1),
+                    0,
+                    0,
+                );
+                self.dump(b"booter-load failed\0");
+                return Err(EIO);
+            }
+            self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
+            if self.frd(GSP, RV + 0x388) & 0x80 == 0 {
+                self.dump(b"RISC-V not active after booter-load\0");
+                return Err(EIO);
+            }
         }
         self.running = true;
         let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
@@ -1802,7 +1868,7 @@ impl Ga10xGsp {
             }
             self.running = false;
         }
-        if self.rd(0x1f_a828) != 0 && self.booter_unload.buf.live {
+        if !self.is_fmc_boot() && self.rd(0x1f_a828) != 0 && self.booter_unload.buf.live {
             let _ = self.flcn_reset(GSP);
             if self.fwsec_sb.buf.live {
                 let r = self.run(2, GSP, 0, None);
@@ -1822,6 +1888,10 @@ impl Ga10xGsp {
                 u64::from(self.rd(0x1f_a828)),
                 0,
             );
+        }
+        if self.is_fmc_boot() {
+            let mut io = PciRegIo(self.pci);
+            return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
         }
         // the falcons must not touch system memory any more: both reset and their state checked
         let gsp = self.flcn_reset(GSP);

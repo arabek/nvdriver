@@ -11,7 +11,10 @@
 use core::ffi::c_void;
 use core::ptr;
 use nv_rs_abi::NvStatus;
-use nv_rs_core::rmapi::alloc_registry::{AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord};
+use nv_rs_core::rmapi::alloc_registry::{
+    AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord,
+    GpuSlotLedger,
+};
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
@@ -358,9 +361,13 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
     slots.clear_and_free();
     let dma_slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     dma_slots.clear_and_free();
+    let file_maps = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
+    file_maps.clear_and_free();
 }
 
 static mut DMA_MAP_SLOTS: KernelVec<Option<DmaMapRecord>> = KernelVec::new();
+static mut FILE_MAP_SLOTS: KernelVec<Option<FileMappingRecord>> = KernelVec::new();
+static mut GPU_SLOTS: GpuSlotLedger = GpuSlotLedger::new();
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_find(
@@ -412,4 +419,168 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     DmaMapLedger::pop_for_dev(slots.as_mut_slice(), dev_ptr as usize) as *mut c_void
+}
+
+fn insert_file_map(
+    mut insert: impl FnMut(&mut [Option<FileMappingRecord>]) -> Result<(), bool>,
+) -> i32 {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
+    match insert(slots.as_mut_slice()) {
+        Ok(()) => 0,
+        Err(true) => 1,
+        Err(false) => {
+            if slots.push(None).is_none() {
+                return -12;
+            }
+            match insert(slots.as_mut_slice()) {
+                Ok(()) => 0,
+                Err(true) => 1,
+                Err(false) => -12,
+            }
+        }
+    }
+}
+
+/// Inserts a system-memory file mapping context for `owner`.
+/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
+    owner: u64,
+    alloc_ptr: *mut c_void,
+    page_index: u64,
+    protection: u32,
+    caching: u32,
+) -> i32 {
+    insert_file_map(|slots| {
+        FileMappingLedger::insert_alloc(
+            slots,
+            owner,
+            alloc_ptr as usize,
+            page_index,
+            protection,
+            caching,
+        )
+    })
+}
+
+/// Inserts a BAR0/BAR1 IO file mapping context for `owner`.
+/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_insert_io(
+    owner: u64,
+    io_phys: u64,
+    io_bytes: u64,
+    protection: u32,
+    caching: u32,
+) -> i32 {
+    insert_file_map(|slots| {
+        FileMappingLedger::insert_io(slots, owner, io_phys, io_bytes, protection, caching)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_get(owner: u64, out: *mut FileMappingRecord) -> bool {
+    let slots = unsafe { &*ptr::addr_of!(FILE_MAP_SLOTS) };
+    match FileMappingLedger::get(slots.as_slice(), owner) {
+        Some(rec) => {
+            if !out.is_null() {
+                unsafe { *out = rec };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_remove(owner: u64) -> *mut c_void {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
+    match FileMappingLedger::remove(slots.as_mut_slice(), owner) {
+        Some(rec) if !rec.is_io => rec.alloc_ptr as *mut c_void,
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_slot_activate(
+    minor: u32,
+    gpu_id: u32,
+    bar0: u64,
+    bar0_size: u64,
+    bar1: u64,
+    bar1_size: u64,
+) -> u32 {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(GPU_SLOTS) };
+    ledger
+        .activate(minor as usize, gpu_id, bar0, bar0_size, bar1, bar1_size)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_slot_deactivate(minor: u32) -> u32 {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(GPU_SLOTS) };
+    ledger.deactivate(minor as usize).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_slot_is_live_gen(minor: u32, generation: u32) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(GPU_SLOTS) };
+    ledger.is_live_gen(minor as usize, generation)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_slot_set_numa(minor: u32, status: i32) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(GPU_SLOTS) };
+    ledger.set_numa_status(minor as usize, status)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_slot_validate_bar0(
+    minor: u32,
+    generation: u32,
+    offset: u64,
+    length: u64,
+    out_phys: *mut u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(GPU_SLOTS) };
+    match ledger.validate_bar0_map(minor as usize, generation, offset, length) {
+        Some(phys) => {
+            if !out_phys.is_null() {
+                unsafe { *out_phys = phys };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_slot_validate_bar1(
+    minor: u32,
+    generation: u32,
+    aligned_off: u64,
+    aligned_len: u64,
+    raw_off: u64,
+    out_io_phys: *mut u64,
+    out_user_addr: *mut u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(GPU_SLOTS) };
+    match ledger.validate_bar1_map(
+        minor as usize,
+        generation,
+        aligned_off,
+        aligned_len,
+        raw_off,
+    ) {
+        Some((io_phys, user_addr)) => {
+            if !out_io_phys.is_null() {
+                unsafe { *out_io_phys = io_phys };
+            }
+            if !out_user_addr.is_null() {
+                unsafe { *out_user_addr = user_addr };
+            }
+            true
+        }
+        None => false,
+    }
 }

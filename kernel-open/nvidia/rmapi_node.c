@@ -113,10 +113,38 @@ static void *nv_rs_rmapi_state;
 #define NV_RS_ESC_SET_NUMA_STATUS 0xd8
 #define NV_RS_ESC_EXPORT_TO_DMABUF_FD 0xd9
 #define NV_RS_DMABUF_EXPORT_IOCTL_SIZE 2608U
+struct nv_rs_file_map_record {
+    u64 owner;
+    void *alloc_ptr;
+    u64 page_index;
+    u64 io_phys;
+    u64 io_bytes;
+    u32 protection;
+    u32 caching;
+    bool is_io;
+};
+extern int nv_rs_file_map_insert_alloc(u64 owner, void *alloc_ptr, u64 page_index,
+                                       u32 protection, u32 caching);
+extern int nv_rs_file_map_insert_io(u64 owner, u64 io_phys, u64 io_bytes,
+                                    u32 protection, u32 caching);
+extern bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out);
+extern void *nv_rs_file_map_remove(u64 owner);
+extern u32 nv_rs_gpu_slot_activate(u32 minor, u32 gpu_id, u64 bar0, u64 bar0_size,
+                                   u64 bar1, u64 bar1_size);
+extern u32 nv_rs_gpu_slot_deactivate(u32 minor);
+extern bool nv_rs_gpu_slot_is_live_gen(u32 minor, u32 generation);
+extern bool nv_rs_gpu_slot_set_numa(u32 minor, s32 status);
+extern bool nv_rs_gpu_slot_validate_bar0(u32 minor, u32 generation, u64 offset, u64 length,
+                                         u64 *out_phys);
+extern bool nv_rs_gpu_slot_validate_bar1(u32 minor, u32 generation, u64 aligned_off,
+                                         u64 aligned_len, u64 raw_off, u64 *out_io_phys,
+                                         u64 *out_user_addr);
+
 /* The opened file is the owner of the clients allocated through it. `gpu` is the device
  * node's minor number in the Rust GPU table, or -1 for the control node. `control` is the
  * control file NV_ESC_REGISTER_FD associated with this file; the reference is held until
- * release, as the original holds the control file's reference. */
+ * release, as the original holds the control file's reference. Per-file mmap contexts live
+ * in Rust's `FileMappingLedger` (`src/nvidia/src/rmapi/alloc_registry.rs`). */
 struct nv_rs_rmapi_file {
     u64 owner;
     int gpu;
@@ -127,18 +155,6 @@ struct nv_rs_rmapi_file {
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
-    /* The mapping context NV_ESC_RM_MAP_MEMORY attached to this (control) file. Written
-     * once under nv_rs_rmapi_lock and published through `valid`; it then stays for the
-     * life of the file, as the original's nv_alloc_mapping_context_t does, and holds one
-     * use of `alloc`. */
-    struct nv_rs_rmapi_mapping {
-        struct nv_rs_rmapi_alloc *alloc;
-        u64 page_index;
-        u64 io_phys, io_bytes;
-        u32 protection, caching;
-        bool is_io;
-        int valid;
-    } mapping;
 };
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
@@ -146,7 +162,6 @@ struct nv_rs_rmapi_gpu_node {
     char bdf[32];
     bool live;
     unsigned int generation;
-    u64 bar0, bar0_size, bar1, bar1_size;
     /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
@@ -155,7 +170,6 @@ struct nv_rs_rmapi_gpu_node {
     struct pci_dev *pdev;
     u32 gpu_id;
     u32 runtime_start_users;
-    s32 numa_status;
     int minor_index;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *proc_dir;
@@ -974,21 +988,25 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
     context = target->private_data;
     if (target->f_op != &nv_rs_rmapi_operations || !alloc || page_index >= alloc->count) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (context->mapping.valid) {
-        status = NV_RS_STATUS_STATE_IN_USE;
     } else {
         struct nv_rs_rmapi_alloc *retained;
+        int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         retained = nv_rs_alloc_reg_retain(token);
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (!retained) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
             status = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            context->mapping.alloc = retained;
-            context->mapping.page_index = page_index;
-            context->mapping.protection = protection;
-            context->mapping.caching = caching;
-            smp_store_release(&context->mapping.valid, 1);
+            rc = nv_rs_file_map_insert_alloc(context->owner, retained, page_index,
+                                             protection, caching);
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (rc == 1) {
+                nv_rs_rmapi_alloc_put(retained);
+                status = NV_RS_STATUS_STATE_IN_USE;
+            } else if (rc < 0) {
+                nv_rs_rmapi_alloc_put(retained);
+                status = NV_RS_STATUS_NO_MEMORY;
+            }
         }
     }
     fput(target);
@@ -1002,7 +1020,7 @@ u32 nv_rs_rmapi_os_map_register(u64 offset, u64 length, bool write_only, s32 des
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
-    struct nv_rs_rmapi_gpu_node *node;
+    u64 io_phys = 0;
     u32 status = 0;
     if (!address || !length || ((offset | length) & ~PAGE_MASK))
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -1013,23 +1031,21 @@ u32 nv_rs_rmapi_os_map_register(u64 offset, u64 length, bool write_only, s32 des
     if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
         context->gpu >= NV_RS_RMAPI_MAX_GPUS) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (context->mapping.valid) {
-        status = NV_RS_STATUS_STATE_IN_USE;
+    } else if (!nv_rs_gpu_slot_validate_bar0((u32)context->gpu, context->generation,
+                                             offset, length, &io_phys)) {
+        status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
-        node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-        if (!node->live || node->generation != context->generation || !node->bar0 ||
-            offset > node->bar0_size || length > node->bar0_size - offset) {
-            status = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            context->mapping.alloc = NULL;
-            context->mapping.is_io = true;
-            context->mapping.io_phys = node->bar0 + offset;
-            context->mapping.io_bytes = length;
-            context->mapping.protection = write_only ? 2 : 1;
-            context->mapping.caching = 6;
-            *address = node->bar0 + offset;
-            smp_store_release(&context->mapping.valid, 1);
-        }
+        int rc;
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        rc = nv_rs_file_map_insert_io(context->owner, io_phys, length,
+                                      write_only ? 2 : 1, 6);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (rc == 0)
+            *address = io_phys;
+        else if (rc == 1)
+            status = NV_RS_STATUS_STATE_IN_USE;
+        else
+            status = NV_RS_STATUS_NO_MEMORY;
     }
     fput(target);
     return status;
@@ -1043,8 +1059,7 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
-    struct nv_rs_rmapi_gpu_node *node;
-    u64 aligned_off, aligned_len;
+    u64 aligned_off, aligned_len, io_phys = 0, user_addr = 0;
     u32 status = 0;
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -1059,23 +1074,21 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
     if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
         context->gpu >= NV_RS_RMAPI_MAX_GPUS) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (context->mapping.valid) {
-        status = NV_RS_STATUS_STATE_IN_USE;
+    } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
+                                             aligned_off, aligned_len, offset,
+                                             &io_phys, &user_addr)) {
+        status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
-        node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-        if (!node->live || node->generation != context->generation || !node->bar1 ||
-            aligned_off > node->bar1_size || aligned_len > node->bar1_size - aligned_off) {
-            status = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            context->mapping.alloc = NULL;
-            context->mapping.is_io = true;
-            context->mapping.io_phys = node->bar1 + aligned_off;
-            context->mapping.io_bytes = aligned_len;
-            context->mapping.protection = 3;
-            context->mapping.caching = 2;
-            *address = node->bar1 + offset;
-            smp_store_release(&context->mapping.valid, 1);
-        }
+        int rc;
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (rc == 0)
+            *address = user_addr;
+        else if (rc == 1)
+            status = NV_RS_STATUS_STATE_IN_USE;
+        else
+            status = NV_RS_STATUS_NO_MEMORY;
     }
     fput(target);
     return status;
@@ -1196,15 +1209,19 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
+    struct nv_rs_rmapi_alloc *mapped_alloc;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
-    if (context->gpu >= 0 && nv_rs_rmapi_gpu_nodes[context->gpu].live &&
-        nv_rs_rmapi_gpu_nodes[context->gpu].generation == context->generation)
+    if (context->gpu >= 0 &&
+        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
     /* No mapping of this file is left (a mapping holds the file): its context goes. */
-    if (context->mapping.valid && !context->mapping.is_io && context->mapping.alloc)
-        nv_rs_rmapi_alloc_put(context->mapping.alloc);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    mapped_alloc = nv_rs_file_map_remove(context->owner);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (mapped_alloc)
+        nv_rs_rmapi_alloc_put(mapped_alloc);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (context->control)
         fput(context->control);
@@ -1242,8 +1259,8 @@ static u32 nv_rs_rmapi_gpu_access(const struct nv_rs_rmapi_access *access)
     u32 mask = 0;
     int gpu;
     for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++)
-        if ((access->seen & (1u << gpu)) && nv_rs_rmapi_gpu_nodes[gpu].live &&
-            nv_rs_rmapi_gpu_nodes[gpu].generation == access->generation[gpu])
+        if ((access->seen & (1u << gpu)) &&
+            nv_rs_gpu_slot_is_live_gen((u32)gpu, access->generation[gpu]))
             mask |= 1u << gpu;
     return mask;
 }
@@ -1308,9 +1325,8 @@ static int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t 
     if (st < 0 || st > 5)
         return -EINVAL;
     mutex_lock(&nv_rs_rmapi_lock);
-    if (context->gpu >= 0 && context->gpu < NV_RS_RMAPI_MAX_GPUS &&
-        nv_rs_rmapi_gpu_nodes[context->gpu].live)
-        nv_rs_rmapi_gpu_nodes[context->gpu].numa_status = st;
+    if (context->gpu >= 0 && context->gpu < NV_RS_RMAPI_MAX_GPUS)
+        (void)nv_rs_gpu_slot_set_numa((u32)context->gpu, st);
     mutex_unlock(&nv_rs_rmapi_lock);
     return 0;
 }
@@ -1604,20 +1620,25 @@ static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f
 static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
-    const struct nv_rs_rmapi_mapping *mapping = &context->mapping;
+    struct nv_rs_file_map_record mapping;
+    struct nv_rs_rmapi_alloc *alloc;
     unsigned long address = vma->vm_start;
     u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT, index;
-    if (!smp_load_acquire(&mapping->valid))
+    bool has_map;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    has_map = nv_rs_file_map_get(context->owner, &mapping);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!has_map)
         return -EINVAL;
     if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
         return -EINVAL;
-    if (mapping->is_io) {
+    if (mapping.is_io) {
         unsigned long size = vma->vm_end - vma->vm_start;
         struct nv_rs_pci *pci = NULL;
         struct pci_dev *pdev = NULL;
         unsigned long flags;
         int rc;
-        if (!size || size > mapping->io_bytes)
+        if (!size || size > mapping.io_bytes)
             return -ERANGE;
         if (context->gpu < 0 || context->gpu >= NV_RS_RMAPI_MAX_GPUS)
             return -ENODEV;
@@ -1632,16 +1653,16 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         if (!pci && !pdev)
             return -ENODEV;
-        if (!(mapping->protection & 2)) {
+        if (!(mapping.protection & 2)) {
             nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
         }
-        if (mapping->caching == 2)
+        if (mapping.caching == 2)
             vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-        rc = remap_pfn_range(vma, vma->vm_start, mapping->io_phys >> PAGE_SHIFT,
+        rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
                              size, vma->vm_page_prot);
         if (pci)
             nv_rs_pci_put(pci);
@@ -1649,17 +1670,18 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             pci_dev_put(pdev);
         return rc;
     }
-    if (mapping->page_index + pages > mapping->alloc->count)
+    alloc = (struct nv_rs_rmapi_alloc *)mapping.alloc_ptr;
+    if (!alloc || mapping.page_index + pages > alloc->count)
         return -ERANGE;
-    if (!(mapping->protection & 2)) {
+    if (!(mapping.protection & 2)) {
         nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
     nv_rs_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
-    for (index = mapping->page_index; index < mapping->page_index + pages; index++) {
+    for (index = mapping.page_index; index < mapping.page_index + pages; index++) {
         /* On failure the caller removes the area and with it the pages inserted so far. */
-        if (vm_insert_page(vma, address, mapping->alloc->pages[index]))
+        if (vm_insert_page(vma, address, alloc->pages[index]))
             return -EAGAIN;
         address += PAGE_SIZE;
     }
@@ -1791,20 +1813,19 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     node->misc.fops = &nv_rs_rmapi_gpu_operations;
     node->misc.mode = 0666;
     mutex_lock(&nv_rs_rmapi_lock);
-    node->bar0 = gpu.bar0;
-    node->bar0_size = gpu.bar0_size;
-    node->bar1 = gpu.bar1;
-    node->bar1_size = gpu.bar1_size;
     node->read32 = NULL;
     node->release = NULL;
     node->cookie = NULL;
-    node->numa_status = 0;
     node->minor_index = minor;
     {
         unsigned long flags;
+        u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
+        node->generation = nv_rs_gpu_slot_activate((u32)minor, gpu_id,
+                                                   gpu.bar0, gpu.bar0_size,
+                                                   gpu.bar1, gpu.bar1_size);
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->pdev = pdev;
-        node->gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
+        node->gpu_id = gpu_id;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -1812,6 +1833,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     result = misc_register(&node->misc);
     if (result) {
         mutex_lock(&nv_rs_rmapi_lock);
+        node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
         node->live = false;
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
         mutex_unlock(&nv_rs_rmapi_lock);
@@ -1913,7 +1935,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
         nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-        nv_rs_rmapi_gpu_nodes[minor].generation++;
+        nv_rs_rmapi_gpu_nodes[minor].generation = nv_rs_gpu_slot_deactivate((u32)minor);
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;

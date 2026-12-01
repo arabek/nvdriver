@@ -29,9 +29,13 @@ extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
 #define NV_RS_PM_RESUME_RESTART_RUNTIME (1u << 1)
+#ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
+#else
+static char *pci_target = "*";
+#endif
 module_param(pci_target, charp, 0400);
-MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or *) for ownership/bring-up; empty acquires no GPUs");
+MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {

@@ -1647,7 +1647,29 @@ pub enum GspFirmwareChipFamily {
     Gb20y = 12,
 }
 
+/// Hardware boot mechanism used by a GSP-RM chip family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspBootMode {
+    /// VBIOS PROM FWSEC-FRTS + SEC2 Booter Load + RISC-V bootloader (Turing, Ampere, Ada).
+    FwsecBooter,
+    /// Direct RISC-V FMC BootROM handshake (Hopper, Blackwell).
+    Fmc,
+}
+
 impl GspFirmwareChipFamily {
+    /// Returns the hardware boot mechanism for this GSP-RM family, or `None` for `Null`.
+    pub const fn boot_mode(self) -> Option<GspBootMode> {
+        match self {
+            Self::Null => None,
+            Self::Tu10x | Self::Tu11x | Self::Ga100 | Self::Ga10x | Self::Ad10x => {
+                Some(GspBootMode::FwsecBooter)
+            }
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y => {
+                Some(GspBootMode::Fmc)
+            }
+        }
+    }
+
     /// Resolves the 580.178.04 `nv_firmware_chip_family_t` from a decoded [`super::chip_arch::BootId`].
     pub const fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
         use super::chip_arch::ArchFamily;

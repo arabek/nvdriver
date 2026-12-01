@@ -60,9 +60,13 @@ static bool bringup_bar1;
 module_param(bringup_bar1, bool, 0400);
 MODULE_PARM_DESC(bringup_bar1, "With bringup >= 4: during first-open stage::load while BAR2 is bound, run BAR1 KernelBus PostLoad setup, proof mapping, and unbind (notes 4231xxxx). Off: levels 1 to 9 make no BAR1 access");
 bool nv_rs_bringup_bar1(void) { return bringup_bar1; }
-static bool runtime_engines;
+#ifdef NV_RS_PCI_TEST_EDU
+static bool runtime_engines = false;
+#else
+static bool runtime_engines = true;
+#endif
 module_param(runtime_engines, bool, 0400);
-MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions; tears down on remove");
+MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);

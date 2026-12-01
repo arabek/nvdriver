@@ -412,4 +412,316 @@ mod tests {
         assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0xa2);
         assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0);
     }
+
+    #[test]
+    fn file_mapping_ledger_enforces_one_shot_publish_and_clean_release() {
+        let mut slots = [None; 4];
+        assert!(FileMappingLedger::insert_alloc(&mut slots, 0x10, 0xaa00, 3, 1, 0).is_ok());
+        // Second publish on same file owner is rejected as already-in-use (Err(true)).
+        assert_eq!(
+            FileMappingLedger::insert_io(&mut slots, 0x10, 0xf000, 0x1000, 3, 2),
+            Err(true)
+        );
+        let rec = FileMappingLedger::get(&slots, 0x10).unwrap();
+        assert!(!rec.is_io);
+        assert_eq!(rec.alloc_ptr, 0xaa00);
+        assert_eq!(rec.page_index, 3);
+
+        // IO mapping on a different file owner succeeds.
+        assert!(FileMappingLedger::insert_io(&mut slots, 0x20, 0xe000_0000, 0x2000, 2, 6).is_ok());
+        let io = FileMappingLedger::get(&slots, 0x20).unwrap();
+        assert!(io.is_io);
+        assert_eq!(io.io_phys, 0xe000_0000);
+        assert_eq!(io.io_bytes, 0x2000);
+
+        // Remove returns the record once and clears the slot.
+        assert_eq!(FileMappingLedger::remove(&mut slots, 0x10), Some(rec));
+        assert_eq!(FileMappingLedger::remove(&mut slots, 0x10), None);
+        assert_eq!(FileMappingLedger::get(&slots, 0x10), None);
+    }
+
+    #[test]
+    fn gpu_slot_ledger_tracks_generation_hot_unplug_bar_bounds_and_numa() {
+        let mut ledger = GpuSlotLedger::new();
+        let gen0 = ledger
+            .activate(
+                0,
+                0x0000_b300,
+                0xc000_0000,
+                0x100_0000,
+                0x20_0000_0000,
+                0x4_0000_0000,
+            )
+            .unwrap();
+        assert!(ledger.is_live_gen(0, gen0));
+        assert!(!ledger.is_live_gen(0, gen0 + 1));
+        assert_eq!(
+            ledger.validate_bar0_map(0, gen0, 0x1000, 0x2000),
+            Some(0xc000_1000)
+        );
+        assert_eq!(ledger.validate_bar0_map(0, gen0, 0x100_0000, 0x1000), None);
+        assert_eq!(
+            ledger.validate_bar1_map(0, gen0, 0x2000, 0x1000, 0x2200),
+            Some((0x20_0000_2000, 0x20_0000_2200))
+        );
+        assert!(ledger.set_numa_status(0, 2));
+        assert_eq!(ledger.numa_status(0), 2);
+
+        // Deactivate bumps generation so stale files with gen0 cannot match after reuse.
+        let gen1 = ledger.deactivate(0).unwrap();
+        assert_eq!(gen1, gen0 + 1);
+        assert!(!ledger.is_live_gen(0, gen0));
+        assert_eq!(ledger.validate_bar0_map(0, gen0, 0x1000, 0x1000), None);
+        let gen_reused = ledger
+            .activate(0, 0x0000_b400, 0xd000_0000, 0x100_0000, 0, 0)
+            .unwrap();
+        assert_eq!(gen_reused, gen1);
+        assert!(!ledger.is_live_gen(0, gen0));
+        assert!(ledger.is_live_gen(0, gen_reused));
+    }
+}
+
+/// One-shot per-file mmap context record owned by [`FileMappingLedger`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileMappingRecord {
+    pub owner: u64,
+    pub alloc_ptr: usize,
+    pub page_index: u64,
+    pub io_phys: u64,
+    pub io_bytes: u64,
+    pub protection: u32,
+    pub caching: u32,
+    pub is_io: bool,
+}
+
+/// Pure `#![no_std]` one-shot per-file mapping context ledger replacing
+/// `struct nv_rs_rmapi_mapping` inside `struct nv_rs_rmapi_file` in `rmapi_node.c`.
+pub struct FileMappingLedger;
+
+impl FileMappingLedger {
+    /// Attaches a system-memory allocation mapping context to `owner`.
+    /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
+    /// or `Err(false)` if `slots` is full and must be grown.
+    pub fn insert_alloc(
+        slots: &mut [Option<FileMappingRecord>],
+        owner: u64,
+        alloc_ptr: usize,
+        page_index: u64,
+        protection: u32,
+        caching: u32,
+    ) -> Result<(), bool> {
+        if owner == 0 || alloc_ptr == 0 {
+            return Err(false);
+        }
+        if slots.iter().flatten().any(|r| r.owner == owner) {
+            return Err(true);
+        }
+        let slot = slots.iter_mut().find(|s| s.is_none()).ok_or(false)?;
+        *slot = Some(FileMappingRecord {
+            owner,
+            alloc_ptr,
+            page_index,
+            io_phys: 0,
+            io_bytes: 0,
+            protection,
+            caching,
+            is_io: false,
+        });
+        Ok(())
+    }
+
+    /// Attaches a BAR0/BAR1 IO mapping context to `owner`.
+    /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
+    /// or `Err(false)` if `slots` is full and must be grown.
+    pub fn insert_io(
+        slots: &mut [Option<FileMappingRecord>],
+        owner: u64,
+        io_phys: u64,
+        io_bytes: u64,
+        protection: u32,
+        caching: u32,
+    ) -> Result<(), bool> {
+        if owner == 0 || io_bytes == 0 {
+            return Err(false);
+        }
+        if slots.iter().flatten().any(|r| r.owner == owner) {
+            return Err(true);
+        }
+        let slot = slots.iter_mut().find(|s| s.is_none()).ok_or(false)?;
+        *slot = Some(FileMappingRecord {
+            owner,
+            alloc_ptr: 0,
+            page_index: 0,
+            io_phys,
+            io_bytes,
+            protection,
+            caching,
+            is_io: true,
+        });
+        Ok(())
+    }
+
+    pub fn get(slots: &[Option<FileMappingRecord>], owner: u64) -> Option<FileMappingRecord> {
+        slots.iter().flatten().find(|r| r.owner == owner).copied()
+    }
+
+    pub fn remove(
+        slots: &mut [Option<FileMappingRecord>],
+        owner: u64,
+    ) -> Option<FileMappingRecord> {
+        for slot in slots.iter_mut() {
+            if let Some(rec) = *slot {
+                if rec.owner == owner {
+                    *slot = None;
+                    return Some(rec);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Maximum RMAPI GPU minor slots (matching `NV_RS_RMAPI_MAX_GPUS`).
+pub const MAX_GPU_SLOTS: usize = 32;
+
+/// Pure `#![no_std]` per-minor GPU slot lifecycle, generation, BAR bounds, and NUMA state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuSlotState {
+    pub live: bool,
+    pub generation: u32,
+    pub gpu_id: u32,
+    pub bar0: u64,
+    pub bar0_size: u64,
+    pub bar1: u64,
+    pub bar1_size: u64,
+    pub numa_status: i32,
+}
+
+pub struct GpuSlotLedger {
+    slots: [GpuSlotState; MAX_GPU_SLOTS],
+}
+
+impl Default for GpuSlotLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuSlotLedger {
+    pub const fn new() -> Self {
+        const EMPTY: GpuSlotState = GpuSlotState {
+            live: false,
+            generation: 0,
+            gpu_id: 0,
+            bar0: 0,
+            bar0_size: 0,
+            bar1: 0,
+            bar1_size: 0,
+            numa_status: 0,
+        };
+        Self {
+            slots: [EMPTY; MAX_GPU_SLOTS],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate(
+        &mut self,
+        minor: usize,
+        gpu_id: u32,
+        bar0: u64,
+        bar0_size: u64,
+        bar1: u64,
+        bar1_size: u64,
+    ) -> Option<u32> {
+        let s = self.slots.get_mut(minor)?;
+        s.gpu_id = gpu_id;
+        s.bar0 = bar0;
+        s.bar0_size = bar0_size;
+        s.bar1 = bar1;
+        s.bar1_size = bar1_size;
+        s.numa_status = 0;
+        s.live = true;
+        Some(s.generation)
+    }
+
+    pub fn deactivate(&mut self, minor: usize) -> Option<u32> {
+        let s = self.slots.get_mut(minor)?;
+        if !s.live {
+            return None;
+        }
+        s.live = false;
+        s.generation = s.generation.wrapping_add(1);
+        Some(s.generation)
+    }
+
+    #[inline]
+    pub fn is_live_gen(&self, minor: usize, generation: u32) -> bool {
+        self.slots
+            .get(minor)
+            .is_some_and(|s| s.live && s.generation == generation)
+    }
+
+    #[inline]
+    pub fn generation(&self, minor: usize) -> u32 {
+        self.slots.get(minor).map_or(0, |s| s.generation)
+    }
+
+    pub fn set_numa_status(&mut self, minor: usize, status: i32) -> bool {
+        let Some(s) = self.slots.get_mut(minor) else {
+            return false;
+        };
+        if !s.live {
+            return false;
+        }
+        s.numa_status = status;
+        true
+    }
+
+    pub fn numa_status(&self, minor: usize) -> i32 {
+        self.slots
+            .get(minor)
+            .filter(|s| s.live)
+            .map_or(0, |s| s.numa_status)
+    }
+
+    pub fn validate_bar0_map(
+        &self,
+        minor: usize,
+        generation: u32,
+        offset: u64,
+        length: u64,
+    ) -> Option<u64> {
+        let s = self.slots.get(minor)?;
+        if !s.live
+            || s.generation != generation
+            || s.bar0 == 0
+            || offset > s.bar0_size
+            || length > s.bar0_size - offset
+        {
+            return None;
+        }
+        Some(s.bar0 + offset)
+    }
+
+    pub fn validate_bar1_map(
+        &self,
+        minor: usize,
+        generation: u32,
+        aligned_off: u64,
+        aligned_len: u64,
+        raw_off: u64,
+    ) -> Option<(u64, u64)> {
+        let s = self.slots.get(minor)?;
+        if !s.live
+            || s.generation != generation
+            || s.bar1 == 0
+            || aligned_off > s.bar1_size
+            || aligned_len > s.bar1_size - aligned_off
+        {
+            return None;
+        }
+        Some((s.bar1 + aligned_off, s.bar1 + raw_off))
+    }
 }
