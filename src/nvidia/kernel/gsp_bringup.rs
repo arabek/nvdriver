@@ -1737,11 +1737,21 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     if level == 0 {
         return Err(-95);
     }
-    // GA10x boots through FWSEC-FRTS, Booter and the RISC-V bootloader, and talks to GSP-RM through its shared-memory
-    // queues (ga10x_gsp.rs); the GPU is run by GSP-RM with the kernel-side RM in ga10x*.rs and gsp_route.rs.
-    // `ga10x_gsp=0` leaves GA10x to the path below.
+    // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x) boot through the unified
+    // VBIOS PROM -> FWSEC-FRTS -> SEC2 Booter Load -> RISC-V bootloader -> split-RM path
+    // (`ga10x*.rs` + `gsp_route.rs`) so every RTX 20/30/40 and A100 gets full CPU-side
+    // VAS/TSG/channel/UVM/event support for CUDA, P2P, and NCCL.
+    // Hopper (GH100) and Blackwell (GB10x/GB20x) continue below through FMC boot.
     #[cfg(not(nv_rs_edu_guest))]
-    if fw_family == GspFirmwareChipFamily::Ga10x && crate::ga10x::gsp_enabled() {
+    if matches!(
+        fw_family,
+        GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100
+            | GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+    ) && crate::ga10x::gsp_enabled()
+    {
         return crate::ga10x::open(pci, level);
     }
 
