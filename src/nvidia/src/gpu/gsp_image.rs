@@ -564,6 +564,38 @@ mod tests {
         assert!(fw.signature_for(&tu102, true).is_none());
     }
 
+    /// Opt-in check against a real container on disk, e.g.
+    /// `NV_RS_GSP_CONTAINER=/lib/firmware/nvidia/620.73.04/gsp_ga10x.bin`. Skipped when unset.
+    #[test]
+    fn real_container_parses_and_sizes() {
+        use super::{accepted_fw_versions, GspAbiVersion};
+        use crate::gpu::gsp_boot::GspRadix3Layout;
+        let Ok(path) = std::env::var("NV_RS_GSP_CONTAINER") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read container");
+        let fw = GspFirmware::parse(&bytes).expect("parse container");
+        let raw = fw.fwversion().expect("fwversion section");
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let version = core::str::from_utf8(&raw[..end]).expect("utf8 fwversion");
+        assert!(
+            fw.validate_version_any(accepted_fw_versions(GspAbiVersion::R620)),
+            "{version} is not an R620 release"
+        );
+        assert!(
+            !fw.validate_version_any(accepted_fw_versions(GspAbiVersion::R580)),
+            "{version} must not be loadable under R580"
+        );
+        let image = fw.fwimage().expect("fwimage section");
+        let layout = GspRadix3Layout::compute(image.len() as u64).expect("radix3 sizing");
+        std::eprintln!(
+            "{path}: fwversion={version} fwimage={} radix3_total={} sections={}",
+            image.len(),
+            layout.total_bytes(),
+            fw.section_count()
+        );
+    }
+
     #[test]
     fn r620_sessions_cover_both_620_patch_releases() {
         use super::{
