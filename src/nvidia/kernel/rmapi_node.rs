@@ -833,12 +833,14 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
-/// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine.
+/// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
+/// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
+    vram_bytes: u64,
 ) {
     extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -852,13 +854,26 @@ pub(crate) unsafe fn activate_legacy_runtime(
     if gpu_id == u32::MAX {
         return;
     }
+    let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
+        vram_bytes
+    } else {
+        16 * 1024 * 1024 * 1024
+    };
+    let reserved = (total_vram / 8).min(512 * 1024 * 1024);
+    let user_top = total_vram.saturating_sub(reserved);
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
-            last: 0x3_dfff_ffff,
+            last: user_top.saturating_sub(1),
         });
     }
-    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(gpu_id, pci, profile, main_ctx_size);
+    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+        gpu_id,
+        pci,
+        profile,
+        main_ctx_size,
+        total_vram,
+    );
     crate::modeset_ffi::register_live_gpu(gpu_id);
 }
 
