@@ -260,6 +260,9 @@ impl DmaBuffer {
 struct KernelSequencerHost<'a> {
     regs: &'a mut LockedGpuRegisters,
     reg_save_area: [u32; 8],
+    dma: &'a mut LinuxDma,
+    cmdq_dma: &'a DmaBuffer,
+    msgq_dma: &'a DmaBuffer,
 }
 
 impl RegisterIo for KernelSequencerHost<'_> {
@@ -268,6 +271,25 @@ impl RegisterIo for KernelSequencerHost<'_> {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.regs.write32(offset, value)
+    }
+    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
+        // Publish the payload before the caller rings the producer index.
+        unsafe {
+            self.dma
+                .write_backing(&self.cmdq_dma.backing, 0, ring)
+                .map_err(|_| NvStatus(0x40))?;
+        }
+        self.dma
+            .flush_backing(&self.cmdq_dma.backing)
+            .map_err(|_| NvStatus(0x40))
+    }
+    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
+        // Copy device-written messages into the CPU ring before decoding.
+        unsafe {
+            self.dma
+                .read_backing(&self.msgq_dma.backing, 0, ring)
+                .map_err(|_| NvStatus(0x40))
+        }
     }
 }
 
@@ -288,13 +310,42 @@ impl SequencerHost for KernelSequencerHost<'_> {
     }
 }
 
-/// Live PCI BAR0 + sequencer host used by `GspRpcSession` under `nv_rs_rmapi_lock`.
-struct GspPciHost {
-    pci: *mut c_void,
-    reg_save_area: [u32; 8],
+/// DMA-backed queue sync shared by the live and boot hosts.
+struct GspQueueDma<'a> {
+    dma: &'a mut LinuxDma,
+    cmdq: &'a DmaBuffer,
+    msgq: &'a DmaBuffer,
 }
 
-impl RegisterIo for GspPciHost {
+impl GspQueueDma<'_> {
+    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
+        unsafe {
+            self.dma
+                .write_backing(&self.cmdq.backing, 0, ring)
+                .map_err(|_| NvStatus(0x40))?;
+        }
+        self.dma
+            .flush_backing(&self.cmdq.backing)
+            .map_err(|_| NvStatus(0x40))
+    }
+
+    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
+        unsafe {
+            self.dma
+                .read_backing(&self.msgq.backing, 0, ring)
+                .map_err(|_| NvStatus(0x40))
+        }
+    }
+}
+
+/// Live PCI BAR0 + sequencer host used by `GspRpcSession` under `nv_rs_rmapi_lock`.
+struct GspPciHost<'a> {
+    pci: *mut c_void,
+    reg_save_area: [u32; 8],
+    queue: Option<GspQueueDma<'a>>,
+}
+
+impl RegisterIo for GspPciHost<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         if self.pci.is_null() {
             return Err(NvStatus(0x40));
@@ -319,9 +370,19 @@ impl RegisterIo for GspPciHost {
             Err(NvStatus(0x40))
         }
     }
+    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
+        self.queue
+            .as_mut()
+            .map_or(Ok(()), |queue| queue.publish_cmdq(ring))
+    }
+    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
+        self.queue
+            .as_mut()
+            .map_or(Ok(()), |queue| queue.refresh_msgq(ring))
+    }
 }
 
-impl SequencerHost for GspPciHost {
+impl SequencerHost for GspPciHost<'_> {
     fn delay_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
     }
@@ -376,7 +437,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         function: u32,
         tx_payload: &[u8],
@@ -401,7 +462,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         function: u32,
         tx_payload: &[u8],
@@ -504,7 +565,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -540,7 +601,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -587,7 +648,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -636,7 +697,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -672,7 +733,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -701,7 +762,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -735,7 +796,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &[u8],
+        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -796,28 +857,30 @@ impl LiveGspSession {
     }
 
     #[inline(never)]
-    fn sync_cmdq_to_dma(&mut self) {
-        if let (Some(dma), Some(cmdq_dma)) = (self.dma.as_mut(), self.cmdq_dma.as_ref()) {
-            if !self.workspace.is_null() {
-                let ws = unsafe { &*self.workspace };
-                let _ = unsafe { dma.write_backing(&cmdq_dma.backing, 0, &ws.cmdq) };
-                let _ = dma.flush_backing(&cmdq_dma.backing);
-            }
-        }
-    }
-
-    #[inline(never)]
     fn teardown(&mut self) {
         if self.active && !self.pci.is_null() && !self.workspace.is_null() {
+            let queue = match (
+                self.dma.as_mut(),
+                self.cmdq_dma.as_ref(),
+                self.msgq_dma.as_ref(),
+            ) {
+                (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
+                    dma,
+                    cmdq,
+                    msgq,
+                }),
+                _ => None,
+            };
             let mut host = GspPciHost {
                 pci: self.pci,
                 reg_save_area: [0; 8],
+                queue,
             };
             let ws = unsafe { &mut *self.workspace };
             let st = self.engine.unloading_guest_driver(
                 &mut host,
                 &mut ws.cmdq,
-                &ws.msgq,
+                &mut ws.msgq,
                 &mut ws.scratch,
                 &mut ws.tx_payload,
                 &mut ws.rx_payload,
@@ -825,7 +888,6 @@ impl LiveGspSession {
                 false,
                 0,
             );
-            self.sync_cmdq_to_dma();
             let note_val = match st {
                 Ok(s) => s.0,
                 Err(s) => 0x8000_0000 | s.0,
@@ -975,9 +1037,22 @@ pub fn forward_escape(
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
+    let queue = match (
+        session.dma.as_mut(),
+        session.cmdq_dma.as_ref(),
+        session.msgq_dma.as_ref(),
+    ) {
+        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
+            dma,
+            cmdq,
+            msgq,
+        }),
+        _ => None,
+    };
     let mut host = GspPciHost {
         pci: session.pci,
         reg_save_area: [0; 8],
+        queue,
     };
     let ws = unsafe { &mut *session.workspace };
     let status = match escape {
@@ -990,7 +1065,7 @@ pub fn forward_escape(
                 .rm_free(
                     &mut host,
                     &mut ws.cmdq,
-                    &ws.msgq,
+                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1011,7 +1086,7 @@ pub fn forward_escape(
                 .rm_control(
                     &mut host,
                     &mut ws.cmdq,
-                    &ws.msgq,
+                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1037,7 +1112,7 @@ pub fn forward_escape(
                     .alloc_root(
                         &mut host,
                         &mut ws.cmdq,
-                        &ws.msgq,
+                        &mut ws.msgq,
                         &mut ws.scratch,
                         &mut ws.tx_payload,
                         &mut ws.rx_payload,
@@ -1052,7 +1127,7 @@ pub fn forward_escape(
                     .rm_alloc(
                         &mut host,
                         &mut ws.cmdq,
-                        &ws.msgq,
+                        &mut ws.msgq,
                         &mut ws.scratch,
                         &mut ws.tx_payload,
                         &mut ws.rx_payload,
@@ -1083,7 +1158,7 @@ pub fn forward_escape(
                 .rm_dup_object(
                     &mut host,
                     &mut ws.cmdq,
-                    &ws.msgq,
+                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1110,7 +1185,7 @@ pub fn forward_escape(
                 .map_memory_dma(
                     &mut host,
                     &mut ws.cmdq,
-                    &ws.msgq,
+                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1125,9 +1200,6 @@ pub fn forward_escape(
         }
         _ => None,
     };
-    if status.is_some() {
-        session.sync_cmdq_to_dma();
-    }
     status
 }
 
@@ -1276,6 +1348,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         let mut host = KernelSequencerHost {
             regs: &mut guard,
             reg_save_area: [0; 8],
+            dma: &mut dma,
+            cmdq_dma: &cmdq_dma,
+            msgq_dma: &msgq_dma,
         };
         let outcome = gsp_transport::execute_gsp_boot(
             &mut host,
@@ -1286,11 +1361,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             &mut state.scratch,
         )
         .map_err(status_errno)?;
-        unsafe {
-            dma.write_backing(&cmdq_dma.backing, 0, &state.cmdq)
-                .map_err(|e| e.0)?;
-        }
-        let _ = dma.flush_backing(&cmdq_dma.backing);
+        drop(host);
         unsafe {
             nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, outcome.sequencer_cmds_executed);
             nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
@@ -1333,21 +1404,33 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                         reg_cfg,
                         &mut ws.tx_payload,
                     ) {
+                        let queue = match (
+                            session.dma.as_mut(),
+                            session.cmdq_dma.as_ref(),
+                            session.msgq_dma.as_ref(),
+                        ) {
+                            (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
+                                dma,
+                                cmdq,
+                                msgq,
+                            }),
+                            _ => None,
+                        };
                         let mut host = GspPciHost {
                             pci: session.pci,
                             reg_save_area: [0; 8],
+                            queue,
                         };
                         let _ = session.engine.rpc_call(
                             &mut host,
                             &mut ws.cmdq,
-                            &ws.msgq,
+                            &mut ws.msgq,
                             &mut ws.scratch,
                             func::SET_REGISTRY,
                             &ws.tx_payload[..reg_len],
                             &mut ws.rx_payload,
                             0,
                         );
-                        session.sync_cmdq_to_dma();
                     }
                 }
             }
