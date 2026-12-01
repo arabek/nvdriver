@@ -1036,6 +1036,7 @@ impl LiveGspSession {
             let mut host = GspPciHost {
                 pci: self.pci,
                 reg_save_area: [0; 8],
+                queue: None,
             };
             reset_gsp_falcon(&mut host).is_ok()
         };
@@ -1138,6 +1139,7 @@ impl GspSessionPool {
                 let mut host = GspPciHost {
                     pci,
                     reg_save_area: [0; 8],
+                    queue: None,
                 };
                 reset_gsp_falcon(&mut host).is_ok()
             };
