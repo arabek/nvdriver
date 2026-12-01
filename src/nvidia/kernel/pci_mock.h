@@ -49,6 +49,10 @@ static u32 mmio[NV_RS_PCI_MOCK_MMIO_DWORDS],config_space[1024];
 static unsigned int config_reads;
 static int config_read_error;
 #define WARN_ON_ONCE(v) ((v)?(++warnings,true):false)
+/* Kernel log lines: counted, not printed. */
+static int dev_infos,dev_warns;
+#define dev_info(d,...) ((void)(d),++dev_infos)
+#define dev_warn(d,...) ((void)(d),++dev_warns)
 static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
@@ -75,7 +79,7 @@ static void*pci_iomap_range(struct pci_dev*p,int bar,unsigned long offset,unsign
 static void pci_iounmap(struct pci_dev*p,void*mem){assert(mem==mmio&&p->mappings);p->mappings--;}
 static int dma_set_mask_and_coherent(struct device*d,u64 mask){if(fail_at==5)return -EIO;d->mask=mask;d->stream=mask;return 0;}
 /* `mask` is the coherent mask, `stream` the streaming one. */
-static int dma_set_mask(struct device*d,u64 mask){d->stream=mask;return 0;}
+static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->stream=mask;return 0;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){p->master=true;}
