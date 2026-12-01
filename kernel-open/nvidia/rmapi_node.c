@@ -83,6 +83,24 @@ extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
+/* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
+ * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: the UVM lock, then this
+ * one, never the other way round (nothing under this lock takes the UVM lock). */
+void nv_rs_rmapi_node_lock(void);
+void nv_rs_rmapi_node_lock(void)
+{
+    mutex_lock(&nv_rs_rmapi_lock);
+}
+int nv_rs_rmapi_node_trylock(void);
+int nv_rs_rmapi_node_trylock(void)
+{
+    return mutex_trylock(&nv_rs_rmapi_lock);
+}
+void nv_rs_rmapi_node_unlock(void);
+void nv_rs_rmapi_node_unlock(void)
+{
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
 static void *nv_rs_rmapi_state;
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_REGISTER_FD 0xc9
@@ -1575,6 +1593,25 @@ void nv_rs_rmapi_file_post(u64 owner)
     set_bit(0, &context->events);
     wake_up_interruptible(&context->wait);
 }
+
+/* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
+ * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
+ * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
+ * the number of non-stall events registered on the GPU. */
+#ifndef NV_RS_PCI_TEST_EDU /* the guest test module has no GA10x / GV100 event code */
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask);
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
+{
+    extern u32 nv_rs_gpu_events(void *node, u32 gpu, u32 mask);
+    int n;
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock))
+        return -EBUSY;
+    n = nv_rs_rmapi_state ? (int)nv_rs_gpu_events(nv_rs_rmapi_state, gpu, mask) : 0;
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return n;
+}
+#endif
 
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
