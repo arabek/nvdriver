@@ -1737,6 +1737,11 @@ fn boot_maxwell_pascal_pre_gsp(
             fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
         }
         unsafe {
+            // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
+            // again at stop, so the caller must own it across activate, park and
+            // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
+            // it this thread exits holding the lock and the next remove deadlocks.
+            let _api = ApiGuard::acquire();
             crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             nv_rs_runtime_park(pci);
