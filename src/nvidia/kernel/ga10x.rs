@@ -466,13 +466,13 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
 fn publish_facts(gpu_id: u32) {
-    let Some(g) = get(gpu_id) else { return };
-    let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
-    unsafe {
-        nv_rs_rmapi_node_lock();
-        crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid);
-        nv_rs_rmapi_node_unlock();
+    // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
+    unsafe { nv_rs_rmapi_node_lock() };
+    if let Some(g) = get(gpu_id) {
+        let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
     }
+    unsafe { nv_rs_rmapi_node_unlock() };
 }
 
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
