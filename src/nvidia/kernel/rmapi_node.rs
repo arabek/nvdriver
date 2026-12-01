@@ -1780,20 +1780,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
 
 /// Sets the GSP-RM wire protocol ABI version (`620` = 620.70.06 MCTP+NVDM default,
 /// `580` = 580.178.04 legacy).
+///
+/// Returns `false` when `gsp_abi_ver` is neither `580` nor `620`; the active ABI is
+/// then left unchanged, so an out-of-range `gsp_abi` module parameter keeps the
+/// default framing instead of silently selecting the 620 wire protocol.
 #[no_mangle]
-pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) {
+pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let abi = if gsp_abi_ver == 580 {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
-        } else {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
-        };
-        crate::gsp_bringup::set_gsp_abi(abi);
+        match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
+            Some(abi) => {
+                crate::gsp_bringup::set_gsp_abi(abi);
+                true
+            }
+            None => false,
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = gsp_abi_ver;
+        true
     }
 }
 

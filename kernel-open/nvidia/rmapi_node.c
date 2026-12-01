@@ -67,7 +67,7 @@ extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
 extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
-extern void nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
+extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
@@ -1880,7 +1880,9 @@ int nv_rs_rmapi_node_init(void)
             pci_dev_put(bridge);
         }
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
-        nv_rs_rmapi_set_gsp_abi(gsp_abi);
+        if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
+            pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
+                    gsp_abi);
         if (driver_version && *driver_version)
             nv_rs_rmapi_set_driver_version(driver_version, strlen(driver_version));
     }
