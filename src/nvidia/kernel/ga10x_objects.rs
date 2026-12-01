@@ -619,9 +619,11 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     } else {
         None
     };
+    // whether GSP-RM may hold the golden client (and so the buffers below it)
+    let mut client = false;
     let r = match (main, patch, inst, userd, chid, st, mthd) {
         (Some(main), Some(patch), Some(inst), Some(userd), Some(chid), Ok(0), Some(mthd)) => {
-            golden_run(g, main, patch, inst, userd, chid as u32, mthd, size)
+            golden_run(g, main, patch, inst, userd, chid as u32, mthd, size, &mut client)
         }
         _ => {
             ga10x_gsp::error(
@@ -635,9 +637,9 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
             Err(ENOMEM)
         }
     };
-    // all of it was GSP-RM's to keep only until the free of its client
-    let st2 = g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT);
-    if st2 == Ok(0) {
+    // all of it was GSP-RM's to keep only until the free of its client; without a client GSP-RM never had any of it
+    let released = !client || g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) == Ok(0);
+    if released {
         if let Some(i) = g
             .objs
             .vas
@@ -674,6 +676,7 @@ fn golden_run(
     chid: u32,
     mthd: u64,
     mthd_size: u64,
+    client: &mut bool,
 ) -> Result<(), i32> {
     // VAs as NVIDIA's kernel side used: main, patch, bundle CB, pagepool, attribute CB, RTV, FECS event, priv access
     // map (not mapped), unrestricted priv access map
@@ -699,8 +702,11 @@ fn golden_run(
         let p = &mut pb.get()[..120];
         fw::wr32(p, 0, GOLD_CLIENT).map_err(|_| EINVAL)?;
         fw::wr32(p, 4, u32::MAX).map_err(|_| EINVAL)?;
+        // from here GSP-RM may have the client (a transport error leaves that open); a refusal says it has not
+        *client = true;
         let st = g.rm_alloc(GOLD_CLIENT, 0, GOLD_CLIENT, 0, p)?;
         if st != 0 {
+            *client = false;
             return fail(g, b"golden: client (status)\0", st);
         }
     }
