@@ -1648,6 +1648,10 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let pci = lease.pci_token();
     unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+        }
+        let _ = nv_rs_pci_bus_master(pci, true);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
     }
@@ -1657,17 +1661,21 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. Real VRAM sizing (`_nv041678rm`: NV_PFB_CSTATUS 0x1183a4 << 20),
-    //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) probe.
-    let vram_cstatus = guard
-        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PFB_CSTATUS_VRAM_MB)
-        .unwrap_or(0);
-    let vram_bytes = nv_rs_core::gpu::legacy_hal::mmu_v1::vram_bytes_from_cstatus(vram_cstatus)
-        .unwrap_or(16 * 1024 * 1024 * 1024);
+    // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
+    //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
+    let family = if profile.id.is_pascal() {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
+    } else if profile.hal_index <= 1 {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
+    } else {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+    };
+    let vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
+        guard.read(reg).ok()
+    })
+    .unwrap_or(16 * 1024 * 1024 * 1024);
     let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
-    let _ptop_info0 = guard
-        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE)
-        .unwrap_or(0);
+    let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
 
     // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
     //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query.
@@ -1708,6 +1716,10 @@ fn boot_maxwell_pascal_pre_gsp(
         && fecs_size != u32::MAX
         && (fecs_size & 0xffff_0000) != 0xbadf_0000
     {
+        // Trigger golden GR context save via FECS when FECS responded with a valid image size.
+        let save_ops =
+            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
+        let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
         u64::from(fecs_size)
     } else {
         0x18_0000

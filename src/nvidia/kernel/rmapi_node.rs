@@ -907,11 +907,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
         };
         let reserved = (total_vram / 8).min(512 * 1024 * 1024);
         let user_top = total_vram.saturating_sub(reserved);
+        let mut legacy_uuid = [0u8; 16];
+        let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: user_top.saturating_sub(1),
             });
+            legacy_uuid = facts.uuid;
+            legacy_pci_dev_id = facts.pci_device_id;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
@@ -919,6 +923,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
             profile,
             main_ctx_size,
             total_vram,
+        );
+        crate::uvm_interface_ffi::register_live_gv100(
+            gpu_id,
+            legacy_uuid,
+            legacy_pci_dev_id,
+            total_vram,
+            0,
+            0,
+            0,
+            0,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
     }

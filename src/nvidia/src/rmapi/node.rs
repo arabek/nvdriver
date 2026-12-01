@@ -596,6 +596,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Some(object) => object,
                 None => return status::INVALID_STATE,
             },
+            // Maxwell (`0xb06f`) / Pascal (`0xc06f`) pre-Volta CUDA maps the channel handle
+            // directly via NV_ESC_RM_MAP_MEMORY to get its BAR1 USERD doorbell page.
+            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
+                Some((gpu, userd)) if userd != 0 => memory::Object {
+                    client,
+                    handle,
+                    gpu,
+                    size: 0x1000,
+                    backing: Backing::Video {
+                        offset: userd & !0x1ff,
+                        bytes: 0x1000,
+                        page: 0x1000,
+                        pte_kind: 0,
+                    },
+                    p2p: 0,
+                    duped: false,
+                },
+                _ => return status::NOT_SUPPORTED,
+            },
             Kind::Device | Kind::Subdevice => return status::INVALID_OBJECT_PARENT,
             // A class without a CPU mapping.
             _ => return status::NOT_SUPPORTED,

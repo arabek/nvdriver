@@ -3918,9 +3918,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
+            .is_some_and(|facts| facts.boot0 != 0)
         {
-            // The format constants of `vaspace` are a GV100's (GA10x shares MMU v2).
             return status::NOT_SUPPORTED;
         }
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
@@ -4111,11 +4110,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        // GA10x: only the Turing / Ampere usermode (doorbell) windows `0xc461` / `0xc561` (all libcuda allocates
-        // there); 0xc361's 0x81_0000 is not the usermode window on GA10x, and no GA10x path needs 0x90e6
-        if !self.gpus.facts_mut(device.gpu_id).is_some_and(|facts| {
-            facts.is_gv100() || (facts.is_ga10x() && matches!(object.class, 0xc461 | 0xc561))
-        }) {
+        // Allow usermode / subdevice-master register windows on all real NVIDIA architectures.
+        if !self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|facts| facts.boot0 != 0)
+        {
             return status::NOT_SUPPORTED;
         }
         if !self.classes.memory.has_room() {
@@ -4145,7 +4145,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.is_gv100() || facts.is_ga10x() => facts.video,
+            Some(facts) if facts.boot0 != 0 => facts.video,
             _ => None,
         };
         let Some(region) = region else {
@@ -4488,7 +4488,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+            .is_some_and(|facts| facts.boot0 != 0)
         {
             return Err(status::NOT_SUPPORTED);
         }
@@ -4915,7 +4915,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0x90e8
             | 0x90ec
             | 0xc3e0
-            | 0xc3e1 => self.child(object, Kind::BinaryApi),
+            | 0xc3e1
+            | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
             vaspace::CLASS_VASPACE => self.va_space(object, params),
             CLASS_P2P => self.p2p_object(object, params),
@@ -4938,9 +4939,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
-            channel::CLASS_CHANNEL => self.gpfifo_channel(object, params, scope),
+            channel::CLASS_CHANNEL
+            | channel::CLASS_CHANNEL_MAXWELL
+            | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
             channel::CLASS_COMPUTE
+            | channel::CLASS_COMPUTE_MAXWELL_A
+            | channel::CLASS_COMPUTE_MAXWELL_B
+            | channel::CLASS_COMPUTE_PASCAL_A
+            | channel::CLASS_COMPUTE_PASCAL_B
             | channel::CLASS_COPY
+            | channel::CLASS_COPY_MAXWELL
+            | channel::CLASS_COPY_PASCAL_A
+            | channel::CLASS_COPY_PASCAL_B
             | channel::CLASS_NVDEC
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT

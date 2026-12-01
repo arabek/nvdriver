@@ -56,6 +56,49 @@ impl Discovered {
         self.wpr
     }
 }
+/// 3-tier VRAM sizing across Maxwell–Blackwell (`_nv005925rm`):
+/// - Maxwell (`GM10x`/`GM20x`, `_nv041677rm`): `NV_PFB_FBPA_CSTATUS` (`0x10f20c`, MB in `[19:0]`).
+/// - Pascal/Volta/Turing (`GP10x`/`GV100`/`TU10x`, `_nv041679rm`): `0x100ce0` bitfield (`usable_bytes`).
+/// - Ampere+ (`GA100+`, `_nv041678rm`): `0x1183a4` (MB in `[19:0]` `<< 20`).
+pub fn read_vram_bytes_for_family(
+    family: crate::gpu::chip_arch::ArchFamily,
+    mut read32: impl FnMut(u32) -> Option<u32>,
+) -> Option<u64> {
+    use crate::gpu::chip_arch::ArchFamily;
+    let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
+    let bytes = match family {
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
+            if let Some(raw) = read32(0x0010_f20c).filter(|&v| valid(v)) {
+                let mb = u64::from(raw & 0x000f_ffff);
+                if mb >= 64 {
+                    mb << 20
+                } else {
+                    usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+                }
+            } else {
+                usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+            }
+        }
+        ArchFamily::Pascal | ArchFamily::Volta | ArchFamily::Turing => {
+            usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+        }
+        ArchFamily::Ampere
+        | ArchFamily::Ada
+        | ArchFamily::Hopper
+        | ArchFamily::Blackwell1
+        | ArchFamily::Blackwell2
+        | ArchFamily::Rubin => {
+            let raw = read32(0x0011_83a4).filter(|&v| valid(v))?;
+            u64::from(raw & 0x000f_ffff) << 20
+        }
+    };
+    if (0x0400_0000..=(1u64 << 42)).contains(&bytes) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
