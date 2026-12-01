@@ -603,12 +603,14 @@ void nv_rs_pci_fifo_irq_unlock(struct nv_rs_pci *p, unsigned long flags)
 
 void nv_rs_pci_context_wc_flush(void)
 {
-#if defined(CONFIG_X86_64) || defined(NV_RS_PCI_HOST_FIXTURE)
+#if defined(CONFIG_X86_64) || (defined(NV_RS_PCI_HOST_FIXTURE) && defined(__x86_64__))
     __asm__ __volatile__("sfence" ::: "memory");
-#elif defined(CONFIG_ARM64)
+#elif defined(CONFIG_ARM64) || (defined(NV_RS_PCI_HOST_FIXTURE) && defined(__aarch64__))
     __asm__ __volatile__("dsb st" ::: "memory");
+#elif defined(NV_RS_PCI_HOST_FIXTURE)
+    __sync_synchronize();
 #else
-    mb();
+    wmb();
 #endif
 }
 
