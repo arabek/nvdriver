@@ -39,10 +39,40 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
+pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
+pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
+pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
+pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
+pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
+pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
+pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
+pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
+pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC: u32 = 0xc3b7;
+
+#[inline]
+pub const fn is_compute_class(class: u32) -> bool {
+    matches!(
+        class,
+        CLASS_COMPUTE
+            | CLASS_COMPUTE_MAXWELL_A
+            | CLASS_COMPUTE_MAXWELL_B
+            | CLASS_COMPUTE_PASCAL_A
+            | CLASS_COMPUTE_PASCAL_B
+    )
+}
+
+#[inline]
+pub const fn is_copy_class(class: u32) -> bool {
+    matches!(
+        class,
+        CLASS_COPY | CLASS_COPY_MAXWELL | CLASS_COPY_PASCAL_A | CLASS_COPY_PASCAL_B
+    )
+}
 /// Internal classes the constructors allocate themselves: the two graphics context
 /// objects of a group and the physical channel (`PHYSICAL_CHANNEL_GPFIFO`).
 pub const CLASS_GROUP_CONTEXT: u32 = 0x93;
@@ -1002,6 +1032,15 @@ impl<A: RmAlloc> Table<A> {
             .copied()
     }
     #[inline]
+    pub fn channel_userd(&self, client: u32, handle: u32) -> Option<(u32, u64)> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|c| c.client == client && c.handle == handle)
+            .map(|c| (c.gpu, c.userd))
+    }
+
+    #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
         self.channels
             .iter()
@@ -1890,7 +1929,7 @@ impl<A: RmAlloc> Table<A> {
         // The class descriptor: 0xc3b5 is chosen by its parameters
         // (`kceGetEngineDescFromAllocParams`), 0xc3c0 by the class alone.
         let (descriptor, engine_type) = match request.class {
-            CLASS_COPY if request.params.len() >= 8 => {
+            c if is_copy_class(c) && request.params.len() >= 8 => {
                 let (version, value) = (word(request.params, 0), word(request.params, 4));
                 let index = match version {
                     // The field is the copy-engine index.
@@ -1915,8 +1954,8 @@ impl<A: RmAlloc> Table<A> {
             }
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
-            CLASS_COPY => (ENGDESC_COPY, ENGINE_COPY0),
-            CLASS_COMPUTE => (ENGDESC_GR0, ENGINE_GR0),
+            c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
+            c if is_compute_class(c) => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
@@ -1963,13 +2002,13 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
-        if request.class == CLASS_COMPUTE {
+        if is_compute_class(request.class) {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
             };
             let first_in_group = !self.objects.iter().flatten().any(|object| {
                 object.client == request.client
-                    && object.class == CLASS_COMPUTE
+                    && is_compute_class(object.class)
                     && self
                         .channels
                         .iter()
@@ -2030,7 +2069,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, object.channel) else {
             return;
         };
-        if object.class != CLASS_COMPUTE {
+        if !is_compute_class(object.class) {
             // kcectxDestruct -> chandesIsolateOnDestruct.
             engine.channel_idle(channel.gpu, channel.id);
             return;
@@ -2040,7 +2079,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let last = !self.objects.iter().flatten().any(|other| {
             other.client == client
-                && other.class == CLASS_COMPUTE
+                && is_compute_class(other.class)
                 && self
                     .channel(client, other.channel)
                     .is_some_and(|member| member.group == channel.group)

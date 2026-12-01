@@ -66,7 +66,6 @@ const GSP_RADIX3_MAX_CHUNKS: usize = 32;
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
-const REG_PFB_CSTATUS: u32 = 0x0010_0ce0;
 const MAX_GSP_SESSIONS: usize = 8;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
@@ -1755,12 +1754,18 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 },
             }
         }
-        let fb_mb = guard.read(REG_PFB_CSTATUS).unwrap_or(0) & 0x00ff_ffff;
-        let fb_size = if fb_mb >= 64 {
-            u64::from(fb_mb) << 20
-        } else {
-            GSP_DEFAULT_FB_SIZE
-        };
+        unsafe {
+            extern "C" {
+                fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+            }
+            let _ = nv_rs_pci_bus_master(pci, true);
+        }
+        let fb_size = boot_id
+            .arch_family()
+            .and_then(|fam| {
+                nv_rs_core::mmu::vram::read_vram_bytes_for_family(fam, |reg| guard.read(reg).ok())
+            })
+            .unwrap_or(GSP_DEFAULT_FB_SIZE);
         let state = ws.as_mut();
         let payload = payload_boot_dma(state)?;
         let cfg = GspBootConfig {

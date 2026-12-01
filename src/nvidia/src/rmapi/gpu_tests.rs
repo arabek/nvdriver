@@ -3068,3 +3068,73 @@ fn wave7_all_remaining_rm_escapes_and_unknown_alloc_memory_class() {
         );
     }
 }
+
+#[test]
+fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::legacy_hal::pre_gsp_boot;
+    use crate::mmu::vram::read_vram_bytes_for_family;
+    use crate::uvm::interface_abi::arch_uvm_classes_for_boot0;
+
+    // 1. WPR_INFO uses self-indexed 0x100cd4 (NOT VPR_INFO 0x100cd0) and decodes bounds.
+    let ops = pre_gsp_boot::encode_wpr_query_mmio();
+    assert_eq!(pre_gsp_boot::NV_PFB_PRI_MMU_WPR_INFO, 0x0010_0cd4);
+    assert_eq!(pre_gsp_boot::NV_PFB_PRI_MMU_VPR_INFO, 0x0010_0cd0);
+    for op in ops {
+        match op {
+            crate::gpu::legacy_hal::MmioOp::Write32 { reg, .. }
+            | crate::gpu::legacy_hal::MmioOp::Read32 { reg } => {
+                assert_eq!(reg, 0x0010_0cd4);
+            }
+            _ => {}
+        }
+    }
+    let lo_raw = (0x003f_0000u32 << 4) | pre_gsp_boot::WPR_INFO_INDEX_WPR1_ADDR_LO;
+    let hi_raw = (0x003f_0f00u32 << 4) | pre_gsp_boot::WPR_INFO_INDEX_WPR1_ADDR_HI;
+    assert_eq!(
+        pre_gsp_boot::decode_wpr_bounds(lo_raw, hi_raw),
+        Some((0x0003_f000_0000, 0x0003_f0f1_ffff))
+    );
+
+    // 2. 3-tier VRAM sizing: Maxwell (0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Maxwell2, |r| {
+            (r == 0x10_f20c).then_some(8192)
+        }),
+        Some(8u64 << 30)
+    );
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Pascal, |r| {
+            (r == 0x10_0ce0).then_some((16 << 4) | 10)
+        }),
+        Some(16u64 << 30)
+    );
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Ampere, |r| {
+            (r == 0x11_83a4).then_some(24576)
+        }),
+        Some(24u64 << 30)
+    );
+
+    // 3. Pascal UVM class split: GP100 (0x130) vs GP102..GP108 (0x132..0x138).
+    assert_eq!(
+        arch_uvm_classes_for_boot0(0x1300_00a1),
+        (0xc06f, 0xc0b5, 0xc0c0, 0)
+    );
+    assert_eq!(
+        arch_uvm_classes_for_boot0(0x1320_00a1),
+        (0xc06f, 0xc1b5, 0xc1c0, 0)
+    );
+
+    // 4. NV_PTOP_DEVICE_INFO (0x22700) runlist parser.
+    let ptop = pre_gsp_boot::parse_ptop_device_info(|r| match r {
+        0x22700 => Some(0x8000_0003), // ENTRY_ENGINE_TYPE GR (0), chain=1
+        0x22704 => Some((1 << 28) | (2 << 9) | 1), // ENTRY_DATA runlist=2, chain=0
+        0x22708 => Some(0x8000_0003 | (1 << 26)), // ENTRY_ENGINE_TYPE CE0 (1), chain=1
+        0x2270c => Some((1 << 28) | (4 << 9) | 1), // ENTRY_DATA runlist=4, chain=0
+        _ => Some(0),
+    });
+    assert_eq!(ptop.gr_runlist, 2);
+    assert_eq!(ptop.ce_runlist, 4);
+    assert_eq!(ptop.entries_scanned, 4);
+}
