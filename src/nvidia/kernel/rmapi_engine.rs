@@ -2058,17 +2058,41 @@ impl LiveEngine {
         }
         let submit_st = runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST);
         self.runlist_flush(gpu_id);
-        if submit_st != status::OK || (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
+        if submit_st != status::OK {
             self.flush_bus();
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
             return false;
         }
-        let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
-            self.channel_status(gpu_id, u32::from(SCRUB_CHID)),
-        );
-        // Never unbind CCSR if the channel still reports BUSY (bit 1) or active/loaded on
-        // PBDMA/engine (bits 2, 3, 6).
-        if (ch_flags & (2 | 4 | 8 | 64)) != 0 {
+        // Poll NV_PFIFO_ENG_RUNLIST(SCRUB_RUNLIST) PENDING bit (bit 20) after submit_runlist
+        // so PFIFO finishes latching the updated runlist before we inspect channel status.
+        if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
+            let mut cleared = false;
+            for _ in 0..50_000 {
+                if (self.rd32(eng_rl_reg) & (1 << 20)) == 0 {
+                    cleared = true;
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+            if !cleared {
+                self.flush_bus();
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
+                return false;
+            }
+        }
+        // Poll CCSR until BUSY (bit 1) and PBDMA/engine loaded bits (2, 3, 6) clear.
+        let mut idle = false;
+        for _ in 0..50_000 {
+            let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
+                self.channel_status(gpu_id, u32::from(SCRUB_CHID)),
+            );
+            if (ch_flags & (2 | 4 | 8 | 64)) == 0 {
+                idle = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        if !idle {
             self.flush_bus();
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0004) };
             return false;
@@ -2348,6 +2372,7 @@ impl LiveEngine {
     #[inline(never)]
     pub fn deactivate(&mut self) {
         self.scrub_ce.active = false;
+        self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
