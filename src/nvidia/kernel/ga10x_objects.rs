@@ -61,6 +61,10 @@ struct Chan {
     inst: u64,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
     err: u64,
+    /// The client's memory objects GSP-RM has the addresses of: USERD (`hUserdMemory[0]`) and the error notifier
+    /// (`hObjectError`, 0 = none). The channel goes before either of them (`channel_using_memory`).
+    userd_mem: u32,
+    err_mem: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -318,6 +322,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.handle = 0;
     c.client = 0;
     c.err = 0;
+    c.userd_mem = 0;
+    c.err_mem = 0;
     g.mem.free(c.inst, 0x1000);
 }
 #[inline(never)]
@@ -575,6 +581,12 @@ pub(crate) fn channel_alloc(
         c.chid = chid;
         c.inst = inst;
         c.err = if err_pa != 0 { err_token } else { 0 };
+        c.userd_mem = fw::rd32(user, 0x20).unwrap_or(0);
+        c.err_mem = if err_pa != 0 {
+            fw::rd32(user, 0).unwrap_or(0)
+        } else {
+            0
+        };
     }
     g.objs.chid_set(chid as usize, true);
     if user.len() >= 0x88 {
@@ -927,6 +939,18 @@ pub(crate) fn gr_object_alloc(
 }
 
 // ---- channel queries and controls the kernel side answers ----
+/// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
+pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
+    if memory == 0 {
+        return None;
+    }
+    g.objs
+        .chan
+        .iter()
+        .find(|c| c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory))
+        .map(|c| (c.handle, c.tsg))
+}
+
 #[inline(never)]
 pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
     let c = g.objs.chan(client, object)?;

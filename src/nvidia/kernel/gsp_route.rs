@@ -288,6 +288,17 @@ pub(crate) fn pre(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    if escape == 0x29 && top.len() >= 16 {
+        // NVOS00: hRoot, hObjectParent, hObjectOld, status
+        let (client, object) = (rd(top, 0), rd(top, 8));
+        if object != client && find(client, object).is_none() {
+            if let Some(st) = free_memory_users(client, object) {
+                wr(top, 12, st);
+                return Some(0);
+            }
+        }
+        return None;
+    }
     if escape != 0x2a || top.len() < 32 {
         return None;
     }
@@ -725,6 +736,41 @@ fn post_alloc(
         c if gsp_only(c) => None,
         _ => None,
     }
+}
+
+/// Before nvdriver frees `client`'s object `object` (not a GSP-RM one): a GA10x channel that uses it as USERD or
+/// error notifier is freed first, in GSP-RM and here, as stock RM frees a channel with its error notifier
+/// (`refAddDependant`): GSP-RM must never keep the address of frames that go back to the allocator. `Some(status)`:
+/// GSP-RM refused a channel's free; the free of the memory fails with it, and its frames stay.
+#[inline(never)]
+fn free_memory_users(client: u32, object: u32) -> Option<u32> {
+    let mut gpus = [u32::MAX; 8];
+    let mut n = 0;
+    for m in table().iter() {
+        if m.used && m.class == CLASS_ROOT && m.client == client && n < gpus.len() {
+            gpus[n] = m.gpu;
+            n += 1;
+        }
+    }
+    for &gpu in &gpus[..n] {
+        let Some(g) = ga10x::get(gpu) else { continue };
+        while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
+            let r = g.rm_free(client, tsg, chan);
+            trace(
+                b"free channel before its memory (channel, memory, status)\0",
+                chan,
+                object,
+                err(r),
+                0,
+            );
+            if r != Ok(0) {
+                return Some(status(r));
+            }
+            drop_subtree(Some(&mut *g), gpu, client, chan);
+            objs::obj_free(g, client, chan);
+        }
+    }
+    None
 }
 
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] (+0x20) + userdOffset[0] (+0x40), which must be video memory
