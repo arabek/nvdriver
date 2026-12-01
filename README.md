@@ -85,7 +85,7 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ```
 
 ### Install & Useful Module Options
-Use `./install.sh` (supports Secure Boot MOK signing) or configure `/etc/modprobe.d/nvidia_rs.conf`:
+Use `./install.sh` (supports Secure Boot MOK signing; on Volta `GV100` / Tesla V100 GPUs it also installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out) or configure `/etc/modprobe.d/nvidia_rs.conf`:
 
 ```text
 options nvidia_rs pci_target=* runtime_engines=1
