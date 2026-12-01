@@ -19,7 +19,7 @@
   "unique_current_pci_device_ids": 450,
   "legacy_product_rows_excluded": 1184,
   "routes": {
-    "proprietary_pre_turing": 303,
+    "proprietary_pre_turing": 304,
     "open_and_proprietary_gsp": 743,
     "open_only": 82
   },
