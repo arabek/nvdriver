@@ -4107,9 +4107,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(granted) => granted,
             Err(status) => return status,
         };
-        let scrub_status =
-            self.engine
-                .scrub_video_memory(device.gpu_id, granted.offset, granted.size);
+        let scrub_status = self.engine.scrub_video_memory(
+            device.gpu_id,
+            granted.offset,
+            granted.size,
+            &self.classes.channels,
+        );
         if scrub_status != status::OK {
             return scrub_status;
         }

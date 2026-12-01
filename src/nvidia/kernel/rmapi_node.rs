@@ -432,11 +432,14 @@ pub(crate) unsafe fn lookup_channel(
     if ptr.is_null() {
         return None;
     }
-    let info = (&*ptr).classes.channels.channel_info(client, handle)?;
+    let node = &*ptr;
+    let info = node.classes.channels.channel_info(client, handle)?;
     let (ctx_vram, ctx_size) = if info.runlist == 0 {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .by_gpu_mut(info.gpu)
-            .map_or((0, 0), |eng| eng.gr_context_buffer_for_group(info.group_id))
+            .map_or((0, 0), |eng| {
+                eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)
+            })
     } else {
         (0, 0)
     };
@@ -457,6 +460,19 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     (&*ptr::addr_of!(LIVE_ENGINES))
         .by_gpu(gpu_id)
         .map_or([(0, 0, 0); 3], |eng| eng.global_ctx_buffers_phys())
+}
+
+/// Resolves the GPU id of a channel object without mutating its context-bound state.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+    let ptr = RMAPI_NODE_PTR;
+    if ptr.is_null() {
+        return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+    }
+    let Some(info) = (&*ptr).classes.channels.channel_info(client, handle) else {
+        return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+    };
+    Ok(info.gpu)
 }
 
 /// Marks a channel context-bound (`bIsContextBound`) and promotes its virtual context
@@ -566,6 +582,7 @@ pub(crate) unsafe fn activate_runtime(
         bar1_base,
         vram_usable,
         golden,
+        &node.classes.channels,
     );
     if nvlink_ready {
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);

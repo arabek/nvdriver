@@ -29,7 +29,7 @@ use nv_rs_core::gpu::thermal_power::{
 use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::rmapi::channel::{
     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
-    CONTEXT_BUFFERS, RUNQUEUES,
+    RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::replayable_faults::{
@@ -1565,6 +1565,7 @@ impl LiveEngine {
     /// Activates the live engine for `gpu_id` with a live PCI lease, FECS context sizes,
     /// and netlist golden-context regions. Populates `gr_ctx_vram` with a FECS-saved
     /// golden GR context image before exposing the GPU to userspace.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate(
         &mut self,
@@ -1574,6 +1575,7 @@ impl LiveEngine {
         bar1_base: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+        runlists: &dyn RunlistOwner,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -1656,7 +1658,7 @@ impl LiveEngine {
         if self.active {
             self.arm_pgraph_irq();
             self.enable_replayable_fault_buffer();
-            self.init_scrub_ce();
+            self.init_scrub_ce(runlists);
             self.extend_bar1_identity_map(vram_usable);
         }
     }
@@ -1795,7 +1797,7 @@ impl LiveEngine {
     /// reserved top TSG/ChID `0xffe`) with VRAM-resident instance block, page tables, GPFIFO,
     /// pushbuffer, USERD, and completion semaphore. Fail-closed if self-test semaphore times out.
     #[inline(never)]
-    fn init_scrub_ce(&mut self) {
+    fn init_scrub_ce(&mut self, runlists: &dyn RunlistOwner) {
         self.scrub_ce.active = false;
         self.scrub_ce.inst_vram = 0;
         self.scrub_ce.userd_vram = 0;
@@ -1904,10 +1906,8 @@ impl LiveEngine {
         self.scrub_ce.seq = 0;
         self.scrub_ce.active = true;
 
-        if self.runlist_begin(gpu_id, SCRUB_RUNLIST) != status::OK
-            || self.runlist_submit(gpu_id, SCRUB_RUNLIST) != status::OK
-        {
-            self.scrub_ce.active = false;
+        if runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST) != status::OK {
+            self.stop_scrub_ce(runlists);
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
             return;
         }
@@ -1919,14 +1919,16 @@ impl LiveEngine {
             nv_rs_core::gpu::gv100_ce_scrub::encode_init_push(SCRUB_SEM_VA, seq, scratch)
         };
         let ok = match dwords {
-            Some(n) if n > 0 => self.scrub_ce_submit(n, seq, 100_000),
+            Some(n) if n > 0 => self.scrub_ce_submit(n, seq, 100_000, runlists),
             _ => false,
         };
         if ok {
             self.scrub_ce.seq = seq;
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
         } else {
-            self.stop_scrub_ce();
+            if self.scrub_ce.active {
+                self.stop_scrub_ce(runlists);
+            }
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
         }
     }
@@ -1946,14 +1948,15 @@ impl LiveEngine {
 
     /// Stops, preempts, removes from runlist, and unbinds the internal CE scrubber channel
     /// (`_nv028267rm` sequence) so no in-flight memset can complete late after a failure/timeout.
+    /// Rebuilds `SCRUB_RUNLIST` through the complete RM runlist owner (`runlists`) so any
+    /// scheduled RM CE3 channels and UVM entries on runlist 7 remain intact.
     #[inline(never)]
-    fn stop_scrub_ce(&mut self) {
+    fn stop_scrub_ce(&mut self, runlists: &dyn RunlistOwner) {
         self.scrub_ce.active = false;
         let gpu_id = self.gpu_id;
         let _ = self.disable(gpu_id, u32::from(SCRUB_CHID));
         let _ = self.preempt_group(gpu_id, u32::from(SCRUB_TSG), true, None);
-        let _ = self.runlist_begin(gpu_id, SCRUB_RUNLIST);
-        let _ = self.runlist_submit(gpu_id, SCRUB_RUNLIST);
+        let _ = runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST);
         self.runlist_flush(gpu_id);
         let _ = self.channel_status(gpu_id, u32::from(SCRUB_CHID));
         let _ = self.unbind(gpu_id, u32::from(SCRUB_CHID));
@@ -1963,7 +1966,13 @@ impl LiveEngine {
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
     /// rings the GV100 usermode doorbell (`0x810090`), and polls completion semaphore == `seq`.
     #[inline(never)]
-    fn scrub_ce_submit(&mut self, dwords: usize, seq: u32, timeout_us: u32) -> bool {
+    fn scrub_ce_submit(
+        &mut self,
+        dwords: usize,
+        seq: u32,
+        timeout_us: u32,
+        runlists: &dyn RunlistOwner,
+    ) -> bool {
         if !self.scrub_ce.active || dwords == 0 {
             return false;
         }
@@ -2011,14 +2020,19 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
-        self.stop_scrub_ce();
+        self.stop_scrub_ce(runlists);
         unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
         false
     }
 
     /// Hardware-zeroes a physical VRAM range `[dst_phys, dst_phys + bytes)` using GV100 CE `0xC3B5`.
     #[inline(never)]
-    pub fn scrub_ce_memset_zero(&mut self, dst_phys: u64, bytes: u64) -> bool {
+    pub fn scrub_ce_memset_zero(
+        &mut self,
+        dst_phys: u64,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> bool {
         if !self.scrub_ce.active || bytes == 0 {
             return false;
         }
@@ -2042,7 +2056,7 @@ impl LiveEngine {
             if dwords == 0 || covered == 0 {
                 break;
             }
-            if !self.scrub_ce_submit(dwords, seq, 2_000_000) {
+            if !self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
                 return false;
             }
             self.scrub_ce.seq = seq;
@@ -2054,7 +2068,13 @@ impl LiveEngine {
 
     /// Hardware-copies `bytes` between physical VRAM addresses using GV100 CE `0xC3B5`.
     #[inline(never)]
-    pub fn scrub_ce_copy(&mut self, dst_phys: u64, src_phys: u64, bytes: u64) -> bool {
+    pub fn scrub_ce_copy(
+        &mut self,
+        dst_phys: u64,
+        src_phys: u64,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> bool {
         if !self.scrub_ce.active || bytes == 0 {
             return false;
         }
@@ -2080,7 +2100,7 @@ impl LiveEngine {
             if dwords == 0 || covered == 0 {
                 break;
             }
-            if !self.scrub_ce_submit(dwords, seq, 2_000_000) {
+            if !self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
                 return false;
             }
             self.scrub_ce.seq = seq;
@@ -2094,7 +2114,11 @@ impl LiveEngine {
     /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
     /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
     #[inline(never)]
-    pub fn gr_context_buffer_for_group(&mut self, group_id: u32) -> (u64, u64) {
+    pub fn gr_context_buffer_for_group(
+        &mut self,
+        group_id: u32,
+        runlists: &dyn RunlistOwner,
+    ) -> (u64, u64) {
         let main_sz = self.gr_ctx_sizes[0].size;
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return (0, 0);
@@ -2113,7 +2137,7 @@ impl LiveEngine {
                     None => return (self.gr_ctx_vram, main_sz),
                 }
             };
-            if !self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz) {
+            if !self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                 self.flush_bus();
             }
@@ -2128,7 +2152,7 @@ impl LiveEngine {
             Some(v) => v,
             None => return (self.gr_ctx_vram, main_sz),
         };
-        if !self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz) {
+        if !self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
             self.flush_bus();
         }
@@ -3467,11 +3491,17 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn scrub_video_memory(&mut self, _gpu: u32, offset: u64, bytes: u64) -> NvStatus {
+    fn scrub_video_memory(
+        &mut self,
+        _gpu: u32,
+        offset: u64,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
         if !self.active || bytes == 0 || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             return status::OK;
         }
-        if self.scrub_ce_memset_zero(offset, bytes) {
+        if self.scrub_ce_memset_zero(offset, bytes, runlists) {
             return status::OK;
         }
         if bytes <= 0x1_0000 {
@@ -3552,6 +3582,7 @@ impl LiveEnginePool {
         any.then_some((total, cancelled_gpu_id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate(
         &mut self,
@@ -3561,6 +3592,7 @@ impl LiveEnginePool {
         bar1_base: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+        runlists: &dyn RunlistOwner,
     ) {
         let slot = self
             .engines
@@ -3575,6 +3607,7 @@ impl LiveEnginePool {
                 bar1_base,
                 vram_usable,
                 golden,
+                runlists,
             );
         }
     }
@@ -4694,9 +4727,15 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) -> NvStatus {
+    fn scrub_video_memory(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.scrub_video_memory(gpu, offset, bytes),
+            Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
             None => status::OK,
         }
     }
