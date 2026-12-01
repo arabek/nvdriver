@@ -1122,6 +1122,22 @@ pub(crate) unsafe fn service_replayable_faults(
 /// Performs Robust Channel (RC) fault recovery for a cancelled/fatal MMU fault under
 /// `nv_rs_rmapi_lock`: disables/preempts the faulting TSG, rebuilds the runlist, clears
 /// engine faults, and writes Xid `xid_code` into record 0 of every TSG channel's
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Monotonic counter incremented on GPU instability events (CE scrub timeout, ECC poison,
+/// or RC fault) so GV100's adaptive HBM2 auto-backoff steps down automatically.
+static HBM_INSTABILITY_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub(crate) fn signal_hbm_instability() {
+    HBM_INSTABILITY_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn hbm_instability_epoch() -> u32 {
+    HBM_INSTABILITY_EPOCH.load(Ordering::Acquire)
+}
+
 /// `error_notifier`. Returns the number of channels notified.
 ///
 /// # Safety
@@ -1158,6 +1174,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             gpu.props.last_mmu_fault_info = 0x8012_0080;
         }
         let mut os = KernelOs;
+        // Signal adaptive HBM2 stability backoff on any live RC / ECC poison fault.
+        signal_hbm_instability();
         // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
         if xid_code == 94 || xid_code == 95 {
             static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
