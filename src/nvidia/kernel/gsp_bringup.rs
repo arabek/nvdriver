@@ -339,10 +339,12 @@ fn payload_boot_dma(ws: &mut GspWorkspace) -> Result<(u64, u64, u64), i32> {
 
 /// Stops the GSP RISC-V core before its boot payload DMA goes back to the allocator.
 ///
-/// `reset_gsp_falcon` is `kgspResetHw_TU102` (`_nv041420rm`), the primitive the
-/// reference driver reaches through `kflcnReset_HAL` before it frees these buffers.
-/// Keeping the register lease and its `Result` out of line leaves `boot_gsp_rm`'s
-/// frame under its 1,024-byte budget.
+/// `reset_gsp_falcon` is `kflcnReset_TU102`, the sequence `kgspTeardown_TU102` reaches
+/// through `kflcnReset_HAL` (`kflcnPreResetWait_GA102`, `kgspResetHw_TU102` then
+/// `kflcnWaitForResetToFinish_TU102`), so `true` means the pre-reset handshake, the
+/// `ENGINE.RESET` toggle and the IMEM/DMEM scrubbers all completed before the caller
+/// frees these buffers. Keeping the register lease and its `Result` out of line leaves
+/// `boot_gsp_rm`'s frame under its 1,024-byte budget.
 #[inline(never)]
 fn stop_gsp_engine(lease: &GpuLease) -> bool {
     unsafe { lease.lock_register_io() }
