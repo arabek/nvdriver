@@ -1730,8 +1730,10 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
-    // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the mask first,
-    // or the system memory of every client (mapped per page with the DMA API) would be bounced through swiotlb
+    // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
+    // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
+    // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context
+    // is refused while the probe's 32-bit lease holds: the 32-bit one is taken then).
     let widen = unsafe { nv_rs_pci_widen_dma(pci, 47) };
     if widen != 0 {
         error(

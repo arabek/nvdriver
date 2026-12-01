@@ -538,9 +538,9 @@ static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
     return live;
 }
 
-/* Raise the device DMA mask through the PCI adapter's access lock so active
- * DMA leases and `dma_bits` bookkeeping stay consistent across callers. Widening
- * only: the GPU's probe holds a 32-bit lease for its lifetime, so a plain
+/* Raise the device's streaming DMA mask through the PCI adapter's access lock;
+ * the leases, their width (`dma_bits`) and the coherent mask stay as they are.
+ * The GPU's probe holds a 32-bit lease for its lifetime, so a plain
  * renegotiation fails, and every page above 4 GiB that the DMA API then maps for
  * the GPU is bounced through swiotlb (the GPU's writes never reach the page the
  * CPU reads: libcuda waits forever at context creation). */

@@ -267,20 +267,20 @@ int nv_rs_pci_dma_acquire(struct nv_rs_pci *p, unsigned int bits)
     mutex_unlock(&p->access);
     return error;
 }
-/* Raises the device's DMA mask while DMA leases exist: every address already handed out stays valid under a wider
- * mask, so this is safe where nv_rs_pci_negotiate_dma (any change, no leases) is not. A GPU's probe keeps a 32-bit
- * lease for its lifetime; a GPU run by GSP-RM (GA10x) widens it before its first system-memory DMA, or every page
- * above 4 GiB would be bounced through swiotlb and the GPU's writes would never reach the page the CPU reads. */
+/* Raises the device's streaming DMA mask (dma_map_page and friends) while DMA leases exist. The coherent mask and the
+ * lease width (dma_bits) stay as they are: every DMA context and coherent allocation made under the narrower width,
+ * and every later 32-bit lease, keep working, and a streaming address handed out under the old mask stays valid under
+ * the wider one. A GPU's probe keeps a 32-bit lease for its lifetime; with the streaming mask left at 32 bits every
+ * client page above 4 GiB that the DMA API maps for the GPU is bounced through swiotlb, and the GPU's writes never
+ * reach the page the CPU reads. Never lowers the mask. */
 int nv_rs_pci_widen_dma(struct nv_rs_pci *p, unsigned int bits)
 {
     int error = 0;
     if (!p || bits < 32 || bits > 64) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (p->dma_bits < bits) {
-        error = dma_set_mask_and_coherent(&p->pdev->dev, DMA_BIT_MASK(bits));
-        if (!error) p->dma_bits = bits;
-    }
+    else if (dma_get_mask(&p->pdev->dev) < DMA_BIT_MASK(bits))
+        error = dma_set_mask(&p->pdev->dev, DMA_BIT_MASK(bits));
     mutex_unlock(&p->access);
     return error;
 }
