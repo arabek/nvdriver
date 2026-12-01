@@ -292,7 +292,7 @@ pub(crate) fn pre(
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, object) = (rd(top, 0), rd(top, 8));
         if object != client && find(client, object).is_none() {
-            if let Some(st) = free_memory_users(client, object) {
+            if let Some(st) = free_memory_users(client, owner, object) {
                 wr(top, 12, st);
                 return Some(0);
             }
@@ -741,13 +741,20 @@ fn post_alloc(
 /// Before nvdriver frees `client`'s object `object` (not a GSP-RM one): a GA10x channel that uses it as USERD or
 /// error notifier is freed first, in GSP-RM and here, as stock RM frees a channel with its error notifier
 /// (`refAddDependant`): GSP-RM must never keep the address of frames that go back to the allocator. `Some(status)`:
-/// GSP-RM refused a channel's free; the free of the memory fails with it, and its frames stay.
+/// GSP-RM refused a channel's free; the free of the memory fails with it, and its frames stay. Only on the GPUs where
+/// the caller (`owner`, the file) owns `client`: this runs before nvdriver's own checks, so another file's client is
+/// left to them.
 #[inline(never)]
-fn free_memory_users(client: u32, object: u32) -> Option<u32> {
+fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
     let mut gpus = [u32::MAX; 8];
     let mut n = 0;
     for m in table().iter() {
-        if m.used && m.class == CLASS_ROOT && m.client == client && n < gpus.len() {
+        if m.used
+            && m.class == CLASS_ROOT
+            && m.client == client
+            && m.owner == owner
+            && n < gpus.len()
+        {
             gpus[n] = m.gpu;
             n += 1;
         }
