@@ -618,24 +618,65 @@ static CHAIN_OPS: IrqCallbacks = IrqCallbacks {
 /// The V100 at `pci`'s entry (made when new), its non-stall bits read again.
 #[inline(never)]
 fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
-    let mut free = None;
     for cell in GV100.0.iter() {
         let e = unsafe { &mut *cell.get() };
-        let p = e.pci.load(Ordering::Acquire);
-        if p == pci {
+        if e.pci.load(Ordering::Acquire) == pci {
             e.gpu = gpu;
             e.ptop();
             return Some(e);
         }
-        if p.is_null() && free.is_none() {
-            free = Some(e);
+    }
+    for cell in GV100.0.iter() {
+        let e = unsafe { &mut *cell.get() };
+        if e.pci
+            .compare_exchange(core::ptr::null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            e.gpu = gpu;
+            e.ptop();
+            return Some(e);
         }
     }
-    let e = free?;
-    e.pci.store(pci, Ordering::Release);
-    e.gpu = gpu;
-    e.ptop();
-    Some(e)
+    None
+}
+
+/// The IRQ owner `owner` was closed: its handlers are freed, so nothing reaches the V100 entries bound to it any more,
+/// and they are free again (a GPU removed and probed again gets a new owner and a new entry). Ordinary deactivation
+/// only quiesces the owner and keeps the entry.
+pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
+    if owner.is_null() {
+        return;
+    }
+    for cell in GV100.0.iter() {
+        let e = unsafe { &mut *cell.get() };
+        let pci = e.pci.load(Ordering::Acquire);
+        if e.owner != owner || pci.is_null() {
+            continue;
+        }
+        // no device name: the PCI token may be gone with the owner's reference
+        ga10x_gsp::note(
+            core::ptr::null_mut(),
+            b"gv100 events: entry freed, its IRQ owner closed (GPU, interrupts, posts, busy retries)\0",
+            u64::from(e.gpu),
+            e.irqs.load(Ordering::Relaxed),
+            e.posts.load(Ordering::Relaxed),
+            e.busy.load(Ordering::Relaxed),
+        );
+        e.owner = core::ptr::null_mut();
+        e.inner = None;
+        e.inner_ctx = core::ptr::null_mut();
+        e.inner_woke.store(false, Ordering::Relaxed);
+        e.on.store(false, Ordering::Relaxed);
+        e.pending.store(0, Ordering::Relaxed);
+        e.mask.store(0, Ordering::Relaxed);
+        e.stuck.store(0, Ordering::Relaxed);
+        e.irqs.store(0, Ordering::Relaxed);
+        e.posts.store(0, Ordering::Relaxed);
+        e.busy.store(0, Ordering::Relaxed);
+        e.gr_bit = u32::MAX;
+        e.ce_bit = [u32::MAX; 9];
+        e.pci.store(core::ptr::null_mut(), Ordering::Release);
+    }
 }
 
 /// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` on, in place of its `nv_rs_irq_bind(owner, inner, inner_ctx)`:
