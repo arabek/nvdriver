@@ -29,7 +29,14 @@ import struct
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OBJECT = Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary")
+DEFAULT_OBJECT_CANDIDATES = (
+    Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
+    Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
+)
+DEFAULT_OBJECT = next(
+    (p for p in DEFAULT_OBJECT_CANDIDATES if p.exists()),
+    DEFAULT_OBJECT_CANDIDATES[0],
+)
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.

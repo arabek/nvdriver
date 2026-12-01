@@ -225,6 +225,19 @@ static u64 nv_rs_rmapi_total_max_pages(void)
 #define NV_RS_STATUS_NOT_SUPPORTED 0x56
 #define NV_RS_STATUS_OBJECT_NOT_FOUND 0x57
 #define NV_RS_STATUS_STATE_IN_USE 0x63
+/* Rust-owned allocation/refcount/budget registry (src/nvidia/kernel/rmapi_memory.rs). */
+bool nv_rs_alloc_reg_can_admit(u64 count, bool user_pinned, u64 pool_pages,
+                               u64 total_max, u64 mem_max);
+bool nv_rs_alloc_reg_insert(void *alloc_ptr, u64 count, bool user_pinned, u64 *out_token);
+void *nv_rs_alloc_reg_find(u64 token);
+void *nv_rs_alloc_reg_retain(u64 token);
+bool nv_rs_alloc_reg_mark_freed_and_put(u64 token, void **out_ptr);
+bool nv_rs_alloc_reg_put_ptr(void *alloc_ptr);
+void nv_rs_alloc_reg_for_each(void (*cb)(void *alloc_ptr, void *ctx), void *ctx);
+u64 nv_rs_alloc_reg_total_pages(void);
+void *nv_rs_alloc_reg_pop_any(void);
+void nv_rs_alloc_reg_release_storage(void);
+
 struct nv_rs_rmapi_dma_map {
     struct list_head link;
     struct device *dev;
@@ -233,23 +246,14 @@ struct nv_rs_rmapi_dma_map {
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_rmapi_alloc {
-    struct list_head link; /* on nv_rs_rmapi_allocs while the RM object holds it */
     struct list_head dma_maps;
     u64 token, count;
     u32 cache;
-    unsigned int users;
     bool user_pinned;
     bool writable;
-    bool freed;
     void *kernel;
     struct page *pages[];
 };
-static LIST_HEAD(nv_rs_rmapi_allocs);
-static u64 nv_rs_rmapi_alloc_token;
-/* Pages of all records that still exist, including those only a file context holds. */
-static u64 nv_rs_rmapi_alloc_total;
-/* Pages of nv_rs_rmapi_alloc_total that are pinned user memory (class 0x71). */
-static u64 nv_rs_rmapi_user_pinned_total;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
@@ -598,40 +602,40 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
 
 /* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
  * tears down the device's DMA context on removal. */
-static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
+static void nv_rs_rmapi_alloc_unmap_dev_cb(void *alloc_ptr, void *ctx)
 {
-    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_rmapi_alloc *alloc = alloc_ptr;
+    struct device *dev = ctx;
     struct nv_rs_rmapi_dma_map *dm, *tmp;
     u64 i;
 
+    list_for_each_entry_safe(dm, tmp, &alloc->dma_maps, link) {
+        if (dm->dev != dev)
+            continue;
+        for (i = 0; i < dm->count; i++) {
+            if (dm->encoded[i]) {
+                dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                               PAGE_SIZE, DMA_BIDIRECTIONAL);
+            }
+        }
+        list_del(&dm->link);
+        put_device(dm->dev);
+        kvfree(dm);
+    }
+}
+
+static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
+{
     if (!dev)
         return;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    list_for_each_entry(alloc, &nv_rs_rmapi_allocs, link) {
-        list_for_each_entry_safe(dm, tmp, &alloc->dma_maps, link) {
-            if (dm->dev != dev)
-                continue;
-            for (i = 0; i < dm->count; i++) {
-                if (dm->encoded[i]) {
-                    dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                                   PAGE_SIZE, DMA_BIDIRECTIONAL);
-                }
-            }
-            list_del(&dm->link);
-            put_device(dm->dev);
-            kvfree(dm);
-        }
-    }
+    nv_rs_alloc_reg_for_each(nv_rs_rmapi_alloc_unmap_dev_cb, dev);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
 {
-    struct nv_rs_rmapi_alloc *alloc;
-    list_for_each_entry(alloc, &nv_rs_rmapi_allocs, link)
-        if (!alloc->freed && alloc->token == token)
-            return alloc;
-    return NULL;
+    return nv_rs_alloc_reg_find(token);
 }
 
 static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
@@ -641,16 +645,11 @@ static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
     alloc->kernel = NULL;
 }
 
-/* Drops one use; the last one unlinks, frees the record, and releases page references. */
-static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
+/* Releases DMA maps, kernel mapping, OS page references, and the record itself
+ * after Rust's AllocLedger has dropped its final reference. */
+static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
 {
     u64 index;
-    if (--alloc->users)
-        return;
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    if (!list_empty(&alloc->link))
-        list_del_init(&alloc->link);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
     nv_rs_rmapi_alloc_unmap_dma(alloc);
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
@@ -664,10 +663,17 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
                 __free_page(alloc->pages[index]);
         }
     }
-    nv_rs_rmapi_alloc_total -= alloc->count;
-    if (alloc->user_pinned)
-        nv_rs_rmapi_user_pinned_total -= alloc->count;
     kvfree(alloc);
+}
+
+static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
+{
+    bool destroy;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    destroy = nv_rs_alloc_reg_put_ptr(alloc);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (destroy)
+        nv_rs_rmapi_alloc_destroy(alloc);
 }
 
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
@@ -678,6 +684,8 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     struct nv_rs_rmapi_alloc *alloc;
     u64 pinned = 0;
     u64 pool;
+    u64 tok = 0;
+    bool ok;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
 #ifdef FOLL_LONGTERM
     /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
@@ -686,15 +694,13 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 
     if (!count || !token || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    /* The pages are the caller's own memory, not allocations of this driver, so they do
-     * not count against the RAM/2 budget of nv_rs_rmapi_memory_max_pages(). That budget
-     * made cudaHostRegister of a 72 GiB host arena on a 125 GiB host fail with NO_MEMORY,
-     * where the stock driver registers it. They stay under the combined ceiling. */
-    /* Pages retained in the sysmem pool (system_memory_pool_retain_mb=-1) are still held by
-     * the driver and a pin cannot reuse them, so they count in the held total. */
     pool = READ_ONCE(nv_rs_sysmem_pool_pages);
-    if (count > nv_rs_rmapi_total_max_pages() ||
-        nv_rs_rmapi_alloc_total + pool > nv_rs_rmapi_total_max_pages() - count)
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_can_admit(count, true, pool,
+                                   nv_rs_rmapi_total_max_pages(),
+                                   nv_rs_rmapi_memory_max_pages());
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!ok)
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
@@ -715,32 +721,32 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     }
 
     INIT_LIST_HEAD(&alloc->dma_maps);
-    alloc->token = ++nv_rs_rmapi_alloc_token;
     alloc->count = count;
     alloc->cache = 0;
-    alloc->users = 1;
     alloc->user_pinned = true;
     alloc->writable = writable;
-    nv_rs_rmapi_alloc_total += count;
-    nv_rs_rmapi_user_pinned_total += count;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    list_add_tail(&alloc->link, &nv_rs_rmapi_allocs);
+    ok = nv_rs_alloc_reg_insert(alloc, count, true, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    *token = alloc->token;
+    if (!ok) {
+        unpin_user_pages(alloc->pages, count);
+        kvfree(alloc);
+        return NV_RS_STATUS_NO_MEMORY;
+    }
+    alloc->token = tok;
+    *token = tok;
     return 0;
 }
 
 void nv_rs_rmapi_os_unlock_user_pages(u64 token)
 {
-    struct nv_rs_rmapi_alloc *alloc;
+    void *ptr = NULL;
+    bool destroy;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_rmapi_alloc_find(token);
-    if (alloc)
-        alloc->freed = true;
+    destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!alloc)
-        return;
-    nv_rs_rmapi_alloc_put(alloc);
+    if (destroy && ptr)
+        nv_rs_rmapi_alloc_destroy(ptr);
 }
 
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
@@ -750,18 +756,19 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     struct nv_rs_rmapi_alloc *alloc;
     u64 index;
     u64 pool;
+    u64 tok = 0;
+    bool ok;
     if (!count || cache > 2)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     if (page != PAGE_SIZE || (contiguous && count != 1))
         return NV_RS_STATUS_NOT_SUPPORTED;
-    if (count > nv_rs_rmapi_memory_max_pages() -
-                    (nv_rs_rmapi_alloc_total - nv_rs_rmapi_user_pinned_total))
-        return NV_RS_STATUS_NO_MEMORY;
-    /* Driver pages held after this call: the pool is reused first, so it counts once, as
-     * max(pool, count) beside the live allocations. */
     pool = READ_ONCE(nv_rs_sysmem_pool_pages);
-    if (count > nv_rs_rmapi_total_max_pages() ||
-        nv_rs_rmapi_alloc_total + (pool > count ? pool : count) > nv_rs_rmapi_total_max_pages())
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_can_admit(count, false, pool,
+                                   nv_rs_rmapi_total_max_pages(),
+                                   nv_rs_rmapi_memory_max_pages());
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!ok)
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
@@ -778,33 +785,37 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         }
     }
     INIT_LIST_HEAD(&alloc->dma_maps);
-    alloc->token = ++nv_rs_rmapi_alloc_token;
     alloc->count = count;
     alloc->cache = cache;
-    alloc->users = 1;
-    nv_rs_rmapi_alloc_total += count;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    list_add_tail(&alloc->link, &nv_rs_rmapi_allocs);
+    ok = nv_rs_alloc_reg_insert(alloc, count, false, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    *token = alloc->token;
+    if (!ok) {
+        for (index = 0; index < count; index++)
+            __free_page(alloc->pages[index]);
+        kvfree(alloc);
+        return NV_RS_STATUS_NO_MEMORY;
+    }
+    alloc->token = tok;
+    *token = tok;
     return 0;
 }
 
 /* nv_free_pages: the RM object is gone; the token names nothing from here on,
- * while remaining on nv_rs_rmapi_allocs until users == 0 so hot-unplug DMA
+ * while remaining in the Rust registry until users == 0 so hot-unplug DMA
  * teardown never misses a record still held by a file mapping context. */
 void nv_rs_rmapi_os_free_pages(u64 token)
 {
-    struct nv_rs_rmapi_alloc *alloc;
+    void *ptr = NULL;
+    bool destroy;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_rmapi_alloc_find(token);
-    if (alloc)
-        alloc->freed = true;
+    destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!alloc)
+    if (!ptr)
         return;
-    nv_rs_rmapi_alloc_unmap(alloc);
-    nv_rs_rmapi_alloc_put(alloc);
+    nv_rs_rmapi_alloc_unmap(ptr);
+    if (destroy)
+        nv_rs_rmapi_alloc_destroy(ptr);
 }
 
 /* nv_alloc_kernel_mapping of the whole allocation: the page's own address for one page,
@@ -974,12 +985,19 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
     } else if (context->mapping.valid) {
         status = NV_RS_STATUS_STATE_IN_USE;
     } else {
-        alloc->users++;
-        context->mapping.alloc = alloc;
-        context->mapping.page_index = page_index;
-        context->mapping.protection = protection;
-        context->mapping.caching = caching;
-        smp_store_release(&context->mapping.valid, 1);
+        struct nv_rs_rmapi_alloc *retained;
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        retained = nv_rs_alloc_reg_retain(token);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (!retained) {
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            context->mapping.alloc = retained;
+            context->mapping.page_index = page_index;
+            context->mapping.protection = protection;
+            context->mapping.caching = caching;
+            smp_store_release(&context->mapping.valid, 1);
+        }
     }
     fput(target);
     return status;
@@ -2091,17 +2109,16 @@ void nv_rs_rmapi_node_exit(void)
     nv_rs_proc_exit();
     misc_deregister(&nv_rs_rmapi_device);
     /* Every file is released by now, and with it every client and its memory objects: the
-     * list is empty and no record exists. Anything else is a leak: it is reported, and
-     * what is still on the list is freed. */
-    if (nv_rs_rmapi_alloc_total)
-        pr_err("nvidia_rs: rmapi memory: %llu pages still allocated at node exit\n",
-               nv_rs_rmapi_alloc_total);
-    while (!list_empty(&nv_rs_rmapi_allocs)) {
-        struct nv_rs_rmapi_alloc *alloc =
-            list_first_entry(&nv_rs_rmapi_allocs, struct nv_rs_rmapi_alloc, link);
-        list_del_init(&alloc->link);
-        alloc->users = 1;
-        nv_rs_rmapi_alloc_put(alloc);
+     * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */
+    {
+        u64 leaked = nv_rs_alloc_reg_total_pages();
+        void *rem;
+        if (leaked)
+            pr_err("nvidia_rs: rmapi memory: %llu pages still allocated at node exit\n",
+                   leaked);
+        while ((rem = nv_rs_alloc_reg_pop_any()) != NULL)
+            nv_rs_rmapi_alloc_destroy(rem);
+        nv_rs_alloc_reg_release_storage();
     }
     nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
     nv_rs_rmapi_trim_page_pools(0);

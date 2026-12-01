@@ -8,9 +8,14 @@
 //!
 //! The provider holds no state. Allocations are records the C side keeps (bounded in total
 //! pages) and names by a token; every call runs with the node mutex held.
+use core::ffi::c_void;
+use core::ptr;
 use nv_rs_abi::NvStatus;
+use nv_rs_core::rmapi::alloc_registry::{AllocLedger, AllocRecord};
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
+
+use crate::kernel_vec::KernelVec;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_os_alloc_pages(
@@ -234,4 +239,121 @@ impl OsMemory for KernelOs {
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #142 Phase 1: Rust-owned allocation/refcount/budget registry
+// (replaces manual `list_head`, `alloc->users`, `alloc->freed`, and page
+// budget globals in `kernel-open/nvidia/rmapi_node.c`).
+//
+// All entry points below are serialized by `nv_rs_rmapi_alloc_lock` in C.
+// ---------------------------------------------------------------------------
+
+static mut ALLOC_LEDGER: AllocLedger = AllocLedger::new();
+static mut ALLOC_SLOTS: KernelVec<Option<AllocRecord>> = KernelVec::new();
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_can_admit(
+    count: u64,
+    user_pinned: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.can_admit(count, user_pinned, pool_pages, total_max, mem_max)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
+    alloc_ptr: *mut c_void,
+    count: u64,
+    user_pinned: bool,
+    out_token: *mut u64,
+) -> bool {
+    if alloc_ptr.is_null() || out_token.is_null() {
+        return false;
+    }
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    if let Some(tok) = ledger.insert(slots.as_mut_slice(), alloc_ptr as usize, count, user_pinned) {
+        unsafe { *out_token = tok };
+        return true;
+    }
+    if slots.push(None).is_none() {
+        return false;
+    }
+    if let Some(tok) = ledger.insert(slots.as_mut_slice(), alloc_ptr as usize, count, user_pinned) {
+        unsafe { *out_token = tok };
+        return true;
+    }
+    false
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_find(token: u64) -> *mut c_void {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(ALLOC_SLOTS) };
+    ledger.find_live(slots.as_slice(), token) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_retain(token: u64) -> *mut c_void {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.retain_live(slots.as_mut_slice(), token) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_mark_freed_and_put(
+    token: u64,
+    out_ptr: *mut *mut c_void,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    let res = ledger.mark_freed_and_put(slots.as_mut_slice(), token);
+    if !out_ptr.is_null() {
+        unsafe { *out_ptr = res.ptr as *mut c_void };
+    }
+    res.destroy
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_put_ptr(alloc_ptr: *mut c_void) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.put_ptr(slots.as_mut_slice(), alloc_ptr as usize)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_for_each(
+    cb: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let slots = unsafe { &*ptr::addr_of!(ALLOC_SLOTS) };
+    for rec in slots.iter().flatten() {
+        unsafe { cb(rec.ptr as *mut c_void, ctx) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_total_pages() -> u64 {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.total_pages()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_pop_any() -> *mut c_void {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.pop_any(slots.as_mut_slice()) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    slots.clear_and_free();
 }

@@ -83,9 +83,18 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_v100_hbm_ndiv() -> u32;
+    fn nv_rs_v100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_log(from_khz: u32, to_khz: u32, from_ndiv: u32, to_ndiv: u32, lock_us: u32);
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
+    fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
     fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz: u32);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
@@ -2533,7 +2542,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 //    when `v100_p0_volt_uv` is explicitly requested. By default
                                 //    (0), keep the PMU untouched for clean detach and cap GPC
                                 //    NDIV to 172 (1290 MHz) so all 8 silicon bins stay 100% stable.
-                                let req_gpc = unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16;
+                                let req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token());
                                 let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
                                 let (volt_raised, live_volt_uv) = if override_uv != 0 {
                                     let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
@@ -2576,7 +2585,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 };
                                 let mut applied_gpc_ndiv = target_gpc;
                                 let init_hbm_ndiv =
-                                    unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
+                                    effective_v100_hbm_ndiv(io.registers.pci_token());
                                 let (mut hbm_session, init_hbm_st) =
                                     nv_rs_core::gpu::hbm_clock::HbmSession::begin(
                                         io.registers,
@@ -2627,7 +2636,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
-                                        unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16;
+                                        effective_v100_p0_gpc_ndiv(regs.pci_token());
                                     let new_gpc = if new_req_gpc > 172 && !volt_raised {
                                         172
                                     } else {
@@ -2677,8 +2686,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Adaptive HBM2 auto-backoff on instability (CE timeout / ECC / RC fault)
                                     // plus bidirectional live sysfs tuning (up or down), guarded by HbmSession.
                                     let cur_epoch = crate::rmapi_node::hbm_instability_epoch();
-                                    let new_hbm =
-                                        unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
+                                    let new_hbm = effective_v100_hbm_ndiv(regs.pci_token());
                                     let step_status = if let Some(st) = hbm_session.on_user_request(
                                         regs,
                                         new_hbm,
@@ -3330,10 +3338,61 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn effective_v100_hbm_ndiv(pci: *mut c_void) -> u8 {
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        let mut buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+        let n = unsafe { nv_rs_v100_hbm_ndiv_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+        let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
+            bytes, dom, bus, dev, func,
+        ) {
+            return val.min(255) as u8;
+        }
+    }
+    unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn effective_v100_p0_gpc_ndiv(pci: *mut c_void) -> u16 {
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        let mut buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+        let n =
+            unsafe { nv_rs_v100_p0_gpc_ndiv_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+        let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
+            bytes, dom, bus, dev, func,
+        ) {
+            return val.min(511) as u16;
+        }
+    }
+    unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16
+}
+
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-    // Scan active pull-up PMGR I2C ports (0, 2) and standard TI INA3221 7-bit addresses.
-    for port in [0u32, 2u32] {
+    // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
+    // port across 0..PMGR_I2C_MAX_PORTS for V100-PCIe and SXM2-to-PCIe adapter boards).
+    const PORT_ORDER: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
+    for port in PORT_ORDER {
+        if port != 0 && port != 2 {
+            let Ok(snap) = pmgr_i2c::snapshot_port(regs, port) else {
+                continue;
+            };
+            if !snap.lines_idle_high() {
+                continue;
+            }
+        }
         for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
             if let Ok(r) =
                 pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {

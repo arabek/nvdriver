@@ -72,6 +72,20 @@ static unsigned int v100_hbm_ndiv = 82;
 module_param(v100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 0=stock 877.5MHz)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+static char v100_hbm_ndiv_map[256] = "";
+module_param_string(v100_hbm_ndiv_map, v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(v100_hbm_ndiv_map, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
+size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    memcpy(out, v100_hbm_ndiv_map, n);
+    return n;
+}
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
     pr_info("nvidia_rs: GV100 HBM2 clock unlocked: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",
@@ -83,6 +97,20 @@ static unsigned int v100_p0_gpc_ndiv = 190;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
+static char v100_p0_gpc_ndiv_map[256] = "";
+module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
+MODULE_PARM_DESC(v100_p0_gpc_ndiv_map, "Optional per-PCI-BDF GV100 P0 GPC NDIV overrides, e.g. '0000:81:00.0=172,82:00.0=190' (runtime-writable via sysfs)");
+size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map));
+    if (n > cap)
+        n = cap;
+    memcpy(out, v100_p0_gpc_ndiv_map, n);
+    return n;
+}
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
 MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
@@ -168,6 +196,20 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
     return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
            ((u32)pdev->bus->number << 8) |
            (u32)PCI_SLOT(pdev->devfn);
+}
+
+bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *func)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev;
+    if (!device || !domain || !bus || !dev || !func)
+        return false;
+    pdev = to_pci_dev(device);
+    *domain = (u16)pci_domain_nr(pdev->bus);
+    *bus = pdev->bus->number;
+    *dev = (u8)PCI_SLOT(pdev->devfn);
+    *func = (u8)PCI_FUNC(pdev->devfn);
+    return true;
 }
 
 static int runtime_kthread_fn(void *data)

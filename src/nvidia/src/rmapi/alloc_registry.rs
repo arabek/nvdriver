@@ -1,0 +1,316 @@
+//! Pure `#![no_std]` allocation lifecycle & budget registry for RMAPI OS memory
+//! records (`struct nv_rs_rmapi_alloc` in `kernel-open/nvidia/rmapi_node.c`).
+//!
+//! Replaces C's manual `struct list_head`, hand-rolled `users` refcount, `freed`
+//! tombstone, and page-budget globals so `LIST_POISON` double-unlink bugs (#118,
+//! #126) and refcount underflows/overflows are impossible by construction.
+
+/// One tracked OS memory allocation record owned by the registry until its
+/// reference count reaches zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocRecord {
+    pub token: u64,
+    pub ptr: usize,
+    pub count: u64,
+    pub users: u32,
+    pub user_pinned: bool,
+    pub freed: bool,
+}
+
+/// Result of releasing the RM-object hold on a token (`free_pages` / `unlock_user_pages`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseResult {
+    /// Opaque C `struct nv_rs_rmapi_alloc *` pointer (0 if token was unknown or already freed).
+    pub ptr: usize,
+    /// `true` iff `users` reached 0 and the caller must destroy & free `ptr`.
+    pub destroy: bool,
+}
+
+/// Slice-backed allocation lifecycle & budget state machine.
+///
+/// Storage is owned by the caller (e.g. a growable `KernelVec<Option<AllocRecord>>`
+/// in kernel mode or a fixed array in host unit tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocLedger {
+    next_token: u64,
+    total_pages: u64,
+    user_pinned_pages: u64,
+}
+
+impl AllocLedger {
+    pub const fn new() -> Self {
+        Self {
+            next_token: 0,
+            total_pages: 0,
+            user_pinned_pages: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn total_pages(&self) -> u64 {
+        self.total_pages
+    }
+
+    #[inline]
+    pub const fn user_pinned_pages(&self) -> u64 {
+        self.user_pinned_pages
+    }
+
+    /// Checks whether a new allocation of `count` pages fits within the combined
+    /// ceiling (`total_max`) and, for driver-allocated pages, the driver RAM budget
+    /// (`mem_max`), accounting for pages retained in the sysmem page pool (`pool_pages`).
+    pub const fn can_admit(
+        &self,
+        count: u64,
+        user_pinned: bool,
+        pool_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> bool {
+        if count == 0 || count > total_max {
+            return false;
+        }
+        if user_pinned {
+            self.total_pages.saturating_add(pool_pages) <= total_max - count
+        } else {
+            let driver_pages = self.total_pages.saturating_sub(self.user_pinned_pages);
+            if count > mem_max.saturating_sub(driver_pages) {
+                return false;
+            }
+            let effective_pool = if pool_pages > count {
+                pool_pages
+            } else {
+                count
+            };
+            self.total_pages.saturating_add(effective_pool) <= total_max
+        }
+    }
+
+    /// Inserts a newly allocated record into the first free slot in `slots`.
+    /// Returns `None` if `slots` has no free slot (caller should grow storage and retry)
+    /// or `ptr == 0` or `count == 0`.
+    pub fn insert(
+        &mut self,
+        slots: &mut [Option<AllocRecord>],
+        ptr: usize,
+        count: u64,
+        user_pinned: bool,
+    ) -> Option<u64> {
+        if ptr == 0 || count == 0 {
+            return None;
+        }
+        let slot = slots.iter_mut().find(|s| s.is_none())?;
+        self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        let token = self.next_token;
+        *slot = Some(AllocRecord {
+            token,
+            ptr,
+            count,
+            users: 1,
+            user_pinned,
+            freed: false,
+        });
+        self.total_pages = self.total_pages.saturating_add(count);
+        if user_pinned {
+            self.user_pinned_pages = self.user_pinned_pages.saturating_add(count);
+        }
+        Some(token)
+    }
+
+    /// Looks up a live (`!freed`) allocation by `token`, returning its C pointer.
+    pub fn find_live(&self, slots: &[Option<AllocRecord>], token: u64) -> usize {
+        if token == 0 {
+            return 0;
+        }
+        for rec in slots.iter().flatten() {
+            if !rec.freed && rec.token == token {
+                return rec.ptr;
+            }
+        }
+        0
+    }
+
+    /// Retains a file-context reference on a live (`!freed`) allocation by `token`.
+    /// Returns its C pointer on success, or `0` if absent, freed, or refcount saturated.
+    pub fn retain_live(&self, slots: &mut [Option<AllocRecord>], token: u64) -> usize {
+        if token == 0 {
+            return 0;
+        }
+        for rec in slots.iter_mut().flatten() {
+            if !rec.freed && rec.token == token {
+                let Some(next) = rec.users.checked_add(1) else {
+                    return 0;
+                };
+                rec.users = next;
+                return rec.ptr;
+            }
+        }
+        0
+    }
+
+    /// Marks the live allocation named by `token` as `freed` and drops the RM-object
+    /// reference. A second call for the same `token` is a safe no-op (`ptr = 0, destroy = false`).
+    pub fn mark_freed_and_put(
+        &mut self,
+        slots: &mut [Option<AllocRecord>],
+        token: u64,
+    ) -> ReleaseResult {
+        if token == 0 {
+            return ReleaseResult {
+                ptr: 0,
+                destroy: false,
+            };
+        }
+        for slot in slots.iter_mut() {
+            let Some(rec) = slot else {
+                continue;
+            };
+            if rec.freed || rec.token != token {
+                continue;
+            }
+            rec.freed = true;
+            let ptr = rec.ptr;
+            if rec.users <= 1 {
+                let count = rec.count;
+                let user_pinned = rec.user_pinned;
+                *slot = None;
+                self.account_remove(count, user_pinned);
+                return ReleaseResult { ptr, destroy: true };
+            }
+            rec.users -= 1;
+            return ReleaseResult {
+                ptr,
+                destroy: false,
+            };
+        }
+        ReleaseResult {
+            ptr: 0,
+            destroy: false,
+        }
+    }
+
+    /// Drops one file-context reference for `ptr`. Returns `true` iff `users` reached 0
+    /// and the caller must destroy `ptr`.
+    pub fn put_ptr(&mut self, slots: &mut [Option<AllocRecord>], ptr: usize) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        for slot in slots.iter_mut() {
+            let Some(rec) = slot else {
+                continue;
+            };
+            if rec.ptr != ptr {
+                continue;
+            }
+            if rec.users <= 1 {
+                let count = rec.count;
+                let user_pinned = rec.user_pinned;
+                *slot = None;
+                self.account_remove(count, user_pinned);
+                return true;
+            }
+            rec.users -= 1;
+            return false;
+        }
+        false
+    }
+
+    /// Drains one remaining record (for module exit cleanup), returning its C pointer.
+    pub fn pop_any(&mut self, slots: &mut [Option<AllocRecord>]) -> usize {
+        for slot in slots.iter_mut() {
+            if let Some(rec) = slot.take() {
+                self.account_remove(rec.count, rec.user_pinned);
+                return rec.ptr;
+            }
+        }
+        0
+    }
+
+    #[inline]
+    fn account_remove(&mut self, count: u64, user_pinned: bool) {
+        self.total_pages = self.total_pages.saturating_sub(count);
+        if user_pinned {
+            self.user_pinned_pages = self.user_pinned_pages.saturating_sub(count);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_double_free_and_file_ref_retention() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 8];
+
+        // 1. Insert user-pinned allocation (class 0x71): token=1, users=1.
+        assert!(ledger.can_admit(16, true, 0, 100, 50));
+        let tok = ledger.insert(&mut slots, 0x1000, 16, true).unwrap();
+        assert_eq!(tok, 1);
+        assert_eq!(ledger.total_pages(), 16);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        assert_eq!(ledger.find_live(&slots, tok), 0x1000);
+
+        // 2. File context retains a second reference (users=2).
+        assert_eq!(ledger.retain_live(&mut slots, tok), 0x1000);
+
+        // 3. RM object frees the token: hidden from find_live, NOT destroyed yet (users=1).
+        assert_eq!(
+            ledger.mark_freed_and_put(&mut slots, tok),
+            ReleaseResult {
+                ptr: 0x1000,
+                destroy: false
+            }
+        );
+        assert_eq!(ledger.find_live(&slots, tok), 0);
+        assert_eq!(ledger.retain_live(&mut slots, tok), 0);
+        assert_eq!(ledger.total_pages(), 16);
+
+        // 4. Double free of same token is a safe no-op (never double-unlinks / LIST_POISON).
+        assert_eq!(
+            ledger.mark_freed_and_put(&mut slots, tok),
+            ReleaseResult {
+                ptr: 0,
+                destroy: false
+            }
+        );
+
+        // 5. File context closes: users hits 0 -> destroy=true, accounting returns to 0.
+        assert!(ledger.put_ptr(&mut slots, 0x1000));
+        assert!(!ledger.put_ptr(&mut slots, 0x1000)); // second put_ptr is a safe no-op
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
+    fn budget_and_drain_enforce_limits() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+
+        // Driver allocation respects both mem_max and total_max.
+        assert!(ledger.can_admit(40, false, 10, 100, 50));
+        assert!(!ledger.can_admit(51, false, 0, 100, 50));
+        let t1 = ledger.insert(&mut slots, 0x2000, 40, false).unwrap();
+        assert_eq!(ledger.total_pages(), 40);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+
+        // User-pinned allocation bypasses mem_max (50) while staying under total_max (100).
+        assert!(ledger.can_admit(55, true, 5, 100, 50));
+        assert!(!ledger.can_admit(56, true, 5, 100, 50));
+        let t2 = ledger.insert(&mut slots, 0x3000, 55, true).unwrap();
+        assert_ne!(t1, t2);
+        assert_eq!(ledger.total_pages(), 95);
+        assert_eq!(ledger.user_pinned_pages(), 55);
+
+        // Module-exit drain pops every remaining record cleanly.
+        assert_eq!(ledger.pop_any(&mut slots), 0x2000);
+        assert_eq!(ledger.pop_any(&mut slots), 0x3000);
+        assert_eq!(ledger.pop_any(&mut slots), 0);
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+}

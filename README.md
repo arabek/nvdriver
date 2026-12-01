@@ -94,7 +94,9 @@ options nvidia_rs pci_target=* runtime_engines=1
 
 Key tunable parameters:
 - `v100_hbm_ndiv=82` *(default, runtime-writable `0644`)* — GV100 / CMP 100-210 HBM2 clock divider (`82` = `1107 MHz` V100S spec / +26.2%, `80` = `1080 MHz` / +23%, `78` = `1053 MHz` / +20%, `0` = stock `877.5 MHz`). One V100-PCIe-32GB field report observed inference hangs or NaN results at 1107 and 1053 MHz, including when the divider was set at module load. The same system ran the reported workload at stock clocks. Results vary by card. [Issue #76](https://github.com/QuixiAI/nvdriver/issues/76)
+- `v100_hbm_ndiv_map=""` *(optional, runtime-writable `0644`)* — Per-PCI-BDF GV100 HBM2 NDIV overrides (e.g. `v100_hbm_ndiv_map="0000:81:00.0=67,82:00.0=82"`), falling back to `v100_hbm_ndiv` for unlisted GPUs.
 - `v100_p0_gpc_ndiv=190` *(default, runtime-writable `0644`, auto-capped to `172` / `1290 MHz` unless Level-3 HS voltage scaling succeeds)* — GV100 dynamic P0 boost GPC NAFLL divider; can be updated live via `/sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv` without reloading the module.
+- `v100_p0_gpc_ndiv_map=""` *(optional, runtime-writable `0644`)* — Per-PCI-BDF GV100 P0 GPC NDIV overrides (e.g. `v100_p0_gpc_ndiv_map="0000:81:00.0=172,82:00.0=190"`), falling back to `v100_p0_gpc_ndiv` for unlisted GPUs.
 - `v100_p0_volt_uv=0` *(default, experimental)* — Optional GV100 LOGIC rail voltage target in µV (hard-clamped to `[800_000, 1_050_000] µV` in `<= 25 mV` steps; `0` keeps VBIOS boot voltage and caps GPC to `1290 MHz`).
 - `unlock_ada_tensor=0` *(opt-in)* — Pre-GSP Ada Lovelace (`AD10x` / RTX 40-series) SM Speed-Select FP32-accumulate Tensor Core unlock (`SS0 = 0x88888888`, `SS1 = 0x8`, PLM-guarded).
 - `dyn_bar1_p2p=1` *(default)* — Enables Dynamic BAR1 P2P (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1` + `RMForceP2PType=2`) in the GSP-RM registry alongside `EnableResizableBar=1`.
@@ -107,6 +109,19 @@ Key tunable parameters:
 - `ga10x_gsp=1` *(default)* — GA10x (GA102, RTX 30-series) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` and run the kernel side of split RM in `ga10x*.rs`, whatever `gsp_abi` says (so userspace must be `580.178.04`); `0` leaves them to `gsp_bringup`'s path.
 - `ga10x_events=1` *(default)* — RM events from the GR / copy-engine non-stall interrupts on GA10x and GV100, so blocking-sync waits wake at once instead of on libcuda's 100 ms timer.
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
+
+### Bare-Metal Setup (GV100 / Pre-GSP)
+1. **Extract signed GV100 firmware** from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):
+   ```sh
+   sudo python3 tools/extract_gv100_firmware.py --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
+   ```
+2. **Prevent `nvidia-modprobe` from loading stock `nvidia.ko` on top of `nvidia_rs`** (plain `blacklist` is bypassed by explicit `modprobe nvidia`; boot clean so stock `nvidia.ko` does not touch the GPU first):
+   ```text
+   # /etc/modprobe.d/nvidia-blacklist.conf
+   install nvidia /bin/false
+   install nvidia_uvm /bin/false
+   ```
+3. **Load `nvidia_rs` with live runtime engines** (for example via `./install.sh` with `MODPROBE_ARGS="pci_target=* runtime_engines=1"`), and run unmodified `nvidia-smi` / CUDA workloads through `tools/rmapi_namespace_launcher.py` (which bind-mounts `/sys/module/nvidia_rs` → `/sys/module/nvidia` so NVML sees `/sys/module/nvidia/initstate` == `live`).
 
 ### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
 Every GPU exposes a native Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`, and GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:

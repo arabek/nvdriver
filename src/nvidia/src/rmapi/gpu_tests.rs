@@ -1845,6 +1845,41 @@ fn nvml_complete_parity_controls() {
     let mut plim = [0u8; 8];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get(&mut plim), status::OK);
     assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 300_000);
+
+    // 0x2080e61e (`_nv058597rm`): set power limit to 200 W, reject out-of-range, reset via 0xffffffff.
+    let mut active_limit = nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW;
+    let mut set_req = [0u8; 12];
+    set_req[0] = 0x00; // policy_idx = TGP
+    set_req[1] = 0xfd; // client_idx = RM/NVML
+    set_req[4..8].copy_from_slice(&200_000u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::OK
+    );
+    assert_eq!(active_limit, 200_000);
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_get_mw(active_limit, &mut plim),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 200_000);
+    set_req[4..8].copy_from_slice(&50_000u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::INVALID_ARGUMENT
+    );
+    set_req[0] = 0x13; // > 0x12 -> NOT_SUPPORTED
+    set_req[4..8].copy_from_slice(&200_000u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::NOT_SUPPORTED
+    );
+    set_req[0] = 0x00;
+    set_req[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::OK
+    );
+    assert_eq!(active_limit, nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW);
     let mut pstat = std::vec![0u8; 16916];
     assert_eq!(nvml_ctrl::pmgr_pwr_monitor_status(&mut pstat), status::OK);
     assert_eq!(u32::from_le_bytes(pstat[8..12].try_into().unwrap()), 39_500);
