@@ -169,7 +169,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 pci_release_resource(pdev, bar1);
                 pci_release_resource(pdev, bar3);
                 for (;;) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
                     r = pci_resize_resource(pdev, bar1, requested, 0);
 #else
                     r = pci_resize_resource(pdev, bar1, requested);
@@ -189,7 +189,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
                     (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET)) {
                     if (requested != old_size) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
                         (void)pci_resize_resource(pdev, bar1, old_size, 0);
 #else
                         (void)pci_resize_resource(pdev, bar1, old_size);
