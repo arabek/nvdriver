@@ -4068,12 +4068,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        // GA10x: the Ampere usermode (doorbell) window `0xc561` lives in the same BAR0 place
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
-        {
+        // GA10x: only the Turing / Ampere usermode (doorbell) windows `0xc461` / `0xc561` (all libcuda allocates
+        // there); 0xc361's 0x81_0000 is not the usermode window on GA10x, and no GA10x path needs 0x90e6
+        if !self.gpus.facts_mut(device.gpu_id).is_some_and(|facts| {
+            facts.is_gv100() || (facts.is_ga10x() && matches!(object.class, 0xc461 | 0xc561))
+        }) {
             return status::NOT_SUPPORTED;
         }
         if !self.classes.memory.has_room() {
