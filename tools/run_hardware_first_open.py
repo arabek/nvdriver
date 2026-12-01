@@ -19,13 +19,26 @@ import subprocess
 import sys
 import time
 
+import arch_gate
+
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "kernel-open/nvidia_rs.ko"
 BINDING = ROOT / "tools/gpu_binding.py"
+
+
+def integer(text):
+    """An int in decimal or 0x hex form."""
+    return int(text, 0)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--pci", required=True)
 parser.add_argument("--confirm", required=True, help="repeat the PCI function to proceed")
 parser.add_argument("--label", required=True)
+parser.add_argument("--expect-arch", type=integer, metavar="N",
+                    help="fail the run unless the inventory's 000a00 decodes to this "
+                         "6-bit PMC_BOOT_42 architecture (0x1b for GB207)")
+parser.add_argument("--forbid-impl", type=integer, metavar="N",
+                    help="fail the run if 000a00 decodes to this implementation "
+                         "(0xb is the GB20y/Tegra variant)")
 parser.add_argument("--bringup-bar1", action="store_true",
                     help="module parameter bringup_bar1=1: with --bringup 4 or more, the BAR1 "
                          "bring-up, a one-page mapping compared through BAR1, BAR2 and PRAMIN, "
@@ -195,6 +208,16 @@ inventory = passes[0] if passes else {}
 report["bringup_level"] = arguments.bringup
 report["inventory"] = inventory
 report["inventory_after_bringup"] = passes[1] if len(passes) > 1 else None
+# Identity of the card that actually answered, from its own PMC_BOOT_42, so a
+# run can assert GB207 (arch 0x1b, not the GB20y implementation 0xb) rather than
+# have the report read by hand. tools/arch_gate.py holds the decode.
+arch_failure = None
+if inventory:
+    report["architecture"] = arch_gate.from_inventory(
+        inventory, arguments.expect_arch, arguments.forbid_impl)
+    if not report["architecture"]["passed"]:
+        arch_failure = "ARCHITECTURE GATE FAILED: " + report["architecture"].get(
+            "reason", "unknown")
 # Registers that do not depend on driver state must read the same through
 # nvidia_rs as they did under the original driver.
 baseline_path = ROOT / "reports" / f"hardware-inventory-original-{bdf.split(':')[1]}.json"
@@ -938,7 +961,10 @@ report["driver_final"] = driver()
 report["module_loaded_final"] = Path("/sys/module/nvidia_rs").exists()
 report["error"] = failure
 report["passed"] = (failure is None and report["driver_final"] == "nvidia"
-                    and not report["module_loaded_final"] and len(inventory) > 0)
+                    and not report["module_loaded_final"] and len(inventory) > 0
+                    and arch_failure is None)
+if arch_failure:
+    report["error"] = (f"{report['error']}; " if report["error"] else "") + arch_failure
 # Level 8 must never end with a protected region left set, or with a load that was not
 # followed by a decodable unload result: either one fails the run whatever else passed.
 loaded = bool(acr) and ("load_status" in acr or any(
