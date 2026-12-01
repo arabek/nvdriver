@@ -39,7 +39,6 @@ const ST_NO_MEMORY: u32 = 0x51;
 
 const RMCTRL_PRIVILEGED: u32 = 0x4;
 const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
-const RMCTRL_PRIVILEGED_IF_RS_ACCESS_DISABLED: u32 = 0x20;
 const RMCTRL_INTERNAL: u32 = 0x80;
 
 fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
@@ -261,7 +260,16 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & (RMCTRL_PRIVILEGED | RMCTRL_PRIVILEGED_IF_RS_ACCESS_DISABLED) != 0 && !admin {
+    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+        return Err(ST_INSUFFICIENT_PERMISSIONS);
+    }
+    // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
+    // PRIVILEGED_IF_RS_ACCESS_DISABLED flag (0x20) never applies; the control's access right is checked instead
+    // (`rsAccessCheckRights`). The only right in 580.178.04's table is RS_ACCESS_NICE (mask 0x2), on five controls:
+    // SET_INTERLEAVE_LEVEL of groups and channels and RUNLIST_SET_SCHED_POLICY (these carry 0x20), MAKE_REALTIME
+    // and RESTART_RUNLIST. RM grants it to admin callers only (`g_rsAccessMetadata`: ALLOW_PRIVILEGED, checked at
+    // every use).
+    if m.access_right != 0 && !admin {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     if m.flags & (RMCTRL_NON_PRIVILEGED | RMCTRL_PRIVILEGED | RMCTRL_INTERNAL) == 0 {
