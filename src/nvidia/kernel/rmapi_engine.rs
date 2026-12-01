@@ -1907,8 +1907,9 @@ impl LiveEngine {
         self.scrub_ce.active = true;
 
         if runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST) != status::OK {
-            self.stop_scrub_ce(runlists);
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
+            if self.stop_scrub_ce(runlists) {
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
+            }
             return;
         }
 
@@ -1918,18 +1919,18 @@ impl LiveEngine {
             let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
             nv_rs_core::gpu::gv100_ce_scrub::encode_init_push(SCRUB_SEM_VA, seq, scratch)
         };
-        let ok = match dwords {
-            Some(n) if n > 0 => self.scrub_ce_submit(n, seq, 100_000, runlists),
-            _ => false,
-        };
-        if ok {
-            self.scrub_ce.seq = seq;
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
-        } else {
-            if self.scrub_ce.active {
-                self.stop_scrub_ce(runlists);
+        match dwords {
+            Some(n) if n > 0 => {
+                if self.scrub_ce_submit(n, seq, 100_000, runlists) {
+                    self.scrub_ce.seq = seq;
+                    unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
+                }
             }
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
+            _ => {
+                if self.stop_scrub_ce(runlists) {
+                    unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
+                }
+            }
         }
     }
 
@@ -1950,17 +1951,43 @@ impl LiveEngine {
     /// (`_nv028267rm` sequence) so no in-flight memset can complete late after a failure/timeout.
     /// Rebuilds `SCRUB_RUNLIST` through the complete RM runlist owner (`runlists`) so any
     /// scheduled RM CE3 channels and UVM entries on runlist 7 remain intact.
+    ///
+    /// Returns `true` only when both `TSG_PREEMPT` and `NV_PFIFO_ENG_RUNLIST(7)` `PENDING` bits
+    /// clear, the channel is no longer busy/loaded, and CCSR unbind completes. If any wait
+    /// times out with `PENDING` still set, skips CCSR unbind to avoid racing PFIFO runlist
+    /// parsing (`NV_PFIFO_INTR_0_BIND_ERROR`) and returns `false`.
     #[inline(never)]
-    fn stop_scrub_ce(&mut self, runlists: &dyn RunlistOwner) {
+    fn stop_scrub_ce(&mut self, runlists: &dyn RunlistOwner) -> bool {
         self.scrub_ce.active = false;
         let gpu_id = self.gpu_id;
         let _ = self.disable(gpu_id, u32::from(SCRUB_CHID));
-        let _ = self.preempt_group(gpu_id, u32::from(SCRUB_TSG), true, None);
-        let _ = runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST);
+        let preempt_st = self.preempt_group(gpu_id, u32::from(SCRUB_TSG), true, None);
+        if preempt_st != status::OK || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0 {
+            self.flush_bus();
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0002) };
+            return false;
+        }
+        let submit_st = runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST);
         self.runlist_flush(gpu_id);
-        let _ = self.channel_status(gpu_id, u32::from(SCRUB_CHID));
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(SCRUB_RUNLIST);
+        if submit_st != status::OK || (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
+            self.flush_bus();
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
+            return false;
+        }
+        let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
+            self.channel_status(gpu_id, u32::from(SCRUB_CHID)),
+        );
+        // Never unbind CCSR if the channel still reports BUSY (bit 1) or active/loaded on
+        // PBDMA/engine (bits 2, 3, 6).
+        if (ch_flags & (2 | 4 | 8 | 64)) != 0 {
+            self.flush_bus();
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0004) };
+            return false;
+        }
         let _ = self.unbind(gpu_id, u32::from(SCRUB_CHID));
         self.flush_bus();
+        true
     }
 
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
@@ -2020,8 +2047,9 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
-        self.stop_scrub_ce(runlists);
-        unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
+        if self.stop_scrub_ce(runlists) {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
+        }
         false
     }
 
@@ -3290,14 +3318,20 @@ impl Engine for LiveEngine {
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        let mut cleared = false;
         for _ in 0..50_000 {
             if self.rd32(eng_rl_reg) & (1 << 20) == 0 {
+                cleared = true;
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
         }
         self.runlist_flip[rl] ^= 1;
-        status::OK
+        if cleared {
+            status::OK
+        } else {
+            NvStatus(0x65) // NV_ERR_TIMEOUT
+        }
     }
 
     fn timeslice_fields(&mut self, _gpu: u32, _microseconds: u64) -> Result<(u8, u8), NvStatus> {
@@ -3341,13 +3375,18 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
+            let mut cleared = false;
             for _ in 0..50_000 {
                 if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
+                    cleared = true;
                     break;
                 }
                 unsafe { nv_rs_os_busy_us(1) };
             }
             self.flush_bus();
+            if !cleared {
+                return NvStatus(0x65); // NV_ERR_TIMEOUT
+            }
         }
         status::OK
     }
