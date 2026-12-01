@@ -48,7 +48,41 @@ parser.add_argument("--bringup", type=int, default=0,
                          "to FECS ready and the size queries, then SEC2 unload, Graphics "
                          "unload, PMU unload and the ACR unload; it needs the user's explicit "
                          "approval as well)")
+parser.add_argument("--module-param", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra module parameter passed to insmod, repeatable and validated "
+                         "against `modinfo -p`; the four parameters this tool sets itself "
+                         "(pci_target, hardware_inventory, bringup, bringup_bar1) are refused. "
+                         "Use it for the V100-only knobs a GB207 run must override, e.g. "
+                         "--module-param v100_hbm_ndiv=0 --module-param nvlink=0")
 arguments = parser.parse_args()
+# Validate the extra parameters before the root check: a wrong key or a duplicate
+# must fail whether or not the caller can load a module.
+TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"}
+
+def module_parameters():
+    """The parameter names this module image accepts."""
+    result = subprocess.run(["modinfo", "-p", str(MODULE)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(f"modinfo -p {MODULE} failed: {result.stderr.strip()}")
+    return {line.split(":", 1)[0] for line in result.stdout.splitlines() if ":" in line}
+
+extra = {}
+for item in arguments.module_param:
+    key, separator, value = item.partition("=")
+    if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        parser.error(f"--module-param must be key=value with a C identifier key: {item!r}")
+    if key in TOOL_PARAMETERS:
+        parser.error(f"--module-param {key}: this tool sets that parameter itself")
+    if key in extra:
+        parser.error(f"--module-param {key} given more than once")
+    if not re.fullmatch(r"[^\s\x00-\x1f]*", value):
+        parser.error(f"--module-param {key}: the value must be printable without whitespace")
+    extra[key] = value
+if extra:
+    unknown = sorted(set(extra) - module_parameters())
+    if unknown:
+        parser.error(f"--module-param: unknown module parameter(s) {', '.join(unknown)}; "
+                     f"see `modinfo -p {MODULE}`")
 if os.geteuid() != 0:
     raise SystemExit("run with sudo")
 if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", arguments.pci):
@@ -95,6 +129,7 @@ report = {
     "original_version": Path("/proc/driver/nvidia/version").read_text(),
     "steps": [], "passed": False,
 }
+report["module_parameters"] = extra
 # The firmware container is data copied from the user's own driver. Install it
 # where the kernel firmware loader looks so the inventory can report it.
 FIRMWARE = ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw"
@@ -114,7 +149,8 @@ try:
         raise RuntimeError("release failed")
     step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
                f"bringup={arguments.bringup}",
-               *(["bringup_bar1=1"] if arguments.bringup_bar1 else []))
+               *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
+               *[f"{key}={value}" for key, value in extra.items()])
     report["steps"].append(step)
     if step["exit_code"] != 0:
         raise RuntimeError("insmod failed")
