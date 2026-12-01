@@ -1407,11 +1407,13 @@ mod tests {
     #[test]
     fn boot_payloads_build_radix3_tables_and_copy_sections() {
         let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
-        let fwimage_len = 0x2000;
+        // Deliberately not page-aligned: the last data page must be zero-padded, which a
+        // page-sized image would not exercise.
+        let fwimage_len = 0x2001;
         let elf = build_sim_gsp_elf(b"580.178.04\0", ".fwsignature_tu10x", fwimage_len);
         let sizes = boot_payload_sizes(&elf, boot_id, false).unwrap();
         assert_eq!(sizes.fwimage_bytes, fwimage_len as u64);
-        assert_eq!(sizes.radix3_total_bytes, 5 * 0x1000);
+        assert_eq!(sizes.radix3_total_bytes, 6 * 0x1000);
         assert_eq!(sizes.signature_bytes, 64);
         assert_eq!(sizes.signature_alloc_bytes, 256);
 
@@ -1445,12 +1447,15 @@ mod tests {
         let lvl2 = &sink.radix3[0x2000..0x3000];
         assert_eq!(entry(lvl2, 0), base + 0x3000);
         assert_eq!(entry(lvl2, 1), base + 0x4000);
-        assert_eq!(entry(lvl2, 2), 0);
+        assert_eq!(entry(lvl2, 2), base + 0x5000);
+        assert_eq!(entry(lvl2, 3), 0);
 
         // The page-table buffer holds only the tables; `.fwimage` goes to the data buffer,
         // whose tail page stays zero.
         assert_eq!(sink.radix3.len(), layout.pt_bytes as usize);
+        assert_eq!(sink.radix3_data.len(), 0x3000);
         assert_eq!(&sink.radix3_data[..fwimage_len], vec![0x5au8; fwimage_len]);
+        // 0xfff bytes of zero padding, not the empty slice a page-aligned image gives.
         assert!(sink.radix3_data[fwimage_len..].iter().all(|b| *b == 0));
 
         // Signature is copied and zero padded to the 256-byte Booter DMA alignment.

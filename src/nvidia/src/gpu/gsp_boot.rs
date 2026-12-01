@@ -1353,6 +1353,19 @@ const GSP_RESET_SCRUB_POLL_ITERS: u32 = 100_000;
 /// `NV_ERR_TIMEOUT`.
 const NV_ERR_TIMEOUT: nv_rs_abi::NvStatus = nv_rs_abi::NvStatus(0x65);
 
+/// Whether [`reset_gsp_falcon`] is the reference sequence for `family`.
+///
+/// `kflcnReset_HAL` selects `kflcnReset_TU102` for every silicon chip, but its inner
+/// `kflcnResetHw` is virtual and implemented per family: `kgspResetHw_TU102` (Turing,
+/// Ampere, Ada) toggles `ENGINE.RESET` with propagation reads, while `kgspResetHw_GH100`
+/// and `kgspResetHw_GB100` also poll `ENGINE.RESET_STATUS` for ASSERTED and then
+/// DEASSERTED. Only the Turing sequence is implemented here, so a caller must treat any
+/// other family as "engine state unknown" and keep its GSP-visible buffers allocated
+/// rather than freeing them on a reset that does not prove the engine stopped.
+pub const fn reset_gsp_falcon_applies_to(family: super::chip_arch::ArchFamily) -> bool {
+    matches!(family, super::chip_arch::ArchFamily::Turing)
+}
+
 /// Resets and quiesces the GSP Falcon/RISC-V engine exactly as `kflcnReset_TU102` does —
 /// the primitive `kgspTeardown_TU102` reaches through `kflcnReset_HAL`, and the reason the
 /// reference can hand these buffers back to the allocator afterwards:

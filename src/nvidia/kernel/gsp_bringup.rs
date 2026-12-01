@@ -28,7 +28,10 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
-        gsp_boot::{reset_gsp_falcon, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, PageRun},
+        gsp_boot::{
+            reset_gsp_falcon, reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
+            GspRadix3Layout, PageRun,
+        },
         gsp_image,
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
@@ -463,8 +466,16 @@ fn payload_boot_dma(ws: &mut GspWorkspace) -> Result<(u64, u64, u64, (u64, u64))
 /// `ENGINE.RESET` toggle and the IMEM/DMEM scrubbers all completed before the caller
 /// frees these buffers. Keeping the register lease and its `Result` out of line leaves
 /// `boot_gsp_rm`'s frame under its 1,024-byte budget.
+///
+/// Families whose `kflcnResetHw` we have not implemented (`kgspResetHw_GH100`,
+/// `kgspResetHw_GB100` wait on `ENGINE.RESET_STATUS` instead of just the propagation
+/// reads) report `false`, so their buffers stay allocated rather than being freed on a
+/// reset that does not prove the engine stopped.
 #[inline(never)]
-fn stop_gsp_engine(lease: &GpuLease) -> bool {
+fn stop_gsp_engine(lease: &GpuLease, family: ArchFamily) -> bool {
+    if !reset_gsp_falcon_applies_to(family) {
+        return false;
+    }
     unsafe { lease.lock_register_io() }
         .map(|mut guard| reset_gsp_falcon(&mut guard).is_ok())
         .unwrap_or(false)
@@ -1200,7 +1211,7 @@ impl LiveGspSession {
         // engine can no longer write through the addresses it was handed before anything
         // it addressed is torn down. A failed `UNLOADING_GUEST_DRIVER` leaves GSP-RM
         // running, which is exactly when that ordering matters.
-        let engine_stopped = if self.pci.is_null() {
+        let engine_stopped = if self.pci.is_null() || !reset_gsp_falcon_applies_to(self.family) {
             false
         } else {
             let mut host = GspPciHost {
@@ -1281,6 +1292,11 @@ impl GspSessionPool {
             .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
     }
 
+    /// Exact lookup: unlike [`Self::has_active`], `0` is a real GPU id and not a wildcard.
+    fn has_session(&self, gpu_id: u32) -> bool {
+        self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn install(
@@ -1307,7 +1323,7 @@ impl GspSessionPool {
             // running with these addresses: stop it first, exactly as the non-install path
             // does. `DmaBuffer` has no `Drop`, so whatever cannot be released safely is
             // leaked deliberately rather than freed under a live engine.
-            let engine_stopped = if pci.is_null() {
+            let engine_stopped = if pci.is_null() || !reset_gsp_falcon_applies_to(family) {
                 false
             } else {
                 let mut host = GspPciHost {
@@ -1368,6 +1384,13 @@ static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
+}
+
+/// Returns `true` if `gpu_id` (exact match, `0` included) has an active live GSP-RM
+/// session. `nv_rs_gpu_first_open` uses it to reuse a session instead of booting GSP a
+/// second time for a GPU that already owns one.
+pub fn has_session_for(gpu_id: u32) -> bool {
+    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
 }
 
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
@@ -1628,6 +1651,14 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Err(-95);
     }
 
+    // A live session already owns this GPU's GSP, so a second open of the node must reuse
+    // it. Booting again would hand GSP a second set of payload addresses, and
+    // `GspSessionPool::install` would then tear down (reset included) the session it had
+    // just created, publishing a session whose engine is stopped.
+    if level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) }) {
+        return Ok(());
+    }
+
     // Request firmware in sleepable process context before locking registers.
     let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
         Ok(fw) => {
@@ -1672,8 +1703,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Err(e);
     }
 
+    // Set once the register lease is held: from that point the boot may have handed GSP a
+    // payload address, so the buffers can only be released after a confirmed reset.
+    let mut bootstrap_begun = false;
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
+        bootstrap_begun = true;
         if unsafe { nv_rs_unlock_ada_tensor() } {
             use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
@@ -1832,8 +1867,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             // A GSP that failed to boot, or booted but will not be kept, may still be
             // running with the CrashCat/radix3/signature addresses in its registers.
             // Stop it before handing those pages back to the allocator, or the device
-            // can write into memory the kernel has already reused.
-            if stop_gsp_engine(lease) {
+            // can write into memory the kernel has already reused. A failure that never
+            // reached the register lease cannot have handed GSP anything, so it releases
+            // without a reset instead of leaking when the lock has been lost for good.
+            if !bootstrap_begun || stop_gsp_engine(lease, family) {
                 let state = ws.as_mut();
                 if let Some(b) = state.bootloader_dma.take() {
                     b.release(&mut dma);

@@ -16,12 +16,13 @@
 #include "dma_adapter.h"
 #define NV_RS_DMA_SLOTS 64
 /*
- * The GSP boot payload is the largest single coherent allocation: the 580.178.04
- * TU10x container needs a 30,539,776-byte radix3 buffer (page tables followed by
- * the 30,469,792-byte `.fwimage`). The previous 16 MiB cap rejected that request
- * with -EINVAL before a single payload byte was written. This bound only clears
- * the real container; the allocation still has to satisfy the device DMA mask and
- * can still fail with -ENOMEM on a fragmented host.
+ * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
+ * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the
+ * 580.178.04 TU10x container and the 30,469,792-byte `.fwimage` is requested in
+ * 2 MiB runs whose addresses fill the level-2 PTEs, so the largest single request
+ * on that path is one 2 MiB run. The cap is kept as a general upper sanity bound
+ * for every caller of this adapter; the real limits remain the device DMA mask and
+ * host fragmentation, which can still fail a request with -ENOMEM.
  */
 #define NV_RS_DMA_MAX_BYTES (64UL * 1024 * 1024)
 struct nv_rs_dma_slot {
