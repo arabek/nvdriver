@@ -1805,7 +1805,13 @@ impl LiveEngine {
         }
         self.bar1_ext_pde1 = pde1;
         self.bar1_ext_dir_end = max_dir;
-        self.bar1_ext_bytes = target_phys;
+        // what the installed directories map from VRAM 0 (a failed allocation ends the loop early); none installed:
+        // 0, bar1_bringup's window applies
+        self.bar1_ext_bytes = if max_dir > 4 {
+            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
+        } else {
+            0
+        };
         self.flush_bus();
         // Invalidate BAR1 MMU TLB (VID_MEM PDB aperture = 0, INVALIDATE_ENTRIES = 0x8000_00c5).
         for _ in 0..10_000 {
