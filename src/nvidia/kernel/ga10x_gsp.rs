@@ -395,6 +395,9 @@ pub(crate) struct Ga10xGsp {
     logs: [DmaBuf; 3],
     rmargs: DmaBuf,
     shm: DmaBuf,
+    /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
+    /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
+    sysmem_flush: DmaBuf,
     /// One element's worth of scratch, for building and for receiving.
     elem: *mut u8,
     cmdq_seq: u32,
@@ -1616,14 +1619,22 @@ impl Ga10xGsp {
         if !self.is_fmc_boot() {
             self.vbios_load()?;
         }
-        let fb_mb = self
-            .boot_id
-            .arch_family()
-            .and_then(|fam| {
-                nv_rs_core::mmu::vram::read_vram_bytes_for_family(fam, |reg| Some(self.rd(reg)))
-            })
-            .map(|bytes| (bytes >> 20) as u32)
-            .unwrap_or_else(|| self.rd(0x11_83a4));
+        // Match `kmemsysReadUsableFbSize_GA102`: `NV_USABLE_FB_SIZE_IN_MB` (`0x1183a4`) reports
+        // the exact usable FB size (e.g. 8188 MiB on RTX 4060 AD107 vs 8192 MiB in `0x100ce0`),
+        // preventing `FWSEC-FRTS` error `0xbf`. Fall back to `read_vram_bytes_for_family` when
+        // `0x1183a4` is unpopulated (e.g. Turing).
+        let usable_fb_mb = self.rd(0x11_83a4);
+        let fb_mb = if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
+            usable_fb_mb
+        } else {
+            self.boot_id
+                .arch_family()
+                .and_then(|fam| {
+                    nv_rs_core::mmu::vram::read_vram_bytes_for_family(fam, |reg| Some(self.rd(reg)))
+                })
+                .map(|bytes| (bytes >> 20) as u32)
+                .unwrap_or(0)
+        };
         self.layout = fw::fb_layout(fb_mb, self.rd(0x62_5f04)).map_err(|e| {
             self.error(
                 b"usable FB size register\0",
@@ -1679,8 +1690,75 @@ impl Ga10xGsp {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
     }
 
+    /// Programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
+    /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`) so `SYS_MEMBAR`
+    /// and GSP boot flushes never trigger strict-IOMMU (`AMD-Vi`/`DMAR`) `IO_PAGE_FAULT`.
+    #[inline(never)]
+    fn program_sysmem_flush(&mut self) -> Result<(), i32> {
+        self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
+        let addr = self.sysmem_flush.addr();
+        self.wr(0x10_0c40, (addr >> 40) as u32);
+        self.wr(0x10_0c10, (addr >> 8) as u32);
+        self.note(
+            b"sysmem flush buffer programmed (dma, hi, lo)\0",
+            addr,
+            (addr >> 40) & 0xffff_ffff,
+            (addr >> 8) & 0xffff_ffff,
+            0,
+        );
+        Ok(())
+    }
+
+    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
+    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    #[inline(never)]
+    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
+        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+            return Ok(());
+        }
+        let mut io = PciRegIo(self.pci);
+        if !ad102_scrubber_needed(&mut io).unwrap_or(false) {
+            return Ok(());
+        }
+        let (data, size, handle) = match self.request_fw_path("nvidia/ad102/sec2/scrubber-580.bin")
+        {
+            Ok(fw) => fw,
+            Err(e) => {
+                self.note(
+                    b"ad10x scrubber firmware not installed (errno, scratch15)\0",
+                    e as u64,
+                    u64::from(self.rd(0x11_80fc)),
+                    0,
+                    0,
+                );
+                return Ok(());
+            }
+        };
+        let blob = unsafe { core::slice::from_raw_parts(data, size) };
+        // Reuse slot 3 (`frts`) before `fwsec_frts()` builds into it.
+        let build_res = self.booter_build_from_blob(3, blob, true);
+        unsafe { nv_rs_firmware_release(handle) };
+        build_res?;
+        let run_res = self.run(3, SEC2, 0, None);
+        self.frts.buf.free(&mut self.dma);
+        let (m0, m1) = run_res?;
+        self.note(
+            b"ad10x scrubber done (mbox0, mbox1, scratch15)\0",
+            u64::from(m0),
+            u64::from(m1),
+            u64::from(self.rd(0x11_80fc)),
+            0,
+        );
+        if m0 != 0 {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
+        self.program_sysmem_flush()?;
         self.bootloader_load()?;
         self.gsprm_load()?;
         self.libos_init()?;
@@ -1769,6 +1847,7 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             self.fwr(GSP, 0x080, 0);
         } else {
+            self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
             self.reset_riscv().map_err(|e| {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
@@ -1927,6 +2006,7 @@ impl Ga10xGsp {
             &mut self.libos,
             &mut self.rmargs,
             &mut self.shm,
+            &mut self.sysmem_flush,
         ] {
             b.free(dma);
         }
