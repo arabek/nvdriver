@@ -18,6 +18,10 @@ if_eq_vma := $(shell grep -q 'vma_flags_set_word' $(NV_RS_MM_H) 2>/dev/null && e
 ifeq ($(if_eq_vma),y)
 ccflags-y += -DNV_RS_HAVE_VMA_FLAGS_SET_WORD
 endif
+# video_is_primary_device() moved to <asm/video.h> in 6.9 (fb_is_primary_device() before)
+ifeq ($(shell grep -qs 'video_is_primary_device' $(srctree)/arch/$(SRCARCH)/include/asm/video.h $(srctree)/include/asm-generic/video.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
+endif
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h
 ifeq ($(shell grep -q 'MODULE_INFO(import_ns, ns)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR

@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
+    fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -1705,6 +1706,14 @@ impl Ga10xGsp {
         };
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
+        // acpiMethodData (_DOD, JT and Optimus _DSM) and bIsPrimary, as nouveau and OpenRM fill them on Optimus
+        unsafe {
+            nv_rs_ga10x_fill_acpi_sysinfo(
+                self.pci,
+                b.get().as_mut_ptr(),
+                fw::SYSTEM_INFO_BYTES as u32,
+            );
+        }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
         let mut r = Bytes::zeroed(256)?;
         let n = fw::write_registry(r.get()).map_err(fw_errno)?;
