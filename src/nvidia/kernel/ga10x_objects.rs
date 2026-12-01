@@ -625,14 +625,16 @@ pub(crate) struct GoldenTemps {
 /// (INJECTED_BUNDLE_ERROR through subcontext 0's empty PDB).
 #[inline(never)]
 fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
-    if g.golden_done {
-        return Ok(());
-    }
     // an earlier attempt whose client free failed: that free again first. Until GSP-RM confirms it, nothing of that
-    // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles)
+    // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
+    // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
         if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
-            return Err(ga10x_gsp::EBUSY);
+            return if g.golden_done {
+                Ok(())
+            } else {
+                Err(ga10x_gsp::EBUSY)
+            };
         }
         ga10x_gsp::note(
             g.pci,
@@ -645,6 +647,9 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         let t = g.golden_held;
         g.golden_held.held = false;
         golden_release(g, t);
+    }
+    if g.golden_done {
+        return Ok(());
     }
     let main = g.mem.alloc(CTX_SIZE[0], 0x1000);
     let patch = g.mem.alloc(CTX_SIZE[2], 0x1000);
@@ -929,7 +934,7 @@ pub(crate) fn gr_object_alloc(
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
     let tsg_handle = g.objs.chan[c].tsg;
     let t = g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?;
-    if !g.golden_done {
+    if !g.golden_done || g.golden_held.held {
         if let Err(e) = golden(g) {
             ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
         }
