@@ -294,10 +294,11 @@ impl StormGuardedServicer {
         }
 
         // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
-        // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR & 0x10`)
-        // that landed after `PGRAPH_FIFO |= 1` released the previous SW method.
+        // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`)
+        // that landed before the `PMC_INTR_0` recheck.
+        let _ = sw_methods_serviced;
         let mut remaining = io.read32(PMC_INTR_0)? & self.active_mask;
-        if (remaining & PMC_BIT_PGRAPH) != 0 && sw_methods_serviced > 0 {
+        if (remaining & PMC_BIT_PGRAPH) != 0 {
             let fresh_gr = io.read32(PGRAPH_INTR)?;
             if fresh_gr == 0x10 {
                 remaining &= !PMC_BIT_PGRAPH;

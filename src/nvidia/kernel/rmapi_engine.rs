@@ -1965,8 +1965,11 @@ impl LiveEngine {
                 return true;
             }
         }
-        // Fail-closed: disable CE scrubber on timeout so subsequent allocations never stall.
+        // Fail-closed: disable and unbind CE3 scrubber channel on timeout so subsequent
+        // allocations never stall and CE3 does not execute a stale pending GPFIFO entry.
         self.scrub_ce.active = false;
+        self.wr32(CCSR_BASE + 8 * u64::from(SCRUB_CHID), 0);
+        let _ = self.rd32(CCSR_BASE + 8 * u64::from(SCRUB_CHID));
         unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
         false
     }
@@ -2205,7 +2208,10 @@ impl LiveEngine {
             let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
         }
         self.disarm_pgraph_irq();
-        self.bound_irq_handle = core::ptr::null_mut();
+        // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
+        // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
+        // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
+        // `self.bound_irq_handle == raw`).
         if !self.pci.is_null() {
             for peer_id in 0..8usize {
                 let slot = self.p2p_peers[peer_id];

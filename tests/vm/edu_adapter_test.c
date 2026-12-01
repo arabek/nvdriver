@@ -20,7 +20,9 @@
 #include "system_memory_bridge.h"
 #include "rom_fw_test.h"
 #include "fault_word_test.h"
+#include "uvm_node.h"
 #include <asm/unaligned.h>
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
 extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);

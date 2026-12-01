@@ -649,7 +649,10 @@ impl Backend for KernelUvmBackend {
             // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
             // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
             cached = false;
-            let has_nvlink = unsafe { rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) } > 0;
+            let has_nvlink = unsafe {
+                rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
+                    && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
+            };
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
         let kind = if is_peer_vram {
