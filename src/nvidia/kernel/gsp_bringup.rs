@@ -29,7 +29,7 @@ use nv_rs_core::{
     gpu::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
-            reset_gsp_falcon, reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
+            reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
             GspRadix3Layout, PageRun,
         },
         gsp_image,
@@ -50,8 +50,9 @@ use nv_rs_core::{
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
 const GSP_SCRATCH_BYTES: usize = 2 * MSG_PAGE_BYTES;
-/// Maximum payload bytes buffered in the heap-allocated `GspWorkspace` per RPC call.
-pub const GSP_MAX_RPC_PAYLOAD: usize = 4 * MSG_PAGE_BYTES;
+/// Maximum payload bytes buffered in the heap-allocated `GspWorkspace` per RPC call
+/// (64 KiB covers up to the 54,352-byte `0x2080a612` R620 control via `CONTINUATION_RECORD`).
+pub const GSP_MAX_RPC_PAYLOAD: usize = 16 * MSG_PAGE_BYTES;
 /// Per-packet RPC chunk cap (`MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES = 0xfd0`) so
 /// every packet fits in one 4 KiB ring slot and larger payloads exercise `CONTINUATION_RECORD`.
 pub const GSP_PACKET_MAX_RPC_BYTES: usize = MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES;
@@ -1232,7 +1233,7 @@ impl LiveGspSession {
                 reg_save_area: [0; 8],
                 queue: None,
             };
-            reset_gsp_falcon(&mut host).is_ok()
+            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, self.family).is_ok()
         };
         if let Some(mut dma) = self.dma.take() {
             if engine_stopped {
@@ -1344,7 +1345,7 @@ impl GspSessionPool {
                     reg_save_area: [0; 8],
                     queue: None,
                 };
-                reset_gsp_falcon(&mut host).is_ok()
+                nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut host, family).is_ok()
             };
             if engine_stopped {
                 let state = workspace.as_mut();
@@ -1805,13 +1806,14 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             cmdq_dma: &cmdq_dma,
             msgq_dma: &msgq_dma,
         };
-        let outcome = gsp_transport::execute_gsp_boot(
+        let outcome = gsp_transport::execute_gsp_boot_with_abi(
             &mut host,
             plan,
             &cfg,
             &mut state.cmdq,
             &mut state.msgq,
             &mut state.scratch,
+            gsp_abi(),
         )
         .map_err(status_errno)?;
         drop(host);

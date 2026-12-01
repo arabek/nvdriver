@@ -3138,3 +3138,39 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
     assert_eq!(ptop.ce_runlist, 4);
     assert_eq!(ptop.entries_scanned, 4);
 }
+
+#[test]
+fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+    use crate::gpu::gsp_ucode::{booter_firmware_names, bootloader_firmware_name};
+    use crate::rmapi::server::{control_info, control_size_matches, r620_resized_control};
+
+    // All 3 previously missing controls are now handled cleanly (0x101 via converter, 0x3d0f & 0x20801802 in control_info).
+    assert!(control_size_matches(0x0000_0101, 40));
+    assert_eq!(control_info(0x0000_3d0f).unwrap().param_size, 4);
+    assert_eq!(control_info(0x2080_1802).unwrap().param_size, 16);
+
+    // All 10 R620 resized controls match both 580 and 620 sizes cleanly.
+    for &(cmd, r620_sz) in &[
+        (0x0073_010cu32, 20u32),
+        (0x2080_0102, 588),
+        (0x2080_0110, 68),
+        (0x2080_019f, 688),
+        (0x2080_121b, 10_264),
+        (0x2080_3002, 27_704),
+        (0x2080_852e, 1_432),
+        (0x2080_a612, 54_352),
+        (0x2080_a618, 20_512),
+        (0x2081_0108, 1_376),
+    ] {
+        assert_eq!(r620_resized_control(cmd), Some(r620_sz));
+        assert!(control_size_matches(cmd, r620_sz));
+    }
+
+    // Multi-gen GSP-RM bootloader & booter firmware names cover Turing through Blackwell.
+    assert!(bootloader_firmware_name(GspFirmwareChipFamily::Ad10x).contains("ad102"));
+    assert!(bootloader_firmware_name(GspFirmwareChipFamily::Gh100).contains("gh100"));
+    assert!(bootloader_firmware_name(GspFirmwareChipFamily::Gb20x).contains("gb202"));
+    assert!(booter_firmware_names(GspFirmwareChipFamily::Ad10x).is_some());
+    assert!(booter_firmware_names(GspFirmwareChipFamily::Gh100).is_none());
+}

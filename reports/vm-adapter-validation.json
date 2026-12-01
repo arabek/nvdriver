@@ -103,8 +103,8 @@
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
     "target/vm/vmlinuz": "cf1e0253b927894015bc84e39ba3b481a3b034230caf81db2fc4dced3dcf5576",
-    "target/vm/initramfs.cpio.gz": "8a2a9f1082ea1ffa553f260285e86c3a966bc71e6ee7bb0ca639e6020c66d98f",
-    "target/vm-module/nv_rs_edu_test.ko": "7eb551442eccb84af044a20d086d12e5d8fc5dca6246d9b0a7e1210854cfddff"
+    "target/vm/initramfs.cpio.gz": "ecdfb2bfff27ab1d391665bb77b77814e49551f575308a6e18260774e7771688",
+    "target/vm-module/nv_rs_edu_test.ko": "ca429f493ca7b3357248c966269eeee2ae5073810b9b3792034f194a2ea0151a"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

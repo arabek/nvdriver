@@ -275,7 +275,9 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
-    if m.param_size as usize != params_len {
+    if m.param_size as usize != params_len
+        && nv_rs_core::rmapi::server::r620_resized_control(cmd) != Some(params_len as u32)
+    {
         return Err(ST_INVALID_ARGUMENT);
     }
     if m.flags & RMCTRL_INTERNAL != 0 {
@@ -560,9 +562,12 @@ pub(crate) fn post(
     }
 }
 
-/// The classes that live in GSP-RM on a GA10x GPU (nvdriver keeps a placeholder for the handle).
+/// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
 fn gsp_only(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0xc56f | 0xc7c0 | 0xc7b5 | 0x2081)
+    matches!(class, 0xa06c | 0x9067 | 0x2081)
+        || is_gsp_channel_class(class)
+        || is_gsp_gr_class(class)
+        || is_gsp_copy_class(class)
 }
 
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
@@ -994,7 +999,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
 #[inline(never)]
 pub(crate) fn ga10x_stop_channel(client: u32, handle: u32) -> Option<u32> {
     let m = find(client, handle)?;
-    if m.class != 0xc56f {
+    if !is_gsp_channel_class(m.class) {
         return None;
     }
     let g = ga10x::get(m.gpu)?;
@@ -1002,9 +1007,9 @@ pub(crate) fn ga10x_stop_channel(client: u32, handle: u32) -> Option<u32> {
     Some(status(objs::stop_channel(g, client, sub, handle)))
 }
 
-/// True when `gpu` is a GA10x GPU run by GSP-RM.
+/// True when `gpu` is a Turing–Blackwell GPU run by GSP-RM.
 pub(crate) fn ga10x_gpu(gpu: u32) -> bool {
-    ga10x::is_ga10x(gpu)
+    ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_active_session(gpu)
 }
 
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
@@ -1075,7 +1080,7 @@ pub(crate) fn ga10x_retain_into(
     let Some(m) = find(client, object) else {
         return false;
     };
-    if m.class != 0xc56f {
+    if !is_gsp_channel_class(m.class) {
         return false;
     }
     let Some(g) = ga10x::get(m.gpu) else {
@@ -1116,7 +1121,7 @@ pub(crate) fn ga10x_retain_into(
 #[inline(never)]
 pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> Option<u32> {
     let m = find(client, handle)?;
-    if m.class != 0xc56f {
+    if !is_gsp_channel_class(m.class) {
         return None;
     }
     let g = ga10x::get(m.gpu)?;
