@@ -86,8 +86,9 @@ extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
 /* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
- * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: the UVM lock, then this
- * one, never the other way round (nothing under this lock takes the UVM lock). */
+ * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: this lock, then the UVM
+ * lock. This lock is held across pin_user_pages (mmap_lock) and the UVM lock is taken under mmap_lock (the UVM .mmap
+ * and vm_ops->close), so the UVM-first order closed a cycle through mmap_lock (see uvm_node.c). */
 void nv_rs_rmapi_node_lock(void);
 void nv_rs_rmapi_node_lock(void)
 {
