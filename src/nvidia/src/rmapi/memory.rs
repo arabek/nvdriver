@@ -1513,14 +1513,18 @@ impl<A: RmAlloc> Table<A> {
             .and_then(Option::take)
     }
     /// Returns `true` if any remaining live memory handle still references the same
-    /// OS system-page token or GPU VRAM region, preventing UAF when an original handle
-    /// is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
+    /// OS system-page token, pinned user range or GPU VRAM region, preventing UAF when
+    /// an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
         self.objects
             .iter()
             .flatten()
             .any(|obj| match (backing, obj.backing) {
                 (Backing::System { pages: a, .. }, Backing::System { pages: b, .. }) => {
+                    a != 0 && a == b
+                }
+                (Backing::UserPages { lock: a, .. }, Backing::UserPages { lock: b, .. }) => {
+                    // The lock token identifies the shared pin lifetime; aliases copy the pages too.
                     a != 0 && a == b
                 }
                 (
@@ -1747,6 +1751,48 @@ mod tests {
 
     fn none(_: usize) -> Option<Extent> {
         None
+    }
+
+    #[test]
+    fn user_pages_backing_refs_share_the_lock_token() {
+        let shared = Backing::UserPages {
+            lock: 0x1234,
+            pages: 0x5678,
+            writable: true,
+        };
+        let object = |handle| Object {
+            client: 1,
+            handle,
+            gpu: 2,
+            size: PAGE_4K,
+            backing: shared,
+            p2p: 0,
+            duped: false,
+        };
+        let mut table: Table = Table::new();
+        table.insert(object(10)).unwrap();
+        table.insert(object(11)).unwrap();
+
+        let removed = table.remove(1, 10).unwrap();
+        assert!(table.has_backing_ref(removed.gpu, removed.backing));
+        assert!(!table.has_backing_ref(
+            removed.gpu,
+            Backing::UserPages {
+                lock: 0x9abc,
+                pages: 0x5678,
+                writable: true,
+            }
+        ));
+        assert!(!table.has_backing_ref(
+            removed.gpu,
+            Backing::System {
+                pages: 0x1234,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+            }
+        ));
     }
 
     #[test]
