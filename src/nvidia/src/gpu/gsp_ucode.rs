@@ -7,10 +7,12 @@
 //! manifest offsets taken from `RM_RISCV_UCODE_DESC`.
 //!
 //! The Turing image below was extracted from that resource at tag 580.178.04
-//! (MIT, `Copyright (c) 2019-2025 NVIDIA CORPORATION & AFFILIATES`): the generated
+//! (MIT, `Copyright (c) 2016-2022 NVIDIA CORPORATION & AFFILIATES`): the generated
 //! `g_bindata_kgspGetBinArchiveGspRmBoot_TU102.c` stores 4096 bytes of ucode
 //! deflate-compressed, and the matching descriptor reports version 4 with
-//! `monitorCodeOffset`, `monitorDataOffset` and `manifestOffset` all zero.
+//! `monitorCodeOffset`, `monitorDataOffset` and `manifestOffset` all zero. The
+//! copyright and permission notice that must accompany this image is kept with it in
+//! `licenses/gsp-rm-boot-tu10x-mit.txt`.
 //!
 //! Per-family images differ (GA102 is 24576 bytes, GH100 and GB10x are larger still),
 //! so only the families whose image is present here are accepted.
