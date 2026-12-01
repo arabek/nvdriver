@@ -2869,7 +2869,25 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         0x1db4 => b"Tesla V100-PCIE-16GB",
         0x1db6 => b"Tesla V100-PCIE-32GB",
         0x1db8 => b"Tesla V100-SXM3-32GB",
-        _ => b"Tesla V100",
+        0x1d81 => b"NVIDIA TITAN V",
+        0x1dba => b"Quadro GV100",
+        _ => {
+            let arch = (gpu.boot0 >> 20) & 0x1ff;
+            match arch {
+                0x110..=0x11f => b"NVIDIA Maxwell GM10x",
+                0x120..=0x12f => b"NVIDIA Maxwell GM20x",
+                0x130 => b"Tesla P100",
+                0x131..=0x13f => b"NVIDIA Pascal GP10x",
+                0x140..=0x14f => b"Tesla V100",
+                0x160..=0x16f => b"NVIDIA Turing GPU",
+                0x170 => b"NVIDIA A100",
+                0x171..=0x17f => b"NVIDIA Ampere GA10x",
+                0x190..=0x19f => b"NVIDIA Ada Lovelace AD10x",
+                0x180..=0x18f => b"NVIDIA H100",
+                0x1a0..=0x1bf => b"NVIDIA Blackwell GPU",
+                _ => b"Tesla V100",
+            }
+        }
     };
     for byte in &mut params[4..132] {
         *byte = core::hint::black_box(0);
@@ -5247,8 +5265,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // The GPU left the driver while the object was alive.
             return status::INVALID_STATE;
         };
-        if !gpu.is_gv100() {
-            // The bodies below were established for a GV100 only.
+        if gpu.boot0 == 0 {
             return status::NOT_SUPPORTED;
         }
         match method.id {
