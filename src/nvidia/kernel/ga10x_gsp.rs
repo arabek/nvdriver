@@ -1013,7 +1013,8 @@ impl Ga10xGsp {
     }
 
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
-    /// `timeout_us`.
+    /// `timeout_us`, or a malformed one was dropped. A message that cannot be dropped either (its element header's
+    /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
     #[inline(never)]
     fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
         if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
@@ -1024,22 +1025,16 @@ impl Ga10xGsp {
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
         self.shm
             .read(&mut self.dma, q.msgq_entry(rptr), &mut head)?;
-        let rpc = fw::RpcReply::parse(&head[fw::ELEMENT_HEADER_BYTES..]).map_err(|_| EIO)?;
-        let len = rpc.length as usize;
-        if len > fw::MAX_ELEMENT_BYTES - fw::ELEMENT_HEADER_BYTES {
-            self.error(
-                b"msgq: bad RPC length (length, rptr)\0",
-                len as u64,
-                u64::from(rptr),
-                0,
-                0,
-            );
-            return Err(EIO);
-        }
-        let pages = (fw::ELEMENT_HEADER_BYTES + len).div_ceil(GSP_PAGE as usize) as u32;
+        let rpc = match fw::RpcReply::parse(&head[fw::ELEMENT_HEADER_BYTES..]) {
+            Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - fw::ELEMENT_HEADER_BYTES => r,
+            _ => return self.drop_message(rptr, &head),
+        };
+        // GSP-RM moves its write pointer once the whole element is in place; a message longer than that is no good
+        let pages = (fw::ELEMENT_HEADER_BYTES + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32;
         if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
-            return Err(ETIMEDOUT);
+            return self.drop_message(rptr, &head);
         }
+        let len = rpc.length as usize;
         let total = (q.count - rptr) as usize * GSP_PAGE as usize - fw::ELEMENT_HEADER_BYTES;
         let first = len.min(total);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -1055,6 +1050,39 @@ impl Ga10xGsp {
         self.shm
             .wr32(&self.dma, q.msgq_read_ptr(), (rptr + pages) % q.count)?;
         Ok(Some(rpc))
+    }
+
+    /// A message whose RPC header is no good (length out of range, or longer than what GSP-RM wrote): skipped by the
+    /// page count of its element header when that fits what is in the queue, so the queue keeps moving; otherwise the
+    /// transport stops (`running` off), since the read pointer cannot be placed again.
+    #[inline(never)]
+    fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<Option<fw::RpcReply>, i32> {
+        let q = self.queues;
+        let elem_pages = fw::rd32(head, 40).unwrap_or(0);
+        let length = fw::rd32(head, fw::ELEMENT_HEADER_BYTES + 8).unwrap_or(0);
+        let function = fw::rd32(head, fw::ELEMENT_HEADER_BYTES + 12).unwrap_or(0);
+        let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
+        if elem_pages == 0 || elem_pages > max_pages || elem_pages > self.msgq_used() {
+            self.error(
+                b"msgq: bad message, cannot skip it: GSP-RM transport stopped (length, function, pages, rptr)\0",
+                u64::from(length),
+                u64::from(function),
+                u64::from(elem_pages),
+                u64::from(rptr),
+            );
+            self.running = false;
+            return Err(ENODEV);
+        }
+        self.error(
+            b"msgq: bad message dropped (length, function, pages, rptr)\0",
+            u64::from(length),
+            u64::from(function),
+            u64::from(elem_pages),
+            u64::from(rptr),
+        );
+        self.shm
+            .wr32(&self.dma, q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
+        Ok(None)
     }
 
     fn mark_stale(&mut self, function: u32, seq: u32) {
@@ -1089,29 +1117,33 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            let Some(m) = self.recv(left)? else { continue };
+            // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
+            let m = match self.recv(left) {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.mark_stale(function, seq);
+                    return Err(e);
+                }
+            };
             let n = m.payload_len();
             if m.function == function {
                 let event = function >= 0x1000;
-                if !event && m.sequence != seq && self.take_stale(m.function, m.sequence) {
-                    self.note(
-                        b"rpc: stale reply dropped (function, sequence, waiting for)\0",
-                        u64::from(function),
-                        u64::from(m.sequence),
-                        u64::from(seq),
-                        0,
-                    );
+                // a reply with another sequence answers another request (one given up on, or sent without
+                // waiting): never this one's
+                if !event && m.sequence != seq {
+                    let known = self.take_stale(m.function, m.sequence);
+                    if !known && self.seq_mismatch < 4 {
+                        self.seq_mismatch += 1;
+                        self.note(
+                            b"rpc: reply to another request dropped (function, got, sent)\0",
+                            u64::from(function),
+                            u64::from(m.sequence),
+                            u64::from(seq),
+                            0,
+                        );
+                    }
                     continue;
-                }
-                if !event && m.sequence != seq && self.seq_mismatch < 4 {
-                    self.seq_mismatch += 1;
-                    self.note(
-                        b"rpc: reply sequence differs (function, got, sent)\0",
-                        u64::from(function),
-                        u64::from(m.sequence),
-                        u64::from(seq),
-                        0,
-                    );
                 }
                 let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
                 let c = n.min(rx.len());
@@ -1124,7 +1156,10 @@ impl Ga10xGsp {
             if self.take_stale(m.function, m.sequence) {
                 continue;
             }
-            self.event(&m)?;
+            if let Err(e) = self.event(&m) {
+                self.mark_stale(function, seq);
+                return Err(e);
+            }
         }
     }
     #[inline(never)]
