@@ -325,7 +325,7 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
         return -EBADFD;
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
 #else
     vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;

@@ -63,6 +63,7 @@ extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *va
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern void nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
+extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
                                    bool target_registered, bool same_file);
@@ -247,6 +248,11 @@ module_param(gsp_abi, uint, 0444);
 MODULE_PARM_DESC(gsp_abi,
                  "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06 MCTP+NVDM default, 580=580.178.04)");
 
+static char *driver_version = "580.178.04";
+module_param(driver_version, charp, 0444);
+MODULE_PARM_DESC(driver_version,
+                 "Reported NVIDIA driver version string for NVML/libcuda matching (default 580.178.04)");
+
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 static LIST_HEAD(nv_rs_sysmem_pool);
 static unsigned long nv_rs_sysmem_pool_pages;
@@ -266,8 +272,9 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 
 static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 {
+    const char *ver = (driver_version && *driver_version) ? driver_version : "580.178.04";
     (void)v;
-    seq_puts(m, "NVRM version: nvdriver (clean-room Rust) 580.178.04 (GSP-RM 620.70.06)\n");
+    seq_printf(m, "NVRM version: nvdriver (clean-room Rust) %s (GSP-RM 620.70.06)\n", ver);
     return 0;
 }
 
@@ -1287,7 +1294,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         if (!size || size > mapping->io_bytes)
             return -ERANGE;
         if (!(mapping->protection & 2)) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
             vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
 #else
             vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
@@ -1298,7 +1305,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 #else
         vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
@@ -1309,14 +1316,14 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     if (mapping->page_index + pages > mapping->alloc->count)
         return -ERANGE;
     if (!(mapping->protection & 2)) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
 #else
         vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
 #endif
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 #else
     vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
@@ -1625,6 +1632,8 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
         nv_rs_rmapi_set_gsp_abi(gsp_abi);
+        if (driver_version && *driver_version)
+            nv_rs_rmapi_set_driver_version(driver_version, strlen(driver_version));
     }
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);

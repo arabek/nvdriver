@@ -1554,12 +1554,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         &mut pending,
     );
     for (index, write) in pending.writes[..pending.count].iter().enumerate() {
+        let (data, length) = if write.text.as_ptr()
+            == nv_rs_core::rmapi::client::DRIVER_VERSION_Z.as_ptr()
+            && DRIVER_VERSION_Z_LEN != 0
+        {
+            (
+                ptr::addr_of!(DRIVER_VERSION_Z_BUF).cast::<u8>(),
+                DRIVER_VERSION_Z_LEN + 1,
+            )
+        } else {
+            (write.text.as_ptr(), write.text.len())
+        };
         ptr::write(
             writes.add(index),
             RmapiWrite {
                 address: write.address,
-                data: write.text.as_ptr(),
-                length: write.text.len(),
+                data,
+                length,
             },
         );
     }
@@ -1722,6 +1733,34 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
     (&mut *node).gpus.force_p2p = force_p2p;
     0
+}
+
+static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
+static mut DRIVER_VERSION_Z_LEN: usize = 0;
+
+/// Sets an optional runtime override for the reported NVIDIA driver version string
+/// (default `580.178.04`, e.g. `driver_version=580.196.07` on newer 580.x userspace).
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        nv_rs_core::rmapi::client::set_driver_version_override(&[]);
+        DRIVER_VERSION_Z_LEN = 0;
+        return;
+    }
+    let bytes = slice::from_raw_parts(ptr, len.min(63));
+    nv_rs_core::rmapi::client::set_driver_version_override(bytes);
+    let mut buf = [0u8; 64];
+    let out_len = nv_rs_core::rmapi::client::copy_driver_version(&mut buf);
+    let dst = ptr::addr_of_mut!(DRIVER_VERSION_Z_BUF).cast::<u8>();
+    let mut i = 0usize;
+    while i <= out_len {
+        ptr::write_volatile(dst.add(i), buf[i]);
+        i += 1;
+    }
+    DRIVER_VERSION_Z_LEN = out_len;
 }
 
 /// Sets the GSP-RM wire protocol ABI version (`620` = 620.70.06 MCTP+NVDM default,
