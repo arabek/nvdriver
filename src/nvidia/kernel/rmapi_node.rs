@@ -433,9 +433,13 @@ pub(crate) unsafe fn lookup_channel(
         return None;
     }
     let info = (&*ptr).classes.channels.channel_info(client, handle)?;
-    let (ctx_vram, ctx_size) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-        .by_gpu_mut(info.gpu)
-        .map_or((0, 0), |eng| eng.gr_context_buffer_for_group(info.group_id));
+    let (ctx_vram, ctx_size) = if info.runlist == 0 {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(info.gpu)
+            .map_or((0, 0), |eng| eng.gr_context_buffer_for_group(info.group_id))
+    } else {
+        (0, 0)
+    };
     Some((
         info.runlist,
         info.group_id,

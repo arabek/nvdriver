@@ -71,6 +71,7 @@ struct PtPage {
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE).
 struct SysmemPageTree {
     active: bool,
+    globals_mapped: bool,
     token: u64,
     gpu_id: u32,
     dev: *mut c_void,
@@ -88,6 +89,7 @@ impl SysmemPageTree {
     const fn new() -> Self {
         Self {
             active: false,
+            globals_mapped: false,
             token: 0,
             gpu_id: 0,
             dev: ptr::null_mut(),
@@ -152,6 +154,7 @@ impl SysmemPageTree {
         self.gpu_id = 0;
         self.root_phys = 0;
         self.active = false;
+        self.globals_mapped = false;
     }
 
     fn find_child(&self, parent: usize, slot: u16) -> Option<usize> {
@@ -642,12 +645,12 @@ impl Backend for KernelUvmBackend {
             pte_is_video,
         );
         if is_peer_vram {
-            // Hardware GV100 PCIe P2P Mailbox (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`):
-            // uncached in local L2 (`VOL=1`), PCIe atomics disabled (`ATOMIC_DISABLE=1`).
+            // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
+            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
+            // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
             cached = false;
-            if matches!(prot, Protection::ReadWriteAtomic) {
-                prot = Protection::ReadWrite;
-            }
+            let has_nvlink = unsafe { rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) } > 0;
+            prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
         let kind = if is_peer_vram {
             mmu_v2::PTE_KIND_PITCH
@@ -810,8 +813,8 @@ impl Backend for KernelUvmBackend {
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
-            // referenced by the saved golden context image into the client's V2 VA space.
-            if !resources.is_empty() {
+            // referenced by the saved golden context image once per V2 VA space.
+            if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
                 for &(va, phys, size) in &globals {
                     if va != 0 && phys != 0 && size != 0 {
@@ -827,6 +830,7 @@ impl Backend for KernelUvmBackend {
                         }
                     }
                 }
+                tree.globals_mapped = true;
             }
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }

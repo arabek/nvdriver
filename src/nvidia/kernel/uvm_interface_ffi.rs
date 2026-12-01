@@ -1287,7 +1287,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
     #[cfg(not(nv_rs_edu_guest))]
     if to_write > 0 {
         use nv_rs_core::uvm::mmu_v2;
-        use nv_rs_core::uvm::va_space::Protection;
         let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
         if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
             if let Some((is_video, mem_gpu_id, token_or_vram, _total_sz, obj_kind)) =
@@ -1310,12 +1309,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     is_video && !is_peer_vram,
                 );
                 if is_peer_vram {
-                    // Hardware GV100 PCIe P2P Mailbox (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`):
-                    // uncached in local L2 (`VOL=1`), PCIe atomics disabled (`ATOMIC_DISABLE=1`).
+                    // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
+                    // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
+                    // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
                     cached = false;
-                    if matches!(prot, Protection::ReadWriteAtomic) {
-                        prot = Protection::ReadWrite;
-                    }
+                    let has_nvlink = crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id) > 0;
+                    prot = mmu_v2::peer_protection(prot, has_nvlink);
                 }
                 let kind = if is_peer_vram {
                     mmu_v2::PTE_KIND_PITCH
