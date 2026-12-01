@@ -920,7 +920,8 @@ fn golden_run(
 /// A compute object under a channel: the group's GR context buffers (main, PM, patch: video memory from the
 /// kernel-side area) promoted with bInitialize + bNonmapped before the group's first compute object
 /// (`NV2080_CTRL_CMD_GPU_PROMOTE_CTX` 0x2080012b on the client's subdevice); the GPU's first also gets the FECS event
-/// buffer and the two priv access maps initialized. The golden context first, once per GPU.
+/// buffer and the two priv access maps initialized. The golden context first, once per GPU: without it the allocation
+/// fails (the first client context GSP-RM would build without one faults).
 #[inline(never)]
 pub(crate) fn gr_object_alloc(
     g: &mut Ga10xGpu,
@@ -934,24 +935,20 @@ pub(crate) fn gr_object_alloc(
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
     let tsg_handle = g.objs.chan[c].tsg;
     let t = g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?;
+    // Ok also when the golden context is in place and only the cleanup of its attempt is pending
     if !g.golden_done || g.golden_held.held {
         if let Err(e) = golden(g) {
             ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
+            return Ok(if e == ENOMEM {
+                ST_NO_MEMORY
+            } else {
+                ST_INVALID_STATE
+            });
         }
     }
     if !g.objs.tsg[t].ctx_promoted {
-        let mut pa = [0u64; 3];
-        for k in 0..3 {
-            match g.mem.alloc(CTX_SIZE[k], 0x1000) {
-                Some(a) => pa[k] = a,
-                None => {
-                    for j in 0..k {
-                        g.mem.free(pa[j], CTX_SIZE[j]);
-                    }
-                    return Ok(ST_NO_MEMORY);
-                }
-            }
-        }
+        // the parameter block is filled before the buffers are allocated, all but their addresses: after that the
+        // only early returns free them
         let mut pb = crate::ga10x_mem::params(0x230)?;
         let p = &mut pb.get()[..0x230];
         let e = |_| EINVAL;
@@ -978,12 +975,27 @@ pub(crate) fn gr_object_alloc(
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
         for k in 0..3 {
             let o = 0x30 + 0x20 * k;
-            fw::wr64(p, o, pa[k]).map_err(e)?;
             fw::wr64(p, o + 0x10, CTX_SIZE[k]).map_err(e)?;
             fw::wr32(p, o + 0x18, 4).map_err(e)?; // physAttr as NVIDIA's kernel side sent it
             fw::wr16(p, o + 0x1c, k as u16).map_err(e)?; // MAIN, PM, PATCH
             fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
             fw::wr8(p, o + 0x1f, 1).map_err(e)?; // bNonmapped
+        }
+        let mut pa = [0u64; 3];
+        for k in 0..3 {
+            let a = g.mem.alloc(CTX_SIZE[k], 0x1000);
+            let placed = a.is_some_and(|a| fw::wr64(p, 0x30 + 0x20 * k, a).is_ok());
+            if let Some(a) = a {
+                pa[k] = a;
+            }
+            if !placed {
+                for (a, sz) in pa.into_iter().zip(CTX_SIZE) {
+                    if a != 0 {
+                        g.mem.free(a, sz);
+                    }
+                }
+                return Ok(ST_NO_MEMORY);
+            }
         }
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
