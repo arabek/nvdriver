@@ -167,22 +167,33 @@ struct LoadedGspFirmware {
 
 impl LoadedGspFirmware {
     unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
-        let name = gsp_image::firmware_filename_cstr_for_abi(family, gsp_abi()).ok_or(-95)?;
-        let mut data = ptr::null();
-        let mut size = 0usize;
-        let mut handle = ptr::null_mut();
-        let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
-        if err != 0 {
-            return Err(err);
-        }
-        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-        else {
-            if !handle.is_null() {
-                nv_rs_firmware_release(handle);
+        // One candidate per release the session's ABI is defined for: R580 has one,
+        // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
+        // first path that loads wins; -ENOENT on a missing one is expected.
+        let mut last = -95;
+        for release in gsp_image::releases_for_abi(gsp_abi()) {
+            let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
+            else {
+                continue;
+            };
+            let mut data = ptr::null();
+            let mut size = 0usize;
+            let mut handle = ptr::null_mut();
+            let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+            if err != 0 {
+                last = err;
+                continue;
             }
-            return Err(-5);
-        };
-        Ok(Self { handle, data, size })
+            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+            else {
+                if !handle.is_null() {
+                    nv_rs_firmware_release(handle);
+                }
+                return Err(-5);
+            };
+            return Ok(Self { handle, data, size });
+        }
+        Err(last)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -271,7 +282,7 @@ fn prepare_boot_payload_dma(
     fw_bytes: &[u8],
     boot_id: nv_rs_core::gpu::chip_arch::BootId,
 ) -> Result<(), i32> {
-    let sizes = gsp_transport::boot_payload_sizes(fw_bytes, boot_id, false)
+    let sizes = gsp_transport::boot_payload_sizes(fw_bytes, boot_id, false, gsp_abi())
         .map_err(status_errno)?;
     let radix3 = DmaBuffer::allocate(dma, sizes.radix3_total_bytes)?;
     let signature = match DmaBuffer::allocate(dma, sizes.signature_alloc_bytes) {
@@ -295,6 +306,7 @@ fn prepare_boot_payload_dma(
         fw_bytes,
         boot_id,
         false,
+        gsp_abi(),
         radix3_addr,
         &mut ws.payload_page,
         &mut KernelPayloadSink {
@@ -1541,7 +1553,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             confidential_compute: false,
         };
         let state = ws.as_mut();
-        let plan = gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta)
+        let plan = gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta, gsp_abi())
             .map_err(status_errno)?;
         state
             .wpr_meta
