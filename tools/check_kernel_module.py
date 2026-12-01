@@ -42,7 +42,7 @@ for i,(n,f,inf) in enumerate(sections):
  name_map.setdefault(n,[]).append(i)
 for n,c in name_map.items():
  if len(c)>1:duplicate_names.add(n);unattributable.update(c)
-cur=None;entry=False;machine=run('readelf','-h',str(obj));x86_64='X86-64' in machine;aarch64='AArch64' in machine;naked_ret_fns=set();has_int3=False;builtin_exempt={'strlen','memcmp','bcmp'}
+cur=None;entry=False;machine=run('readelf','-h',str(obj));x86_64='X86-64' in machine;aarch64='AArch64' in machine;naked_ret_fns=set();has_int3=False
 for line in assembly.splitlines():
  m=re.match(r'^Disassembly of section (\S+):',line)
  if m:
@@ -60,7 +60,7 @@ for line in assembly.splitlines():
   instr=line.split('\t')[-1].strip().split()[0]
   if cur is not None:instr_at[(cur,int(m[1],16))]=instr
   if entry:first_instr[fn]=instr;entry=False
-  if instr in ('ret','retq') and fn not in builtin_exempt:naked_ret_fns.add(fn)
+  if instr in ('ret','retq'):naked_ret_fns.add(fn)
   if instr=='int3':has_int3=True
  m=re.search(r'\bsub\s+\$0x([0-9a-f]+),%rsp',line)
  if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
