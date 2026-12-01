@@ -2217,20 +2217,27 @@ impl LiveEngine {
 
     /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
     /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
+    /// Propagates `NV_ERR_TIMEOUT` (`0x65`) when a timed-out CE scrub/copy cannot be retired so
+    /// callers fail channel registration instead of binding a GR channel without its context.
     #[inline(never)]
     pub fn gr_context_buffer_for_group(
         &mut self,
         group_id: u32,
         runlists: &dyn RunlistOwner,
-    ) -> (u64, u64) {
+    ) -> Result<(u64, u64), NvStatus> {
         let main_sz = self.gr_ctx_sizes[0].size;
         if self.gr_ctx_vram == 0 || main_sz == 0 {
-            return (0, 0);
+            return Ok((0, 0));
         }
         for slot in self.tsg_gr_ctxs.iter() {
             if slot.active && slot.group_id == group_id {
-                return (slot.vram, main_sz);
+                return Ok((slot.vram, main_sz));
             }
+        }
+        // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
+        // or allocating fresh VRAM from the monotonic internal arena.
+        if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
+            return Err(NvStatus(0x65));
         }
         if let Some(pos) = self.tsg_gr_ctxs.iter().position(|s| !s.active) {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
@@ -2238,7 +2245,7 @@ impl LiveEngine {
             } else {
                 match self.alloc_vram(main_sz, 0x1000) {
                     Some(v) => v,
-                    None => return (self.gr_ctx_vram, main_sz),
+                    None => return Ok((self.gr_ctx_vram, main_sz)),
                 }
             };
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
@@ -2248,10 +2255,10 @@ impl LiveEngine {
                     self.flush_bus();
                 }
                 ScrubCeOutcome::RetirePending => {
-                    // Do not publish or reuse this VRAM slot while unretired CE copy work
-                    // may still write into it.
+                    // Quarantine only this destination that actually received a submitted copy
+                    // whose CE retirement failed.
                     self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
-                    return (0, 0);
+                    return Err(NvStatus(0x65));
                 }
             }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
@@ -2259,11 +2266,11 @@ impl LiveEngine {
                 group_id,
                 vram,
             };
-            return (vram, main_sz);
+            return Ok((vram, main_sz));
         }
         let vram = match self.alloc_vram(main_sz, 0x1000) {
             Some(v) => v,
-            None => return (self.gr_ctx_vram, main_sz),
+            None => return Ok((self.gr_ctx_vram, main_sz)),
         };
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {}
@@ -2271,14 +2278,14 @@ impl LiveEngine {
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                 self.flush_bus();
             }
-            ScrubCeOutcome::RetirePending => return (0, 0),
+            ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
             vram,
         });
-        (vram, main_sz)
+        Ok((vram, main_sz))
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers

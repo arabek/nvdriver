@@ -990,7 +990,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
         Ok(h) => {
             *retained_out = h;
             #[cfg(not(nv_rs_edu_guest))]
-            let ch_lookup = crate::rmapi_node::lookup_channel(user_client, user_channel);
+            let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                Ok(v) => Some(v),
+                Err(st) if st == NvStatus(0x65) => {
+                    let _ = iface.release_channel(h);
+                    *retained_out = 0;
+                    return st.0;
+                }
+                Err(_) => None,
+            };
             #[cfg(nv_rs_edu_guest)]
             let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
             let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =

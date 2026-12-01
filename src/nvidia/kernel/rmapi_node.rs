@@ -422,28 +422,30 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `(runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size)`.
+/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
+/// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Option<(u32, u32, u32, u64, u64, u64)> {
+) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
-        return None;
+        return Err(nv_rs_core::rmapi::status::INVALID_STATE);
     }
     let node = &*ptr;
-    let info = node.classes.channels.channel_info(client, handle)?;
+    let Some(info) = node.classes.channels.channel_info(client, handle) else {
+        return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+    };
     let (ctx_vram, ctx_size) = if info.runlist == 0 {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(info.gpu)
-            .map_or((0, 0), |eng| {
-                eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)
-            })
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
+            Some(eng) => eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?,
+            None => (0, 0),
+        }
     } else {
         (0, 0)
     };
-    Some((
+    Ok((
         info.runlist,
         info.group_id,
         info.id,
