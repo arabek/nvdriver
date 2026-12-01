@@ -261,6 +261,118 @@ pub fn restore_gv100_hbm(
     program_coeff(io, original, delay_us).is_some()
 }
 
+/// Programs GV100 HBM2 PLL to `target_ndiv` in `[MIN_STOCK_NDIV, MAX_SAFE_NDIV]`
+/// (supporting both upward unlock and downward stability backoff / live sysfs step-down).
+pub fn set_gv100_hbm_ndiv(
+    io: &mut impl RegisterIo,
+    target_ndiv: u8,
+    mut delay_us: impl FnMut(u32),
+) -> HbmUnlockStatus {
+    if target_ndiv == 0 {
+        return HbmUnlockStatus::Skipped;
+    }
+    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
+    let Some(from) = survey_gv100_hbm(io) else {
+        return HbmUnlockStatus::FailedRolledBack;
+    };
+    if from.mdiv() != STOCK_MDIV
+        || from.pldiv() != STOCK_PLDIV
+        || from.ndiv() < MIN_STOCK_NDIV
+        || from.ndiv() > MAX_SAFE_NDIV
+    {
+        return HbmUnlockStatus::Skipped;
+    }
+    if from.ndiv() == target {
+        return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
+    }
+    let to = from.with_ndiv(target);
+    match program_coeff(io, to, &mut delay_us) {
+        Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
+        None => {
+            let _ = program_coeff(io, from, &mut delay_us);
+            HbmUnlockStatus::FailedRolledBack
+        }
+    }
+}
+
+/// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
+pub const STOCK_V100_NDIV: u8 = 65;
+
+/// Deterministic GV100 HBM2 stability backoff ladder (NDIV -> MHz at 27 MHz XTAL / 2):
+/// `82` (1107.0 MHz) -> `78` (1053.0 MHz) -> `74` (999.0 MHz) -> `70` (945.0 MHz)
+/// -> `67` (904.5 MHz) -> `65` (877.5 MHz stock).
+pub const HBM_BACKOFF_LADDER: [u8; 6] = [82, 78, 74, 70, 67, STOCK_V100_NDIV];
+
+/// Returns the next lower stability rung strictly below `current_ndiv`, or `None` if already
+/// at or below stock (`65` = 877.5 MHz).
+#[inline]
+pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
+    let mut i = 0usize;
+    while i < HBM_BACKOFF_LADDER.len() {
+        let rung = HBM_BACKOFF_LADDER[i];
+        if rung < current_ndiv {
+            return Some(rung);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Adaptive HBM2 stability backoff controller: starts at flagship `82` (1107 MHz) and
+/// automatically steps down on CE timeout, ECC poison/error, or RC fault until stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmAutoBackoff {
+    pub user_ndiv: u8,
+    pub active_ndiv: u8,
+    pub ceiling_ndiv: u8,
+    pub backoff_count: u32,
+}
+
+impl HbmAutoBackoff {
+    pub const fn new(initial_ndiv: u8) -> Self {
+        Self {
+            user_ndiv: initial_ndiv,
+            active_ndiv: initial_ndiv,
+            ceiling_ndiv: MAX_SAFE_NDIV,
+            backoff_count: 0,
+        }
+    }
+
+    /// Called when an instability signal (CE scrub timeout, ECC error, or RC fault) occurs.
+    /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
+    pub fn on_instability(&mut self) -> Option<u8> {
+        if self.active_ndiv <= STOCK_V100_NDIV {
+            return None;
+        }
+        let next = next_lower_hbm_ndiv(self.active_ndiv)?;
+        self.active_ndiv = next;
+        self.ceiling_ndiv = next;
+        self.backoff_count = self.backoff_count.saturating_add(1);
+        Some(next)
+    }
+
+    /// Called when the user explicitly writes a new `v100_hbm_ndiv` via sysfs.
+    /// Returns `Some(target)` if the PLL should be reprogrammed.
+    pub fn on_user_request(&mut self, requested_ndiv: u8) -> Option<u8> {
+        if requested_ndiv == self.user_ndiv {
+            return None;
+        }
+        self.user_ndiv = requested_ndiv;
+        let target = if requested_ndiv == 0 {
+            STOCK_V100_NDIV
+        } else {
+            requested_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV)
+        };
+        self.ceiling_ndiv = target;
+        if target != self.active_ndiv {
+            self.active_ndiv = target;
+            Some(target)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +465,36 @@ mod tests {
             HbmUnlockStatus::Skipped
         );
         assert_eq!(other.writes, 0);
+    }
+
+    #[test]
+    fn adaptive_hbm_backoff_ladder_and_bidirectional_step_down() {
+        let mut backoff = HbmAutoBackoff::new(82);
+        assert_eq!(backoff.on_instability(), Some(78));
+        assert_eq!(backoff.on_instability(), Some(74));
+        assert_eq!(backoff.on_instability(), Some(70));
+        assert_eq!(backoff.on_instability(), Some(67));
+        assert_eq!(backoff.on_instability(), Some(65));
+        assert_eq!(backoff.on_instability(), None);
+        assert_eq!(backoff.backoff_count, 5);
+
+        // User can explicitly override via sysfs (both up and down to stock 0 -> 65).
+        assert_eq!(backoff.on_user_request(78), Some(78));
+        assert_eq!(backoff.on_user_request(0), Some(65));
+
+        // Bidirectional hardware PLL programming: 65 -> 82 -> 67 -> 65.
+        let mut gpu = MockGv100::new(65);
+        assert!(matches!(
+            set_gv100_hbm_ndiv(&mut gpu, 82, |_| {}),
+            HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 82
+        ));
+        assert!(matches!(
+            set_gv100_hbm_ndiv(&mut gpu, 67, |_| {}),
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 82 && to.ndiv() == 67
+        ));
+        assert!(matches!(
+            set_gv100_hbm_ndiv(&mut gpu, 65, |_| {}),
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 67 && to.ndiv() == 65
+        ));
     }
 }

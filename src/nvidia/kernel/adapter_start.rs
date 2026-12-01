@@ -1704,7 +1704,10 @@ fn boot_maxwell_pascal_pre_gsp(
     let fecs_ops =
         pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
     let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-    let main_ctx_size = if fecs_size >= 0x1000 && fecs_size != u32::MAX {
+    let main_ctx_size = if fecs_size >= 0x1000
+        && fecs_size != u32::MAX
+        && (fecs_size & 0xffff_0000) != 0xbadf_0000
+    {
         u64::from(fecs_size)
     } else {
         0x18_0000
@@ -1718,10 +1721,15 @@ fn boot_maxwell_pascal_pre_gsp(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
+        unsafe extern "C" {
+            fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
+        }
         unsafe {
             crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            nv_rs_runtime_park(pci);
+            crate::rmapi_node::deactivate_runtime(pci);
         }
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3) };
         return Ok(());
     }
 

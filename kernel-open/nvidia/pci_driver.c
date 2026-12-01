@@ -75,7 +75,14 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
-            pdev->subsystem_vendor, pdev->subsystem_device)) return -ENODEV;
+            pdev->subsystem_vendor, pdev->subsystem_device)) {
+        dev_info(&pdev->dev,
+                 "nvdriver: pci_admitted rejected class=0x%02x subclass=0x%02x vendor=0x%04x device=0x%04x subsys=0x%04x:0x%04x\n",
+                 (pdev->class >> 16) & 0xff, (pdev->class >> 8) & 0xff,
+                 pdev->vendor, pdev->device,
+                 pdev->subsystem_vendor, pdev->subsystem_device);
+        return -ENODEV;
+    }
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     error = nv_rs_pci_read32(lease, 0, &info.boot0);

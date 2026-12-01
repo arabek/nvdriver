@@ -46,6 +46,18 @@ ifeq ($(NV_RS_KERNEL_IBT),1)
 RUST_KERNEL_FLAGS += -Z cf-protection=branch -C jump-tables=no
 export RUSTC_BOOTSTRAP := 1
 endif
+# Auto-enable Spectre-v2 return-thunk & retpoline flags when the target kernel enables them
+# (avoids objtool 'naked return' / indirect-call warnings on mitigated kernels, issue #78).
+NV_RS_KERNEL_RETHUNK ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_RETHUNK=y$$|^CONFIG_RETHUNK=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_RETHUNK),1)
+RUST_KERNEL_FLAGS += -Z function-return=thunk-extern
+export RUSTC_BOOTSTRAP := 1
+endif
+NV_RS_KERNEL_RETPOLINE ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_RETPOLINE=y$$|^CONFIG_RETPOLINE=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_RETPOLINE),1)
+RUST_KERNEL_FLAGS += -Z retpoline-external-thunk -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk
+export RUSTC_BOOTSTRAP := 1
+endif
 endif
 
 # Matching580 conftest product selectors: ANY nonempty value enables a role.

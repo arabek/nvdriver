@@ -2575,11 +2575,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                 };
                                 let mut applied_gpc_ndiv = target_gpc;
-                                let mut applied_hbm_ndiv =
+                                let init_hbm_ndiv =
                                     unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
+                                let mut hbm_backoff =
+                                    nv_rs_core::gpu::hbm_clock::HbmAutoBackoff::new(
+                                        if init_hbm_ndiv == 0 { 65 } else { init_hbm_ndiv },
+                                    );
+                                hbm_backoff.user_ndiv = init_hbm_ndiv;
+                                let mut seen_instability_epoch =
+                                    crate::rmapi_node::hbm_instability_epoch();
                                 let mut live_mclk_khz = 877_500u32;
                                 let hbm_restore = {
-                                    let target_ndiv = applied_hbm_ndiv;
+                                    let target_ndiv = init_hbm_ndiv;
                                     match nv_rs_core::gpu::hbm_clock::unlock_gv100_hbm(
                                         io.registers,
                                         target_ndiv,
@@ -2590,6 +2597,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             to,
                                             lock_us,
                                         } => {
+                                            hbm_backoff.active_ndiv = to.ndiv();
                                             live_mclk_khz = to.khz();
                                             unsafe {
                                                 nv_rs_hbm_clock_log(
@@ -2651,18 +2659,32 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             }
                                         }
                                     }
-                                    let new_hbm = unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
-                                    if new_hbm != applied_hbm_ndiv && new_hbm > 0 {
+                                    // Adaptive HBM2 auto-backoff on instability (CE timeout / ECC / RC fault)
+                                    // plus bidirectional live sysfs tuning (up or down).
+                                    let cur_epoch = crate::rmapi_node::hbm_instability_epoch();
+                                    let new_hbm =
+                                        unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
+                                    let target_hbm = if let Some(req) =
+                                        hbm_backoff.on_user_request(new_hbm)
+                                    {
+                                        seen_instability_epoch = cur_epoch;
+                                        Some(req)
+                                    } else if cur_epoch != seen_instability_epoch {
+                                        seen_instability_epoch = cur_epoch;
+                                        hbm_backoff.on_instability()
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(next_ndiv) = target_hbm {
                                         if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
                                             from,
                                             to,
                                             lock_us,
-                                        } = nv_rs_core::gpu::hbm_clock::unlock_gv100_hbm(
+                                        } = nv_rs_core::gpu::hbm_clock::set_gv100_hbm_ndiv(
                                             regs,
-                                            new_hbm,
+                                            next_ndiv,
                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                         ) {
-                                            applied_hbm_ndiv = new_hbm;
                                             live_mclk_khz = to.khz();
                                             unsafe {
                                                 nv_rs_hbm_clock_log(
