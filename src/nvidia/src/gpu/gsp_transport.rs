@@ -593,6 +593,7 @@ pub trait GspPayloadSink {
 /// - crash report: zeroed, 4096 bytes (`kgspGetCrashcatSysmemBufferSize`).
 ///
 /// `scratch` must be at least 4096 bytes and is used one page at a time.
+#[allow(clippy::too_many_arguments)]
 pub fn write_boot_payloads(
     fw_bytes: &[u8],
     boot_id: BootId,
@@ -927,6 +928,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
 /// `GspRadix3Layout` and architecture-exact `GspFwWprMeta`, writes BAR0 boot handoff registers,
 /// runs the `GSP_RUN_CPU_SEQUENCER` + `GSP_INIT_DONE` RPC loop, and advances to `BootPhase::Ready`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn boot_gsp_rm<H: SequencerHost>(
     host: &mut H,
     fw_bytes: &[u8],
