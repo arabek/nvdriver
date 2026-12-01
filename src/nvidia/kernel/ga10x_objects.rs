@@ -605,6 +605,17 @@ const GOLD_VAS: u32 = 0xbaba_0042;
 const GOLD_CHAN: u32 = 0xbaba_0045;
 const GOLD_GR: u32 = 0xbaba_0046;
 
+/// A golden attempt's temporaries (0: none): main, patch, instance block and USERD in video memory, the method buffer
+/// in system memory. `held`: the free of that attempt's golden client failed, so GSP-RM may still have the client, its
+/// VA space (with our tables) and these buffers.
+#[derive(Clone, Copy)]
+pub(crate) struct GoldenTemps {
+    held: bool,
+    vid: [u64; 4],
+    mthd: u64,
+    mthd_size: u64,
+}
+
 /// The golden context. Before any client's GR context, NVIDIA's kernel side makes one GR channel of its own during
 /// init: an internal client with device, subdevice and a kernel-managed VA space, a channel under the device (engine
 /// GR0, no subcontexts, privileged, internalFlags 0x16, hPhysChannelGroup naming its internal group), PROMOTE_CTX of
@@ -616,6 +627,24 @@ const GOLD_GR: u32 = 0xbaba_0046;
 fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     if g.golden_done {
         return Ok(());
+    }
+    // an earlier attempt whose client free failed: that free again first. Until GSP-RM confirms it, nothing of that
+    // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles)
+    if g.golden_held.held {
+        if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
+            return Err(ga10x_gsp::EBUSY);
+        }
+        ga10x_gsp::note(
+            g.pci,
+            b"golden: earlier client freed, its memory released\0",
+            0,
+            0,
+            0,
+            0,
+        );
+        let t = g.golden_held;
+        g.golden_held.held = false;
+        golden_release(g, t);
     }
     let main = g.mem.alloc(CTX_SIZE[0], 0x1000);
     let patch = g.mem.alloc(CTX_SIZE[2], 0x1000);
@@ -649,32 +678,59 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
             Err(ENOMEM)
         }
     };
-    // all of it was GSP-RM's to keep only until the free of its client; without a client GSP-RM never had any of it
-    let released = !client || g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) == Ok(0);
-    if released {
-        if let Some(i) = g
-            .objs
-            .vas
-            .iter()
-            .position(|v| v.handle == GOLD_VAS && v.client == GOLD_CLIENT)
-        {
-            vas_release(g, i);
-        }
-        for (pa, sz) in [
-            (main, CTX_SIZE[0]),
-            (patch, CTX_SIZE[2]),
-            (inst, 0x1000),
-            (userd, 0x1000),
-        ] {
-            if let Some(pa) = pa {
-                g.mem.free(pa, sz);
-            }
-        }
-        if let Some(m) = mthd {
-            g.sys.free(m, size);
+    let t = GoldenTemps {
+        held: false,
+        vid: [
+            main.unwrap_or(0),
+            patch.unwrap_or(0),
+            inst.unwrap_or(0),
+            userd.unwrap_or(0),
+        ],
+        mthd: mthd.unwrap_or(0),
+        mthd_size: size,
+    };
+    // all of it was GSP-RM's to keep only until the free of its client; without a client GSP-RM never had any of it.
+    // A failed free keeps it all, and the next attempt frees that client first
+    if !client {
+        golden_release(g, t);
+    } else {
+        let freed = g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT);
+        if freed == Ok(0) {
+            golden_release(g, t);
+        } else {
+            ga10x_gsp::error(
+                g.pci,
+                b"golden: client free (status, error), its memory kept\0",
+                u64::from(freed.unwrap_or(u32::MAX)),
+                freed.err().unwrap_or(0) as u64,
+                0,
+                0,
+            );
+            g.golden_held = GoldenTemps { held: true, ..t };
         }
     }
     r
+}
+
+/// Frees a golden attempt's temporaries: the VA space's tables and the buffers. Only once GSP-RM has no golden client.
+#[inline(never)]
+fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
+    if let Some(i) = g
+        .objs
+        .vas
+        .iter()
+        .position(|v| v.handle == GOLD_VAS && v.client == GOLD_CLIENT)
+    {
+        vas_release(g, i);
+    }
+    for (pa, sz) in t.vid.into_iter().zip([CTX_SIZE[0], CTX_SIZE[2], 0x1000, 0x1000]) {
+        if pa != 0 {
+            g.mem.free(pa, sz);
+        }
+    }
+    if t.mthd != 0 {
+        g.sys.free(t.mthd, t.mthd_size);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

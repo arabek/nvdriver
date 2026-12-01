@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use crate::ga10x_events::Events;
 use crate::ga10x_gsp::{self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO};
 use crate::ga10x_mem::Ga10xMem;
-use crate::ga10x_objects::{Objects, SysPool};
+use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
@@ -74,6 +74,8 @@ pub(crate) struct Ga10xGpu {
     pub gr_global_size: [u64; 12],
     pub gr_global_init: bool,
     pub golden_done: bool,
+    /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
+    pub golden_held: GoldenTemps,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
