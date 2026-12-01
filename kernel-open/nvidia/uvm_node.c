@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
 #include <linux/file.h>

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_GPU_OWNER_H
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
