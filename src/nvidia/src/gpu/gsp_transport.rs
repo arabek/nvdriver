@@ -443,14 +443,46 @@ pub fn wait_for_rm_init_done<H: SequencerHost>(
     scratch: &mut [u8],
     max_polls: u32,
 ) -> Result<InitDoneSummary, NvStatus> {
+    wait_for_rm_init_done_with_abi(
+        host,
+        indices,
+        queue_id,
+        msgq_ring,
+        scratch,
+        max_polls,
+        GspAbiVersion::R580,
+    )
+}
+
+/// ABI-aware variant of [`wait_for_rm_init_done`]: selects R620 MCTP/NVDM or R580 legacy
+/// receive framing according to `abi`.
+#[inline(never)]
+pub fn wait_for_rm_init_done_with_abi<H: SequencerHost>(
+    host: &mut H,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    max_polls: u32,
+    abi: GspAbiVersion,
+) -> Result<InitDoneSummary, NvStatus> {
     let mut sequencer_cmds_executed = 0u32;
     let mut nocat_records_seen = 0u32;
     let mut last_nocat = None;
     let polls = max_polls.max(1);
+    let pstart = match abi {
+        GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
+        GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
+    };
     for _ in 0..polls {
-        match recv_rpc(host, indices, queue_id, msgq_ring, scratch)? {
-            Some((_, rpc, plen)) => {
-                let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
+        let received = match abi {
+            GspAbiVersion::R620 => recv_rpc_620(host, indices, queue_id, msgq_ring, scratch)?
+                .map(|(_, rpc, plen)| (rpc, plen)),
+            GspAbiVersion::R580 => recv_rpc(host, indices, queue_id, msgq_ring, scratch)?
+                .map(|(_, rpc, plen)| (rpc, plen)),
+        };
+        match received {
+            Some((rpc, plen)) => {
                 if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
                     let ran =
                         dispatch_sequencer_event(host, &rpc, &scratch[pstart..pstart + plen])?;
@@ -826,6 +858,30 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<GspBootOutcome, NvStatus> {
+    execute_gsp_boot_with_abi(
+        host,
+        plan,
+        cfg,
+        cmdq_ring,
+        msgq_ring,
+        scratch,
+        GspAbiVersion::R580,
+    )
+}
+
+/// ABI-aware variant of [`execute_gsp_boot`]: frames all boot RPCs and `wait_for_rm_init_done`
+/// with either R620 MCTP/NVDM or R580 legacy framing according to `abi`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
+    host: &mut H,
+    plan: GspBootPlan,
+    cfg: &GspBootConfig,
+    cmdq_ring: &mut [u8],
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    abi: GspAbiVersion,
+) -> Result<GspBootOutcome, NvStatus> {
     if cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -851,39 +907,67 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     };
     bootstrap_riscv_os_early(host, &boot_args)?;
 
+    let send_boot_rpc = |host: &mut H,
+                         indices: &mut RingIndices,
+                         cmdq_ring: &mut [u8],
+                         scratch: &mut [u8],
+                         function: u32,
+                         payload: &[u8]|
+     -> Result<u32, NvStatus> {
+        match abi {
+            GspAbiVersion::R620 => send_rpc_620(
+                host,
+                indices,
+                PRIMARY_QUEUE_ID,
+                cmdq_ring,
+                scratch,
+                function,
+                payload,
+                0,
+            ),
+            GspAbiVersion::R580 => send_rpc(
+                host,
+                indices,
+                PRIMARY_QUEUE_ID,
+                cmdq_ring,
+                scratch,
+                function,
+                payload,
+                0,
+            ),
+        }
+    };
+
     // 2. Enqueue initial boot RPCs before GSP-RM completes early init.
     let sys_info = [0u8; 16];
-    send_rpc(
+    send_boot_rpc(
         host,
         &mut indices,
-        PRIMARY_QUEUE_ID,
         cmdq_ring,
         scratch,
         func::GSP_SET_SYSTEM_INFO,
         &sys_info,
-        0,
     )?;
     let reg_payload = [0u8; 8];
-    send_rpc(
+    send_boot_rpc(
         host,
         &mut indices,
-        PRIMARY_QUEUE_ID,
         cmdq_ring,
         scratch,
         func::SET_REGISTRY,
         &reg_payload,
-        0,
     )?;
 
-    // 3. Poll status queue via `wait_for_rm_init_done` (`_nv041450rm`) for
+    // 3. Poll status queue via `wait_for_rm_init_done_with_abi` (`_nv041450rm`) for
     //    `GSP_RUN_CPU_SEQUENCER` (`0x1002`), `GSP_POST_NOCAT_RECORD` (`0x1020`), and `GSP_INIT_DONE` (`0x1001`).
-    let summary = wait_for_rm_init_done(
+    let summary = wait_for_rm_init_done_with_abi(
         host,
         &mut indices,
         PRIMARY_QUEUE_ID,
         msgq_ring,
         scratch,
         cfg.max_poll_iters,
+        abi,
     )?;
     let sequencer_cmds_executed = summary.sequencer_cmds_executed;
     let init_done_received = true;
@@ -892,25 +976,21 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     }
 
     // 4. Complete post-init RPC handshake to reach BootPhase::Ready.
-    send_rpc(
+    send_boot_rpc(
         host,
         &mut indices,
-        PRIMARY_QUEUE_ID,
         cmdq_ring,
         scratch,
         func::GET_GSP_STATIC_INFO,
         &[],
-        0,
     )?;
-    send_rpc(
+    send_boot_rpc(
         host,
         &mut indices,
-        PRIMARY_QUEUE_ID,
         cmdq_ring,
         scratch,
         func::GSP_INIT_POST_OBJGPU,
         &[],
-        0,
     )?;
     if indices.phase != BootPhase::Ready {
         return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
@@ -924,7 +1004,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     })
 }
 
-/// Full end-to-end GSP-RM boot pipeline: validates ELF + `"580.178.04"` version, builds
+/// Full end-to-end GSP-RM boot pipeline: validates ELF + ABI-scoped `.fwversion`, builds
 /// `GspRadix3Layout` and architecture-exact `GspFwWprMeta`, writes BAR0 boot handoff registers,
 /// runs the `GSP_RUN_CPU_SEQUENCER` + `GSP_INIT_DONE` RPC loop, and advances to `BootPhase::Ready`.
 #[inline(never)]
@@ -940,7 +1020,7 @@ pub fn boot_gsp_rm<H: SequencerHost>(
     abi: GspAbiVersion,
 ) -> Result<GspBootOutcome, NvStatus> {
     let plan = prepare_gsp_boot(fw_bytes, cfg, wpr_meta_out, abi)?;
-    execute_gsp_boot(host, plan, cfg, cmdq_ring, msgq_ring, scratch)
+    execute_gsp_boot_with_abi(host, plan, cfg, cmdq_ring, msgq_ring, scratch, abi)
 }
 
 #[cfg(test)]
@@ -1964,5 +2044,66 @@ mod tests {
         assert_eq!(summary.nocat_records_seen, 1);
         assert_eq!(summary.last_nocat.unwrap().timestamp, 0x1234_5678);
         assert_eq!(summary.last_nocat.unwrap().error_code, 0x55);
+    }
+
+    #[test]
+    fn boot_gsp_rm_r620_uses_620_mctp_framing_end_to_end() {
+        use crate::gpu::gsp_rpc::{MCTP_MAGIC, MSG_ELEM_HDR_620_NO_ENC};
+        const RING_PAGES: u32 = 8;
+        let elf = build_sim_gsp_elf(b"620.73.04\0", ".fwsignature_tu10x", 0x2000);
+        let mut io = MockGspBar0::new();
+        let mut cmdq = vec![0u8; RING_PAGES as usize * MSG_PAGE_BYTES];
+        let mut msgq = vec![0u8; RING_PAGES as usize * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+        let mut wpr_meta = GspFwWprMeta::zeroed();
+
+        // Pre-load a 620 MCTP/NVDM-framed GSP_INIT_DONE event into msgq page 0.
+        let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 0, 0);
+        rpc.rpc_result = 0;
+        let mut pkt = [0u8; MSG_PAGE_BYTES];
+        let (pkt_len, _pages) = pack_message_620(&mut pkt, 0, &rpc, &[], false, None).unwrap();
+        assert!(pkt_len >= MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES);
+        msgq[..MSG_PAGE_BYTES].copy_from_slice(&pkt);
+        io.regs.insert(msgq_head_reg(0).unwrap(), 1);
+
+        let cfg = GspBootConfig {
+            boot_id: BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000),
+            fb_size: 16 * 1024 * 1024 * 1024,
+            wpr_meta_dma: 0x1_0000_0000,
+            radix3_elf_dma: 0x1_1000_0000,
+            bootloader_dma: 0x1_2000_0000,
+            bootloader_size: 0x1000,
+            signature_dma: 0x1_3000_0000,
+            crash_report_dma: 0x1_4000_0000,
+            crash_report_size: GSP_CRASH_REPORT_BYTES as u32,
+            ring_pages: RING_PAGES,
+            max_poll_iters: 8,
+            confidential_compute: false,
+        };
+
+        let outcome = boot_gsp_rm(
+            &mut io,
+            &elf,
+            &cfg,
+            &mut wpr_meta,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            GspAbiVersion::R620,
+        )
+        .expect("620 boot succeeds");
+        assert_eq!(outcome.indices.phase, BootPhase::Ready);
+        assert!(outcome.init_done_received);
+        assert_eq!(outcome.indices.tx_head, 4);
+
+        // Every boot RPC emitted on cmdq must carry the 620 MCTP_MAGIC header (not R580).
+        for page in 0..4usize {
+            let off = page * MSG_PAGE_BYTES;
+            let magic = u32::from_le_bytes(cmdq[off..off + 4].try_into().unwrap());
+            assert_eq!(
+                magic, MCTP_MAGIC,
+                "cmdq page {page} must use 620 MCTP framing"
+            );
+        }
     }
 }

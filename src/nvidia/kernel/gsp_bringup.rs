@@ -764,7 +764,7 @@ impl GspRpcEngine {
             tx_payload,
             rx_out,
             expected_rx_len,
-            GspAbiVersion::R580,
+            gsp_abi(),
         )
     }
 
