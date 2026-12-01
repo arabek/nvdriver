@@ -819,11 +819,12 @@ impl Backend for KernelUvmBackend {
             // referenced by the saved golden context image once per V2 VA space.
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
+                let mut all_ok = true;
                 for &(va, phys, size) in &globals {
                     if va != 0 && phys != 0 && size != 0 {
                         let pages = size / PAGE_4K;
                         for i in 0..pages {
-                            let _ = tree.map_page_4k(
+                            all_ok &= tree.map_page_4k(
                                 va + i * PAGE_4K,
                                 phys + i * PAGE_4K,
                                 true,
@@ -833,7 +834,7 @@ impl Backend for KernelUvmBackend {
                         }
                     }
                 }
-                tree.globals_mapped = true;
+                tree.globals_mapped = all_ok;
             }
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
