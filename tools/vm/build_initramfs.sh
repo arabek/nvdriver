@@ -4,10 +4,14 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
-cp /usr/bin/busybox "$FS/bin/busybox"
+cp "${BUSYBOX:-/usr/bin/busybox}" "$FS/bin/busybox"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
-sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
+# Kernel image: NV_RS_VMLINUZ if set, else the copy next to the modules (Arch family,
+# world-readable), else /boot/vmlinuz-<release> (Debian/Ubuntu/Fedora, root-only on some).
+if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
+elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
+else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
 if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
