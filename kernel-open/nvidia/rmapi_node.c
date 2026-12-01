@@ -105,6 +105,7 @@ void nv_rs_rmapi_node_unlock(void)
 }
 static void *nv_rs_rmapi_state;
 #define NV_RS_RMAPI_MAX_GPUS 32
+#define NV_RS_ESC_RM_GET_EVENT_DATA 0x52
 #define NV_RS_ESC_REGISTER_FD 0xc9
 #define NV_RS_ESC_ALLOC_OS_EVENT 0xce
 #define NV_RS_ESC_FREE_OS_EVENT 0xcf
@@ -1265,16 +1266,16 @@ static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
     return status ? -EINVAL : 0;
 }
 
-/* NV_ESC_QUERY_DEVICE_INTR (0xd5): 8-byte { u32 intrStatus; u32 status; } */
+/* NV_ESC_QUERY_DEVICE_INTR (0xd5): 8-byte { u32 intrStatus; u32 status; } — device node only. */
 static int nv_rs_rmapi_query_device_intr(struct file *file, u8 *top, size_t size)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     u32 intr = 0, status = 0;
 
-    if (size != 8)
+    if (context->gpu < 0 || size != 8)
         return -EINVAL;
     mutex_lock(&nv_rs_rmapi_lock);
-    if (context->gpu >= 0 && context->gpu < NV_RS_RMAPI_MAX_GPUS) {
+    if (context->gpu < NV_RS_RMAPI_MAX_GPUS) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
         if (node->live && node->read32)
             (void)node->read32(node->cookie, 0x100, &intr);
@@ -1285,13 +1286,13 @@ static int nv_rs_rmapi_query_device_intr(struct file *file, u8 *top, size_t size
     return 0;
 }
 
-/* NV_ESC_SET_NUMA_STATUS (0xd8): 4-byte { s32 status; } */
+/* NV_ESC_SET_NUMA_STATUS (0xd8): 4-byte { s32 status; } — device node only. */
 static int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t size)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     s32 st = 0;
 
-    if (size != 4)
+    if (context->gpu < 0 || size != 4)
         return -EINVAL;
     memcpy(&st, top, sizeof(st));
     if (st < 0 || st > 5)
@@ -1410,6 +1411,18 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (request.command == NV_RS_ESC_EXPORT_TO_DMABUF_FD) {
         result = nv_rs_rmapi_export_dmabuf(file, top, request.size);
+        goto copy_top;
+    }
+    if (request.command == NV_RS_ESC_RM_GET_EVENT_DATA) {
+        if (request.size != 16) {
+            result = -EINVAL;
+            goto out;
+        }
+        u32 more = 0;
+        u32 st = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
+        memcpy(top + 8, &more, sizeof(more));
+        memcpy(top + 12, &st, sizeof(st));
+        result = 0;
         goto copy_top;
     }
     iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);

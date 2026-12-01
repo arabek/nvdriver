@@ -369,7 +369,7 @@
     "_RNvMNtCskODIgtfBFlj_15vm_rust_backing11pf_softwareNtB2_10PfSoftware23commit_timeout_defaults": 40,
     "_RNvMNtCskODIgtfBFlj_15vm_rust_backing11pf_softwareNtB2_10PfSoftware33construct_primary_register_access": 16,
     "nv_rs_rmapi_close": 88,
-    "nv_rs_rmapi_execute": 288,
+    "nv_rs_rmapi_execute": 312,
     "_RNvNtCskODIgtfBFlj_15vm_rust_backing8protocol13version_check": 152,
     "nv_rs_rmapi_gpu_add": 56,
     "nv_rs_rmapi_gpu_attach_registers": 184,
@@ -960,7 +960,7 @@
     "_RNvMNtCskODIgtfBFlj_15vm_rust_backing11pf_softwareNtB2_10PfSoftware23commit_timeout_defaults": 88,
     "_RNvMNtCskODIgtfBFlj_15vm_rust_backing11pf_softwareNtB2_10PfSoftware33construct_primary_register_access": 56,
     "nv_rs_rmapi_close": 136,
-    "nv_rs_rmapi_execute": 376,
+    "nv_rs_rmapi_execute": 408,
     "_RNvNtCskODIgtfBFlj_15vm_rust_backing8protocol13version_check": 184,
     "nv_rs_rmapi_gpu_add": 104,
     "nv_rs_rmapi_gpu_attach_registers": 232,
@@ -1197,7 +1197,7 @@
     "version": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5\n"
   },
   "flags": "--cfg=nv_rs_build_product_resolved --cfg=nv_rs_edu_guest --edition=2021 --target=x86_64-unknown-none -C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=kernel -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096 -C no-redzone=yes -C force-frame-pointers=yes -C overflow-checks=yes -C embed-bitcode=yes",
-  "module_sha256": "dd454d414a950527dc3efc084b47315385ca3f40fc3bb0ed770423bae79d64e9",
-  "rust_object_sha256": "0aec54f0547d23c3a56fe8315830cf2de2f0d8307d887024abe494d4ba2aee4a",
+  "module_sha256": "7848bbce3e445a16d4f9a09649d8a6ce810bb536990e231da0e1c20e923d4d03",
+  "rust_object_sha256": "7d4355d9be12ab068f9048c16e9a0b626dfb5e42b865e7216628e42ecdbddf0b",
   "scope": "Guest-only image structure/codegen checks. Runtime success is recorded separately. Per-function bound is not a full call-chain proof."
 }

@@ -234,18 +234,31 @@ fn set_word(bytes: &mut [u8], offset: usize, value: u32) {
 /// Offset of the NV status in the escape block, by escape and block size.
 pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
     match (escape, size) {
+        (escape::RM_ALLOC_MEMORY, 0x38) => Some(40),
+        (escape::RM_ALLOC_OBJECT, 0x14) => Some(0x10),
         (escape::RM_FREE, 0x10) => Some(12),
         (escape::RM_CONTROL, 0x20) => Some(28),
         (escape::RM_ALLOC, 0x20) => Some(28),
         (escape::RM_ALLOC, 0x30) => Some(40),
+        (escape::RM_CONFIG_GET, 0x14) => Some(0x10),
+        (escape::RM_CONFIG_SET, 0x18) => Some(0x14),
         (escape::RM_DUP_OBJECT, 0x1c) => Some(24),
         (escape::RM_SHARE, 0x18) => Some(20),
-        (escape::RM_ALLOC_MEMORY, 0x38) => Some(40),
+        (escape::RM_CONFIG_GET_EX, 0x20) => Some(0x18),
+        (escape::RM_CONFIG_SET_EX, 0x20) => Some(0x18),
+        (escape::RM_I2C_ACCESS, 0x20) => Some(0x18),
+        (escape::RM_IDLE_CHANNELS, 0x38) => Some(0x30),
+        (escape::RM_VID_HEAP_CONTROL, 0xb8) => Some(0x14),
+        (escape::RM_ACCESS_REGISTRY, 0x48) => Some(0x40),
         (escape::RM_MAP_MEMORY, 0x38) => Some(40),
         (escape::RM_UNMAP_MEMORY, 0x20) => Some(24),
+        (escape::RM_GET_EVENT_DATA, 0x10) => Some(0x0c),
+        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38) => Some(0x30),
         (0x57, 0x40) => Some(0x38),
         (0x58, 0x30) => Some(0x28),
+        (escape::RM_BIND_CONTEXT_DMA, 0x10) => Some(0x0c),
         (escape::RM_UPDATE_DEVICE_MAPPING_INFO, 0x28) => Some(32),
+        (escape::LOCKLESS_DIAGNOSTIC, 0x3c34) => Some(0x04),
         (escape::STATUS_CODE, 0xc) => Some(8),
         _ => None,
     }
@@ -1246,6 +1259,119 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
             {
                 self.alloc_legacy_memory(os, engine, caller, top)
+            }
+            escape::RM_ALLOC_MEMORY => status::INVALID_CLASS,
+            // 0x28 NV_ESC_RM_ALLOC_OBJECT (`_nv000637rm`): NVOS05_PARAMETERS { hRoot, hParent, hNew, hClass, status }.
+            escape::RM_ALLOC_OBJECT => {
+                let mut req = Alloc {
+                    root: word(top, 0),
+                    parent: word(top, 4),
+                    new: word(top, 8),
+                    class: word(top, 12),
+                    flags: 0,
+                };
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                let rc = self
+                    .server
+                    .alloc(caller, &mut req, false, &mut [], &mut bound);
+                set_word(top, 8, req.new);
+                rc
+            }
+            // 0x4a NV_ESC_RM_VID_HEAP_CONTROL (`_nv000669rm` -> `_nv000749rm`): NVOS32_PARAMETERS (0xb8 B, status at +0x14).
+            escape::RM_VID_HEAP_CONTROL => {
+                let h_root = word(top, 0);
+                let h_parent = word(top, 4);
+                let func = word(top, 8);
+                if self.server.client_owner(h_root) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    match func {
+                        // NVOS32_FUNCTION_FREE (3): hMemory at +0x24.
+                        3 => {
+                            let h_mem = word(top, 0x24);
+                            let mut bound = Bound {
+                                classes: &mut self.classes,
+                                gpus: &mut self.gpus,
+                                os,
+                                engine,
+                                nested: &mut [],
+                            };
+                            self.server.free(caller, h_root, h_mem, &mut bound).status
+                        }
+                        // NVOS32_FUNCTION_INFO (5): query VRAM heap size/free/largestFree.
+                        5 => {
+                            if let Some(dev) = self.classes.find(h_root, h_parent) {
+                                let (total, free) = if let Some(f) = self.gpus.facts_mut(dev.gpu_id)
+                                {
+                                    let tot = f.video.map_or(0u64, |v| {
+                                        v.last.saturating_sub(v.base).saturating_add(1)
+                                    });
+                                    let used =
+                                        self.classes.memory.video_allocated_bytes(dev.gpu_id);
+                                    (tot, tot.saturating_sub(used))
+                                } else {
+                                    (0, 0)
+                                };
+                                // NVOS32_PARAMETERS.data.Info: attr(+0x20), offset(+0x28), size(+0x30),
+                                // free(+0x38), total(+0x40).
+                                top[0x30..0x38].copy_from_slice(&free.to_le_bytes());
+                                top[0x38..0x40].copy_from_slice(&free.to_le_bytes());
+                                top[0x40..0x48].copy_from_slice(&total.to_le_bytes());
+                                status::OK
+                            } else {
+                                status::INVALID_OBJECT_PARENT
+                            }
+                        }
+                        _ => status::NOT_SUPPORTED,
+                    }
+                }
+            }
+            // 0x4d NV_ESC_RM_ACCESS_REGISTRY (`_nv054151rm`): NVOS38_PARAMETERS (0x48 B, status at +0x40).
+            escape::RM_ACCESS_REGISTRY => {
+                let h_client = word(top, 0);
+                if self.server.client_owner(h_client) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    status::OBJECT_NOT_FOUND
+                }
+            }
+            // 0x41 NV_ESC_RM_IDLE_CHANNELS (`_nv000657rm`): NVOS30_PARAMETERS (0x38 B, status at +0x30).
+            escape::RM_IDLE_CHANNELS => {
+                let h_client = word(top, 0);
+                if self.server.client_owner(h_client) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    status::OK
+                }
+            }
+            // Legacy config / I2C / context-DMA escapes (`_nv000638rm`..`_nv000656rm`, `_nv000644rm`, `_nv000649rm`).
+            escape::RM_CONFIG_GET
+            | escape::RM_CONFIG_SET
+            | escape::RM_CONFIG_GET_EX
+            | escape::RM_CONFIG_SET_EX
+            | escape::RM_I2C_ACCESS
+            | escape::RM_ALLOC_CONTEXT_DMA2
+            | escape::RM_BIND_CONTEXT_DMA => {
+                let h_client = word(top, 0);
+                if self.server.client_owner(h_client) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    status::NOT_SUPPORTED
+                }
+            }
+            // 0x5f NV_ESC_RM_LOCKLESS_DIAGNOSTIC (0x3c34 B, status at +0x04): admin-only.
+            escape::LOCKLESS_DIAGNOSTIC => {
+                if !caller.admin {
+                    status::INSUFFICIENT_PERMISSIONS
+                } else {
+                    status::NOT_SUPPORTED
+                }
             }
             _ => return EOPNOTSUPP,
         };
