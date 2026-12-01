@@ -449,9 +449,14 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
             }
         }
     }
+    let previous = (&*ptr).classes.page_directory(client, handle);
     let st = (&mut *ptr).classes.set_page_directory(client, handle, dir);
     if st == nv_rs_core::rmapi::status::OK && root_phys.is_some() {
         if let Some(gsp) = crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem) {
+            if gsp != 0 {
+                // GSP-RM did not bind it: the space keeps what it had, and the caller sends no UNSET for it
+                let _ = (&mut *ptr).classes.set_page_directory(client, handle, previous);
+            }
             return nv_rs_abi::NvStatus(gsp);
         }
     }

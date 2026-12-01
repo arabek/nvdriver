@@ -3597,6 +3597,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
     }
+    /// The page directory recorded for an address space (`None`: none, or no such space).
+    pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .and_then(|entry| entry.directory)
+    }
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space: what `gvaspaceExternalRootDirCommit` `_nv034568rm` and
     /// `gvaspaceExternalRootDirRevoke` `_nv034570rm` leave in the space. The UVM side
