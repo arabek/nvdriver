@@ -375,6 +375,40 @@ fn find_tree_by_client_and_gpu_mut(
         .find(|t| t.active && (t.token >> 32) as u32 == client)
 }
 
+/// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
+/// On OOM, unmaps every page mapped during this attempt and returns `false` so
+/// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
+#[inline(never)]
+fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
+        if va != 0 && phys != 0 && size != 0 {
+            let pages = size / PAGE_4K;
+            for i in 0..pages {
+                if !tree.map_page_4k(
+                    va + i * PAGE_4K,
+                    phys + i * PAGE_4K,
+                    true,
+                    Protection::ReadWriteAtomic,
+                    true,
+                ) {
+                    for j in 0..i {
+                        tree.unmap_page_4k(va + j * PAGE_4K);
+                    }
+                    for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
+                        if prev_va != 0 && prev_phys != 0 && prev_size != 0 {
+                            for j in 0..(prev_size / PAGE_4K) {
+                                tree.unmap_page_4k(prev_va + j * PAGE_4K);
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
@@ -738,11 +772,11 @@ impl Backend for KernelUvmBackend {
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
-        let Some((runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size)) =
-            (unsafe { rmapi_node::lookup_channel(channel.client, channel.object) })
-        else {
-            return Ok(status::INVALID_CHANNEL);
-        };
+        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
+            match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
+                Ok(found) => found,
+                Err(st) => return Ok(st),
+            };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
@@ -813,28 +847,26 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
+            Ok(id) => id,
+            Err(st) => return Ok(st),
+        };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
-            // referenced by the saved golden context image once per V2 VA space.
+            // referenced by the saved golden context image once per V2 VA space, before
+            // promoting the channel context so OOM leaves channel state untouched and
+            // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                for &(va, phys, size) in &globals {
-                    if va != 0 && phys != 0 && size != 0 {
-                        let pages = size / PAGE_4K;
-                        for i in 0..pages {
-                            let _ = tree.map_page_4k(
-                                va + i * PAGE_4K,
-                                phys + i * PAGE_4K,
-                                true,
-                                Protection::ReadWriteAtomic,
-                                true,
-                            );
-                        }
-                    }
+                if !map_global_ctx_buffers(tree, &globals) {
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    return Ok(status::NO_MEMORY);
                 }
                 tree.globals_mapped = true;
             }
+        }
+        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
         Ok(st)
