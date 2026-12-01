@@ -2503,6 +2503,11 @@ pub struct GpuFacts {
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
+    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz.
+    pub live_ecc_dram_sbe: u64,
+    pub live_ecc_dram_dbe: u64,
+    pub live_ecc_per_fbpa_sbe: [u16; 16],
+    pub live_ecc_per_fbpa_dbe: [u16; 16],
     pub props: GpuProps,
 }
 
@@ -2673,10 +2678,14 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: 0x000d_63bc, // 877.5 MHz
-            live_power_mw: 39_500,      // 39.50 W idle baseline
+            live_power_mw: 0,           // 0 = no live PMGR/INA3221 telemetry yet
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            live_ecc_dram_sbe: 0,
+            live_ecc_dram_dbe: 0,
+            live_ecc_per_fbpa_sbe: [0; 16],
+            live_ecc_per_fbpa_dbe: [0; 16],
             props: GpuProps::new(),
         }
     }
@@ -2911,11 +2920,27 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x20800111 `NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING` (`_nv057842rm` [A], 64 bytes).
-pub fn gpu_short_name_string(params: &mut [u8]) -> NvStatus {
+pub fn gpu_short_name_string(boot0: u32, params: &mut [u8]) -> NvStatus {
     clear(params);
-    let short = b"GV100GL-A";
+    let arch = (boot0 >> 20) & 0x1ff;
+    let short: &[u8] = match arch {
+        0x110..=0x11f => b"GM10x",
+        0x120..=0x12f => b"GM20x",
+        0x130 => b"GP100",
+        0x131..=0x13f => b"GP10x",
+        0x140..=0x14f => b"GV100GL-A",
+        0x160..=0x16f => b"TU10x",
+        0x170 => b"GA100",
+        0x171..=0x17f => b"GA10x",
+        0x180..=0x18f => b"GH100",
+        0x190..=0x19f => b"AD10x",
+        0x1a0..=0x1bf => b"GB10x",
+        _ => b"NVIDIA",
+    };
     for (index, &byte) in short.iter().enumerate() {
-        params[index] = byte;
+        if index < params.len() {
+            params[index] = byte;
+        }
     }
     status::OK
 }
@@ -4130,10 +4155,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let mut reply = [0u8; memory::PARAMS];
+        copy_block(&mut reply, &params[..memory::PARAMS]);
         let granted = match self
             .classes
             .memory
-            .video_alloc(device.gpu_id, params, &region)
+            .video_alloc(device.gpu_id, &mut reply, &region)
         {
             Ok(granted) => granted,
             Err(status) => return status,
@@ -4147,7 +4174,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if scrub_status != status::OK {
             return scrub_status;
         }
-        self.memory_entry(
+        let rc = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
@@ -4163,7 +4190,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 p2p: 0,
                 duped: false,
             },
-        )
+        );
+        if rc == status::OK {
+            copy_block(&mut params[..memory::PARAMS], &reply);
+        }
+        rc
     }
 
     /// 0x3e (`memory::system`): pages of the operating system.
@@ -5419,10 +5450,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts(gpu.ecc_enabled, params)
+                crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
+                    gpu.ecc_enabled,
+                    gpu.live_ecc_dram_sbe,
+                    gpu.live_ecc_dram_dbe,
+                    params,
+                )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_detailed_error_counts(gpu.ecc_enabled, params)
+                crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
+                    gpu.ecc_enabled,
+                    &gpu.live_ecc_per_fbpa_sbe,
+                    &gpu.live_ecc_per_fbpa_dbe,
+                    params,
+                )
             }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
             CMD_THERMAL_POLICY_GET_CONTROL => {
@@ -5462,7 +5503,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get(params)
             }
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
-            CMD_GR_ECC_GET_ERRORS | CMD_FB_ECC_GET_ERRORS => status::OK,
+            CMD_GR_ECC_GET_ERRORS => {
+                clear(params);
+                status::OK
+            }
+            CMD_FB_ECC_GET_ERRORS => crate::rmapi::nvml_ctrl::fb_ecc_get_errors_with_dram(
+                gpu.ecc_enabled,
+                &gpu.live_ecc_per_fbpa_sbe,
+                &gpu.live_ecc_per_fbpa_dbe,
+                params,
+            ),
             CMD_FB_INFO_V2 => match &gpu.bars {
                 Some(bars) => {
                     let usable_vram = gpu
@@ -5596,6 +5646,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 0, 0);
                 if count == 0 || count > 31 || 8 + count * 48 > params.len() {
                     return NvStatus(0x3a);
+                }
+                if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
+                    return status::NOT_SUPPORTED;
                 }
                 for i in 0..count {
                     let base = 8 + i * 48;
@@ -5912,7 +5965,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_GPU_NAME_STRING => gpu_name_string(gpu, params),
-            CMD_GPU_SHORT_NAME_STRING => gpu_short_name_string(params),
+            CMD_GPU_SHORT_NAME_STRING => gpu_short_name_string(gpu.boot0, params),
             // 0x801307 `_nv022176rm` [A] -> `_nv043913rm` [D]: GV100 FB caps bytes.
             CMD_FB_CAPS_V2 => {
                 params[0] = 0x0b;

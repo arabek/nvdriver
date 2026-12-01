@@ -2891,3 +2891,74 @@ fn status_code_escape_tracks_adapter_state() {
     node.gpus.open(0).unwrap();
     assert_eq!(query(&mut node, 0, 0xb3, 0), (0, status::OK.0));
 }
+
+#[test]
+fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
+    use crate::rmapi::nvml_ctrl;
+
+    // 1. 0x2080b400 aggregate DRAM SBE/DBE counts
+    let mut agg = [0xffu8; 1440];
+    assert_eq!(
+        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, 11, 2, &mut agg),
+        status::OK
+    );
+    assert_eq!(word(&agg, 0x000), 0x3);
+    assert_eq!(word(&agg, 0x008), 11);
+    assert_eq!(word(&agg, 0x010), 2);
+
+    // 2. 0x2080b402 detailed per-partition DRAM SBE/DBE counts
+    let mut per_sbe = [0u16; 16];
+    let mut per_dbe = [0u16; 16];
+    per_sbe[3] = 7;
+    per_dbe[3] = 1;
+    let mut det = [0u8; 56];
+    det[4..8].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det),
+        status::OK
+    );
+    assert_eq!(word(&det, 0x10), 0x3);
+    assert_eq!(word(&det, 0x18), 7);
+    assert_eq!(word(&det, 0x20), 1);
+
+    // 3. 0xc3e10101 `_nv029277rm` exact 1552-byte layout (zero-filled, no caller leak)
+    let mut fb = [0xAAu8; 0x610];
+    assert_eq!(
+        nvml_ctrl::fb_ecc_get_errors_with_dram(true, &per_sbe, &per_dbe, &mut fb),
+        status::OK
+    );
+    assert_eq!(word(&fb, 0x00), 4);
+    assert_eq!(word(&fb, 0x04), 2);
+    assert_eq!(word(&fb, 0x08), 16);
+    assert_eq!(word(&fb, 0x0c), 0);
+    let part3_off = (5 + 3 * 6) * 16;
+    assert_eq!(word(&fb, part3_off), 7);
+    assert_eq!(word(&fb, part3_off + 8), 1);
+    assert_eq!(word(&fb, 16), 0); // L2 slot zeroed, not 0xAAAAAAAA
+
+    // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
+    let mut pwr = std::vec![0u8; 16916];
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_monitor_status_with_mw(0, &mut pwr),
+        status::NOT_SUPPORTED
+    );
+    let mut oem = [0xAAu8; 136];
+    assert_eq!(
+        nvml_ctrl::gpu_oem_board_info(&mut oem),
+        status::NOT_SUPPORTED
+    );
+    let mut img = [0xAAu8; 16];
+    assert_eq!(
+        nvml_ctrl::gpu_inforom_image_version(&mut img),
+        status::NOT_SUPPORTED
+    );
+
+    // 5. Multi-arch short name string (no hardcoded "GV100GL-A")
+    let mut s = [0u8; 64];
+    assert_eq!(gpu_short_name_string(0x1400_00a1, &mut s), status::OK);
+    assert_eq!(&s[..9], b"GV100GL-A");
+    assert_eq!(gpu_short_name_string(0x1720_00a1, &mut s), status::OK);
+    assert_eq!(&s[..5], b"GA10x");
+    assert_eq!(gpu_short_name_string(0x1920_00a1, &mut s), status::OK);
+    assert_eq!(&s[..5], b"AD10x");
+}

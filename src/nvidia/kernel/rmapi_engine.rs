@@ -3902,8 +3902,9 @@ impl LiveEnginePool {
                 let dom = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
                 Some(eng.pmu_validate_clock_domain(dom))
             }
-            // NV2080_CTRL_CMD_GPU_GET_MIG_MODE / KMIGMGR active query (`_nv041838rm`)
-            0x2080_3801 if params.len() >= 4 => {
+            // NV2080_CTRL_CMD_GPU_GET_MIG_MODE / KMIGMGR active query (`_nv041838rm`, 4 bytes)
+            // Must NOT hijack 1928-byte `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm`).
+            0x2080_3801 if params.len() == 4 => {
                 let flags = u32::from(eng.mig_mgr.is_mig_active())
                     | (u32::from(eng.mig_mgr.hw_supported) << 1);
                 let b = flags.to_le_bytes();
@@ -4277,6 +4278,44 @@ impl LiveEnginePool {
                         );
                     }
                 }
+            }
+            // Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count.
+            let mut peer_ids = [0u32; 6];
+            let mut peer_counts = [0u32; 6];
+            let mut num_peers = 0usize;
+            for link in 0..6usize {
+                let info = eng.nvlink_links[link];
+                if info.active && info.remote_gpu_id != 0 {
+                    let mut found = false;
+                    for p in 0..num_peers {
+                        if peer_ids[p] == info.remote_gpu_id {
+                            peer_counts[p] += 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found && num_peers < 6 {
+                        peer_ids[num_peers] = info.remote_gpu_id;
+                        peer_counts[num_peers] = 1;
+                        num_peers += 1;
+                    }
+                }
+            }
+            if num_peers > 0 {
+                let mut max_links = 0u32;
+                for p in 0..num_peers {
+                    if peer_counts[p] > max_links {
+                        max_links = peer_counts[p];
+                    }
+                }
+                let fused_off = nvl::nvlink_is_fused_off(eng);
+                let topo = nvl::select_gv100_pce2lce_topology(
+                    fused_off,
+                    0,
+                    max_links,
+                    num_peers as u32,
+                );
+                let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
             }
         }
     }

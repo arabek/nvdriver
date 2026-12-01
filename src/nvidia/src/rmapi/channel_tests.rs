@@ -3286,6 +3286,56 @@ fn kernel_node_exposure_sequence() {
     assert!(world.engine.log.is_empty());
 }
 
+#[test]
+fn gpu_release_full_stops_and_unbinds_scheduled_channel() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.log.clear();
+
+    let freed = world
+        .node
+        .gpu_release_full(&mut world.os, &mut world.engine, 0);
+    assert!(freed > 0);
+    assert!(
+        world.engine.log.iter().any(|e| e.contains("disable ch=0")),
+        "gpu_release_full must disable scheduled channel hardware on last device-node close: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.contains("preempt group=0")),
+        "gpu_release_full must preempt scheduled group on last device-node close: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world.engine.log.iter().any(|e| e.contains("unbind ch=0")),
+        "gpu_release_full must unbind scheduled channel hardware on last device-node close: {:?}",
+        world.engine.log
+    );
+}
+
 /// Generated handles for tests that drive the channel table without a resource server.
 fn generated(_: u32, _: u32) -> Option<u32> {
     use std::sync::atomic::{AtomicU32, Ordering};
