@@ -104,6 +104,8 @@ struct nv_rs_rmapi_file {
     unsigned int generation;
     struct file *control;
     wait_queue_head_t wait;
+    /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
+    unsigned long events;
     /* The mapping context NV_ESC_RM_MAP_MEMORY attached to this (control) file. Written
      * once under nv_rs_rmapi_lock and published through `valid`; it then stays for the
      * life of the file, as the original's nv_alloc_mapping_context_t does, and holds one
@@ -1559,14 +1561,25 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     return 0;
 }
 
-/* OS events can be allocated and event objects registered on them (rmapi::event), but
- * nothing posts an event yet, so nothing is ever pending: like the original's nvidia_poll
- * with an empty queue, the caller is queued and no bit is reported. */
+/* Post a dataless OS event to `owner` (matching stock `nv_post_event` without data).
+ * Caller must hold `nv_rs_rmapi_lock` so the file context stays alive. */
+void nv_rs_rmapi_file_post(u64 owner)
+{
+    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
+    if (!context)
+        return;
+    set_bit(0, &context->events);
+    wake_up_interruptible(&context->wait);
+}
+
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     if (!(file->f_flags & O_NONBLOCK))
         poll_wait(file, &context->wait, wait);
+    /* Report a posted dataless event once, matching stock `nvidia_poll`. */
+    if (test_and_clear_bit(0, &context->events))
+        return EPOLLPRI | EPOLLIN;
     return 0;
 }
 
