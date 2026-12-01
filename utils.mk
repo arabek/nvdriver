@@ -29,6 +29,28 @@ RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARG
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=small -C target-feature=-neon,-fp-armv8 -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
+NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_ARM64_BTI)-$(NV_RS_KERNEL_ARM64_PAC),1-1)
+RUST_KERNEL_FLAGS += -Z branch-protection=bti,pac-ret
+export RUSTC_BOOTSTRAP := 1
+else ifeq ($(NV_RS_KERNEL_ARM64_BTI),1)
+RUST_KERNEL_FLAGS += -Z branch-protection=bti
+export RUSTC_BOOTSTRAP := 1
+else ifeq ($(NV_RS_KERNEL_ARM64_PAC),1)
+RUST_KERNEL_FLAGS += -Z branch-protection=pac-ret
+export RUSTC_BOOTSTRAP := 1
+endif
+NV_RS_KERNEL_SCS ?= $(if $(shell grep -q '^CONFIG_SHADOW_CALL_STACK=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_SCS),1)
+RUST_KERNEL_FLAGS += -Z sanitizer=shadow-call-stack -C target-feature=+reserve-x18
+export RUSTC_BOOTSTRAP := 1
+endif
+NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_KCFI),1)
+RUST_KERNEL_FLAGS += -Z sanitizer=kcfi
+export RUSTC_BOOTSTRAP := 1
+endif
 else
 RUST_KERNEL_TARGET := x86_64-unknown-none
 # Kernel target supplies a soft-float, no-SSE core; explicit flags document ABI.
@@ -55,8 +77,22 @@ export RUSTC_BOOTSTRAP := 1
 endif
 NV_RS_KERNEL_RETPOLINE ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_RETPOLINE=y$$|^CONFIG_RETPOLINE=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_RETPOLINE),1)
-RUST_KERNEL_FLAGS += -Z retpoline-external-thunk -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk
+RUST_KERNEL_FLAGS += -Z retpoline-external-thunk -C jump-tables=no -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk
 export RUSTC_BOOTSTRAP := 1
+endif
+# Auto-enable Straight-Line Speculation (SLS), kCFI, and 16B function alignment when configured.
+NV_RS_KERNEL_SLS ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_SLS=y$$|^CONFIG_SLS=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_SLS),1)
+RUST_KERNEL_FLAGS += -C target-feature=+harden-sls-ret,+harden-sls-ijmp
+endif
+NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_KCFI),1)
+RUST_KERNEL_FLAGS += -Z sanitizer=kcfi
+export RUSTC_BOOTSTRAP := 1
+endif
+NV_RS_KERNEL_FN_ALIGN16 ?= $(if $(shell grep -q '^CONFIG_FUNCTION_ALIGNMENT_16B=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+ifeq ($(NV_RS_KERNEL_FN_ALIGN16),1)
+RUST_KERNEL_FLAGS += -C llvm-args=-align-all-functions=4
 endif
 endif
 

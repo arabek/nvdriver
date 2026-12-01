@@ -2891,3 +2891,180 @@ fn status_code_escape_tracks_adapter_state() {
     node.gpus.open(0).unwrap();
     assert_eq!(query(&mut node, 0, 0xb3, 0), (0, status::OK.0));
 }
+
+#[test]
+fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
+    use crate::rmapi::nvml_ctrl;
+
+    // 1. 0x2080b400 aggregate DRAM SBE/DBE counts
+    let mut agg = [0xffu8; 1440];
+    assert_eq!(
+        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, 11, 2, &mut agg),
+        status::OK
+    );
+    assert_eq!(word(&agg, 0x000), 0x3);
+    assert_eq!(word(&agg, 0x008), 11);
+    assert_eq!(word(&agg, 0x010), 2);
+
+    // 2. 0x2080b402 detailed per-partition DRAM SBE/DBE counts
+    let mut per_sbe = [0u16; 16];
+    let mut per_dbe = [0u16; 16];
+    per_sbe[3] = 7;
+    per_dbe[3] = 1;
+    let mut det = [0u8; 56];
+    det[4..8].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det),
+        status::OK
+    );
+    assert_eq!(word(&det, 0x10), 0x3);
+    assert_eq!(word(&det, 0x18), 7);
+    assert_eq!(word(&det, 0x20), 1);
+
+    // 3. 0xc3e10101 `_nv029277rm` exact 1552-byte layout (zero-filled, no caller leak)
+    let mut fb = [0xAAu8; 0x610];
+    assert_eq!(
+        nvml_ctrl::fb_ecc_get_errors_with_dram(true, &per_sbe, &per_dbe, &mut fb),
+        status::OK
+    );
+    assert_eq!(word(&fb, 0x00), 4);
+    assert_eq!(word(&fb, 0x04), 2);
+    assert_eq!(word(&fb, 0x08), 16);
+    assert_eq!(word(&fb, 0x0c), 0);
+    let part3_off = (5 + 3 * 6) * 16;
+    assert_eq!(word(&fb, part3_off), 7);
+    assert_eq!(word(&fb, part3_off + 8), 1);
+    assert_eq!(word(&fb, 16), 0); // L2 slot zeroed, not 0xAAAAAAAA
+
+    // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
+    let mut pwr = std::vec![0u8; 16916];
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_monitor_status_with_mw(0, &mut pwr),
+        status::NOT_SUPPORTED
+    );
+    let mut oem = [0xAAu8; 136];
+    assert_eq!(
+        nvml_ctrl::gpu_oem_board_info(&mut oem),
+        status::NOT_SUPPORTED
+    );
+    let mut img = [0xAAu8; 16];
+    assert_eq!(
+        nvml_ctrl::gpu_inforom_image_version(&mut img),
+        status::NOT_SUPPORTED
+    );
+
+    // 5. Multi-arch short name string (no hardcoded "GV100GL-A")
+    let mut s = [0u8; 64];
+    assert_eq!(gpu_short_name_string(0x1400_00a1, &mut s), status::OK);
+    assert_eq!(&s[..9], b"GV100GL-A");
+    assert_eq!(gpu_short_name_string(0x1720_00a1, &mut s), status::OK);
+    assert_eq!(&s[..5], b"GA10x");
+    assert_eq!(gpu_short_name_string(0x1920_00a1, &mut s), status::OK);
+    assert_eq!(&s[..5], b"AD10x");
+}
+
+#[test]
+fn wave7_all_remaining_rm_escapes_and_unknown_alloc_memory_class() {
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+    node.gpus.open(0).unwrap();
+
+    // Create a root client on the control node (hRoot=0, hParent=0, hNew=0, hClass=0x41).
+    let mut alloc_root = [0u8; 0x30];
+    alloc_root[12..16].copy_from_slice(&0x41u32.to_le_bytes());
+    let ctl = Call {
+        caller: caller(0x7001, false, 1),
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &ctl, &alloc_root, &mut Vec::new());
+    assert_eq!((rc, word(&top, 40)), (0, status::OK.0));
+    let client = word(&top, 8);
+
+    // 1. 0x27 RM_ALLOC_MEMORY with unknown class returns NV_ERR_INVALID_CLASS in top[40..44] (rc 0).
+    let mut alloc_mem = [0u8; 0x38];
+    alloc_mem[0..4].copy_from_slice(&client.to_le_bytes());
+    alloc_mem[12..16].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    let dev_call = Call {
+        caller: caller(0x7001, false, 1),
+        escape: escape::RM_ALLOC_MEMORY,
+        control_node: false,
+    };
+    let (rc, top) = escape_call(&mut node, &dev_call, &alloc_mem, &mut Vec::new());
+    assert_eq!((rc, word(&top, 40)), (0, status::INVALID_CLASS.0));
+
+    // 2. 0x4d RM_ACCESS_REGISTRY -> OBJECT_NOT_FOUND at +0x40 (rc 0).
+    let mut reg = [0u8; 0x48];
+    reg[0..4].copy_from_slice(&client.to_le_bytes());
+    let reg_call = Call {
+        caller: caller(0x7001, false, 1),
+        escape: escape::RM_ACCESS_REGISTRY,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &reg_call, &reg, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x40)), (0, status::OBJECT_NOT_FOUND.0));
+
+    // 3. 0x41 RM_IDLE_CHANNELS -> OK at +0x30 (rc 0).
+    let mut idle = [0u8; 0x38];
+    idle[0..4].copy_from_slice(&client.to_le_bytes());
+    let idle_call = Call {
+        caller: caller(0x7001, false, 1),
+        escape: escape::RM_IDLE_CHANNELS,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &idle_call, &idle, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x30)), (0, status::OK.0));
+
+    // 4. 0x4a RM_VID_HEAP_CONTROL (unknown function) -> NOT_SUPPORTED at +0x14 (rc 0).
+    let mut heap = [0u8; 0xb8];
+    heap[0..4].copy_from_slice(&client.to_le_bytes());
+    heap[8..12].copy_from_slice(&99u32.to_le_bytes());
+    let heap_call = Call {
+        caller: caller(0x7001, false, 1),
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &heap_call, &heap, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x14)), (0, status::NOT_SUPPORTED.0));
+
+    // 5. 0x5f LOCKLESS_DIAGNOSTIC: non-admin -> INSUFFICIENT_PERMISSIONS, admin -> NOT_SUPPORTED at +0x04.
+    let diag = std::vec![0u8; 0x3c34];
+    let diag_user = Call {
+        caller: caller(0x7001, false, 1),
+        escape: escape::LOCKLESS_DIAGNOSTIC,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &diag_user, &diag, &mut Vec::new());
+    assert_eq!((rc, word(&top, 4)), (0, status::INSUFFICIENT_PERMISSIONS.0));
+    let diag_admin = Call {
+        caller: caller(0x7001, true, 1),
+        escape: escape::LOCKLESS_DIAGNOSTIC,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &diag_admin, &diag, &mut Vec::new());
+    assert_eq!((rc, word(&top, 4)), (0, status::NOT_SUPPORTED.0));
+
+    // 6. Legacy escapes 0x32, 0x33, 0x37, 0x38, 0x39, 0x54, 0x59 return NOT_SUPPORTED at exact status_offset.
+    for &(esc, sz, ctl_node, st_off) in &[
+        (escape::RM_CONFIG_GET, 0x14usize, false, 0x10usize),
+        (escape::RM_CONFIG_SET, 0x18, false, 0x14),
+        (escape::RM_CONFIG_GET_EX, 0x20, false, 0x18),
+        (escape::RM_CONFIG_SET_EX, 0x20, false, 0x18),
+        (escape::RM_I2C_ACCESS, 0x20, false, 0x18),
+        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38, true, 0x30),
+        (escape::RM_BIND_CONTEXT_DMA, 0x10, true, 0x0c),
+    ] {
+        let mut req = std::vec![0u8; sz];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        let c = Call {
+            caller: caller(0x7001, false, 1),
+            escape: esc,
+            control_node: ctl_node,
+        };
+        let (rc, top) = escape_call(&mut node, &c, &req, &mut Vec::new());
+        assert_eq!(
+            (esc, rc, word(&top, st_off)),
+            (esc, 0, status::NOT_SUPPORTED.0)
+        );
+    }
+}

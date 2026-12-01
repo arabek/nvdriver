@@ -823,7 +823,7 @@ pub(crate) unsafe fn update_live_telemetry(
         if let Some(khz) = read_nafll_khz(0x13_6658) {
             f.live_nvd_khz = khz;
         }
-        if mclk_khz >= 400_000 {
+        if mclk_khz == 0 || mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
         }
         if let Some(uv) = hw_volt_uv {
@@ -831,7 +831,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_volt_uv = uv;
             }
         }
-        let util = if let Some((gpu_pct, mem_pct)) = hw_util {
+        let _util = if let Some((gpu_pct, mem_pct)) = hw_util {
             f.live_gpu_util_pct = gpu_pct.min(100);
             f.live_mem_util_pct = mem_pct.min(100);
             f.live_gpu_util_pct
@@ -848,11 +848,7 @@ pub(crate) unsafe fn update_live_telemetry(
         if let Some(mw) = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)) {
             f.live_power_mw = mw;
         } else {
-            let temp_delta = (f.temp_celsius.max(30) - 30) as u32;
-            f.live_power_mw = (39_500u32)
-                .saturating_add(util.saturating_mul(1_800))
-                .saturating_add(temp_delta.saturating_mul(600))
-                .min(300_000);
+            f.live_power_mw = 0;
         }
         #[cfg(not(test))]
         {
@@ -1197,6 +1193,37 @@ pub(crate) unsafe fn service_replayable_faults(
 /// engine faults, and writes Xid `xid_code` into record 0 of every TSG channel's
 use core::sync::atomic::{AtomicU32, Ordering};
 
+/// Updates live BAR0 GV100 FBPA DRAM ECC counts for the GPU owned by `pci`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn update_live_ecc(
+    pci: *mut core::ffi::c_void,
+    snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+) {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return;
+        }
+        if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
+            f.live_ecc_dram_sbe = snap.total_sbe;
+            f.live_ecc_dram_dbe = snap.total_dbe;
+            let mut i = 0usize;
+            while i < 16 {
+                f.live_ecc_per_fbpa_sbe[i] = snap.per_fbpa_sbe[i];
+                f.live_ecc_per_fbpa_dbe[i] = snap.per_fbpa_dbe[i];
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Monotonic counter incremented on GPU instability events (CE scrub timeout, ECC poison,
 /// or RC fault) so GV100's adaptive HBM2 auto-backoff steps down automatically.
 static HBM_INSTABILITY_EPOCH: AtomicU32 = AtomicU32::new(0);
@@ -1231,7 +1258,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
         0
     }
     #[cfg(not(nv_rs_edu_guest))]
-    {
+    unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() || inst_ptr == 0 {
             return 0;
@@ -1454,6 +1481,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             crate::gsp_route::forget_gpu(gpu_id);
         }
         // Devices bound to the GPU go first, whoever owns them.
+        #[cfg(not(nv_rs_edu_guest))]
+        (&mut *node).detach_full(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            gpu_id,
+        );
+        #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
@@ -2104,6 +2138,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         if !valid(node) {
             return EINVAL;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let freed = (&mut *node).gpu_release_full(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            minor,
+        ) as i32;
+        #[cfg(nv_rs_edu_guest)]
         let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {

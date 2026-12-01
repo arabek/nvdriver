@@ -291,6 +291,32 @@ class KernelModuleGate(unittest.TestCase):
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
 
+    def test_rethunk_and_sls_static_mitigation_gates(self):
+        # Synthetic case_object("entry") contains a naked `ret` without `int3`:
+        # under NV_RS_KERNEL_RETHUNK=1 it must fail `no_naked_ret_under_rethunk`,
+        # and under NV_RS_KERNEL_SLS=1 it must fail `no_unhardened_sls_return`.
+        object_path = case_object("entry")
+        with self.subTest(case="rethunk-rejects-naked-ret"):
+            res = subprocess.run(
+                [sys.executable, str(CHECKER), str(object_path), "--object-only"],
+                capture_output=True, text=True,
+                env=dict(os.environ, NV_RS_KERNEL_IBT="1", NV_RS_KERNEL_RETHUNK="1"),
+            )
+            report = json.loads(res.stdout)
+            self.assertFalse(report["checks"]["no_naked_ret_under_rethunk"])
+            self.assertEqual(res.returncode, 1)
+            CASES_RUN.append("rethunk-rejects-naked-ret")
+        with self.subTest(case="sls-rejects-unhardened-ret"):
+            res = subprocess.run(
+                [sys.executable, str(CHECKER), str(object_path), "--object-only"],
+                capture_output=True, text=True,
+                env=dict(os.environ, NV_RS_KERNEL_IBT="1", NV_RS_KERNEL_SLS="1"),
+            )
+            report = json.loads(res.stdout)
+            self.assertFalse(report["checks"]["no_unhardened_sls_return"])
+            self.assertEqual(res.returncode, 1)
+            CASES_RUN.append("sls-rejects-unhardened-ret")
+
 
 if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(

@@ -2577,42 +2577,41 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let mut applied_gpc_ndiv = target_gpc;
                                 let init_hbm_ndiv =
                                     unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
-                                let mut hbm_backoff =
-                                    nv_rs_core::gpu::hbm_clock::HbmAutoBackoff::new(
-                                        if init_hbm_ndiv == 0 { 65 } else { init_hbm_ndiv },
+                                let (mut hbm_session, init_hbm_st) =
+                                    nv_rs_core::gpu::hbm_clock::HbmSession::begin(
+                                        io.registers,
+                                        init_hbm_ndiv,
+                                        |us| unsafe { nv_rs_os_busy_us(us) },
                                     );
-                                hbm_backoff.user_ndiv = init_hbm_ndiv;
+                                if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+                                    from,
+                                    to,
+                                    lock_us,
+                                } = init_hbm_st
+                                {
+                                    unsafe {
+                                        nv_rs_hbm_clock_log(
+                                            from.khz(),
+                                            to.khz(),
+                                            u32::from(from.ndiv()),
+                                            u32::from(to.ndiv()),
+                                            lock_us,
+                                        );
+                                    }
+                                }
                                 let mut seen_instability_epoch =
                                     crate::rmapi_node::hbm_instability_epoch();
-                                let mut live_mclk_khz = 877_500u32;
-                                let hbm_restore = {
-                                    let target_ndiv = init_hbm_ndiv;
-                                    match nv_rs_core::gpu::hbm_clock::unlock_gv100_hbm(
-                                        io.registers,
-                                        target_ndiv,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    ) {
-                                        nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
-                                            from,
-                                            to,
-                                            lock_us,
-                                        } => {
-                                            hbm_backoff.active_ndiv = to.ndiv();
-                                            live_mclk_khz = to.khz();
-                                            unsafe {
-                                                nv_rs_hbm_clock_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
-                                                );
-                                            }
-                                            Some(from)
-                                        }
-                                        _ => None,
-                                    }
-                                };
+                                let mut live_mclk_khz = hbm_session.current_khz;
+                                let init_ecc =
+                                    nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(io.registers);
+                                let mut prev_ecc_sbe = init_ecc.total_sbe;
+                                let mut prev_ecc_dbe = init_ecc.total_dbe;
+                                unsafe {
+                                    crate::rmapi_node::update_live_ecc(
+                                        io.registers.pci_token(),
+                                        &init_ecc,
+                                    );
+                                }
                                 let init_power_mw = ina3221_loc.and_then(|(port, addr)| {
                                     runtime_ina3221_poll(io.registers, port, addr)
                                 });
@@ -2659,42 +2658,59 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             }
                                         }
                                     }
+                                    // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
+                                    // SBE/DBE triggers adaptive HBM2 stability backoff.
+                                    let ecc =
+                                        nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
+                                    unsafe {
+                                        crate::rmapi_node::update_live_ecc(
+                                            regs.pci_token(),
+                                            &ecc,
+                                        );
+                                    }
+                                    if ecc.total_sbe > prev_ecc_sbe || ecc.total_dbe > prev_ecc_dbe
+                                    {
+                                        prev_ecc_sbe = ecc.total_sbe;
+                                        prev_ecc_dbe = ecc.total_dbe;
+                                        crate::rmapi_node::signal_hbm_instability();
+                                    }
                                     // Adaptive HBM2 auto-backoff on instability (CE timeout / ECC / RC fault)
-                                    // plus bidirectional live sysfs tuning (up or down).
+                                    // plus bidirectional live sysfs tuning (up or down), guarded by HbmSession.
                                     let cur_epoch = crate::rmapi_node::hbm_instability_epoch();
                                     let new_hbm =
                                         unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
-                                    let target_hbm = if let Some(req) =
-                                        hbm_backoff.on_user_request(new_hbm)
-                                    {
+                                    let step_status = if let Some(st) = hbm_session.on_user_request(
+                                        regs,
+                                        new_hbm,
+                                        |us| unsafe { nv_rs_os_busy_us(us) },
+                                    ) {
                                         seen_instability_epoch = cur_epoch;
-                                        Some(req)
+                                        Some(st)
                                     } else if cur_epoch != seen_instability_epoch {
                                         seen_instability_epoch = cur_epoch;
-                                        hbm_backoff.on_instability()
+                                        hbm_session.on_instability(regs, |us| unsafe {
+                                            nv_rs_os_busy_us(us)
+                                        })
                                     } else {
                                         None
                                     };
-                                    if let Some(next_ndiv) = target_hbm {
-                                        if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+                                    live_mclk_khz = hbm_session.current_khz;
+                                    if let Some(
+                                        nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
                                             from,
                                             to,
                                             lock_us,
-                                        } = nv_rs_core::gpu::hbm_clock::set_gv100_hbm_ndiv(
-                                            regs,
-                                            next_ndiv,
-                                            |us| unsafe { nv_rs_os_busy_us(us) },
-                                        ) {
-                                            live_mclk_khz = to.khz();
-                                            unsafe {
-                                                nv_rs_hbm_clock_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
-                                                );
-                                            }
+                                        },
+                                    ) = step_status
+                                    {
+                                        unsafe {
+                                            nv_rs_hbm_clock_log(
+                                                from.khz(),
+                                                to.khz(),
+                                                u32::from(from.ndiv()),
+                                                u32::from(to.ndiv()),
+                                                lock_us,
+                                            );
                                         }
                                     }
                                     if let Some(ref mut st) = p0_restore {
@@ -2834,8 +2850,19 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     hshub_ok && seq_ok
                                 };
                                 if nvlink_ready {
-                                    nv_rs_core::gpu::nvlink_gv100::configure_gv100_ce_pce2lce(
+                                    // Single-SXM2 / pre-peer-discovery safety (Issue #18): start
+                                    // with DAT_00f8f4a0 entry 0 PCIe map until peer links train.
+                                    let fused_off =
+                                        nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
+                                            io.registers,
+                                        );
+                                    let topo =
+                                        nv_rs_core::gpu::nvlink_gv100::select_gv100_pce2lce_topology(
+                                            fused_off, 0, 0, 0,
+                                        );
+                                    let _ = nv_rs_core::gpu::nvlink_gv100::configure_gv100_ce_pce2lce_for_topology(
                                         io.registers,
+                                        topo,
                                     );
                                 }
                                 // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
@@ -2886,13 +2913,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         c6,
                                     );
                                 }
-                                if let Some(orig_coeff) = hbm_restore {
-                                    let _ = nv_rs_core::gpu::hbm_clock::restore_gv100_hbm(
-                                        io.registers,
-                                        orig_coeff,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    );
-                                }
+                                let _ = hbm_session.restore(io.registers, |us| unsafe {
+                                    nv_rs_os_busy_us(us)
+                                });
                                 if let Some(saved_p0) = p0_restore {
                                     nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                                         io.registers,
