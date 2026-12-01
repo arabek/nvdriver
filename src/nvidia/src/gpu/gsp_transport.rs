@@ -11,13 +11,13 @@ use crate::gpu::gsp_boot::{
     init_wpr_meta_tu102, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily, GspFwWprMeta,
     GspRadix3Layout, GspRiscvBootstrapArgs, Tu102WprInputs,
 };
-use crate::gpu::gsp_image::{GspFirmware, EXPECTED_FW_VERSION};
+use crate::gpu::gsp_image::{accepted_fw_versions, GspFirmware};
 use crate::gpu::gsp_rpc::{
     cmdq_head_reg, event, func, msgq_head_reg, pack_message, pack_message_620, unpack_message,
     unpack_message_620, BootPhase, ContinuationAssembler, ContinuationSplitter, Error,
-    GspPostNocatRecord, RpcHeader, MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES, MSG_PAGE_BYTES,
-    NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0,
-    RPC_HEADER_BYTES,
+    GspAbiVersion, GspPostNocatRecord, RpcHeader, MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES,
+    MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
+    NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
 };
 use crate::gpu::gsp_sequencer::{execute_rpc_sequencer, SequencerHost};
 use crate::gpu::registers::RegisterIo;
@@ -535,10 +535,13 @@ pub fn boot_payload_sizes(
     fw_bytes: &[u8],
     boot_id: BootId,
     confidential_compute: bool,
+    abi: GspAbiVersion,
 ) -> Result<GspBootPayloadSizes, NvStatus> {
     let profile = boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
-    if !fw.validate_version(EXPECTED_FW_VERSION) {
+    // Any release the session's ABI is defined for: R580 has one, R620 has two patch
+    // releases (620.70.06 and 620.73.04), and workstations ship only one of them.
+    if !fw.validate_version_any(accepted_fw_versions(abi)) {
         return Err(NvStatus(0x25));
     }
     let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;
@@ -587,6 +590,7 @@ pub fn write_boot_payloads(
     fw_bytes: &[u8],
     boot_id: BootId,
     confidential_compute: bool,
+    abi: GspAbiVersion,
     radix3_dma: u64,
     scratch: &mut [u8],
     sink: &mut impl GspPayloadSink,
@@ -594,7 +598,7 @@ pub fn write_boot_payloads(
     if scratch.len() < 0x1000 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let sizes = boot_payload_sizes(fw_bytes, boot_id, confidential_compute)?;
+    let sizes = boot_payload_sizes(fw_bytes, boot_id, confidential_compute, abi)?;
     let profile = boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
     let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;
@@ -689,6 +693,7 @@ pub fn prepare_gsp_boot(
     fw_bytes: &[u8],
     cfg: &GspBootConfig,
     wpr_meta_out: &mut GspFwWprMeta,
+    abi: GspAbiVersion,
 ) -> Result<GspBootPlan, NvStatus> {
     let profile = cfg.boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
     if !profile.family.uses_gsp_rm() || !profile.gsp_supported {
@@ -699,7 +704,7 @@ pub fn prepare_gsp_boot(
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
-    if !fw.validate_version(EXPECTED_FW_VERSION) {
+    if !fw.validate_version_any(accepted_fw_versions(abi)) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
     let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;
@@ -906,8 +911,9 @@ pub fn boot_gsp_rm<H: SequencerHost>(
     cmdq_ring: &mut [u8],
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
+    abi: GspAbiVersion,
 ) -> Result<GspBootOutcome, NvStatus> {
-    let plan = prepare_gsp_boot(fw_bytes, cfg, wpr_meta_out)?;
+    let plan = prepare_gsp_boot(fw_bytes, cfg, wpr_meta_out, abi)?;
     execute_gsp_boot(host, plan, cfg, cmdq_ring, msgq_ring, scratch)
 }
 
@@ -1146,7 +1152,8 @@ mod tests {
             max_poll_iters: 16,
             confidential_compute: false,
         };
-        let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta).expect("split-queue plan");
+        let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta, GspAbiVersion::R580)
+            .expect("split-queue plan");
         let outcome = match execute_gsp_boot(
             &mut host,
             plan,
@@ -1381,7 +1388,7 @@ mod tests {
         let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
         let fwimage_len = 0x2000;
         let elf = build_sim_gsp_elf(b"580.178.04\0", ".fwsignature_tu10x", fwimage_len);
-        let sizes = boot_payload_sizes(&elf, boot_id, false).unwrap();
+        let sizes = boot_payload_sizes(&elf, boot_id, false, GspAbiVersion::R580).unwrap();
         assert_eq!(sizes.fwimage_bytes, fwimage_len as u64);
         assert_eq!(sizes.radix3_total_bytes, 5 * 0x1000);
         assert_eq!(sizes.signature_bytes, 64);
@@ -1390,8 +1397,16 @@ mod tests {
         let base = 0x0000_0002_0000_0000u64;
         let mut sink = VecPayloadSink::default();
         let mut scratch = vec![0xffu8; 0x1000];
-        let written = write_boot_payloads(&elf, boot_id, false, base, &mut scratch, &mut sink)
-            .expect("payloads");
+        let written = write_boot_payloads(
+            &elf,
+            boot_id,
+            false,
+            GspAbiVersion::R580,
+            base,
+            &mut scratch,
+            &mut sink,
+        )
+        .expect("payloads");
         assert_eq!(written, sizes);
 
         let entry = |buf: &[u8], index: usize| {
@@ -1420,13 +1435,24 @@ mod tests {
     }
 
     #[test]
-    fn boot_payload_sizes_reject_wrong_firmware_version() {
+    fn boot_payload_sizes_accept_a_release_of_the_sessions_abi_only() {
         let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
-        let elf = build_sim_gsp_elf(b"620.73.04\0", ".fwsignature_tu10x", 0x2000);
+        // 620.73.04 is a real R620 container: the release later 620 installs ship, and
+        // the only one on disk on some of them.
+        let elf_620_73 = build_sim_gsp_elf(b"620.73.04\0", ".fwsignature_tu10x", 0x2000);
+        assert!(boot_payload_sizes(&elf_620_73, boot_id, false, GspAbiVersion::R620).is_ok());
         assert_eq!(
-            boot_payload_sizes(&elf, boot_id, false),
+            boot_payload_sizes(&elf_620_73, boot_id, false, GspAbiVersion::R580),
             Err(NvStatus(0x25))
         );
+        // A release we know nothing about is still rejected under either ABI.
+        let elf_unknown = build_sim_gsp_elf(b"550.000.00\0", ".fwsignature_tu10x", 0x2000);
+        for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+            assert_eq!(
+                boot_payload_sizes(&elf_unknown, boot_id, false, abi),
+                Err(NvStatus(0x25))
+            );
+        }
     }
 
     fn build_sim_gsp_elf(
@@ -1569,6 +1595,7 @@ mod tests {
             &mut cmdq,
             &mut msgq,
             &mut scratch,
+            GspAbiVersion::R580,
         )
         .expect("boot_gsp_rm must succeed");
 
@@ -1731,7 +1758,8 @@ mod tests {
                 &mut wpr_meta,
                 &mut cmdq,
                 &mut msgq,
-                &mut scratch
+                &mut scratch,
+                GspAbiVersion::R580
             ),
             Err(NvStatus::NOT_SUPPORTED)
         );
@@ -1749,7 +1777,8 @@ mod tests {
                 &mut wpr_meta,
                 &mut cmdq,
                 &mut msgq,
-                &mut scratch
+                &mut scratch,
+                GspAbiVersion::R580
             ),
             Err(NvStatus(0x25))
         );
@@ -1763,7 +1792,8 @@ mod tests {
                 &mut wpr_meta,
                 &mut cmdq,
                 &mut msgq,
-                &mut scratch
+                &mut scratch,
+                GspAbiVersion::R580
             ),
             Err(NvStatus(0x65))
         );
