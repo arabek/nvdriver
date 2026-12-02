@@ -131,13 +131,21 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
-        let _ = io.read32(GR_STATUS);
+        let status = io.read32(GR_STATUS);
         let cur = io.read32(GR_CUR_CTX);
-        let enabled = (io.read32(PMC_ENABLE) & PMC_ENABLE_GR) != 0;
+        let pmc = io.read32(PMC_ENABLE);
+        if status == u32::MAX || cur == u32::MAX || pmc == u32::MAX {
+            return TIMEOUT;
+        }
+        let enabled = (pmc & PMC_ENABLE_GR) != 0;
         if (cur & 0x8000_0000) == 0 || !enabled {
             return NvStatus::OK;
         }
-        if (io.read32(GR_ACTIVITY_PENDING) & 1) == 0 {
+        let pending = io.read32(GR_ACTIVITY_PENDING);
+        if pending == u32::MAX {
+            return TIMEOUT;
+        }
+        if (pending & 1) == 0 {
             return NvStatus::OK;
         }
         io.delay_us(1);
@@ -151,7 +159,11 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     io.write32(FE_CTXSW_USER_STATE, 0x12);
     let mut halted = false;
     for _ in 0..MAX_POLLS {
-        if (io.read32(FE_CTXSW_USER_STATE) & 0x10) == 0 {
+        let state = io.read32(FE_CTXSW_USER_STATE);
+        if state == u32::MAX {
+            return TIMEOUT;
+        }
+        if (state & 0x10) == 0 {
             halted = true;
             break;
         }
@@ -163,12 +175,21 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
 
     // Slot +0x1240(1) (_nv031731rm): force FECS/GPCCS/BE clocks on + readback.
     let v = io.read32(FECS_FORCE_CLK);
+    if v == u32::MAX {
+        return TIMEOUT;
+    }
     io.write32(FECS_FORCE_CLK, v | 0x10);
     let _ = io.read32(FECS_FORCE_CLK);
     let v = io.read32(GPCCS_FORCE_CLK);
+    if v == u32::MAX {
+        return TIMEOUT;
+    }
     io.write32(GPCCS_FORCE_CLK, v | 0x10);
     let _ = io.read32(GPCCS_FORCE_CLK);
     let v = io.read32(BE_FORCE_CLK);
+    if v == u32::MAX {
+        return TIMEOUT;
+    }
     io.write32(BE_FORCE_CLK, v | 0x10);
     let _ = io.read32(BE_FORCE_CLK);
 
@@ -182,18 +203,31 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
 
     // Slot +0x1240(0) (_nv031731rm): clear force-clock bit 4 + readback.
     let v = io.read32(FECS_FORCE_CLK);
+    if v == u32::MAX {
+        return TIMEOUT;
+    }
     io.write32(FECS_FORCE_CLK, v & !0x10);
     let _ = io.read32(FECS_FORCE_CLK);
     let v = io.read32(GPCCS_FORCE_CLK);
+    if v == u32::MAX {
+        return TIMEOUT;
+    }
     io.write32(GPCCS_FORCE_CLK, v & !0x10);
     let _ = io.read32(GPCCS_FORCE_CLK);
     let v = io.read32(BE_FORCE_CLK);
+    if v == u32::MAX {
+        return TIMEOUT;
+    }
     io.write32(BE_FORCE_CLK, v & !0x10);
     let _ = io.read32(BE_FORCE_CLK);
 
     io.write32(FE_CTXSW_USER_STATE, 0x10);
     for _ in 0..MAX_POLLS {
-        if (io.read32(FE_CTXSW_USER_STATE) & 0x10) == 0 {
+        let state = io.read32(FE_CTXSW_USER_STATE);
+        if state == u32::MAX {
+            return TIMEOUT;
+        }
+        if (state & 0x10) == 0 {
             return NvStatus::OK;
         }
         io.delay_us(1);
@@ -210,6 +244,9 @@ pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
+        if mb0 == u32::MAX {
+            return TIMEOUT;
+        }
         if mb0 == 0x10 {
             return NvStatus::OK;
         }
@@ -231,6 +268,9 @@ pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStat
     io.write32(FECS_METHOD_PUSH, method);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
+        if mb0 == u32::MAX {
+            return TIMEOUT;
+        }
         if mb0 == 0x01 {
             return NvStatus::OK;
         }
@@ -825,5 +865,27 @@ mod tests {
         gr.fail_save = true;
         let st = create_golden(&mut gr, 0x7_fdb9_0000, &GoldenRegions::default());
         assert_eq!(st, GENERIC);
+    }
+
+    #[test]
+    fn gpu_lost_readbacks_bail_immediately_without_spinning() {
+        struct DeadGpu {
+            delays: u32,
+        }
+        impl Io for DeadGpu {
+            fn read32(&mut self, _offset: u32) -> u32 {
+                u32::MAX
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, us: u32) {
+                self.delays += us;
+            }
+        }
+        let mut dead = DeadGpu { delays: 0 };
+        assert_eq!(wait_gr_idle(&mut dead), TIMEOUT);
+        assert_eq!(ctxsw_reset(&mut dead), TIMEOUT);
+        assert_eq!(fecs_bind(&mut dead, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(fecs_golden_save(&mut dead, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(dead.delays, 0);
     }
 }
