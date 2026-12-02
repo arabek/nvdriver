@@ -125,6 +125,19 @@ pub const fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
 }
 
+/// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
+/// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
+/// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
+/// (`0x20800a2a` offset `0x164`, `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCTX_COUNT`).
+pub const fn main_ctx_buffer_size(base_size: u32, max_subctx: u32, per_subctx_header: bool) -> u64 {
+    let base = base_size as u64;
+    if per_subctx_header {
+        align_up(base, GSP_PAGE) + ((max_subctx as u64) << 12)
+    } else {
+        base
+    }
+}
+
 // ---- VBIOS: where FWSEC is ----
 
 /// The FWSEC descriptor's place in the VBIOS read through the PROM window (nouveau `nvbios` + `nvkm_gsp_fwsec`).
@@ -1471,5 +1484,16 @@ mod tests {
         assert_eq!(buf[0x7e], 1);
         assert_eq!(buf[0x34a], 1);
         assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);
+    }
+
+    #[test]
+    fn main_ctx_buffer_size_includes_subctx_headers() {
+        // AD107 (RTX 4060): 0x20800a32 engine[0]=0x9d800, max_subctx=64, per_subctx_header=true
+        // -> align_up(0x9d800, 4K) + 64 * 4K = 0x9e000 + 0x40000 = 0xde000.
+        assert_eq!(main_ctx_buffer_size(0x9_d800, 64, true), 0xde000);
+        // GA102 (RTX 3090): 0x156000 + 64 * 4K = 0x196000.
+        assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
+        // Without per-subcontext header support, keep the raw base size.
+        assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
     }
 }

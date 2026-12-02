@@ -819,6 +819,13 @@ fn golden_run(
         0,
         0x1_201c_0000,
     ];
+    let mut gva = GVA;
+    if ctx[0] > GVA[1] - GVA[0] {
+        gva[0] = 0x1_2400_0000;
+    }
+    if ctx[2] > GVA[2] - GVA[1] {
+        gva[1] = 0x1_2500_0000;
+    }
     let mut pb = crate::ga10x_mem::params(0x230)?;
     let fail = |g: &Ga10xGpu, what: &'static [u8], st: u32| {
         ga10x_gsp::error(g.pci, what, u64::from(st), 0, 0, 0);
@@ -855,7 +862,7 @@ fn golden_run(
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
     for i in 0..9 {
-        if GVA[i] == 0 {
+        if gva[i] == 0 {
             continue;
         }
         let (pa, sz, sys) = match GID[i] {
@@ -869,7 +876,7 @@ fn golden_run(
         };
         let mut off = 0u64;
         while off < sz && pa != 0 {
-            g.mem.map4k(root, GVA[i] + off, pa + off, sys)?;
+            g.mem.map4k(root, gva[i] + off, pa + off, sys)?;
             off += 0x1000;
         }
     }
@@ -934,9 +941,9 @@ fn golden_run(
                 fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
                 fw::wr8(p, o + 0x1e, 1).map_err(e)?;
             }
-            fw::wr64(p, o + 0x08, GVA[i]).map_err(e)?;
+            fw::wr64(p, o + 0x08, gva[i]).map_err(e)?;
             fw::wr16(p, o + 0x1c, id).map_err(e)?;
-            fw::wr8(p, o + 0x1f, u8::from(GVA[i] == 0)).map_err(e)?;
+            fw::wr8(p, o + 0x1f, u8::from(gva[i] == 0)).map_err(e)?;
             n += 1;
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
@@ -1203,9 +1210,9 @@ pub(crate) fn channel_info(
     let mut k = 0usize;
     if tsg.ctx_promoted {
         for (id, sz) in [
-            (0u32, tsg.ctx_size[0]),
+            (0u32, fw::align_up(tsg.ctx_size[0], 0x1000)),
             (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
-            (2, tsg.ctx_size[2]),
+            (2, fw::align_up(tsg.ctx_size[2], 0x1000)),
         ] {
             ids[k] = id;
             pa[k] = tsg.ctx[id as usize];
