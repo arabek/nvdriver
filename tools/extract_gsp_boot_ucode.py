@@ -95,7 +95,7 @@ def parse_elf64_rodata_and_syms(path: Path) -> tuple[bytes, int, int, dict[str, 
     rodata_size = None
     symtab_sec = None
     symtab_idx = None
-    shndx_sec = None
+    shndx_by_link: dict[int, tuple[int, int]] = {}
     for idx, (sh_name, sh_type, sh_offset, sh_size, sh_link) in enumerate(sections):
         name = read_cstr(shstr_off, shstr_size, sh_name, "shstrtab")
         if name == ".rodata":
@@ -109,7 +109,7 @@ def parse_elf64_rodata_and_syms(path: Path) -> tuple[bytes, int, int, dict[str, 
             symtab_idx = idx
         elif sh_type == SHT_SYMTAB_SHNDX:
             _check_slice(data_len, sh_offset, sh_size, ".symtab_shndx")
-            shndx_sec = (sh_offset, sh_size, sh_link)
+            shndx_by_link[sh_link] = (sh_offset, sh_size)
 
     if rodata_idx is None or rodata_off is None or rodata_size is None or symtab_sec is None:
         raise ValueError(f"{path} missing .rodata or .symtab")
@@ -122,9 +122,7 @@ def parse_elf64_rodata_and_syms(path: Path) -> tuple[bytes, int, int, dict[str, 
     _, _, str_off, str_size, _ = sections[str_idx]
     _check_slice(data_len, str_off, str_size, ".strtab")
 
-    ext_shndx: tuple[int, int] | None = None
-    if shndx_sec is not None and shndx_sec[2] == symtab_idx:
-        ext_shndx = (shndx_sec[0], shndx_sec[1])
+    ext_shndx = shndx_by_link.get(symtab_idx)
 
     syms: dict[str, tuple[int, int]] = {}
     for sym_i, pos in enumerate(range(sym_off, sym_off + sym_size, 24)):
@@ -133,8 +131,16 @@ def parse_elf64_rodata_and_syms(path: Path) -> tuple[bytes, int, int, dict[str, 
         )
         resolved_shndx = st_shndx
         if st_shndx == SHN_XINDEX:
-            if ext_shndx is None or (sym_i + 1) * 4 > ext_shndx[1]:
-                continue
+            if ext_shndx is None:
+                raise ValueError(
+                    f"{path}: symbol {sym_i} uses SHN_XINDEX without a matching "
+                    f"SHT_SYMTAB_SHNDX section for .symtab (index {symtab_idx})"
+                )
+            if (sym_i + 1) * 4 > ext_shndx[1]:
+                raise ValueError(
+                    f"{path}: truncated SHT_SYMTAB_SHNDX section (size {ext_shndx[1]}) "
+                    f"for symbol index {sym_i}"
+                )
             resolved_shndx = struct.unpack_from("<I", data, ext_shndx[0] + sym_i * 4)[0]
         if resolved_shndx == rodata_idx and st_size > 0:
             name = read_cstr(str_off, str_size, st_name, ".strtab")
