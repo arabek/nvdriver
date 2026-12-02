@@ -29,7 +29,7 @@ def find_open_gpu_src() -> Path:
     candidates.append(analysis / 'reference/open-gpu-kernel-modules-580.178.04/src')
     for candidate in candidates:
         if all((candidate / rel).is_file() for rel in REQUIRED_REL):
-            return candidate
+            return candidate.resolve()
     raise SystemExit(
         'Cannot find open-gpu-kernel-modules-580.178.04 RAMIN sources. '
         'Set NV_RS_OPEN_GPU_SRC (or OPEN_GPU_ROOT / NV_RS_ANALYSIS_ROOT).'

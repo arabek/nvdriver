@@ -31,11 +31,11 @@ def find_sdk_include_dir() -> Path:
     candidates.append(analysis / 'reference/open-gpu-kernel-modules-580.178.04/src/common/sdk/nvidia/inc')
     for candidate in candidates:
         if (candidate / 'nvos.h').is_file():
-            return candidate
+            return candidate.resolve()
     raise SystemExit(
         'Cannot find 580.178.04 SDK header nvos.h. '
-        'Set NV_RS_OPEN_GPU_SRC (or OPEN_GPU_ROOT / NV_RS_ANALYSIS_ROOT) to an '
-        'open-gpu-kernel-modules-580.178.04 checkout.'
+        'Set NV_RS_OPEN_GPU_SRC or OPEN_GPU_ROOT to an open-gpu-kernel-modules-580.178.04 '
+        'checkout, or NV_RS_ANALYSIS_ROOT to the analysis directory containing reference/.'
     )
 
 
