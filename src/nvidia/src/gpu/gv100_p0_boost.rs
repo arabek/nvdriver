@@ -448,6 +448,11 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 }
 
 /// Restores GV100 NAFLL clocks FIRST, then derived LDIVs, then boot core voltage.
+///
+/// If reading one NAFLL domain hits a bus error, falls back to the domain's
+/// expected boosted NDIV so all readable domains still ramp down and transient
+/// read errors can recover during the ramp; core VID voltage is lowered only
+/// once every NAFLL domain is confirmed restored to `saved.orig_ndiv`.
 #[inline(never)]
 pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
@@ -457,29 +462,82 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
         return;
     }
+    let fallback_boosted = [
+        P0_XBAR_NDIV,
+        P0_NVD_NDIV,
+        P0_SYS_NDIV,
+        saved.cur_gpc_ndiv,
+    ];
     let mut cur = [0u16; 4];
+    let mut needs_verify = [false; 4];
     let mut i = 0usize;
     while i < 4 {
         let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
         if is_bus_error(req) {
-            return;
+            needs_verify[i] = true;
+            cur[i] = fallback_boosted[i].max(saved.orig_ndiv[i]);
+        } else {
+            cur[i] = ((req >> 4) & 0x1ff) as u16;
         }
-        cur[i] = ((req >> 4) & 0x1ff) as u16;
         i += 1;
     }
 
-    // Lower clocks FIRST before lowering voltage; abort voltage drop if the
-    // NAFLL ramp down fails on a bus error.
-    if !ramp_naflls(regs, cur, saved.orig_ndiv, &mut delay_us) {
-        return;
+    // Lower clocks FIRST before lowering voltage; continue ramping readable
+    // domains even if one NAFLL domain hits a bus error so partial clock/LDIV
+    // teardown still completes while keeping the voltage-drop guard intact.
+    let mut failed = [false; 4];
+    loop {
+        let mut any_moved = false;
+        let mut idx = 0usize;
+        while idx < 4 {
+            if !failed[idx] && cur[idx] != saved.orig_ndiv[idx] {
+                let next = if cur[idx] < saved.orig_ndiv[idx] {
+                    cur[idx]
+                        .saturating_add(RAMP_STEP_NDIV)
+                        .min(saved.orig_ndiv[idx])
+                } else {
+                    cur[idx]
+                        .saturating_sub(RAMP_STEP_NDIV)
+                        .max(saved.orig_ndiv[idx])
+                };
+                if !write_nafll_ndiv(regs, NAFLLS[idx], next) {
+                    failed[idx] = true;
+                } else {
+                    cur[idx] = next;
+                    needs_verify[idx] = false;
+                    any_moved = true;
+                }
+            }
+            idx += 1;
+        }
+        if !any_moved {
+            break;
+        }
+        delay_us(RAMP_DELAY_US);
     }
+    let mut idx = 0usize;
+    while idx < 4 {
+        if !failed[idx]
+            && needs_verify[idx]
+            && !write_nafll_ndiv(regs, NAFLLS[idx], saved.orig_ndiv[idx])
+        {
+            failed[idx] = true;
+        }
+        idx += 1;
+    }
+
     if !is_bus_error(saved.ldiv0) {
         wr(regs, LDIV_0, saved.ldiv0);
     }
     if !is_bus_error(saved.ldiv1) {
         wr(regs, LDIV_1, saved.ldiv1);
     }
-    if write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us) == VidWriteResult::Applied
+    if !failed[0]
+        && !failed[1]
+        && !failed[2]
+        && !failed[3]
+        && write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
+            == VidWriteResult::Applied
     {
         delay_us(VR_SETTLE_US);
     }
@@ -749,7 +807,8 @@ mod tests {
         assert_eq!(gpu6.pwm_writes, writes_after_downclock + 1);
         assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV));
 
-        // restore_gv100_p0 must abort before lowering VID voltage if reading any NAFLL fails.
+        // Persistent bus error on one NAFLL must still restore the other NAFLL domains
+        // and LDIVs, while keeping VID voltage raised for safety.
         let mut gpu7 = MockGv100::new(BOOT0_GV100);
         let P0BoostStatus::Boosted { saved: saved7, .. } =
             boost_gv100_p0(&mut gpu7, DEFAULT_P0_GPC_NDIV, |_| {})
@@ -761,5 +820,48 @@ mod tests {
             .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
         restore_gv100_p0(&mut gpu7, saved7, |_| {});
         assert_eq!(rd(&mut gpu7, VID0_PWM_1), pwm1_boosted);
+        assert_eq!(
+            (rd(&mut gpu7, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+        assert_eq!(rd(&mut gpu7, LDIV_0), 0x8710_0001);
+        assert_eq!(rd(&mut gpu7, LDIV_1), 0x8710_0001);
+
+        // Transient bus error on the initial NAFLL read must recover during the ramp
+        // and complete clock, LDIV, and VID PWM restoration.
+        struct TransientNafllRead {
+            inner: MockGv100,
+            fail_once: bool,
+        }
+        impl RegisterIo for TransientNafllRead {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ && self.fail_once {
+                    self.fail_once = false;
+                    return Ok(0xbad0_0001);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut gpu8 = TransientNafllRead {
+            inner: MockGv100::new(BOOT0_GV100),
+            fail_once: false,
+        };
+        let P0BoostStatus::Boosted { saved: saved8, .. } =
+            boost_gv100_p0(&mut gpu8, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        gpu8.fail_once = true;
+        restore_gv100_p0(&mut gpu8, saved8, |_| {});
+        assert_eq!(
+            (rd(&mut gpu8, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+        assert_eq!(rd(&mut gpu8, LDIV_0), 0x8710_0001);
+        assert_eq!(rd(&mut gpu8, VID0_PWM_0), 0x0000_0360);
+        assert_eq!(rd(&mut gpu8, VID0_PWM_1), 0x0000_0000);
     }
 }

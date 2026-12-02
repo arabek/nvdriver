@@ -180,23 +180,29 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     }
 
     // Slot +0x1240(1) (_nv031731rm): force FECS/GPCCS/BE clocks on + readback.
-    let v = io.read32(FECS_FORCE_CLK);
-    if is_pri_error(v) {
+    let fecs_clk = io.read32(FECS_FORCE_CLK);
+    if is_pri_error(fecs_clk) {
         return TIMEOUT;
     }
-    io.write32(FECS_FORCE_CLK, v | 0x10);
+    io.write32(FECS_FORCE_CLK, fecs_clk | 0x10);
     let _ = io.read32(FECS_FORCE_CLK);
-    let v = io.read32(GPCCS_FORCE_CLK);
-    if is_pri_error(v) {
+    let gpccs_clk = io.read32(GPCCS_FORCE_CLK);
+    if is_pri_error(gpccs_clk) {
+        io.write32(FECS_FORCE_CLK, fecs_clk & !0x10);
+        let _ = io.read32(FECS_FORCE_CLK);
         return TIMEOUT;
     }
-    io.write32(GPCCS_FORCE_CLK, v | 0x10);
+    io.write32(GPCCS_FORCE_CLK, gpccs_clk | 0x10);
     let _ = io.read32(GPCCS_FORCE_CLK);
-    let v = io.read32(BE_FORCE_CLK);
-    if is_pri_error(v) {
+    let be_clk = io.read32(BE_FORCE_CLK);
+    if is_pri_error(be_clk) {
+        io.write32(GPCCS_FORCE_CLK, gpccs_clk & !0x10);
+        let _ = io.read32(GPCCS_FORCE_CLK);
+        io.write32(FECS_FORCE_CLK, fecs_clk & !0x10);
+        let _ = io.read32(FECS_FORCE_CLK);
         return TIMEOUT;
     }
-    io.write32(BE_FORCE_CLK, v | 0x10);
+    io.write32(BE_FORCE_CLK, be_clk | 0x10);
     let _ = io.read32(BE_FORCE_CLK);
 
     // Slot +0x11a0 (_nv033330rm): ctxsw reset pulse (3 us + readback each).
@@ -208,24 +214,24 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     let _ = io.read32(FECS_CTXSW_RESET_CTL);
 
     // Slot +0x1240(0) (_nv031731rm): clear force-clock bit 4 + readback.
-    let v = io.read32(FECS_FORCE_CLK);
-    if is_pri_error(v) {
+    let mut cleanup_ok = true;
+    for (reg, prev) in [
+        (FECS_FORCE_CLK, fecs_clk),
+        (GPCCS_FORCE_CLK, gpccs_clk),
+        (BE_FORCE_CLK, be_clk),
+    ] {
+        let v = io.read32(reg);
+        if is_pri_error(v) {
+            cleanup_ok = false;
+            io.write32(reg, prev & !0x10);
+        } else {
+            io.write32(reg, v & !0x10);
+        }
+        let _ = io.read32(reg);
+    }
+    if !cleanup_ok {
         return TIMEOUT;
     }
-    io.write32(FECS_FORCE_CLK, v & !0x10);
-    let _ = io.read32(FECS_FORCE_CLK);
-    let v = io.read32(GPCCS_FORCE_CLK);
-    if is_pri_error(v) {
-        return TIMEOUT;
-    }
-    io.write32(GPCCS_FORCE_CLK, v & !0x10);
-    let _ = io.read32(GPCCS_FORCE_CLK);
-    let v = io.read32(BE_FORCE_CLK);
-    if is_pri_error(v) {
-        return TIMEOUT;
-    }
-    io.write32(BE_FORCE_CLK, v & !0x10);
-    let _ = io.read32(BE_FORCE_CLK);
 
     io.write32(FE_CTXSW_USER_STATE, 0x10);
     for _ in 0..MAX_POLLS {
@@ -250,7 +256,7 @@ pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
-        if mb0 == u32::MAX {
+        if is_pri_error(mb0) {
             return TIMEOUT;
         }
         if mb0 == 0x10 {
@@ -274,7 +280,7 @@ pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStat
     io.write32(FECS_METHOD_PUSH, method);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
-        if mb0 == u32::MAX {
+        if is_pri_error(mb0) {
             return TIMEOUT;
         }
         if mb0 == 0x01 {
@@ -910,6 +916,82 @@ mod tests {
         let mut pri_err = PriErrorGpu;
         assert_eq!(wait_gr_idle(&mut pri_err), TIMEOUT);
         assert_eq!(ctxsw_reset(&mut pri_err), TIMEOUT);
+
+        // 0xbad0_xxxx PRI error on FECS_MAILBOX0 must bail immediately in fecs_bind and fecs_save.
+        struct MailboxPriErr {
+            delays: u32,
+        }
+        impl Io for MailboxPriErr {
+            fn read32(&mut self, _offset: u32) -> u32 {
+                0xbad0_0001
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, us: u32) {
+                self.delays += us;
+            }
+        }
+        let mut mb_err = MailboxPriErr { delays: 0 };
+        assert_eq!(fecs_bind(&mut mb_err, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(fecs_golden_save(&mut mb_err, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(mb_err.delays, 0);
+
+        // Force-clock PRI error on GPCCS/BE after FECS/GPCCS was forced on must clear prior force-clock bits.
+        struct PartialForceClkPriErr {
+            fail_reg: u32,
+            writes: Vec<(u32, u32)>,
+        }
+        impl Io for PartialForceClkPriErr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == FE_CTXSW_USER_STATE {
+                    0
+                } else if offset == self.fail_reg {
+                    0xbad0_0000
+                } else {
+                    0x0000_0001
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+            }
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut gpccs_err = PartialForceClkPriErr {
+            fail_reg: GPCCS_FORCE_CLK,
+            writes: Vec::new(),
+        };
+        assert_eq!(ctxsw_reset(&mut gpccs_err), TIMEOUT);
+        assert_eq!(
+            gpccs_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == FECS_FORCE_CLK)
+                .map(|&(_, v)| v & 0x10),
+            Some(0)
+        );
+        let mut be_err = PartialForceClkPriErr {
+            fail_reg: BE_FORCE_CLK,
+            writes: Vec::new(),
+        };
+        assert_eq!(ctxsw_reset(&mut be_err), TIMEOUT);
+        assert_eq!(
+            be_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == GPCCS_FORCE_CLK)
+                .map(|&(_, v)| v & 0x10),
+            Some(0)
+        );
+        assert_eq!(
+            be_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == FECS_FORCE_CLK)
+                .map(|&(_, v)| v & 0x10),
+            Some(0)
+        );
 
         // Force-clock read returning 0xbad0_0000 after healthy halt poll must bail without writing.
         struct ForceClkPriErr {
