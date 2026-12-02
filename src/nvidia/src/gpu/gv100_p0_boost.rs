@@ -190,7 +190,7 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
     from: [u16; 4],
     to: [u16; 4],
     delay_us: &mut D,
-) {
+) -> bool {
     let mut cur = from;
     loop {
         let mut any_moved = false;
@@ -198,12 +198,16 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
         while i < 4 {
             if cur[i] < to[i] {
                 let next = cur[i].saturating_add(RAMP_STEP_NDIV).min(to[i]);
-                write_nafll_ndiv(regs, NAFLLS[i], next);
+                if !write_nafll_ndiv(regs, NAFLLS[i], next) {
+                    return false;
+                }
                 cur[i] = next;
                 any_moved = true;
             } else if cur[i] > to[i] {
                 let next = cur[i].saturating_sub(RAMP_STEP_NDIV).max(to[i]);
-                write_nafll_ndiv(regs, NAFLLS[i], next);
+                if !write_nafll_ndiv(regs, NAFLLS[i], next) {
+                    return false;
+                }
                 cur[i] = next;
                 any_moved = true;
             }
@@ -214,6 +218,7 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
         }
         delay_us(RAMP_DELAY_US);
     }
+    true
 }
 
 fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
@@ -221,17 +226,21 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
     from: u16,
     to: u16,
     delay_us: &mut D,
-) {
+) -> (u16, bool) {
     let mut cur = from;
     while cur != to {
-        cur = if cur < to {
+        let next = if cur < to {
             cur.saturating_add(RAMP_STEP_NDIV).min(to)
         } else {
             cur.saturating_sub(RAMP_STEP_NDIV).max(to)
         };
-        write_nafll_ndiv(regs, NAFLL_GPC, cur);
+        if !write_nafll_ndiv(regs, NAFLL_GPC, next) {
+            return (cur, false);
+        }
+        cur = next;
         delay_us(RAMP_DELAY_US);
     }
+    (cur, true)
 }
 
 /// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
@@ -302,6 +311,8 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 
     // Step 1: Raise core voltage rail FIRST and wait for VR settling.
     if !write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
+        // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
+        let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
         return P0BoostStatus::NafllNotReady(VID0_PWM_1);
     }
     delay_us(VR_SETTLE_US);
@@ -312,7 +323,10 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 
     // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
     let targets = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv];
-    ramp_naflls(regs, orig_ndiv, targets, &mut delay_us);
+    if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
+        restore_gv100_p0(regs, saved, &mut delay_us);
+        return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+    }
 
     P0BoostStatus::Boosted {
         saved,
@@ -382,20 +396,29 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 return None;
             }
             delay_us(VR_SETTLE_US);
+            state.cur_vid_duty = next_duty;
         }
-        ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        state.cur_gpc_ndiv = reached;
+        if !ok {
+            return None;
+        }
     } else if next_ndiv < state.cur_gpc_ndiv {
-        // Lowering clock: ramp clock DOWN first, then lower voltage.
-        ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
-        if next_duty != state.cur_vid_duty
-            && write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us)
-        {
-            delay_us(VR_SETTLE_US);
+        // Lowering clock: ramp clock DOWN first; only lower voltage once the
+        // clock ramp completed cleanly so GPC is never undervolted.
+        let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        state.cur_gpc_ndiv = reached;
+        if !ok {
+            return None;
+        }
+        if next_duty != state.cur_vid_duty {
+            if write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
+                delay_us(VR_SETTLE_US);
+                state.cur_vid_duty = next_duty;
+            }
         }
     }
     state.tier = next_tier;
-    state.cur_gpc_ndiv = next_ndiv;
-    state.cur_vid_duty = next_duty;
     Some((temp_c, ndiv_to_khz(next_ndiv)))
 }
 
@@ -421,8 +444,11 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         i += 1;
     }
 
-    // Lower clocks FIRST before lowering voltage.
-    ramp_naflls(regs, cur, saved.orig_ndiv, &mut delay_us);
+    // Lower clocks FIRST before lowering voltage; abort voltage drop if the
+    // NAFLL ramp down fails on a bus error.
+    if !ramp_naflls(regs, cur, saved.orig_ndiv, &mut delay_us) {
+        return;
+    }
     if !is_bus_error(saved.ldiv0) {
         wr(regs, LDIV_0, saved.ldiv0);
     }
@@ -603,5 +629,23 @@ mod tests {
             (rd(&mut gpu2, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             u32::from(HOT_GPC_NDIV)
         );
+
+        // If NAFLL_GPC write fails on bus error during thermal downclock, do NOT lower VID voltage!
+        let mut gpu3 = MockGv100::new(BOOT0_GV100);
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut gpu3, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        let duty_before = saved.cur_vid_duty;
+        let pwm1_before = rd(&mut gpu3, VID0_PWM_1);
+        gpu3.regs.insert(THERM_TEMP_C, 82);
+        gpu3.regs
+            .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
+        assert_eq!(thermal_tick_gv100_p0(&mut gpu3, &mut saved, |_| {}), None);
+        assert_eq!(saved.tier, ThermalTier::Full);
+        assert_eq!(saved.cur_gpc_ndiv, DEFAULT_P0_GPC_NDIV);
+        assert_eq!(saved.cur_vid_duty, duty_before);
+        assert_eq!(rd(&mut gpu3, VID0_PWM_1), pwm1_before);
     }
 }
