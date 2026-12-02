@@ -365,6 +365,24 @@ fn rom_slice(p: *mut u8) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(p, VBIOS_BYTES) }
 }
 
+/// Decoded `NV_VGPU_MSG_EVENT_POST_EVENT` (`0x1003`, `rpc_post_event_v17_00`) payload
+/// verified against `_kgspRpcDrainEvents` (`0x21c760`) in 580.178.04 `nv-kernel.o_binary`.
+///
+/// Valid all-zero so it embeds directly inside zero-initialized `Ga10xGsp`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PostedEvent {
+    pub client: u32,
+    pub event: u32,
+    pub notify_index: u32,
+    pub data: u32,
+    pub info16: u16,
+    pub notify_list: bool,
+    pub plug_mask: u32,
+    pub unplug_mask: u32,
+}
+
+const POSTED_EVENT_RING: usize = 32;
+
 /// One GA10x GPU's GSP-RM: boot state, system memory, queues.
 pub(crate) struct Ga10xGsp {
     pub pci: *mut c_void,
@@ -412,6 +430,10 @@ pub(crate) struct Ga10xGsp {
     seq_mismatch: u32,
     boot_id: nv_rs_core::gpu::chip_arch::BootId,
     fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
+    /// Decoded `EVENT_POST_EVENT` (`0x1003`) FIFO drained by `ga10x_events` / `gsp_route`.
+    posted_events: [PostedEvent; POSTED_EVENT_RING],
+    posted_head: u8,
+    posted_count: u8,
 }
 
 impl Ga10xGsp {
@@ -1368,11 +1390,36 @@ impl Ga10xGsp {
             function::EVENT_MMU_FAULT_QUEUED => {
                 self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0)
             }
+            function::EVENT_POST_EVENT => {
+                // Exact `rpc_post_event_v17_00` (`_kgspRpcDrainEvents` 0x21c760, 580.178.04):
+                // +0x00 hClient, +0x04 hEvent, +0x08 notifyIndex, +0x0c data,
+                // +0x10 info16 (u16), +0x14 status, +0x18 eventDataSize,
+                // +0x1c bNotifyList (u8), +0x1d eventData[].
+                if n >= 0x1d {
+                    let notify_index = fw::rd32(p, 0x08).unwrap_or(0);
+                    let mut plug_mask = 0u32;
+                    let mut unplug_mask = 0u32;
+                    if n >= 0x1d + 8 {
+                        plug_mask = fw::rd32(p, 0x1d).unwrap_or(0);
+                        unplug_mask = fw::rd32(p, 0x21).unwrap_or(0);
+                    }
+                    let ev = PostedEvent {
+                        client: fw::rd32(p, 0x00).unwrap_or(0),
+                        event: fw::rd32(p, 0x04).unwrap_or(0),
+                        notify_index,
+                        data: fw::rd32(p, 0x0c).unwrap_or(0),
+                        info16: fw::rd16(p, 0x10).unwrap_or(0),
+                        notify_list: p[0x1c] != 0,
+                        plug_mask,
+                        unplug_mask,
+                    };
+                    self.push_posted_event(ev);
+                }
+            }
             function::EVENT_GSP_POST_NOCAT_RECORD
             | function::EVENT_GSP_LOCKDOWN_NOTICE
             | function::EVENT_UCODE_LIBOS_PRINT
             | function::EVENT_PERF_BRIDGELESS_INFO_UPDATE
-            | function::EVENT_POST_EVENT
             | function::GSP_SET_SYSTEM_INFO
             | function::SET_REGISTRY => {}
             f => self.note(
@@ -1384,6 +1431,55 @@ impl Ga10xGsp {
             ),
         }
         Ok(())
+    }
+
+    fn push_posted_event(&mut self, ev: PostedEvent) {
+        let cap = POSTED_EVENT_RING as u8;
+        if self.posted_count == cap {
+            // Drop oldest entry when full so latest hotplug/vblank/notifier events survive.
+            self.posted_head = (self.posted_head + 1) % cap;
+            self.posted_count -= 1;
+        }
+        let tail = (self.posted_head + self.posted_count) % cap;
+        self.posted_events[usize::from(tail)] = ev;
+        self.posted_count += 1;
+    }
+
+    /// Pops the next queued `EVENT_POST_EVENT` (`0x1003`) record, if any.
+    pub(crate) fn take_posted_event(&mut self) -> Option<PostedEvent> {
+        if self.posted_count == 0 {
+            return None;
+        }
+        let cap = POSTED_EVENT_RING as u8;
+        let ev = self.posted_events[usize::from(self.posted_head)];
+        self.posted_head = (self.posted_head + 1) % cap;
+        self.posted_count -= 1;
+        Some(ev)
+    }
+
+    /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
+    /// (called under `nv_rs_rmapi_lock` when the GSP stall interrupt fires).
+    /// Returns the number of events processed.
+    #[inline(never)]
+    pub(crate) fn drain_events(&mut self) -> usize {
+        if !self.running {
+            return 0;
+        }
+        let mut drained = 0usize;
+        while drained < 64 && self.msgq_used() >= 1 {
+            let m = match self.recv(0) {
+                Ok(Some(m)) => m,
+                Ok(None) | Err(_) => break,
+            };
+            if self.take_stale(m.function, m.sequence) {
+                continue;
+            }
+            if m.function >= 0x1000 {
+                let _ = self.event(&m);
+                drained += 1;
+            }
+        }
+        drained
     }
 
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).

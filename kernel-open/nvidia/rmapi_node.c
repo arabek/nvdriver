@@ -1841,19 +1841,31 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
  * this work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It
  * only tries the lock too (again every 5 ms), so a teardown holding the lock never waits for it; cancelled at node
  * exit. */
+struct nv_rs_pending_modeset {
+    u32 gpu_id;
+    u32 vblank_heads;
+    u32 plug_mask;
+    u32 unplug_mask;
+};
+
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_retry, nv_rs_rmapi_events_retry_fn);
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
 {
-    extern void nv_rs_gpu_events_retry(void *node);
+    extern u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap);
+    extern void nv_rs_gpu_events_dispatch_modeset(const struct nv_rs_pending_modeset *items, u32 count);
+    struct nv_rs_pending_modeset pending[8];
+    u32 count = 0;
 
     if (!mutex_trylock(&nv_rs_rmapi_lock)) {
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(5));
         return;
     }
     if (nv_rs_rmapi_state)
-        nv_rs_gpu_events_retry(nv_rs_rmapi_state);
+        count = nv_rs_gpu_events_retry(nv_rs_rmapi_state, pending, ARRAY_SIZE(pending));
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (count > 0)
+        nv_rs_gpu_events_dispatch_modeset(pending, count);
 }
 
 void nv_rs_rmapi_engine_events_later(void);

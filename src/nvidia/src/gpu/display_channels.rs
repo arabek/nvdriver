@@ -680,6 +680,30 @@ impl DispIrqRegistry {
         true
     }
 
+    pub const fn slot_info(&self, slot: usize) -> Option<DispIrqCallback> {
+        if slot < MAX_DISP_IRQ_CALLBACKS && self.slots[slot].active {
+            Some(self.slots[slot])
+        } else {
+            None
+        }
+    }
+
+    pub fn has_active(&self, kind: DispIrqEventKind, gpu_id: u32, head_or_dpy_mask: u32) -> bool {
+        let mut i = 0;
+        while i < MAX_DISP_IRQ_CALLBACKS {
+            let s = self.slots[i];
+            if s.active
+                && s.kind == kind as u32
+                && s.gpu_id == gpu_id
+                && s.head_or_dpy_mask == head_or_dpy_mask
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     pub fn record_hotplug(&mut self, hotplug_mask: u32, unplug_mask: u32) {
         self.hotplug_pending_mask |= hotplug_mask;
         self.unplug_pending_mask |= unplug_mask;

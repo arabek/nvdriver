@@ -86,6 +86,24 @@ pub(crate) struct Ga10xGpu {
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
+    pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
+        if self.gsp.is_null() {
+            0
+        } else {
+            unsafe { (&mut *self.gsp).drain_events() }
+        }
+    }
+
+    /// Pops the next decoded `EVENT_POST_EVENT` (`0x1003`) record from GSP-RM.
+    pub(crate) fn take_gsp_posted_event(&mut self) -> Option<ga10x_gsp::PostedEvent> {
+        if self.gsp.is_null() {
+            None
+        } else {
+            unsafe { (&mut *self.gsp).take_posted_event() }
+        }
+    }
+
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
         if len > SCRATCH_BYTES {
             return Err(EINVAL);

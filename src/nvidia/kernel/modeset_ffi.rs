@@ -252,7 +252,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             _ => return -22,
         };
         let _guard = LockGuard::acquire();
-        match irqs_mut().register(
+        let slot = match irqs_mut().register(
             ev,
             gpu_id,
             head_or_dpy_mask,
@@ -261,8 +261,20 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             user_data,
         ) {
             Ok(slot) => slot as i32,
-            Err(_) => -22,
+            Err(_) => return -22,
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+            // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if let Some(g) = crate::ga10x::get(gpu_id) {
+                if ev == DispIrqEventKind::Vblank {
+                    crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
+                }
+                crate::ga10x_events::arm(g);
+            }
         }
+        slot
     }
 }
 
@@ -271,7 +283,28 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
 pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool {
     unsafe {
         let _guard = LockGuard::acquire();
-        irqs_mut().unregister(slot as usize)
+        let info = irqs_mut().slot_info(slot as usize);
+        let removed = irqs_mut().unregister(slot as usize);
+        #[cfg(not(nv_rs_edu_guest))]
+        if removed {
+            if let Some(cb) = info {
+                if cb.kind == DispIrqEventKind::Vblank as u32
+                    && !irqs_mut().has_active(
+                        DispIrqEventKind::Vblank,
+                        cb.gpu_id,
+                        cb.head_or_dpy_mask,
+                    )
+                {
+                    let _node_guard = RmapiNodeLockGuard::acquire();
+                    if let Some(g) = crate::ga10x::get(cb.gpu_id) {
+                        crate::ga10x_events::set_vblank_intr(g, cb.head_or_dpy_mask, false);
+                    }
+                }
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = info;
+        removed
     }
 }
 

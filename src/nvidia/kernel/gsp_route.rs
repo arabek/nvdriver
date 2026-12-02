@@ -1225,19 +1225,49 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 // ---- RM events (GA10x and GV100) ----
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
-/// could not post because the node stayed busy is posted now.
+/// could not post because the node stayed busy is posted now. Snapshots any pending modeset IRQ work into
+/// `modeset_out[..modeset_cap]` for dispatch after `nv_rs_rmapi_lock` is released.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
-    crate::ga10x_events::retry(|gpu, mask| {
-        unsafe { nv_rs_gpu_events(node, gpu, mask) };
-    });
+pub unsafe extern "C" fn nv_rs_gpu_events_retry(
+    node: *mut core::ffi::c_void,
+    modeset_out: *mut crate::ga10x_events::PendingModeset,
+    modeset_cap: u32,
+) -> u32 {
+    let out_slice = if !modeset_out.is_null() && modeset_cap != 0 {
+        unsafe { core::slice::from_raw_parts_mut(modeset_out, modeset_cap as usize) }
+    } else {
+        &mut []
+    };
+    crate::ga10x_events::retry(
+        |gpu, mask| {
+            unsafe { nv_rs_gpu_events(node, gpu, mask) };
+        },
+        out_slice,
+    ) as u32
 }
 
-/// The non-stall interrupts of nvdriver's GPU `gpu` whose slots are in `mask` happened: every OS-event file with a
-/// non-stall event registered for one of them on a subdevice of `gpu` (nvdriver's own object table says which GPU) is
-/// posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it). Returns the number
-/// of non-stall events registered on the GPU for any slot. Runs under the RM API node's lock (rmapi_node.c
-/// `nv_rs_rmapi_engine_events`).
+/// Dispatches snapshotted modeset VBLANK/hotplug work outside `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_events_dispatch_modeset(
+    modeset: *const crate::ga10x_events::PendingModeset,
+    count: u32,
+) {
+    if modeset.is_null() || count == 0 {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(modeset, count as usize) };
+    for &pm in slice {
+        crate::ga10x_events::dispatch_one_modeset(pm);
+    }
+}
+
+/// The interrupts of nvdriver's GPU `gpu` whose slots are in `mask` happened:
+/// - Non-stall engine slots (GR0, CE0..9): every OS-event file registered for one of them on a subdevice of `gpu` is
+///   posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it).
+/// - GSP stall slot (`SLOT_GSP`): drains GSP-RM's async MSGQ (`EVENT_POST_EVENT` `0x1003`), queuing hotplug masks
+///   for post-lock modeset dispatch and waking matching RM OS-event FDs.
+/// Returns the number of non-stall events registered on the GPU for any slot. Runs under the RM API node's lock
+/// (`rmapi_node.c` `nv_rs_rmapi_engine_events`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events(
     node: *mut core::ffi::c_void,
@@ -1250,6 +1280,31 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
         }
         let node = &*(node as *mut Node);
         let events = &node.classes.events;
+        if let Some(g) = ga10x::get(gpu) {
+            if mask & (1 << crate::ga10x_events::SLOT_GSP) != 0 {
+                let _ = g.drain_gsp_msgq();
+            }
+            while let Some(pe) = g.take_gsp_posted_event() {
+                let idx = pe.notify_index & 0xffff;
+                // NV2080_NOTIFIERS_HOTPLUG (0x70) or explicit plug/unplug display masks.
+                if idx == 0x70 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
+                    g.ev.queue_hotplug(pe.plug_mask, pe.unplug_mask);
+                }
+                let _ = (pe.data, pe.info16, pe.notify_list);
+                for e in events.events.iter().flatten() {
+                    let exact = pe.event != 0 && e.client == pe.client && e.handle == pe.event;
+                    let by_idx = pe.event == 0
+                        && e.client == pe.client
+                        && (e.notify_index & 0xffff) == idx;
+                    if exact || by_idx {
+                        if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record)
+                        {
+                            nv_rs_rmapi_file_post(os.file);
+                        }
+                    }
+                }
+            }
+        }
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if !e.nonstall {
