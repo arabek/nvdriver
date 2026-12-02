@@ -528,6 +528,17 @@ pub(crate) fn pre(
             return Some(0);
         }
     }
+    // Zero-extra-RPC hwmon mirroring: forward any telemetry reply already fetched by NVML.
+    let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+    if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply(cmd, params, &mut sample) {
+        unsafe extern "C" {
+            fn nv_rs_hwmon_update_sample(
+                gpu_id: u32,
+                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+            );
+        }
+        unsafe { nv_rs_hwmon_update_sample(m.gpu, &sample) };
+    }
     wr(top, 28, 0);
     Some(0)
 }
