@@ -38,6 +38,9 @@ class FirstOpenVerdict(unittest.TestCase):
             self.assertEqual(path, ROOT / 'kernel-open/nvidia_rs.ko')
             return b'fixture module'
         def write_text(path, text, *args, **kwargs):
+            if path == Path('/dev/kmsg'):
+                state['marker'] = text.strip()
+                return len(text)
             self.assertEqual(path, ROOT / 'reports/hardware-first-open-fixture.json')
             state['report'] = json.loads(text)
             return len(text)
@@ -49,7 +52,12 @@ class FirstOpenVerdict(unittest.TestCase):
                 output = 'runtime_engines:runtime (bool)\n'
             elif command[0] == 'dmesg':
                 state['logs'] += 1
-                if state['logs'] > 1 and inventory:
+                marker = state.get('marker')
+                if marker:
+                    output = marker + '\n'
+                    if inventory:
+                        output += 'nvidia_rs inventory 000a00 140000a1\n'
+                elif state['logs'] > 1 and inventory:
                     output = 'nvidia_rs inventory 000a00 140000a1\n'
             elif command[0] == 'insmod':
                 state['loaded'] = True

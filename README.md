@@ -16,7 +16,7 @@ I am taking applications for co-maintainer, if you have been contributing and wi
 - **Live Hardware Telemetry (`nvidia-smi` / NVML + Native Linux `/sys/class/hwmon`):** Exposes per-GPU Linux `hwmon` sensors (`temp1_input`, `power1_average`, `in0_input`, `gpc_clock_mhz`, `mem_clock_mhz`, `gpu_util_pct`, `mem_util_pct` for `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`) alongside NVML/RMAPI telemetry (PROM BIT VBIOS version `88.00.80.00.01`, hardware `NV_PPWR_PMU_IDLE_COUNT` GPU & memory utilization counters `0x2080a097` / `0x20802087`, and PMGR I2C INA3221 power probe).
 - **x86_64 & ARM64 / SBC PCIe Support (`ARCH=arm64`):** Builds for both `x86_64-unknown-none` and `aarch64-unknown-none` (`-C target-feature=-neon,-fp-armv8`) with explicit non-coherent DMA cache sync (`dma_sync_single_for_cpu`/`device`) for ARM64 PCIe boards (RK3588, Ampere Altra, Apple Silicon Linux).
 - **Maxwell Through Blackwell & Rubin in One Driver:** Supports pre-GSP GPUs (Maxwell, Pascal, Volta) natively in Rust alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell (`620.70.06` GSP-RM default, `580` compat), and Rubin (`GR100`).
-- **Built in `#![no_std]` Rust with Strict Kernel Hygiene:** Pure `#![no_std]` Rust core statically linked into a minimal Linux C shim, passing a `10/10` kernel ABI audit (zero GOT relocations, zero SIMD/x87, zero `memcpy`/`memset`/`memmove`, zero unwind sections, every stack frame `<= 1,024` bytes).
+- **Built in `#![no_std]` Rust with Strict Kernel Hygiene:** Pure `#![no_std]` Rust core statically linked into a minimal Linux C shim, passing the full kernel ABI & hardening audit (zero GOT relocations, zero SIMD/x87, zero `memcpy`/`memset`/`memmove`/`strlen` runtime leaks, zero unwind sections, every stack frame `<= 1,024` bytes, plus `CONFIG_MITIGATION_RETHUNK`, `CONFIG_MITIGATION_SLS`, `CONFIG_X86_KERNEL_IBT`, and `CONFIG_CALL_PADDING` support across Linux 5.15–7.0+).
 - **Verified on Real 8-GPU Hardware:** Battle-tested side-by-side against stock NVIDIA `580.178.04` on **8× physical Tesla V100-SXM2-32GB (256 GiB VRAM)** — passing 77/77 CUDA Parity Suite checks, 8-GPU PyTorch/NCCL `AllReduce` (`59.71 GB/s` BusBW, `max_err = 0.0`), 8-GPU `8.33 TB/s` HBM2 STREAM Triad, multi-GPU FP16/FP32 GEMM & `llama.cpp`, 25.781 Gbps NVLink 2.0, H.264/HEVC NVENC & NVDEC, S3/S4 suspend/resume, and automatic Xid 31 fault recovery with clean module unload.
 
 ---
@@ -57,8 +57,8 @@ See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the complete 3-
 | Family | Representative GPUs | Status |
 |---|---|---|
 | **Volta (`GV100`)** | Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100, Titan V, **CMP 100-210** | **Live physical silicon verified (0-diff)** on 8× V100-SXM2-32GB (with default `1107 MHz` HBM2 + dynamic P0 boost + 25.781 Gbps NVLink 2.0) |
-| **Maxwell & Pascal** | GTX 750–1080 Ti, Titan X, Tesla M40/M60/P4/P40/P100 | **Native Rust HALs implemented & Unicorn-verified offline** *(awaiting physical silicon test)* |
-| **Turing, Ampere, Hopper, Ada, Blackwell, Rubin** | RTX 20/30/40/50 series, T4, A100, H100/H200, L40S, B100/B200/GB200, GR100, **CMP 30HX–170HX** | **GSP-RM (`620.70.06` / `580`) + MMU V2/V3 HALs wired & verified offline** *(awaiting physical silicon test)* |
+| **Maxwell & Pascal** | GTX 750–1080 Ti, Titan X, Tesla M40/M60/P4/P40/P100, P102-100 | **Native Rust HALs, HS-Falcon ACR extraction, arch class/SM/runlist tables & Unicorn-verified offline** *(community silicon validation in progress)* |
+| **Turing, Ampere, Hopper, Ada, Blackwell, Rubin** | RTX 20/30/40/50 series, T4, A100, H100/H200, L40S, B100/B200/GB200, GR100, **CMP 30HX–170HX** | **GSP-RM `580.178.04` multi-gen runtime (`ga10x_gsp.rs` + Hopper/Blackwell FMC) & `620` framing wired** *(verified on RTX 3090, RTX 3050 Ti Laptop, RTX 4060)* |
 
 For the full **43-chip architecture matrix**, **verified workload parity table**, and **disassembly-backed table of unlocked NVIDIA restrictions**, see **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)**.
 
@@ -86,7 +86,7 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ```
 
 ### Install & Useful Module Options
-Use `./install.sh` (supports Secure Boot MOK signing; on Volta `GV100` / Tesla V100 GPUs it also installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out) or configure `/etc/modprobe.d/nvidia_rs.conf`:
+Use `./install.sh` (zero-friction defaults: `runtime_engines=1`, `pci_target=*`, `BIND_DEV_NODES=1`, auto-extracts pre-GSP firmware packs + copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, supports Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out). `MODPROBE_ARGS` is written to `/etc/modprobe.d/nvdriver.conf`, so the same options apply after a reboot. `./uninstall.sh` reverses the install: it unloads the modules and removes them along with the modprobe.d, modules-load.d, udev and systemd files the installer wrote (`REMOVE_FIRMWARE=1` also removes `/lib/firmware/nvidia-rs`). Or override defaults in `/etc/modprobe.d/nvdriver.conf`:
 
 ```text
 options nvidia_rs pci_target=* runtime_engines=1
@@ -106,7 +106,7 @@ Key tunable parameters:
 - `enable_resizable_bar=1` *(default)* — Automatically expands BAR1 to the largest supported ReBAR aperture.
 - `force_p2p=0x11` *(default)* — Enables PCIe P2P Read+Write (`0x211` opts into PCIe P2P Atomics).
 - `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat); independent of `driver_version=580.178.04` (which sets the userspace NVML/`libcuda` version string — pass e.g. `driver_version=620.73.04` on 620 userspace hosts).
-- `ga10x_gsp=1` *(default)* — GA10x (GA102, RTX 30-series) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` and run the kernel side of split RM in `ga10x*.rs`, whatever `gsp_abi` says (so userspace must be `580.178.04`); `0` leaves them to `gsp_bringup`'s path.
+- `ga10x_gsp=1` *(default)* — Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07` (userspace 580.196.07), TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead and run the kernel side of split RM in `ga10x*.rs`; `0` leaves them to `gsp_bringup`'s path.
 - `ga10x_events=1` *(default)* — RM events from the GR / copy-engine non-stall interrupts on GA10x and GV100, so blocking-sync waits wake at once instead of on libcuda's 100 ms timer.
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
 
@@ -148,7 +148,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ## `580.178.04` Subsystem Parity & Kernel Module Suite
 
-`nvdriver` ships **4 standalone Linux kernel modules** (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`) with **100% Linux UVM ioctl parity (`73/73`)**, **2,096/2,096 RM controls dispatched**, and **899 passing Rust unit/oracle tests**:
+`nvdriver` ships **4 standalone Linux kernel modules** (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`) with **100% Linux UVM ioctl parity (`73/73`)**, **2,096/2,096 RM controls dispatched**, and **961 passing Rust unit/oracle tests**:
 
 | Domain | Ported Subsystems (`src/nvidia/src/` & `kernel-open/`) |
 | :--- | :--- |
@@ -188,7 +188,8 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 ├── docs/                     # Parity/unlock tables & technical write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
 ├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
-└── install.sh                # Installer with Secure Boot MOK signing support
+├── install.sh                # Installer with Secure Boot MOK signing support
+└── uninstall.sh              # Reverses install.sh
 ```
 
 ---

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Standalone x86_64 Unicorn binary oracle for Display / EVO / NvDisplay & Modeset parity.
 
 Executes real 580.178.04 `nv-kernel.o_binary` functions in Unicorn and verifies exact
@@ -16,11 +16,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from elftools.elf.elffile import ELFFile
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from rmapi_binary_emulator import Emulator, ORIGINAL  # noqa: E402
+from rmapi_binary_emulator import Emulator, ORIGINAL, read_elf64_section  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -553,9 +551,7 @@ def check_sor_head_ihub_regs_unicorn(emu: Emulator) -> dict:
 def check_rodata_class_db_and_nv0073_table() -> dict:
     """Verify `.rodata` per-chip display class tables and `NV0073` ctrl table sizes."""
     diffs = []
-    with ORIGINAL.open("rb") as f:
-        elf = ELFFile(f)
-        rodata = elf.get_section_by_name(".rodata").data()
+    rodata = read_elf64_section(ORIGINAL, ".rodata")
 
     # Verify all 15 NV0073 control IDs & exact parameter sizes in .rodata+0x4d984e0
     found_ctrls: dict[int, int] = {}

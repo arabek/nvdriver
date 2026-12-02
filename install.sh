@@ -155,6 +155,10 @@ if sb_enabled; then
 fi
 
 echo "== unload =="
+PERSISTENCED_WAS_ACTIVE=0
+if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+  PERSISTENCED_WAS_ACTIVE=1
+fi
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
@@ -165,7 +169,15 @@ if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
     echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
   done
 fi
-for m in nvidia_drm nvidia_modeset nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs; do
+for m in nvidia_drm nvidia_modeset nvidia_uvm; do
+  # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
+  # tolerate rmmod failure here so unbinding the PCI device and installing nvidia_rs can proceed cleanly.
+  module_list=$(lsmod)
+  if grep -q "^$m " <<<"$module_list"; then
+    sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
+  fi
+done
+for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
   if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
@@ -238,8 +250,9 @@ install nvidia_drm /bin/false
 install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
-options nvidia_rs runtime_engines=1 pci_target=*
 EOF
+  # The same options as the reload below, so the module comes up the same way after a reboot.
+  printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS" | sudo tee -a /etc/modprobe.d/nvdriver.conf >/dev/null
   if [ "$BUILD_BRIDGES" = "1" ]; then
     sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null <<'EOF'
 nvidia_rs
@@ -254,15 +267,76 @@ EOF
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
-  echo "== configure udev drop-in /dev/nvidia* symlinks =="
+  echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
   sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
 # Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="nvidiactl"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="nvidia%n"
+# Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
+# symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
+# /dev/char/195:* symlinks are published so NVML char-major-195 lookups succeed (#178).
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
+KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
+KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
+fi
+
+if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "== install boot-time /dev/nvidia* bind-mount service (Docker/CDI compatible) =="
+  sudo install -m 0755 tools/bind_dev_nodes.sh /usr/local/sbin/nvdriver-bind-dev-nodes
+  sudo tee /etc/systemd/system/nvdriver-devnodes.service >/dev/null <<'EOF'
+[Unit]
+Description=Bind-mount nvidia_rs character devices onto /dev/nvidia*
+After=systemd-modules-load.service systemd-udev-trigger.service
+Before=docker.service containerd.service nvidia-cdi-refresh.service nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -c /dev/nvidia-rs-rmapi-ctl ] && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/local/sbin/nvdriver-bind-dev-nodes --bind
+ExecStop=/usr/local/sbin/nvdriver-bind-dev-nodes --unbind
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload 2>/dev/null || true
+  sudo systemctl enable nvdriver-devnodes.service 2>/dev/null || true
+
+  # If NVIDIA Container Toolkit's nvidia-cdi-refresh.service is present, ensure the
+  # generated CDI spec includes a read-only /dev/char bind mount so NVML inside
+  # containers can resolve misc-major nvidia_rs nodes (#159).
+  if systemctl list-unit-files nvidia-cdi-refresh.service 2>/dev/null | grep -q nvidia-cdi-refresh; then
+    sudo tee /usr/local/sbin/nvdriver-cdi-patch >/dev/null <<'EOF'
+#!/bin/sh
+set -eu
+CDI="${1:-/var/run/cdi/nvidia.yaml}"
+[ -f "$CDI" ] || exit 0
+grep -q 'containerPath: /dev/char' "$CDI" && exit 0
+python3 - "$CDI" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text()
+entry = "        - hostPath: /dev/char\n          containerPath: /dev/char\n          options:\n            - ro\n            - nosuid\n            - rbind\n"
+if "    mounts:\n" in txt:
+    txt = txt.replace("    mounts:\n", "    mounts:\n" + entry, 1)
+elif "containerEdits:\n" in txt:
+    txt = txt.replace("containerEdits:\n", "containerEdits:\n    mounts:\n" + entry, 1)
+else:
+    txt += "\ncontainerEdits:\n    mounts:\n" + entry
+p.write_text(txt)
+PY
+EOF
+    sudo chmod 0755 /usr/local/sbin/nvdriver-cdi-patch
+    sudo install -d -m 0755 /etc/systemd/system/nvidia-cdi-refresh.service.d
+    sudo tee /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf >/dev/null <<'EOF'
+[Unit]
+After=nvdriver-devnodes.service
+[Service]
+ExecStartPost=/usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml
+EOF
+    sudo systemctl daemon-reload 2>/dev/null || true
+  fi
 fi
 
 echo "== reload =="
@@ -273,7 +347,14 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
   sudo modprobe nvidia_rs_modeset_bridge || true
 fi
 if [ "$BIND_DEV_NODES" = "1" ]; then
-  sudo bash tools/bind_dev_nodes.sh --bind
+  if [ -d /sys/module/nvidia ]; then
+    # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
+    # the verify step after the host configuration above has already been written.
+    echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
+    echo "      On a host that keeps stock nvidia for another GPU, rerun with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
+  else
+    sudo bash tools/bind_dev_nodes.sh --bind
+  fi
 fi
 
 echo "== verify =="
@@ -287,5 +368,8 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   exit 1
 }
 echo "nvdriver installed and verified."
+if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+  sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+fi
 
 install_volta_forever

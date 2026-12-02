@@ -293,6 +293,24 @@ static void *must_sym(void *h, const char *name) {
     return p;
 }
 
+static void *must_malloc(size_t bytes) {
+    void *p = malloc(bytes ? bytes : 1);
+    if (!p) {
+        fprintf(stderr, "malloc(%zu) failed\n", bytes);
+        exit(2);
+    }
+    return p;
+}
+
+static void *must_calloc(size_t nmemb, size_t size) {
+    void *p = calloc(nmemb ? nmemb : 1, size ? size : 1);
+    if (!p) {
+        fprintf(stderr, "calloc(%zu, %zu) failed\n", nmemb, size);
+        exit(2);
+    }
+    return p;
+}
+
 static uint32_t expected_word(uint32_t seed, uint32_t i) {
     /* Same formula verified by native_hello.sm70.cubin:
      * check native-hello output or run with seed and compare against stock nvidia! */
@@ -636,7 +654,7 @@ int main(int argc, char **argv) {
     CUdeviceptr d_buf = 0;
     CHECK(cuMemAlloc(&d_buf, nwords * sizeof(uint32_t)));
     CHECK(cuMemsetD32(d_buf, 0xA55A1234u, nwords));
-    uint32_t *h_out = calloc(nwords, sizeof(uint32_t));
+    uint32_t *h_out = must_calloc(nwords, sizeof(uint32_t));
     CHECK(cuMemcpyDtoH(h_out, d_buf, nwords * sizeof(uint32_t)));
     int memset_ok = 1;
     for (size_t i = 0; i < nwords; i++) {
@@ -1031,6 +1049,7 @@ int main(int argc, char **argv) {
     uint32_t cublas_batched_digest = 0;
     int cublas_ok = 0;
     void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
+    if (!cublas) cublas = dlopen("libcublas.so.12", RTLD_NOW);
     if (cublas) {
         typedef void *cublasHandle_t;
         int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
@@ -1050,7 +1069,7 @@ int main(int argc, char **argv) {
         CHECK(cublasCreate(&bh));
         const int M = 256;
         size_t mat_bytes = (size_t)M * M * sizeof(float);
-        float *hA = malloc(mat_bytes), *hB = malloc(mat_bytes), *hC = calloc(M * M, sizeof(float));
+        float *hA = must_malloc(mat_bytes), *hB = must_malloc(mat_bytes), *hC = must_calloc((size_t)M * M, sizeof(float));
         for (int i = 0; i < M * M; i++) {
             hA[i] = (float)((i % 17) - 8) * 0.25f;
             hB[i] = (float)(((i * 3) % 13) - 6) * 0.25f;
@@ -1088,8 +1107,8 @@ int main(int argc, char **argv) {
         const int TM = 128;
         size_t h16_bytes = (size_t)TM * TM * sizeof(uint16_t);
         size_t f32_bytes = (size_t)TM * TM * sizeof(float);
-        uint16_t *h16 = malloc(h16_bytes);
-        float *hTC = calloc(TM * TM, sizeof(float));
+        uint16_t *h16 = must_malloc(h16_bytes);
+        float *hTC = must_calloc((size_t)TM * TM, sizeof(float));
         for (int i = 0; i < TM * TM; i++) h16[i] = 0x3c00u; /* IEEE 754 binary16 1.0 */
         CUdeviceptr dTA = 0, dTB = 0, dTC = 0;
         CHECK(cuMemAlloc(&dTA, h16_bytes));
@@ -1123,7 +1142,7 @@ int main(int argc, char **argv) {
         const int BM = 64, BATCH = 8;
         size_t b_elems = (size_t)BATCH * BM * BM;
         size_t b_bytes = b_elems * sizeof(float);
-        float *hbA = malloc(b_bytes), *hbB = malloc(b_bytes), *hbC = calloc(b_elems, sizeof(float));
+        float *hbA = must_malloc(b_bytes), *hbB = must_malloc(b_bytes), *hbC = must_calloc(b_elems, sizeof(float));
         for (size_t i = 0; i < b_elems; i++) {
             hbA[i] = 1.0f;
             hbB[i] = (float)((i / (BM * BM)) + 1);
@@ -1169,6 +1188,7 @@ int main(int argc, char **argv) {
     int cufft_ok = 0;
     int cufft2d_ok = 0;
     void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
+    if (!cufft) cufft = dlopen("libcufft.so.11", RTLD_NOW);
     if (cufft) {
         typedef int cufftHandle;
         int (*cufftPlan1d)(cufftHandle *, int, int, int) = must_sym(cufft, "cufftPlan1d");
@@ -1177,7 +1197,7 @@ int main(int argc, char **argv) {
         int (*cufftDestroy)(cufftHandle) = must_sym(cufft, "cufftDestroy");
         const int FN = 1024;
         size_t fbytes = (size_t)FN * 2 * sizeof(float);
-        float *h_in = malloc(fbytes), *h_fwd = calloc((size_t)FN * 2, sizeof(float)), *h_inv = calloc((size_t)FN * 2, sizeof(float));
+        float *h_in = must_malloc(fbytes), *h_fwd = must_calloc((size_t)FN * 2, sizeof(float)), *h_inv = must_calloc((size_t)FN * 2, sizeof(float));
         for (int i = 0; i < FN; i++) {
             h_in[2 * i]     = (float)((i % 16) - 8) * 0.25f;
             h_in[2 * i + 1] = (float)(((i * 5) % 11) - 5) * 0.25f;
@@ -1213,7 +1233,7 @@ int main(int argc, char **argv) {
         /* 2D 64x64 C2C FFT forward + inverse round-trip */
         const int NX = 64, NY = 64, N2 = NX * NY;
         size_t f2bytes = (size_t)N2 * 2 * sizeof(float);
-        float *h2_in = malloc(f2bytes), *h2_fwd = calloc((size_t)N2 * 2, sizeof(float)), *h2_inv = calloc((size_t)N2 * 2, sizeof(float));
+        float *h2_in = must_malloc(f2bytes), *h2_fwd = must_calloc((size_t)N2 * 2, sizeof(float)), *h2_inv = must_calloc((size_t)N2 * 2, sizeof(float));
         for (int i = 0; i < N2; i++) {
             h2_in[2 * i]     = (float)((i % 13) - 6) * 0.25f;
             h2_in[2 * i + 1] = (float)(((i * 7) % 9) - 4) * 0.25f;
@@ -1259,7 +1279,7 @@ int main(int argc, char **argv) {
         int (*curandDestroyGenerator)(curandGenerator_t) = must_sym(curand, "curandDestroyGenerator");
         const size_t RN = 4096;
         size_t rbytes = RN * sizeof(float);
-        float *h_rng = calloc(RN, sizeof(float));
+        float *h_rng = must_calloc(RN, sizeof(float));
         CUdeviceptr d_rng = 0;
         CHECK(cuMemAlloc(&d_rng, rbytes));
         curandGenerator_t gen = NULL;
@@ -1291,6 +1311,7 @@ int main(int argc, char **argv) {
     uint32_t cublaslt_digest = 0;
     int cublaslt_ok = 0;
     void *cublaslt = dlopen("libcublasLt.so.11", RTLD_NOW);
+    if (!cublaslt) cublaslt = dlopen("libcublasLt.so.12", RTLD_NOW);
     if (cublaslt) {
         typedef void *cublasLtHandle_t;
         typedef void *cublasLtMatmulDesc_t;
@@ -1309,7 +1330,7 @@ int main(int argc, char **argv) {
                         const void *, void *, size_t, CUstream) = must_sym(cublaslt, "cublasLtMatmul");
         const int LM = 128;
         size_t lbytes = (size_t)LM * LM * sizeof(float);
-        float *hlA = malloc(lbytes), *hlB = malloc(lbytes), *hlC = calloc((size_t)LM * LM, sizeof(float));
+        float *hlA = must_malloc(lbytes), *hlB = must_malloc(lbytes), *hlC = must_calloc((size_t)LM * LM, sizeof(float));
         for (int i = 0; i < LM * LM; i++) {
             hlA[i] = 1.0f;
             hlB[i] = 2.0f;
@@ -1364,7 +1385,8 @@ int main(int argc, char **argv) {
     memset(uuid_bytes, 0, sizeof(uuid_bytes));
     CHECK(cuDeviceGetUuid(uuid_bytes, dev));
     char uuid_hex[33];
-    for (int i = 0; i < 16; i++) sprintf(uuid_hex + i * 2, "%02x", uuid_bytes[i]);
+    for (int i = 0; i < 16; i++)
+        snprintf(uuid_hex + i * 2, sizeof(uuid_hex) - (size_t)(i * 2), "%02x", uuid_bytes[i]);
     uuid_hex[32] = '\0';
 
     unsigned int ptr_mem_type = 0;
@@ -1750,6 +1772,7 @@ int main(int argc, char **argv) {
     int nvrtc_ok = 0;
     uint32_t nvrtc_digest = 0;
     void *nvrtc = dlopen("libnvrtc.so.11.2", RTLD_NOW);
+    if (!nvrtc) nvrtc = dlopen("libnvrtc.so.12", RTLD_NOW);
     if (nvrtc) {
         typedef void *nvrtcProgram;
         int (*nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *) =
@@ -1769,8 +1792,9 @@ int main(int argc, char **argv) {
         CHECK(nvrtcCompileProgram(prog, 1, opts));
         size_t ptx_sz = 0;
         CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
-        char *ptx = malloc(ptx_sz + 1);
+        char *ptx = must_malloc(ptx_sz + 1);
         CHECK(nvrtcGetPTX(prog, ptx));
+        ptx[ptx_sz] = '\0';
         CHECK(nvrtcDestroyProgram(&prog));
         CUmodule nmod = NULL;
         CUfunction nfn = NULL;
@@ -1807,6 +1831,7 @@ int main(int argc, char **argv) {
     int cusparse_ok = 0;
     uint32_t cusparse_digest = 0;
     void *cusparse = dlopen("libcusparse.so.11", RTLD_NOW);
+    if (!cusparse) cusparse = dlopen("libcusparse.so.12", RTLD_NOW);
     if (cusparse) {
         typedef void *cusparseHandle_t;
         typedef void *cusparseSpMatDescr_t;

@@ -8,6 +8,8 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use nv_rs_abi::NvStatus;
+/// Register read by the original `_nv041679rm` local-memory-size HAL.
+pub const LOCAL_MEMORY_RANGE: u32 = 0x0010_0ce0;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -38,6 +40,16 @@ pub fn usable_bytes(raw: u32) -> u64 {
     } else {
         bytes
     }
+}
+
+/// Read the original local-memory-size HAL through a caller-owned register reader.
+///
+/// The caller selects the matching HAL and holds its register lock. This performs
+/// one read, preserves the reader's error, and does not infer capacity from BAR1.
+/// Zero remains zero, as in `_nv041679rm`; this does not establish DRAM readiness
+/// or subtract firmware, display, or allocator reservations.
+pub fn read_usable_bytes<E>(read: impl FnOnce(u32) -> Result<u32, E>) -> Result<u64, E> {
+    read(LOCAL_MEMORY_RANGE).map(usable_bytes)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Discovered {
@@ -96,6 +108,22 @@ pub fn read_vram_bytes_for_family(
         Some(bytes)
     } else {
         None
+    }
+}
+
+/// Clamps detected physical VRAM size downward when an opt-in `vram_limit_mb` override is set
+/// (`#174`: allows unlocked CMP 100-100 / CMP 170HX cards with defective upper HBM banks to clamp
+/// cleanly to their verified good ceiling as a single source of truth; never exceeds `detected_bytes`).
+#[inline]
+pub const fn clamp_vram_bytes(detected_bytes: u64, limit_mb: u32) -> u64 {
+    if limit_mb == 0 {
+        return detected_bytes;
+    }
+    let limit_bytes = (limit_mb as u64) << 20;
+    if limit_bytes < detected_bytes {
+        limit_bytes
+    } else {
+        detected_bytes
     }
 }
 
@@ -400,6 +428,26 @@ mod tests {
         }
     }
     #[test]
+    fn local_memory_reader_preserves_capacity_ecc_and_read_failures() {
+        for (raw, expected) in [
+            (0x6a, 6u64 << 30),
+            (0x3a, 3u64 << 30),
+            (0x20a, 32u64 << 30),
+            (0x4000_006a, (6u64 << 30) / 16 * 15),
+            (0, 0),
+        ] {
+            let bytes = read_usable_bytes(|offset| {
+                assert_eq!(offset, LOCAL_MEMORY_RANGE);
+                Ok::<_, NvStatus>(raw)
+            });
+            assert_eq!(bytes, Ok(expected));
+        }
+        assert_eq!(
+            read_usable_bytes(|_| Err::<u32, _>(NvStatus(0x65))),
+            Err(NvStatus(0x65))
+        );
+    }
+    #[test]
     fn discovered_protection_ranges_and_owned_allocator_never_overlap() {
         let mut io = io();
         let facts = Probe::new().discover(&mut io).unwrap();
@@ -457,5 +505,19 @@ mod tests {
         assert_eq!(probe.discover(&mut io), Err(Error::VprScrubRequired));
         assert!(!probe.recovery_required());
         assert_eq!((io.wpr, io.vpr), (5, 7));
+    }
+
+    #[test]
+    fn clamp_vram_bytes_preserves_unlocked_cmp_and_clamps_downward_only() {
+        let g12 = 12u64 << 30;
+        let g64 = 64u64 << 30;
+        let g80 = 80u64 << 30;
+        // 0 = unclamped (preserves full 12 GiB CMP 100-100 / 64 GiB CMP 170HX).
+        assert_eq!(clamp_vram_bytes(g12, 0), g12);
+        assert_eq!(clamp_vram_bytes(g64, 0), g64);
+        // Clamps 80 GiB CMP 170HX safely down to 40 GiB (40960 MiB).
+        assert_eq!(clamp_vram_bytes(g80, 40960), 40u64 << 30);
+        // Never exceeds physical detected VRAM.
+        assert_eq!(clamp_vram_bytes(g12, 65536), g12);
     }
 }
