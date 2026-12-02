@@ -190,8 +190,9 @@ executed. `PMGR_LOAD` on the same path returns `0x0`, so the transport is fine a
 missing-prerequisite problem, not a payload one.
 
 The report also covers the two installer gaps this install exposed (both since fixed upstream),
-the flaky first start after boot, `power.draw` reading `N/A`, the empty process table, and
-`utilization.gpu` always reporting `0%`.
+the flaky first start after boot, `power.draw` reading `N/A`, and the empty process table
+(`utilization.gpu` does work — it tracks load correctly; an earlier note claiming otherwise was
+sampled during model load).
 
 ## Documentation & Deep Dives
 
