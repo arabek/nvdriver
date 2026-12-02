@@ -10,7 +10,7 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 
 /// `NV_ERR_MC_FLA_OFFSET_TABLE_FULL` (mapped to `NV_ERR_INSUFFICIENT_RESOURCES`).
-pub const ERR_MC_FLA_OFFSET_TABLE_FULL: NvStatus = NvStatus(0x28);
+pub const ERR_MC_FLA_OFFSET_TABLE_FULL: NvStatus = NvStatus(0x1a);
 
 /// One multicast FLA group entry (`cuMulticastCreate` / `cuMulticastBindMem`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
