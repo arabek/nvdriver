@@ -409,11 +409,24 @@ def run_self_check() -> int:
     assert best == 74, f"expected 74, got {best}"
     assert [h.ndiv for h in hist] == [82, 78, 74]
 
+    # 5. Restoration reports missing parameter path and write OSError instead of swallowing them.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        ok_param = td_path / "ndiv"
+        ok_param.write_text("78\n")
+        assert restore_sysfs_ndiv(ok_param, 65, no_sysfs=False) is None
+        assert ok_param.read_text().strip() == "65"
+        assert restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=False) is not None
+        assert restore_sysfs_ndiv(td_path, 65, no_sysfs=False) is not None
+        assert restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=True) is None
+
     print(
         json.dumps(
             {
                 "self_check": "PASS",
-                "checks": 8,
+                "checks": 9,
                 "highest_clean_gv100_mock": best,
                 "sample_outcome": asdict(ok),
             },
@@ -439,6 +452,27 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def restore_sysfs_ndiv(
+    param_path: Path,
+    baseline_ndiv: Optional[int],
+    *,
+    no_sysfs: bool,
+) -> Optional[str]:
+    """Restores the original NDIV sysfs parameter; returns an error string on failure."""
+    if no_sysfs or baseline_ndiv is None:
+        return None
+    if not param_path.exists():
+        return (
+            f"sysfs parameter {param_path} is no longer present while restoring "
+            f"baseline NDIV {baseline_ndiv}"
+        )
+    try:
+        write_sysfs_ndiv(param_path, baseline_ndiv)
+    except OSError as exc:
+        return f"failed to restore baseline NDIV {baseline_ndiv} to {param_path}: {exc}"
+    return None
+
+
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
     if args.self_check:
@@ -459,15 +493,13 @@ def main(argv: Sequence[str]) -> int:
     param_path = SYSFS_PARAM_BY_ARCH[args.arch]
     baseline_ndiv = read_sysfs_ndiv(param_path) if not args.no_sysfs else None
 
-    def _restore() -> None:
-        if not args.no_sysfs and baseline_ndiv is not None and param_path.exists():
-            try:
-                write_sysfs_ndiv(param_path, baseline_ndiv)
-            except OSError:
-                pass
+    def _restore() -> Optional[str]:
+        return restore_sysfs_ndiv(param_path, baseline_ndiv, no_sysfs=args.no_sysfs)
 
     def _on_signal(signum: int, _frame: object) -> None:
-        _restore()
+        err = _restore()
+        if err is not None:
+            print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(128 + signum)
 
     signal.signal(signal.SIGINT, _on_signal)
@@ -496,23 +528,29 @@ def main(argv: Sequence[str]) -> int:
             negative_control_ok=True,
         )
 
+    restore_error: Optional[str] = None
     try:
         best, history = select_highest_clean_rung(rungs, _probe)
     finally:
-        _restore()
+        restore_error = _restore()
+        if restore_error is not None:
+            print(f"ERROR: {restore_error}", file=sys.stderr)
 
+    recommended = None if restore_error is not None else best
     report = {
         "arch": args.arch,
         "gpu": args.gpu,
         "baseline_ndiv": baseline_ndiv,
-        "recommended_ndiv": best,
+        "recommended_ndiv": recommended,
+        "restore_ok": restore_error is None,
+        "restore_error": restore_error,
         "history": [asdict(h) for h in history],
     }
     text = json.dumps(report, indent=2)
     if args.json_out:
         args.json_out.write_text(text + "\n")
     print(text)
-    return 0 if best is not None else 1
+    return 0 if (recommended is not None and restore_error is None) else 1
 
 
 if __name__ == "__main__":
