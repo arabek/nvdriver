@@ -488,10 +488,18 @@ pub(crate) fn run(
         note(NOTE_RESULT, RESULT_INPUTS);
         return Err(-5);
     }
-    let master_was_on = io
-        .registers
-        .read32(PCI_COMMAND)
-        .is_ok_and(|cmd| cmd != u32::MAX && cmd & PCI_BUS_MASTER != 0);
+    let master_was_on = match io.registers.read32(PCI_COMMAND) {
+        Ok(cmd) if cmd != u32::MAX => cmd & PCI_BUS_MASTER != 0,
+        _ => {
+            let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
+            let _ = dma.unmap(&flush_backing, &flush_mapping);
+            let _ = dma.release(&flush_backing);
+            let _ = dma.close_in_place();
+            note(NOTE_STAGE, STAGE_INPUTS | 1);
+            note(NOTE_RESULT, RESULT_INPUTS);
+            return Err(-5);
+        }
+    };
     if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
         let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
         let _ = dma.unmap(&flush_backing, &flush_mapping);

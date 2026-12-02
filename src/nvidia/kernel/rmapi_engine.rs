@@ -3032,6 +3032,10 @@ impl LiveEngine {
         let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
         let saved_intr_en = self.rd32(0x2140);
         if saved_intr_en == u32::MAX {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+            }
             return (u32::MAX, u32::MAX, u32::MAX);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
@@ -3777,12 +3781,25 @@ impl Engine for LiveEngine {
         }
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
         self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        let mut preempted = false;
         for _ in 0..50_000 {
             let v = self.rd32(RUNLIST_PREEMPT_REG);
-            if v == u32::MAX || (v & rl_bit) == 0 {
+            if v == u32::MAX {
+                break;
+            }
+            if (v & rl_bit) == 0 {
+                preempted = true;
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
+        }
+        if !preempted {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                self.flush_bus();
+            }
+            return NvStatus(0x65); // NV_ERR_TIMEOUT
         }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
