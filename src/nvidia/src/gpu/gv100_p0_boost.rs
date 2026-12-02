@@ -397,14 +397,15 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         ThermalTier::Warm => state.max_gpc_ndiv.min(WARM_GPC_NDIV),
         ThermalTier::Hot => state.max_gpc_ndiv.min(HOT_GPC_NDIV),
     };
-    if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv {
+    let next_duty = vid_duty_for_ndiv(next_ndiv);
+    let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
+    if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
         return None;
     }
-    let next_duty = vid_duty_for_ndiv(next_ndiv);
     if next_ndiv > state.cur_gpc_ndiv {
         // Raising clock: raise voltage FIRST (and always reprogram when voltage is unknown),
         // wait VR settle, then ramp clock UP.
-        if state.cur_vid_duty == VID_DUTY_UNKNOWN || next_duty != state.cur_vid_duty {
+        if !volt_synced {
             match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
                 VidWriteResult::Applied => {
                     delay_us(VR_SETTLE_US);
@@ -430,7 +431,7 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         if !ok {
             return None;
         }
-        if state.cur_vid_duty == VID_DUTY_UNKNOWN || next_duty != state.cur_vid_duty {
+        if !volt_synced {
             match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
                 VidWriteResult::Applied => {
                     delay_us(VR_SETTLE_US);
@@ -441,6 +442,22 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                     state.cur_vid_duty = VID_DUTY_UNKNOWN;
                 }
             }
+        }
+    } else if !volt_synced {
+        // Clock already matches target NDIV, but a previous voltage write failed or
+        // became ambiguous: reconcile VID PWM on this tick without changing clocks.
+        match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
+            VidWriteResult::Applied => {
+                delay_us(VR_SETTLE_US);
+                state.cur_vid_duty = next_duty;
+            }
+            VidWriteResult::PreWriteFailed => {}
+            VidWriteResult::PostWriteAmbiguous => {
+                state.cur_vid_duty = VID_DUTY_UNKNOWN;
+            }
+        }
+        if next_tier == state.tier {
+            return None;
         }
     }
     state.tier = next_tier;
@@ -793,13 +810,20 @@ mod tests {
         );
         assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
         let writes_after_downclock = gpu6.pwm_writes;
+        // Another tick at the SAME hot temperature must retry and reconcile VID PWM.
+        assert_eq!(thermal_tick_gv100_p0(&mut gpu6, &mut saved, |_| {}), None);
+        assert_eq!(gpu6.pwm_writes, writes_after_downclock + 1);
+        assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(HOT_GPC_NDIV));
+        // Once reconciled, a further tick at the same temperature is a true no-op.
+        assert_eq!(thermal_tick_gv100_p0(&mut gpu6, &mut saved, |_| {}), None);
+        assert_eq!(gpu6.pwm_writes, writes_after_downclock + 1);
         // Cooldown must reprogram VID0_PWM_1 before upclocking back to Full.
         gpu6.inner.regs.insert(THERM_TEMP_C, 65);
         assert_eq!(
             thermal_tick_gv100_p0(&mut gpu6, &mut saved, |_| {}),
             Some((65, ndiv_to_khz(DEFAULT_P0_GPC_NDIV)))
         );
-        assert_eq!(gpu6.pwm_writes, writes_after_downclock + 1);
+        assert_eq!(gpu6.pwm_writes, writes_after_downclock + 2);
         assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV));
 
         // Persistent bus error on one NAFLL must still restore the other NAFLL domains

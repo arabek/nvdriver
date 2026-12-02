@@ -167,6 +167,7 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
         let state = io.read32(FE_CTXSW_USER_STATE);
         if is_pri_error(state) {
+            io.write32(FE_CTXSW_USER_STATE, 0x10);
             return TIMEOUT;
         }
         if (state & 0x10) == 0 {
@@ -176,6 +177,7 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
         io.delay_us(1);
     }
     if !halted {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
         return TIMEOUT;
     }
 
@@ -1050,5 +1052,25 @@ mod tests {
         }
         let mut final_err = FinalPollPriErr { fe_reads: 0 };
         assert_eq!(ctxsw_reset(&mut final_err), TIMEOUT);
+
+        // Initial halt-state poll returning 0xbad0_0000 after writing 0x12 must still issue 0x10 unhalt.
+        struct HaltPollPriErr {
+            writes: Vec<(u32, u32)>,
+        }
+        impl Io for HaltPollPriErr {
+            fn read32(&mut self, _offset: u32) -> u32 {
+                0xbad0_0000
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+            }
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut halt_err = HaltPollPriErr { writes: Vec::new() };
+        assert_eq!(ctxsw_reset(&mut halt_err), TIMEOUT);
+        assert_eq!(
+            halt_err.writes.as_slice(),
+            &[(FE_CTXSW_USER_STATE, 0x12), (FE_CTXSW_USER_STATE, 0x10)]
+        );
     }
 }
