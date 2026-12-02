@@ -1603,35 +1603,102 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Total bytes of video memory currently allocated on `gpu` (deduplicating duped/imported aliases).
-    pub fn video_allocated_bytes(&self, gpu: u32) -> u64 {
-        let mut total = 0u64;
-        for (i, slot) in self.objects.iter().enumerate() {
-            let Some(object) = slot else {
-                continue;
-            };
-            let Backing::Video { offset, bytes, .. } = object.backing else {
-                continue;
-            };
-            if object.gpu != gpu || bytes == 0 {
-                continue;
-            }
-            let seen_earlier = self.objects.iter().take(i).flatten().any(|prev| {
-                prev.gpu == gpu
-                    && matches!(
-                        prev.backing,
-                        Backing::Video {
-                            offset: po,
-                            bytes: pb,
-                            ..
-                        } if po == offset && pb == bytes
-                    )
-            });
-            if !seen_earlier {
-                total = total.saturating_add(bytes);
+    /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
+    /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
+    /// IPC-aliased handles are counted once).
+    pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Video { offset, bytes, .. } = object.backing {
+                if object.gpu == gpu && bytes != 0 {
+                    let ext = Extent {
+                        base: offset,
+                        last: offset.saturating_add(bytes - 1),
+                    };
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
             }
         }
-        total
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let mut total = 0u64;
+        let mut current: Option<Extent> = None;
+        for &ext in self.scratch.as_slice() {
+            match &mut current {
+                Some(cur) if ext.base <= cur.last => {
+                    if ext.last > cur.last {
+                        cur.last = ext.last;
+                    }
+                }
+                Some(cur) => {
+                    total =
+                        total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
+                    *cur = ext;
+                }
+                None => current = Some(ext),
+            }
+        }
+        if let Some(cur) = current {
+            total = total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
+        }
+        Ok(total)
+    }
+    /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
+    /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
+    /// so duped or IPC-aliased handles are counted once.
+    pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
+        if region.base > region.last {
+            return Ok((0, 0));
+        }
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Video { offset, bytes, .. } = object.backing {
+                if object.gpu == gpu && bytes != 0 {
+                    let ext = Extent {
+                        base: offset,
+                        last: offset.saturating_add(bytes - 1),
+                    };
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let mut cursor = region.base;
+        let mut used = 0u64;
+        let mut largest_free = 0u64;
+        let mut exhausted = false;
+        for &ext in self.scratch.as_slice() {
+            if ext.last < cursor {
+                continue;
+            }
+            if ext.base > region.last {
+                break;
+            }
+            if ext.base > cursor {
+                let gap = ext.base - cursor;
+                if gap > largest_free {
+                    largest_free = gap;
+                }
+                cursor = ext.base;
+            }
+            let end = ext.last.min(region.last);
+            used = used.saturating_add(end.saturating_sub(cursor).saturating_add(1));
+            if end == region.last {
+                exhausted = true;
+                break;
+            }
+            cursor = end + 1;
+        }
+        if !exhausted && cursor <= region.last {
+            let gap = region.last.saturating_sub(cursor).saturating_add(1);
+            if gap > largest_free {
+                largest_free = gap;
+            }
+        }
+        Ok((used, largest_free))
     }
     /// The `index`-th range the allocator of `gpu` has handed out.
     pub fn video_extent(&self, gpu: u32, index: usize) -> Option<Extent> {
@@ -1943,6 +2010,71 @@ mod tests {
         assert_eq!(
             os_descriptor(0x4000_1010, 0x7f00_0020_0000, u64::MAX),
             Err(status::INVALID_LIMIT)
+        );
+    }
+
+    #[test]
+    fn video_allocated_bytes_and_heap_stats_dedup_aliases_and_find_largest_gap() {
+        let region = Extent {
+            base: 0x1000_0000,
+            last: 0x3fff_ffff,
+        };
+        let mut table: Table = Table::new();
+        assert_eq!(table.video_heap_stats(7, region), Ok((0, 0x3000_0000)));
+
+        let mid = Backing::Video {
+            offset: 0x2000_0000,
+            bytes: 0x1000_0000,
+            page: PAGE_4K,
+            pte_kind: 0,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x1000_0000,
+                backing: mid,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 2,
+                handle: 2,
+                gpu: 7,
+                size: 0x1000_0000,
+                backing: mid,
+                p2p: 0,
+                duped: true,
+            })
+            .unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x1000_0000));
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x1000_0000, 0x1000_0000))
+        );
+        table
+            .insert(Object {
+                client: 1,
+                handle: 3,
+                gpu: 7,
+                size: 0x0400_0000,
+                backing: Backing::Video {
+                    offset: 0x1000_0000,
+                    bytes: 0x0400_0000,
+                    page: PAGE_4K,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x1400_0000));
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x1400_0000, 0x1000_0000))
         );
     }
 }
