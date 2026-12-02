@@ -82,8 +82,8 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         name: "NVIDIA CMP 30HX (TU116 Unlocked)",
         route: Route::BothGsp,
     },
-    /// GP102 mining SKU (arch 0x13/impl 0x02), same silicon as GTX 1080 Ti. Headless: no
-    /// display features are attached here.
+    // GP102 mining SKU (arch 0x13/impl 0x02), same silicon as GTX 1080 Ti. Headless: no
+    // display features are attached here.
     Product {
         device: 0x1b07,
         subvendor: None,
