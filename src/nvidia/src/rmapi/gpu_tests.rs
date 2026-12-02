@@ -3730,6 +3730,307 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     assert_eq!(u32::from_le_bytes(therm[40..44].try_into().unwrap()), 42);
 }
 
+#[test]
+fn oem_board_info_ctrl_returns_live_inforom_obd_when_present() {
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+    node.gpus.open(0).unwrap();
+    let who = caller(1, true, 1);
+
+    let alloc = |node: &mut Node, parent: u32, class: u32, p: &[u8]| -> (u32, u32) {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&parent.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut vec = p.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        (word(&top, 40), word(&top, 8))
+    };
+
+    let (res, h_client) = alloc(&mut node, 0, 0x41, &[]);
+    assert_eq!(res, 0);
+    let mut dev_p = [0u8; 0x28];
+    dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+    let (res, h_dev) = alloc(&mut node, h_client, CLASS_DEVICE, &dev_p);
+    assert_eq!(res, 0);
+    let mut sub_req = [0u8; 0x30];
+    sub_req[0..4].copy_from_slice(&h_client.to_le_bytes());
+    sub_req[4..8].copy_from_slice(&h_dev.to_le_bytes());
+    sub_req[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    sub_req[24..28].copy_from_slice(&4u32.to_le_bytes());
+    let sub_call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &sub_call, &sub_req, &mut Vec::from([0u8; 4]));
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let h_sub = word(&top, 8);
+
+    let ctrl = |node: &mut Node, cmd: u32, buf: &mut [u8]| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&h_client.to_le_bytes());
+        req[4..8].copy_from_slice(&h_sub.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut vec = buf.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        buf.copy_from_slice(&vec);
+        word(&top, 28)
+    };
+
+    // Without InfoROM OBD: returns NOT_SUPPORTED.
+    let mut oem = [0xaau8; 136];
+    let st = ctrl(&mut node, 0x2080_013f, &mut oem);
+    assert_eq!(st, status::NOT_SUPPORTED.0);
+    assert!(oem.iter().all(|&b| b == 0));
+
+    // Populate live InfoROM OBD and re-query: must return OK with OBD fields.
+    let mut ir = crate::gpu::inforom_spi::LiveInfoRom::empty();
+    ir.valid = true;
+    let mut obd = crate::gpu::vbios_devinit::InfoRomObd {
+        header: crate::gpu::vbios_devinit::InfoRomObjectHeader {
+            object_type: *b"OBD",
+            version: 1,
+            subversion: 1,
+            size: 128,
+            checksum: 0,
+        },
+        build_date: 0x2019_0102,
+        marketing_name: [0; 24],
+        serial_number: [0; 16],
+        part_number: [0; 20],
+    };
+    obd.marketing_name[..14].copy_from_slice(b"V100-SXM2-32GB");
+    obd.serial_number[..10].copy_from_slice(b"0322718017");
+    obd.part_number[..13].copy_from_slice(b"699-2G503-020");
+    ir.obd = Some(obd);
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir);
+
+    let mut oem_live = [0u8; 136];
+    let st_live = ctrl(&mut node, 0x2080_013f, &mut oem_live);
+    assert_eq!(st_live, status::OK.0);
+    assert_eq!(word(&oem_live, 0x00), 0x2019_0102);
+    assert_eq!(&oem_live[0x04..0x12], b"V100-SXM2-32GB");
+    assert_eq!(&oem_live[0x1c..0x26], b"0322718017");
+    assert_eq!(&oem_live[0x44..0x51], b"699-2G503-020");
+
+    // A later rescan with valid InfoROM but no OBD object must clear cached OBD fields
+    // (and after GPU control cache flush on re-activation, 0x2080_013f returns NOT_SUPPORTED).
+    let mut ir_no_obd = crate::gpu::inforom_spi::LiveInfoRom::empty();
+    ir_no_obd.valid = true;
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir_no_obd);
+    if let Some(instance) = node.gpus.instance_of(0xb300) {
+        node.cache.flush(instance as u8);
+    }
+    let mut oem_no_obd = [0xbbu8; 136];
+    let st_no_obd = ctrl(&mut node, 0x2080_013f, &mut oem_no_obd);
+    assert_eq!(st_no_obd, status::NOT_SUPPORTED.0);
+    assert!(oem_no_obd.iter().all(|&b| b == 0));
+
+    // Re-populate OBD, then rescan with an invalid snapshot: must clear all cached InfoROM state.
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir);
+    let mut oem_repop = [0u8; 136];
+    assert_eq!(ctrl(&mut node, 0x2080_013f, &mut oem_repop), status::OK.0);
+    let ir_invalid = crate::gpu::inforom_spi::LiveInfoRom::empty();
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir_invalid);
+    if let Some(instance) = node.gpus.instance_of(0xb300) {
+        node.cache.flush(instance as u8);
+    }
+    let mut oem_invalid = [0xccu8; 136];
+    let st_invalid = ctrl(&mut node, 0x2080_013f, &mut oem_invalid);
+    assert_eq!(st_invalid, status::NOT_SUPPORTED.0);
+    assert!(oem_invalid.iter().all(|&b| b == 0));
+    let props = &node.gpus.facts_mut(0xb300).unwrap().props;
+    assert!(!props.inforom_valid);
+    assert!(!props.inforom_obd_valid);
+    assert_eq!(props.inforom_build_date, 0);
+}
+
+#[test]
+fn populate_inforom_from_prom_feeds_oem_board_info_control() {
+    // Production PROM-scan path: build a checksummed PCI ROM + InfoROM ROM/IMG/OBD image,
+    // run `GpuProps::populate_inforom_from_prom` on a fresh GPU before any control dispatches,
+    // and verify `0x2080_013f` returns the newly scanned live OBD fields.
+    use crate::gpu::inforom_spi::{InfoRomScanScratch, NV_PROM_DATA_BASE};
+    use crate::gpu::registers::RegisterIo;
+    use crate::gpu::vbios_devinit::inforom_calculate_checksum;
+    use nv_rs_abi::NvStatus;
+
+    let mut rom = [0u8; 2048];
+    rom[0] = 0x55;
+    rom[1] = 0xaa;
+    rom[0x18] = 0x1c;
+    rom[0x1c..0x20].copy_from_slice(b"PCIR");
+    rom[0x2c..0x2e].copy_from_slice(&1u16.to_le_bytes()); // 1 * 512B PCI image
+    rom[0x31] = 0x80; // last PCI ROM image
+
+    let finalize = |buf: &mut [u8], tag: &[u8; 3], ver: u8, sub: u8| {
+        buf[0..3].copy_from_slice(tag);
+        buf[3] = ver;
+        buf[4] = sub;
+        let sz = buf.len() as u16;
+        buf[5..7].copy_from_slice(&sz.to_le_bytes());
+        buf[7] = 0;
+        buf[7] = inforom_calculate_checksum(buf);
+    };
+
+    // v1.00 ROM directory at 0x200 (0x40 bytes; entries start at +0x0e).
+    let dir_off = 0x200usize;
+    let dir_sz = 0x40usize;
+    rom[dir_off + 0x0e..dir_off + 0x11].copy_from_slice(b"IMG");
+    rom[dir_off + 0x11..dir_off + 0x13].copy_from_slice(&0x80u16.to_le_bytes());
+    rom[dir_off + 0x13..dir_off + 0x16].copy_from_slice(b"OBD");
+    rom[dir_off + 0x16..dir_off + 0x18].copy_from_slice(&0x100u16.to_le_bytes());
+    finalize(&mut rom[dir_off..dir_off + dir_sz], b"ROM", 1, 0);
+
+    let img_off = dir_off + 0x80;
+    rom[img_off + 8..img_off + 23].copy_from_slice(b"G503.0203.00.04");
+    finalize(&mut rom[img_off..img_off + 32], b"IMG", 1, 0);
+
+    let obd_off = dir_off + 0x100;
+    rom[obd_off + 8..obd_off + 12].copy_from_slice(&0x2020_0514u32.to_le_bytes());
+    rom[obd_off + 12..obd_off + 26].copy_from_slice(b"V100-SXM2-16GB");
+    rom[obd_off + 36..obd_off + 46].copy_from_slice(b"0421019001");
+    rom[obd_off + 52..obd_off + 65].copy_from_slice(b"699-2G503-020");
+    finalize(&mut rom[obd_off..obd_off + 128], b"OBD", 1, 1);
+
+    struct PromIo<'a>(&'a [u8]);
+    impl RegisterIo for PromIo<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let off = offset as usize;
+            if off >= NV_PROM_DATA_BASE && off + 4 <= NV_PROM_DATA_BASE + self.0.len() {
+                let rel = off - NV_PROM_DATA_BASE;
+                Ok(u32::from_le_bytes([
+                    self.0[rel],
+                    self.0[rel + 1],
+                    self.0[rel + 2],
+                    self.0[rel + 3],
+                ]))
+            } else {
+                Ok(0xffff_ffff)
+            }
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Err(NvStatus(0x56))
+        }
+    }
+
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+    node.gpus.open(0).unwrap();
+    let mut prom = PromIo(&rom);
+    let mut scratch = InfoRomScanScratch::new();
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .populate_inforom_from_prom(&mut prom, &mut scratch);
+
+    let who = caller(1, true, 1);
+    let alloc = |node: &mut Node, parent: u32, class: u32, p: &[u8]| -> (u32, u32) {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&parent.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut vec = p.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        (word(&top, 40), word(&top, 8))
+    };
+    let (res, h_client) = alloc(&mut node, 0, 0x41, &[]);
+    assert_eq!(res, 0);
+    let mut dev_p = [0u8; 0x28];
+    dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+    let (res, h_dev) = alloc(&mut node, h_client, CLASS_DEVICE, &dev_p);
+    assert_eq!(res, 0);
+    let mut sub_req = [0u8; 0x30];
+    sub_req[0..4].copy_from_slice(&h_client.to_le_bytes());
+    sub_req[4..8].copy_from_slice(&h_dev.to_le_bytes());
+    sub_req[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    sub_req[24..28].copy_from_slice(&4u32.to_le_bytes());
+    let (rc, top) = escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &sub_req,
+        &mut Vec::from([0u8; 4]),
+    );
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let h_sub = word(&top, 8);
+
+    let mut req = [0u8; 0x20];
+    req[0..4].copy_from_slice(&h_client.to_le_bytes());
+    req[4..8].copy_from_slice(&h_sub.to_le_bytes());
+    req[8..12].copy_from_slice(&0x2080_013fu32.to_le_bytes());
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&136u32.to_le_bytes());
+    let mut oem_prom = Vec::from([0u8; 136]);
+    let (rc, top) = escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &req,
+        &mut oem_prom,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(word(&top, 28), status::OK.0);
+    assert_eq!(word(&oem_prom, 0x00), 0x2020_0514);
+    assert_eq!(&oem_prom[0x04..0x12], b"V100-SXM2-16GB");
+    assert_eq!(&oem_prom[0x1c..0x26], b"0421019001");
+    assert_eq!(&oem_prom[0x44..0x51], b"699-2G503-020");
+}
+
 /// A GTX 1660 SUPER (TU116, PMC_BOOT_0 0x168000a1), run by GSP-RM on the split-RM path.
 fn tu116(minor: u32) -> Gpu {
     let mut gpu = v100(minor);

@@ -2435,7 +2435,12 @@ impl LiveEngine {
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
             return Err(NvStatus(0x65));
         }
-        if let Some(pos) = self.tsg_gr_ctxs.iter().position(|s| !s.active) {
+        if let Some(pos) = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| !s.active && s.vram != 0)
+            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
+        {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {

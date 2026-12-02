@@ -2578,8 +2578,10 @@ pub struct GpuProps {
     pub hwpm: crate::gpu::hwpm::HwpmState,
     /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
     pub inforom_valid: bool,
+    pub inforom_obd_valid: bool,
     pub inforom_build_date: u32,
     pub inforom_img_version: [u8; 16],
+    pub inforom_marketing: [u8; 24],
     pub inforom_serial: [u8; 16],
     pub inforom_part: [u8; 20],
     /// Per-GPU L2 persisting way reservation (`l2_cache`), CILP/GFXP preemption (`cilp_preempt`),
@@ -2618,8 +2620,10 @@ impl GpuProps {
             last_mmu_fault_info: 0,
             hwpm: crate::gpu::hwpm::HwpmState::new(),
             inforom_valid: false,
+            inforom_obd_valid: false,
             inforom_build_date: 0,
             inforom_img_version: [0; 16],
+            inforom_marketing: [0; 24],
             inforom_serial: [0; 16],
             inforom_part: [0; 20],
             l2_cache: crate::gpu::l2_cache::L2CachePartition::gv100(),
@@ -2633,18 +2637,41 @@ impl GpuProps {
         }
     }
 
-    /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache.
+    /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache,
+    /// clearing any previous scan first so stale InfoROM / OBD fields never survive a rescan.
     pub fn apply_inforom(&mut self, ir: &crate::gpu::inforom_spi::LiveInfoRom) {
+        self.inforom_valid = false;
+        self.inforom_obd_valid = false;
+        self.inforom_build_date = 0;
+        clear(&mut self.inforom_img_version);
+        clear(&mut self.inforom_marketing);
+        clear(&mut self.inforom_serial);
+        clear(&mut self.inforom_part);
         if !ir.valid {
             return;
         }
         self.inforom_valid = true;
         let _ = ir.format_image_version(&mut self.inforom_img_version);
         if let Some(obd) = ir.obd {
+            self.inforom_obd_valid = true;
             self.inforom_build_date = obd.build_date;
+            self.inforom_marketing = obd.marketing_name;
             self.inforom_serial = obd.serial_number;
             self.inforom_part = obd.part_number;
         }
+    }
+
+    /// Scans live BAR0 `NV_PROM_DATA` (`0x300000..0x3fffff`) into caller-supplied
+    /// scratch storage (keeping kernel stack frames bounded) and applies any valid
+    /// InfoROM / `OBD` metadata to this GPU's RM property cache before controls dispatch.
+    #[inline(never)]
+    pub fn populate_inforom_from_prom<R: crate::gpu::registers::RegisterIo>(
+        &mut self,
+        regs: &mut R,
+        scratch: &mut crate::gpu::inforom_spi::InfoRomScanScratch,
+    ) {
+        crate::gpu::inforom_spi::scan_inforom_from_prom_with_scratch(regs, scratch);
+        self.apply_inforom(&scratch.info);
     }
 }
 
@@ -5765,27 +5792,44 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
             CMD_GPU_GET_OEM_BOARD_INFO => {
-                let st = crate::rmapi::nvml_ctrl::gpu_oem_board_info(params);
-                if st == status::OK && gpu.props.inforom_valid {
-                    if gpu.props.inforom_build_date != 0 {
-                        put(params, 0x00, gpu.props.inforom_build_date);
+                if params.len() < 136 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                clear(params);
+                if gpu.props.inforom_valid
+                    && (gpu.props.inforom_obd_valid
+                        || gpu.props.inforom_build_date != 0
+                        || gpu.props.inforom_marketing[0] != 0
+                        || gpu.props.inforom_serial[0] != 0
+                        || gpu.props.inforom_part[0] != 0)
+                {
+                    put(params, 0x00, gpu.props.inforom_build_date);
+                    if gpu.props.inforom_marketing[0] != 0 {
+                        let mut i = 0usize;
+                        while i < 24 {
+                            params[0x04 + i] =
+                                core::hint::black_box(gpu.props.inforom_marketing[i]);
+                            i += 1;
+                        }
                     }
                     if gpu.props.inforom_serial[0] != 0 {
                         let mut i = 0usize;
                         while i < 16 {
-                            params[0x1c + i] = gpu.props.inforom_serial[i];
+                            params[0x1c + i] = core::hint::black_box(gpu.props.inforom_serial[i]);
                             i += 1;
                         }
                     }
                     if gpu.props.inforom_part[0] != 0 {
                         let mut i = 0usize;
                         while i < 20 {
-                            params[0x44 + i] = gpu.props.inforom_part[i];
+                            params[0x44 + i] = core::hint::black_box(gpu.props.inforom_part[i]);
                             i += 1;
                         }
                     }
+                    status::OK
+                } else {
+                    status::NOT_SUPPORTED
                 }
-                st
             }
             CMD_GPU_GET_INFOROM_OBJECT_VERSION => {
                 crate::rmapi::nvml_ctrl::gpu_inforom_object_version(params)
