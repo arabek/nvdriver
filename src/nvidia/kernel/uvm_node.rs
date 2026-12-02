@@ -1237,7 +1237,7 @@ impl Backend for KernelUvmBackend {
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active) {
+        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.pending_free) {
             idx
         } else {
             let Some(idx) = table.push(ManagedRange::empty()) else {
@@ -1327,6 +1327,7 @@ impl Backend for KernelUvmBackend {
         }
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
+            pending_free: false,
             owner,
             base,
             pages: pages as u32,
@@ -1439,6 +1440,7 @@ impl Backend for KernelUvmBackend {
 #[derive(Clone, Copy)]
 struct ManagedRange {
     active: bool,
+    pending_free: bool,
     owner: usize,
     base: u64,
     pages: u32,
@@ -1449,6 +1451,7 @@ impl ManagedRange {
     const fn empty() -> Self {
         Self {
             active: false,
+            pending_free: false,
             owner: 0,
             base: 0,
             pages: 0,
@@ -1457,14 +1460,7 @@ impl ManagedRange {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DeferredManagedFree {
-    pages: usize,
-    cpu_pages: *mut *mut c_void,
-}
-
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
-static mut DEFERRED_MANAGED_FREES: KernelVec<DeferredManagedFree> = KernelVec::new();
 static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1481,9 +1477,10 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
 }
 
 fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
-    let deferred = unsafe { &mut *ptr::addr_of_mut!(DEFERRED_MANAGED_FREES) };
-    let need_flush = TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
-        || !deferred.is_empty();
+    let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+    let has_pending_free = ranges.iter().any(|s| s.pending_free);
+    let need_flush =
+        TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) || has_pending_free;
     if !need_flush {
         return;
     }
@@ -1503,10 +1500,12 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         return;
     }
     TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
-    for entry in deferred.iter() {
-        free_managed_backing_pages(entry.pages, entry.cpu_pages);
+    for slot in ranges.iter_mut() {
+        if slot.pending_free {
+            free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
+            *slot = ManagedRange::empty();
+        }
     }
-    deferred.clear_and_free();
 }
 
 fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
@@ -1537,21 +1536,18 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         }
     }
     // 3. Free backing host pages only after GPU TLB invalidation has completed.
-    //    If trylock contended under mmap_lock, defer freeing until the next
-    //    TLB flush under nv_rs_rmapi_lock so GPU DMA can never hit freed pages.
-    if all_flushed {
+    //    If trylock contended under mmap_lock, keep ownership in-place in this
+    //    slot (allocation-free) marked `pending_free` until the next TLB flush.
+    if all_flushed || ptr_array.is_null() {
         free_managed_backing_pages(pages, ptr_array);
+        *slot = ManagedRange::empty();
     } else {
         TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-        if !ptr_array.is_null() {
-            let deferred = unsafe { &mut *ptr::addr_of_mut!(DEFERRED_MANAGED_FREES) };
-            let _ = deferred.push(DeferredManagedFree {
-                pages,
-                cpu_pages: ptr_array,
-            });
-        }
+        slot.active = false;
+        slot.pending_free = true;
+        slot.owner = 0;
+        slot.base = 0;
     }
-    *slot = ManagedRange::empty();
 }
 
 fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
@@ -1937,10 +1933,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         for slot in ranges.iter_mut() {
             free_managed_range_slot(slot, false);
         }
-        ranges.clear_and_free();
-
         drain_deferred_tlb_and_frees(false);
-        (&mut *ptr::addr_of_mut!(DEFERRED_MANAGED_FREES)).clear_and_free();
+        ranges.clear_and_free();
 
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
 
