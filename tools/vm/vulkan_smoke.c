@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 typedef uint32_t VkFlags;
@@ -67,9 +69,12 @@ enum {
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
     VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT = 1000358000,
 };
 
 enum {
+    VK_API_VERSION_1_4 = (1u << 22) | (4u << 12),
     VK_QUEUE_GRAPHICS_BIT = 0x1,
     VK_QUEUE_COMPUTE_BIT = 0x2,
     VK_QUEUE_TRANSFER_BIT = 0x4,
@@ -87,10 +92,12 @@ enum {
     VK_PIPELINE_BIND_POINT_COMPUTE = 1,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x800,
     VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000,
+    VK_PIPELINE_STAGE_HOST_BIT = 0x4000,
     VK_ACCESS_SHADER_READ_BIT = 0x20,
     VK_ACCESS_SHADER_WRITE_BIT = 0x40,
     VK_ACCESS_TRANSFER_READ_BIT = 0x800,
     VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000,
+    VK_ACCESS_HOST_READ_BIT = 0x2000,
 };
 
 typedef struct {
@@ -124,6 +131,23 @@ typedef struct {
     uint8_t pipelineCacheUUID[16];
     uint8_t pad[1024];
 } VkPhysicalDeviceProperties;
+
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    VkBool32 hasPrimary;
+    VkBool32 hasRender;
+    int64_t primaryMajor;
+    int64_t primaryMinor;
+    int64_t renderMajor;
+    int64_t renderMinor;
+} VkPhysicalDeviceDrmPropertiesEXT;
+
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    VkPhysicalDeviceProperties properties;
+} VkPhysicalDeviceProperties2;
 
 typedef struct {
     VkFlags queueFlags;
@@ -379,30 +403,59 @@ struct drm_nvidia_get_client_capability_params {
 #define DRM_IOCTL_NVIDIA_GET_CLIENT_CAPABILITY _IOWR('d', 0x40 + 0x08, struct drm_nvidia_get_client_capability_params)
 #define DRM_IOCTL_NVIDIA_DMABUF_SUPPORTED _IO('d', 0x40 + 0x0f)
 
-static int check_drm_uapi(void) {
-    const char *paths[] = {"/dev/dri/renderD128", "/dev/dri/card0"};
-    int fd = -1;
-    const char *used = NULL;
-    for (int i = 0; i < 2; i++) {
-        fd = open(paths[i], O_RDWR);
-        if (fd >= 0) {
-            used = paths[i];
-            break;
+struct drm_target_info {
+    int64_t dev_major;
+    int64_t dev_minor;
+    uint32_t gpu_id;
+};
+
+static int open_nvidia_drm_node(const char *explicit_path, char *out_path, size_t out_sz) {
+    char cand[64];
+    for (int pass = 0; pass < 2; pass++) {
+        int limit = explicit_path ? 1 : 8;
+        for (int idx = 0; idx < limit; idx++) {
+            const char *path = explicit_path;
+            if (!path) {
+                if (pass == 0)
+                    snprintf(cand, sizeof(cand), "/dev/dri/renderD%d", 128 + idx);
+                else
+                    snprintf(cand, sizeof(cand), "/dev/dri/card%d", idx);
+                path = cand;
+            }
+            int fd = open(path, O_RDWR);
+            if (fd < 0)
+                continue;
+            char name[64] = {0}, date[64] = {0}, desc[128] = {0};
+            struct drm_version_uapi ver = {
+                .name_len = sizeof(name) - 1, .name = name,
+                .date_len = sizeof(date) - 1, .date = date,
+                .desc_len = sizeof(desc) - 1, .desc = desc,
+            };
+            if (ioctl(fd, DRM_IOCTL_VERSION_UAPI, &ver) == 0 && strcmp(name, "nvidia-drm") == 0) {
+                snprintf(out_path, out_sz, "%s", path);
+                return fd;
+            }
+            close(fd);
+            if (explicit_path)
+                return -1;
         }
+        if (explicit_path)
+            break;
     }
+    return -1;
+}
+
+static int check_drm_uapi(const char *explicit_path, struct drm_target_info *out) {
+    char used[64] = {0};
+    int fd = open_nvidia_drm_node(explicit_path, used, sizeof(used));
     if (fd < 0) {
-        fprintf(stderr, "DRM: failed to open /dev/dri/renderD128 or card0: %s\n", strerror(errno));
+        fprintf(stderr, "DRM: no nvidia-drm node found\n");
         return -1;
     }
 
-    char name[64] = {0}, date[64] = {0}, desc[128] = {0};
-    struct drm_version_uapi ver = {
-        .name_len = sizeof(name) - 1, .name = name,
-        .date_len = sizeof(date) - 1, .date = date,
-        .desc_len = sizeof(desc) - 1, .desc = desc,
-    };
-    if (ioctl(fd, DRM_IOCTL_VERSION_UAPI, &ver) != 0) {
-        fprintf(stderr, "DRM: DRM_IOCTL_VERSION failed: %s\n", strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "DRM: fstat(%s) failed: %s\n", used, strerror(errno));
         close(fd);
         return -1;
     }
@@ -415,19 +468,26 @@ static int check_drm_uapi(void) {
     }
 
     int fence_rc = ioctl(fd, DRM_IOCTL_NVIDIA_FENCE_SUPPORTED);
+    int fence_err = fence_rc == 0 ? 0 : errno;
     int dmabuf_rc = ioctl(fd, DRM_IOCTL_NVIDIA_DMABUF_SUPPORTED);
+    int dmabuf_err = dmabuf_rc == 0 ? 0 : errno;
     struct drm_nvidia_get_client_capability_params cap = {.capability = 1, .value = 0};
     int cap_rc = ioctl(fd, DRM_IOCTL_NVIDIA_GET_CLIENT_CAPABILITY, &cap);
     close(fd);
 
-    printf("DRM_OK node=%s driver=%s gpu_id=0x%x primary=%u alloc=%u fence_rc=%d dmabuf_rc=%d cap1_rc=%d cap1=%llu\n",
-           used, name, info.gpu_id, info.primary_index, info.supports_alloc,
-           fence_rc, dmabuf_rc, cap_rc, (unsigned long long)cap.value);
+    printf("DRM_OK node=%s dev=%u:%u driver=nvidia-drm gpu_id=0x%x primary=%u alloc=%u fence_err=%d dmabuf_err=%d cap1_rc=%d cap1=%llu\n",
+           used, major(st.st_rdev), minor(st.st_rdev), info.gpu_id, info.primary_index,
+           info.supports_alloc, fence_err, dmabuf_err, cap_rc, (unsigned long long)cap.value);
 
-    if (strcmp(name, "nvidia-drm") != 0 || info.gpu_id == 0 || fence_rc != 0 || dmabuf_rc != 0 || cap_rc != 0) {
+    if (info.gpu_id == 0 || cap_rc != 0 ||
+        (fence_rc != 0 && fence_err != EOPNOTSUPP) ||
+        (dmabuf_rc != 0 && dmabuf_err != EOPNOTSUPP)) {
         fprintf(stderr, "DRM: unexpected UAPI values\n");
         return -1;
     }
+    out->dev_major = (int64_t)major(st.st_rdev);
+    out->dev_minor = (int64_t)minor(st.st_rdev);
+    out->gpu_id = info.gpu_id;
     return 0;
 }
 
@@ -500,8 +560,10 @@ static uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32
 #define VK_LOAD(name) fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); return 1; }
 #define VK_CHECK(expr) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return 1; } } while (0)
 
-int main(void) {
-    if (check_drm_uapi() != 0) {
+int main(int argc, char **argv) {
+    struct drm_target_info drm_target = {0};
+    const char *explicit_drm = argc > 1 ? argv[1] : NULL;
+    if (check_drm_uapi(explicit_drm, &drm_target) != 0) {
         return 1;
     }
 
@@ -511,10 +573,12 @@ int main(void) {
         return 1;
     }
 
+    VkResult (*fn_vkEnumerateInstanceVersion)(uint32_t *);
     VkResult (*fn_vkCreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
     void (*fn_vkDestroyInstance)(VkInstance, const void *);
     VkResult (*fn_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
     void (*fn_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+    void (*fn_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
     void (*fn_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
     void (*fn_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
     VkResult (*fn_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
@@ -558,10 +622,12 @@ int main(void) {
     void (*fn_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
     void (*fn_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 
+    VK_LOAD(vkEnumerateInstanceVersion);
     VK_LOAD(vkCreateInstance);
     VK_LOAD(vkDestroyInstance);
     VK_LOAD(vkEnumeratePhysicalDevices);
     VK_LOAD(vkGetPhysicalDeviceProperties);
+    fn_vkGetPhysicalDeviceProperties2 = dlsym(lib, "vkGetPhysicalDeviceProperties2");
     VK_LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
     VK_LOAD(vkGetPhysicalDeviceMemoryProperties);
     VK_LOAD(vkCreateDevice);
@@ -605,10 +671,18 @@ int main(void) {
     VK_LOAD(vkCmdBindDescriptorSets);
     VK_LOAD(vkCmdDispatch);
 
+    uint32_t loader_ver = 0;
+    VK_CHECK(fn_vkEnumerateInstanceVersion(&loader_ver));
+    if (loader_ver < VK_API_VERSION_1_4) {
+        fprintf(stderr, "Vulkan loader version %u.%u.%u < 1.4.0\n",
+                (loader_ver >> 22) & 0x7f, (loader_ver >> 12) & 0x3ff, loader_ver & 0xfff);
+        return 1;
+    }
+
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "nvdriver_vk_smoke",
-        .apiVersion = (1u << 22) | (3u << 12),
+        .apiVersion = VK_API_VERSION_1_4,
     };
     VkInstanceCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -631,22 +705,54 @@ int main(void) {
         return 1;
     }
 
-    VkPhysicalDevice pd = pds[0];
+    VkPhysicalDevice pd = NULL;
     VkPhysicalDeviceProperties props;
     memset(&props, 0, sizeof(props));
     for (uint32_t i = 0; i < dev_count; i++) {
-        fn_vkGetPhysicalDeviceProperties(pds[i], &props);
-        if (props.vendorID == 0x10de) {
-            pd = pds[i];
-            break;
+        if (fn_vkGetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceDrmPropertiesEXT drm_p = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+            };
+            VkPhysicalDeviceProperties2 p2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = &drm_p,
+            };
+            fn_vkGetPhysicalDeviceProperties2(pds[i], &p2);
+            if (p2.properties.vendorID == 0x10de) {
+                int drm_match =
+                    (drm_p.hasRender && drm_p.renderMajor == drm_target.dev_major &&
+                     drm_p.renderMinor == drm_target.dev_minor) ||
+                    (drm_p.hasPrimary && drm_p.primaryMajor == drm_target.dev_major &&
+                     drm_p.primaryMinor == drm_target.dev_minor);
+                if (drm_match) {
+                    pd = pds[i];
+                    props = p2.properties;
+                    break;
+                }
+                if (!pd && !drm_p.hasRender && !drm_p.hasPrimary) {
+                    pd = pds[i];
+                    props = p2.properties;
+                }
+            }
+        } else {
+            fn_vkGetPhysicalDeviceProperties(pds[i], &props);
+            if (props.vendorID == 0x10de) {
+                pd = pds[i];
+                break;
+            }
         }
     }
-    fn_vkGetPhysicalDeviceProperties(pd, &props);
+    if (!pd) {
+        fprintf(stderr, "No Vulkan physical device matched DRM node %lld:%lld\n",
+                (long long)drm_target.dev_major, (long long)drm_target.dev_minor);
+        return 1;
+    }
     printf("VK_DEVICE name=\"%s\" vendor=0x%04x device=0x%04x api=%u.%u.%u\n",
            props.deviceName, props.vendorID, props.deviceID,
            (props.apiVersion >> 22) & 0x7f, (props.apiVersion >> 12) & 0x3ff, props.apiVersion & 0xfff);
-    if (props.vendorID != 0x10de) {
-        fprintf(stderr, "Expected NVIDIA Vulkan device (0x10de), got 0x%04x\n", props.vendorID);
+    if (props.vendorID != 0x10de || props.apiVersion < VK_API_VERSION_1_4) {
+        fprintf(stderr, "Expected NVIDIA Vulkan 1.4+ device, got vendor=0x%04x api=0x%x\n",
+                props.vendorID, props.apiVersion);
         return 1;
     }
 
@@ -771,6 +877,13 @@ int main(void) {
                             0, 1, &bar_fill, 0, NULL, 0, NULL);
     VkBufferCopy copy_region = {.srcOffset = 0, .dstOffset = 0, .size = buf_bytes};
     fn_vkCmdCopyBuffer(cbs[0], dev_buf, host_buf, 1, &copy_region);
+    VkMemoryBarrier bar_host_read = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    fn_vkCmdPipelineBarrier(cbs[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                            0, 1, &bar_host_read, 0, NULL, 0, NULL);
     VK_CHECK(fn_vkEndCommandBuffer(cbs[0]));
 
     VkSubmitInfo si0 = {
@@ -898,6 +1011,8 @@ int main(void) {
     fn_vkCmdPipelineBarrier(cbs[1], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                             0, 1, &bar_c2h, 0, NULL, 0, NULL);
     fn_vkCmdCopyBuffer(cbs[1], dev_buf, host_buf, 1, &copy_region);
+    fn_vkCmdPipelineBarrier(cbs[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                            0, 1, &bar_host_read, 0, NULL, 0, NULL);
     VK_CHECK(fn_vkEndCommandBuffer(cbs[1]));
 
     VkSubmitInfo si1 = {

@@ -1518,6 +1518,18 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
     ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_with(block, heap, |c, s| c == client && s == space)
+    }
+
+    /// Allocates a virtual range against all existing extents whose `(client, space)`
+    /// satisfy `same_space`, allowing original and duplicated VA-space handles to share
+    /// a single non-overlapping extent set.
+    pub fn virtual_alloc_with(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        mut same_space: impl FnMut(u32, u32) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
             if let Backing::Virtual {
@@ -1525,7 +1537,7 @@ impl<A: RmAlloc> Table<A> {
                 range: Some(ext),
             } = object.backing
             {
-                if object.client == client && owner == space && !self.scratch.try_push(ext) {
+                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
                     return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }

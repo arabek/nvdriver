@@ -148,13 +148,21 @@ static int nv_rs_drm_gem_map_offset(struct drm_device *dev, void *data,
 static int nv_rs_drm_fence_supported(struct drm_device *dev, void *data,
                                      struct drm_file *file_priv)
 {
-    return 0;
+    /* Vendor PRIME_FENCE_CONTEXT_CREATE (0x05) / GEM_PRIME_FENCE_ATTACH (0x06) are not wired yet. */
+    (void)dev;
+    (void)data;
+    (void)file_priv;
+    return -EOPNOTSUPP;
 }
 
 static int nv_rs_drm_dmabuf_supported(struct drm_device *dev, void *data,
                                       struct drm_file *file_priv)
 {
-    return 0;
+    /* Foreign DMA-BUF import (gem_prime_import / gem_prime_import_sg_table) is not wired yet. */
+    (void)dev;
+    (void)data;
+    (void)file_priv;
+    return -EOPNOTSUPP;
 }
 
 static int nv_rs_drm_get_file_unique_id(struct drm_device *dev, void *data,

@@ -838,6 +838,7 @@ fn patch_fb_info_v2_heap(
 #[inline(never)]
 pub(crate) fn post(
     node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
@@ -856,7 +857,7 @@ pub(crate) fn post(
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
-                    node.drop_failed_alloc(owner, client, object);
+                    node.drop_failed_alloc(os, owner, client, object);
                     wr(top, st_off, st);
                 }
             }
@@ -896,7 +897,7 @@ pub(crate) fn post(
                 err(r),
             );
             if r != Ok(0) {
-                node.drop_failed_alloc(owner, dst_client, dst_object);
+                node.drop_failed_alloc(os, owner, dst_client, dst_object);
                 wr(top, 24, status(r));
                 return;
             }
@@ -911,7 +912,7 @@ pub(crate) fn post(
             };
             if let Err(st) = record(g, m) {
                 let _ = g.rm_free(dst_client, dst_parent, dst_object);
-                node.drop_failed_alloc(owner, dst_client, dst_object);
+                node.drop_failed_alloc(os, owner, dst_client, dst_object);
                 wr(top, 24, st);
                 return;
             }
@@ -920,7 +921,7 @@ pub(crate) fn post(
             {
                 let _ = g.rm_free(dst_client, dst_parent, dst_object);
                 drop_subtree(None, src.gpu, dst_client, dst_object);
-                node.drop_failed_alloc(owner, dst_client, dst_object);
+                node.drop_failed_alloc(os, owner, dst_client, dst_object);
                 wr(top, 24, ST_NO_MEMORY);
             }
         }
@@ -1009,9 +1010,10 @@ fn post_map_dma(node: &Node, top: &[u8]) {
     let Some(g) = ga10x::get(dev.gpu) else {
         return;
     };
-    let h_vas = match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
-        _ => 0,
+    let Some(nv_rs_core::rmapi::memory::Backing::Virtual { space: h_vas, .. }) =
+        node.classes.memory.find(client, h_dma).map(|m| m.backing)
+    else {
+        return;
     };
     let Some(root) = objs::vas_root(g, client, h_vas) else {
         return;
@@ -1020,7 +1022,14 @@ fn post_map_dma(node: &Node, top: &[u8]) {
     let Some(mem) = node.classes.memory.find(client, mem_h) else {
         return;
     };
-    let total_off = offset.saturating_add(ctx_off);
+    let Some(total_off) = offset.checked_add(ctx_off) else {
+        return;
+    };
+    // Never allow user DMA mappings to overwrite kernel-reserved GR context-buffer PTEs.
+    let va_end_excl = dma_offset.saturating_add(length);
+    if dma_offset <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
+        return;
+    }
     match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video {
             offset: vram_base,
@@ -1033,17 +1042,23 @@ fn post_map_dma(node: &Node, top: &[u8]) {
                 dma_offset as u32,
                 map_len as u32,
                 (root >> 12) as u32,
-                ((vram_base + total_off) >> 12) as u32,
+                (vram_base.saturating_add(total_off) >> 12) as u32,
             );
             let mut off = 0u64;
             while off < map_len {
-                if g.mem
-                    .map4k(root, dma_offset + off, vram_base + total_off + off, false)
-                    .is_err()
-                {
+                let (Some(va), Some(pa)) = (
+                    dma_offset.checked_add(off),
+                    vram_base.checked_add(total_off).and_then(|b| b.checked_add(off)),
+                ) else {
+                    break;
+                };
+                if g.mem.map4k(root, va, pa, false).is_err() {
                     break;
                 }
-                off += 0x1000;
+                let Some(next) = off.checked_add(0x1000) else {
+                    break;
+                };
+                off = next;
             }
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. }
@@ -1052,7 +1067,12 @@ fn post_map_dma(node: &Node, top: &[u8]) {
             let mut first_pa = 0u64;
             let mut off = 0u64;
             while off < map_len {
-                let page_idx = (total_off + off) >> 12;
+                let (Some(va), Some(src_off)) =
+                    (dma_offset.checked_add(off), total_off.checked_add(off))
+                else {
+                    break;
+                };
+                let page_idx = src_off >> 12;
                 let mut pa = 0u64;
                 if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, page_idx, &mut pa) } != 0 {
                     break;
@@ -1060,10 +1080,13 @@ fn post_map_dma(node: &Node, top: &[u8]) {
                 if off == 0 {
                     first_pa = pa;
                 }
-                if g.mem.map4k(root, dma_offset + off, pa, true).is_err() {
+                if g.mem.map4k(root, va, pa, true).is_err() {
                     break;
                 }
-                off += 0x1000;
+                let Some(next) = off.checked_add(0x1000) else {
+                    break;
+                };
+                off = next;
             }
             trace(
                 b"map_dma SYS (va, len, root_pfn, pa_pfn)\0",
@@ -1094,17 +1117,20 @@ fn post_unmap_dma(node: &Node, top: &[u8]) {
     let Some(g) = ga10x::get(dev.gpu) else {
         return;
     };
-    let (h_vas, range_len) = match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range }) => {
-            let len = range
-                .map(|r| r.last.saturating_sub(dma_offset).saturating_add(1))
-                .unwrap_or(0);
-            (space, len)
-        }
-        _ => (0, 0),
+    let Some(nv_rs_core::rmapi::memory::Backing::Virtual { space: h_vas, range }) =
+        node.classes.memory.find(client, h_dma).map(|m| m.backing)
+    else {
+        return;
     };
     let Some(root) = objs::vas_root(g, client, h_vas) else {
         return;
+    };
+    let range_len = match range {
+        Some(r) if dma_offset >= r.base && dma_offset <= r.last => {
+            r.last.saturating_sub(dma_offset).saturating_add(1)
+        }
+        Some(_) => return,
+        None => 0,
     };
     let mem_h = node.classes.resolve_memory_handle(client, h_memory);
     let mem_len = node
@@ -1112,20 +1138,33 @@ fn post_unmap_dma(node: &Node, top: &[u8]) {
         .memory
         .find(client, mem_h)
         .map_or(0, |m| m.size);
+    let max_len = match (range_len, mem_len) {
+        (0, m) => m,
+        (r, 0) => r,
+        (r, m) => r.min(m),
+    };
     let unmap_len = if req_size != 0 {
-        req_size
-    } else if range_len != 0 && mem_len != 0 {
-        range_len.min(mem_len)
+        req_size.min(max_len)
     } else {
-        mem_len
+        max_len
     };
     if unmap_len == 0 {
         return;
     }
+    let va_end_excl = dma_offset.saturating_add(unmap_len);
+    if dma_offset <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
+        return;
+    }
     let mut off = 0u64;
     while off < unmap_len {
-        g.mem.unmap4k(root, dma_offset + off);
-        off += 0x1000;
+        let Some(va) = dma_offset.checked_add(off) else {
+            break;
+        };
+        g.mem.unmap4k(root, va);
+        let Some(next) = off.checked_add(0x1000) else {
+            break;
+        };
+        off = next;
     }
     let _ = g.mem.tlb_invalidate(0);
 }

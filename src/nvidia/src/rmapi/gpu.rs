@@ -3588,6 +3588,8 @@ struct P2pLinkEntry {
 struct SpaceEntry {
     client: u32,
     handle: u32,
+    /// Shared identity across original and `NV_ESC_RM_DUP_OBJECT` handles to the same VA space.
+    space_id: u64,
     space: Constructed,
     /// The page directory the owner of an externally owned space registered.
     directory: Option<PageDir>,
@@ -3604,6 +3606,7 @@ struct P2pEntry {
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
     spaces: Slab<SpaceEntry, 0, A>,
+    next_space_id: u64,
     p2p: Slab<P2pEntry, 0, A>,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
@@ -3628,6 +3631,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self {
             entries: Slab::new(),
             spaces: Slab::new(),
+            next_space_id: 1,
             p2p: Slab::new(),
             p2p_links: Slab::new(),
             memory: memory::Table::new(),
@@ -4020,12 +4024,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(space) => space,
             Err(status) => return status,
         };
+        let space_id = self.classes.next_space_id;
+        self.classes.next_space_id = space_id.wrapping_add(1).max(1);
         let Some(slot) = self.classes.spaces.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         *slot = Some(SpaceEntry {
             client: object.client,
             handle: object.handle,
+            space_id,
             space,
             directory: None,
         });
@@ -4384,23 +4391,49 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // Reserve `[0x0000_00f0_0000_0000, 0x0000_00ff_ffff_ffff]` at the top of the 40-bit GR VA
+        // range on kernel-managed GSP-RM VA spaces for per-TSG and global GR context buffers so
+        // user virtual allocations never collide with kernel context-buffer PTEs.
+        const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
+        let is_gsp_rm = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| f.is_gsp_rm());
+        let limit = if is_gsp_rm && !space.externally_owned && space.limit >= KERNEL_CTX_VA_START {
+            KERNEL_CTX_VA_START - 1
+        } else {
+            space.limit
+        };
         let heap = memory::Heap {
             start: space.start,
-            limit: space.limit,
+            limit,
             externally_owned: space.externally_owned,
         };
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let range =
-            match self
-                .classes
-                .memory
-                .virtual_alloc(object.client, handle, &mut reply, &heap)
-            {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let target_space_id = if handle == 0 {
+            None
+        } else {
+            self.classes
+                .spaces
+                .iter()
+                .flatten()
+                .find(|e| e.client == object.client && e.handle == handle)
+                .map(|e| e.space_id)
+        };
+        let GpuClasses { memory, spaces, .. } = &mut *self.classes;
+        let range = match memory.virtual_alloc_with(&mut reply, &heap, |c, s| match target_space_id
+        {
+            Some(id) => spaces
+                .iter()
+                .flatten()
+                .any(|e| e.client == c && e.handle == s && e.space_id == id),
+            None => c == object.client && s == 0,
+        }) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -5075,7 +5108,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.system_memory(object, &mut synth)
             }
             // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): BAR0 register aperture handle (16 MiB).
-            0x3f => self.register_window(object, 0, 0x100_0000, false),
+            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            0x3f => {
+                if !scope.caller.admin {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                self.register_window(object, 0, 0x100_0000, false)
+            }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),

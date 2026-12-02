@@ -71,6 +71,15 @@ const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 
+/// Reserved high-VA region at the top of the 40-bit GR VA range (`960 GiB .. 1 TiB`) for
+/// kernel-mapped GR context buffers (global buffers at `KERNEL_CTX_VA_START`, per-TSG buffers
+/// indexed by TSG slot at `KERNEL_CTX_TSG_VA_BASE`). Must stay within 40 bits because GR
+/// context-buffer registers truncate VAs to 40 bits; excluded from user virtual allocations
+/// and DMA map/unmap hooks.
+pub(crate) const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
+pub(crate) const KERNEL_CTX_TSG_VA_BASE: u64 = 0x0000_00f1_0000_0000;
+pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00ff_ffff_ffff;
+
 #[derive(Clone, Copy)]
 struct Tsg {
     client: u32,
@@ -82,6 +91,10 @@ struct Tsg {
     ctx_promoted: bool,
     ctx: [u64; 3],
     ctx_size: [u64; 3],
+    /// Kernel-managed VA space root and GPU VAs where per-TSG `ctx[0..3]` were mapped (0 = unmapped).
+    ctx_map_root: u64,
+    ctx_map_va: [u64; 3],
+    ctx_map_len: [u64; 3],
     /// The 64 subcontext ids in use.
     subctx: u64,
 }
@@ -416,15 +429,48 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     }
 }
 #[inline(never)]
-fn tsg_release(g: &mut Ga10xGpu, i: usize) {
-    let t = g.objs.tsg[i];
-    for &m in t.mthd.iter() {
-        g.sys.free(m, u64::from(t.mthd_size));
+fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
+    if root == 0 {
+        return;
     }
-    if t.ctx_promoted {
+    let mut any = false;
+    for k in 0..3 {
+        let va = vas[k];
+        let len = lens[k];
+        if va == 0 || len == 0 {
+            continue;
+        }
+        any = true;
+        let mut off = 0u64;
+        while off < len {
+            g.mem.unmap4k(root, va + off);
+            off += 0x1000;
+        }
+    }
+    if any {
+        let _ = g.mem.tlb_invalidate(0);
+    }
+}
+
+fn tsg_release(g: &mut Ga10xGpu, i: usize) {
+    let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
+    let m0 = g.objs.tsg[i].mthd[0];
+    let m1 = g.objs.tsg[i].mthd[1];
+    let ctx_promoted = g.objs.tsg[i].ctx_promoted;
+    let ctx = g.objs.tsg[i].ctx;
+    let ctx_size = g.objs.tsg[i].ctx_size;
+    let ctx_map_root = g.objs.tsg[i].ctx_map_root;
+    let ctx_map_va = g.objs.tsg[i].ctx_map_va;
+    let ctx_map_len = g.objs.tsg[i].ctx_map_len;
+    g.sys.free(m0, mthd_size);
+    g.sys.free(m1, mthd_size);
+    if ctx_map_root != 0 {
+        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
+    }
+    if ctx_promoted {
         for k in 0..3 {
-            if t.ctx[k] != 0 && t.ctx_size[k] != 0 {
-                g.mem.free(t.ctx[k], t.ctx_size[k]);
+            if ctx[k] != 0 && ctx_size[k] != 0 {
+                g.mem.free(ctx[k], ctx_size[k]);
             }
         }
     }
@@ -432,10 +478,16 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     t.handle = 0;
     t.client = 0;
     t.ctx_promoted = false;
-    t.ctx = [0; 3];
-    t.ctx_size = [0; 3];
+    t.ctx_map_root = 0;
     t.subctx = 0;
-    t.mthd = [0; 2];
+    for k in 0..3 {
+        t.ctx[k] = core::hint::black_box(0);
+        t.ctx_size[k] = core::hint::black_box(0);
+        t.ctx_map_va[k] = core::hint::black_box(0);
+        t.ctx_map_len[k] = core::hint::black_box(0);
+    }
+    t.mthd[0] = core::hint::black_box(0);
+    t.mthd[1] = core::hint::black_box(0);
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
@@ -706,21 +758,15 @@ pub(crate) fn channel_alloc(
     if admin {
         flags |= 1 << 5;
     }
-    let tsg = g.objs.tsg[t];
+    let tsg_mthd = g.objs.tsg[t].mthd[rq as usize];
+    let tsg_mthd_size = u64::from(g.objs.tsg[t].mthd_size);
     let e = |_| EINVAL;
     fw::wr32(p, 0x14, flags).map_err(e)?;
     fw::wr32(p, 0x84, 0).map_err(e)?;
     put_memdesc(p, 0x90, inst, 0x1000, 2, 1)?; // instanceMem
     put_memdesc(p, 0xa8, userd_pa, 0x200, 2, 1)?; // userdMem
     put_memdesc(p, 0xc0, inst, 0x200, 2, 1)?; // ramfcMem
-    put_memdesc(
-        p,
-        0xd8,
-        tsg.mthd[rq as usize],
-        u64::from(tsg.mthd_size),
-        1,
-        0,
-    )?; // mthdbufMem
+    put_memdesc(p, 0xd8, tsg_mthd, tsg_mthd_size, 1, 0)?; // mthdbufMem
     if implicit_tsg {
         // Clear duplicate mthd[1] pointer so tsg_release frees mthd[0] exactly once.
         g.objs.tsg[t].mthd[1] = 0;
@@ -1133,23 +1179,18 @@ fn golden_run(
     Ok(())
 }
 
-/// Returns the GPU page-directory root (PD3 physical address) of a kernel-managed
-/// `FERMI_VASPACE_A` (`0x90f1`) owned by `client`, or `None` if the space is externally
-/// owned (UVM) or unknown.
+/// Returns the GPU page-directory root (PD3 physical address) of an explicitly addressed
+/// kernel-managed `FERMI_VASPACE_A` (`0x90f1`) owned by `client`, or `None` if `vas_handle == 0`,
+/// externally owned (UVM), or unknown.
 pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, vas_handle: u32) -> Option<u64> {
-    if vas_handle != 0 {
-        g.objs
-            .vas
-            .iter()
-            .find(|v| v.client == client && v.handle == vas_handle && v.root != 0)
-            .map(|v| v.root)
-    } else {
-        g.objs
-            .vas
-            .iter()
-            .find(|v| v.client == client && v.root != 0)
-            .map(|v| v.root)
+    if vas_handle == 0 {
+        return None;
     }
+    g.objs
+        .vas
+        .iter()
+        .find(|v| v.client == client && v.handle == vas_handle && v.root != 0)
+        .map(|v| v.root)
 }
 
 /// Maps `[0..size)` of physical memory at `pa` into `root` at `va` in 4 KiB pages.
@@ -1224,12 +1265,18 @@ pub(crate) fn gr_object_alloc(
         fw::wr32(p, 0x0c, client).map_err(e)?; // hChanClient
         fw::wr32(p, 0x10, parent).map_err(e)?; // hObject: the channel
         let mut n = 0usize;
+        let mut mapped_root = 0u64;
+        let mut mapped_va = [0u64; 3];
+        let mut mapped_len = [0u64; 3];
         if let Some(root) = vas_root(g, client, ch_vas) {
             // Kernel-managed RM VA space (Vulkan/OpenGL): map & promote all 3D/2D/compute GR buffers
-            // at fixed high non-colliding GPU VAs (60.5 GiB base, 32 MiB stride).
+            // in the reserved top-of-47-bit region (`KERNEL_CTX_VA_START..=KERNEL_CTX_VA_END`).
+            // Global buffers (3..=6, 9, 11) share fixed VAs at `KERNEL_CTX_VA_START`; per-TSG buffers
+            // (0, 1, 2) get unique TSG-slot-indexed VAs so multiple TSGs sharing one VA space never collide.
             const IDS: [u16; 10] = [0, 1, 2, 3, 4, 5, 6, 9, 10, 11];
-            const VABASE: u64 = 0x0000_000f_2000_0000;
             const STRIDE: u64 = 0x0200_0000;
+            const TSG_STRIDE: u64 = 0x0600_0000;
+            mapped_root = root;
             for (slot_idx, &id) in IDS.iter().enumerate() {
                 let (buf_pa, buf_sz, sys, init_buf) = match id {
                     0 => (pa[0], ctx[0], false, true),
@@ -1256,17 +1303,29 @@ pub(crate) fn gr_object_alloc(
                 if !mapped && !init_buf {
                     continue;
                 }
-                let va = if mapped {
-                    VABASE + (slot_idx as u64) * STRIDE
-                } else {
+                let va = if !mapped {
                     0
+                } else if id < 3 {
+                    KERNEL_CTX_TSG_VA_BASE + (t as u64) * TSG_STRIDE + u64::from(id) * STRIDE
+                } else {
+                    KERNEL_CTX_VA_START + (slot_idx as u64) * STRIDE
                 };
                 if mapped {
                     if let Err(err) = map_ctx_buf(g, root, va, buf_pa, buf_sz, sys) {
+                        if id < 3 {
+                            // Unmap any partial pages of the failing buffer + previously mapped per-TSG buffers.
+                            mapped_va[id as usize] = va;
+                            mapped_len[id as usize] = buf_sz;
+                        }
+                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
                         for k in 0..3 {
                             g.mem.free(pa[k], ctx[k]);
                         }
                         return Err(err);
+                    }
+                    if id < 3 {
+                        mapped_va[id as usize] = va;
+                        mapped_len[id as usize] = buf_sz;
                     }
                 }
                 let o = 0x30 + 0x20 * n;
@@ -1322,6 +1381,7 @@ pub(crate) fn gr_object_alloc(
                 u64::from(ch_vas),
                 u64::from(st.unwrap_or(u32::MAX)),
             );
+            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
             for k in 0..3 {
                 g.mem.free(pa[k], ctx[k]);
             }
@@ -1331,6 +1391,9 @@ pub(crate) fn gr_object_alloc(
         g.objs.tsg[t].ctx_promoted = true;
         g.objs.tsg[t].ctx = pa;
         g.objs.tsg[t].ctx_size = ctx;
+        g.objs.tsg[t].ctx_map_root = mapped_root;
+        g.objs.tsg[t].ctx_map_va = mapped_va;
+        g.objs.tsg[t].ctx_map_len = mapped_len;
     }
     g.rm_alloc(client, parent, object, class, params)
 }

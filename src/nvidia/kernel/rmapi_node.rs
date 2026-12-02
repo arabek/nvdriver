@@ -1990,6 +1990,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         if crate::ga10x::any_active() {
             crate::gsp_route::post(
                 &mut *node,
+                &mut KernelOs,
                 escape,
                 top,
                 block(params, params_length),

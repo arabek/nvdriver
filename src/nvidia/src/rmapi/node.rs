@@ -634,7 +634,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Drops a placeholder handle that `server.alloc` inserted before a downstream
     /// GSP-RM mirror allocation failed, so retries with the same handle do not hit `IN_USE`.
-    pub fn drop_failed_alloc(&mut self, owner: u64, client: u32, object: u32) {
+    /// Uses the caller's real `OsMemory` so any unreferenced `System` backing pages and
+    /// kernel mappings are freed cleanly rather than leaked.
+    pub fn drop_failed_alloc(
+        &mut self,
+        os: &mut dyn OsMemory,
+        owner: u64,
+        client: u32,
+        object: u32,
+    ) {
         let caller = Caller {
             owner,
             admin: true,
@@ -642,12 +650,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             pid: 0,
             pinned: false,
         };
-        let mut os = NoOs;
         let mut engine = NoEngine;
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
-            os: &mut os,
+            os,
             engine: &mut engine,
             nested: &mut [],
         };

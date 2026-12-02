@@ -3389,6 +3389,87 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         alloc_obj(&mut node, c, cl, sub, mapper_h, 0x00fe, &mapper_p),
         status::OK.0
     );
+
+    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) rejects non-admin callers and succeeds for admin.
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+    let admin = caller(0x9001, true, 1);
+    assert_eq!(
+        alloc_obj(&mut node, admin, cl, dev, 0x5000_003f, 0x3f, &[]),
+        status::OK.0
+    );
+
+    // 7. Duplicated FERMI_VASPACE_A (0x90f1) handles share ONE extent set so virtual allocations
+    //    through the original and duplicate handles cannot overlap.
+    let vas1 = 0x5000_0010u32;
+    let mut vas_p = [0u8; 56];
+    vas_p[0..4].copy_from_slice(&0u32.to_le_bytes()); // NV_VASPACE_ALLOCATION_INDEX_GPU_NEW
+    vas_p[8..16].copy_from_slice(&0x0000_0000_1000_0000u64.to_le_bytes()); // vaSize
+    vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes()); // vaBase
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, vas1, 0x90f1, &vas_p),
+        status::OK.0
+    );
+    let vas2 = 0x5000_0011u32;
+    let mut dup_req = [0u8; 28];
+    dup_req[0..4].copy_from_slice(&cl.to_le_bytes());
+    dup_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    dup_req[8..12].copy_from_slice(&vas2.to_le_bytes());
+    dup_req[12..16].copy_from_slice(&cl.to_le_bytes());
+    dup_req[16..20].copy_from_slice(&vas1.to_le_bytes());
+    let dup_call = Call {
+        caller: c,
+        escape: escape::RM_DUP_OBJECT,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &dup_call, &dup_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 24)), (0, status::OK.0));
+
+    let mut v1_p = [0u8; memory::PARAMS];
+    v1_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // owner
+    v1_p[8..12].copy_from_slice(&0x0008_0400u32.to_le_bytes()); // VIRTUAL | LAZY
+    v1_p[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes()); // 1 MiB
+    v1_p[108..112].copy_from_slice(&vas1.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            dev,
+            0x5000_0020,
+            memory::CLASS_VIRTUAL,
+            &v1_p
+        ),
+        status::OK.0
+    );
+    let mut v2_p = v1_p;
+    v2_p[108..112].copy_from_slice(&vas2.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            dev,
+            0x5000_0021,
+            memory::CLASS_VIRTUAL,
+            &v2_p
+        ),
+        status::OK.0
+    );
+    let r1 = match node.classes.memory.find(cl, 0x5000_0020).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r,
+        other => panic!("expected Virtual range 1, got {other:?}"),
+    };
+    let r2 = match node.classes.memory.find(cl, 0x5000_0021).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r,
+        other => panic!("expected Virtual range 2, got {other:?}"),
+    };
+    assert!(
+        r1.last < r2.base || r2.last < r1.base,
+        "duplicated VA-space handles produced overlapping ranges: {r1:?} vs {r2:?}"
+    );
 }
 
 #[test]
