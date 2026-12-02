@@ -874,6 +874,47 @@ impl UvmInterfaceRegistry {
             .map(|p| (p.dev1, p.dev2))
     }
 
+    fn device_in_session(&self, device: u64, session: u64) -> bool {
+        self.devices
+            .iter()
+            .flatten()
+            .any(|d| d.handle == device && d.session_handle == session)
+    }
+
+    /// Removes and returns `(dev1, dev2)` for the next P2P object referencing `device`,
+    /// so callers can release one hardware mailbox reference per object while device IDs
+    /// remain live before `device_destroy`.
+    pub fn take_p2p_object_for_device(&mut self, device: u64) -> Option<(u64, u64)> {
+        for slot in self.p2p_objects.iter_mut() {
+            if let Some(p) = *slot {
+                if p.dev1 == device || p.dev2 == device {
+                    *slot = None;
+                    return Some((p.dev1, p.dev2));
+                }
+            }
+        }
+        None
+    }
+
+    /// Removes and returns `(dev1, dev2)` for the next P2P object belonging to `session`
+    /// (either owned by `session` or referencing any device owned by `session`), so callers
+    /// can release one hardware mailbox reference per object while device IDs remain live
+    /// before `session_destroy`.
+    pub fn take_p2p_object_for_session(&mut self, session: u64) -> Option<(u64, u64)> {
+        for idx in 0..MAX_UVM_P2P_OBJECTS {
+            if let Some(p) = self.p2p_objects[idx] {
+                if p.session_handle == session
+                    || self.device_in_session(p.dev1, session)
+                    || self.device_in_session(p.dev2, session)
+                {
+                    self.p2p_objects[idx] = None;
+                    return Some((p.dev1, p.dev2));
+                }
+            }
+        }
+        None
+    }
+
     /// `nvUvmInterfaceP2pObjectDestroy` (`nv_uvm_interface.c:1312-1321`).
     pub fn p2p_object_destroy(&mut self, session: u64, p2p_handle: u32) -> NvStatus {
         for slot in self.p2p_objects.iter_mut() {
@@ -1822,9 +1863,23 @@ impl UvmInterfaceRegistry {
         runlist: u32,
         out: &mut [(u16, u16, u64, u64)],
     ) -> usize {
+        self.collect_runlist_channels_excluding(gpu_id, runlist, 0, out)
+    }
+
+    /// Collects all hardware-bound channels on `(gpu_id, runlist)` except `exclude_channel`
+    /// (`0` excludes none), allowing hardware runlist removal before the channel's registry
+    /// entry is dropped.
+    pub fn collect_runlist_channels_excluding(
+        &self,
+        gpu_id: u32,
+        runlist: u32,
+        exclude_channel: u64,
+        out: &mut [(u16, u16, u64, u64)],
+    ) -> usize {
         let mut n = 0usize;
         for c in self.channels.iter().flatten() {
-            if c.hw_inst_phys != 0
+            if c.handle != exclude_channel
+                && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_runlist == runlist
                 && n < out.len()
@@ -2731,5 +2786,75 @@ mod tests {
         // Explicit channel_destroy removes the hardware-bound channel slot cleanly.
         assert_eq!(reg.channel_destroy(ch), NvStatus::OK);
         assert_eq!(reg.channel_hw_info(ch), None);
+    }
+
+    #[test]
+    fn runlist_excluding_and_p2p_cascade_drain_preserve_surviving_entries() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid_a = [0x11u8; 16];
+        let uuid_b = [0x22u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid_a))
+            .unwrap();
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid_b))
+            .unwrap();
+
+        let (sess1, _) = reg.session_create().unwrap();
+        let dev1a = reg.device_create(sess1, &uuid_a).unwrap();
+        let dev1b = reg.device_create(sess1, &uuid_b).unwrap();
+        let (sess2, _) = reg.session_create().unwrap();
+        let dev2a = reg.device_create(sess2, &uuid_a).unwrap();
+        let dev2b = reg.device_create(sess2, &uuid_b).unwrap();
+
+        // Two hardware channels on the same (gpu_id=1, runlist=2): excluding ch1 omits only ch1
+        // while keeping ch1 registered until explicit channel_destroy.
+        let (vas, _) = reg.address_space_create(dev1a, 0, 1u64 << 49, false).unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let ch_params = UvmGpuChannelAllocParams {
+            num_gp_fifo_entries: 1024,
+            gp_fifo_loc: 1,
+            gp_put_loc: 1,
+        };
+        let ch1 = reg.channel_allocate(tsg, ch_params).unwrap();
+        let ch2 = reg.channel_allocate(tsg, ch_params).unwrap();
+        let chid1 = reg.channel_set_hw(ch1, 1, 2, 3, 0x10_0000, 0x20_0000).unwrap();
+        let chid2 = reg.channel_set_hw(ch2, 1, 2, 3, 0x30_0000, 0x40_0000).unwrap();
+
+        let mut scratch = [(0u16, 0u16, 0u64, 0u64); 8];
+        let n_all = reg.collect_runlist_channels(1, 2, &mut scratch);
+        assert_eq!(n_all, 2);
+        let n_excl = reg.collect_runlist_channels_excluding(1, 2, ch1, &mut scratch);
+        assert_eq!(n_excl, 1);
+        assert_eq!(scratch[0].1, chid2);
+        assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
+
+        // P2P objects: two in sess1 on (dev1a, dev1b) plus one surviving object in sess2.
+        let p1 = reg.p2p_object_create(dev1a, dev1b).unwrap();
+        let p2 = reg.p2p_object_create(dev1a, dev1b).unwrap();
+        let p_other = reg.p2p_object_create(dev2a, dev2b).unwrap();
+
+        // Draining dev1a removes p1 and p2 once each while keeping dev1a/dev1b IDs intact
+        // and leaving sess2's p_other untouched.
+        assert_eq!(reg.take_p2p_object_for_device(dev1a), Some((dev1a, dev1b)));
+        assert_eq!(reg.take_p2p_object_for_device(dev1a), Some((dev1a, dev1b)));
+        assert_eq!(reg.take_p2p_object_for_device(dev1a), None);
+        assert_eq!(reg.p2p_object_destroy(sess1, p1), NV_ERR_INVALID_OBJECT_HANDLE);
+        assert_eq!(reg.p2p_object_destroy(sess1, p2), NV_ERR_INVALID_OBJECT_HANDLE);
+        assert_eq!(reg.p2p_object_devices(sess2, p_other), Some((dev2a, dev2b)));
+
+        // Draining sess2 removes p_other once.
+        assert_eq!(reg.take_p2p_object_for_session(sess2), Some((dev2a, dev2b)));
+        assert_eq!(reg.take_p2p_object_for_session(sess2), None);
+        assert_eq!(
+            reg.p2p_object_destroy(sess2, p_other),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
     }
 }
