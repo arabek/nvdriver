@@ -71,12 +71,20 @@ GP100_EXPECTED_DEFS: tuple[tuple[str, str], ...] = (
 def discover_hwref_header(relpath: str, kernel_src: str | Path | None = None) -> tuple[Path | None, bool]:
     """Return `(path, is_explicit)` for a shipped 580.178.04 hwref header.
 
-    When `kernel_src` or `NV_RS_KERNEL_SRC` is explicitly specified, never fall
-    back to system `/usr/src` locations so a typo fails visibly.
+    When `kernel_src` or `NV_RS_KERNEL_SRC` is explicitly specified (including an
+    empty string), never fall back to system `/usr/src` locations so a typo or
+    empty override fails visibly.
     """
-    explicit = kernel_src if kernel_src is not None else os.environ.get("NV_RS_KERNEL_SRC")
-    if explicit:
-        return Path(explicit).expanduser().resolve() / relpath, True
+    if kernel_src is not None:
+        raw = str(kernel_src).strip()
+        if not raw:
+            return None, True
+        return Path(raw).expanduser().resolve() / relpath, True
+    if "NV_RS_KERNEL_SRC" in os.environ:
+        raw = os.environ["NV_RS_KERNEL_SRC"].strip()
+        if not raw:
+            return None, True
+        return Path(raw).expanduser().resolve() / relpath, True
 
     candidates: list[Path] = []
     analysis_root = os.environ.get("NV_RS_ANALYSIS_ROOT")
@@ -94,6 +102,11 @@ def discover_hwref_header(relpath: str, kernel_src: str | Path | None = None) ->
     return None, False
 
 
+def _macro_matches(text: str, macro: str, bits: str) -> bool:
+    pattern = rf"^[ \t]*#define[ \t]+{re.escape(macro)}[ \t]+{re.escape(bits)}[ \t]*(?:/\*.*?\*/[ \t]*|//.*)?$"
+    return bool(re.search(pattern, text, re.MULTILINE))
+
+
 def check_gm107_dev_mmu_hwref(
     kernel_src: str | Path | None = None, *, require_hwref: bool = False
 ) -> list[str]:
@@ -105,7 +118,7 @@ def check_gm107_dev_mmu_hwref(
         return diffs
     text = hdr.read_text()
     for macro, bits in GM107_EXPECTED_DEFS.items():
-        if not re.search(rf"#define\s+{macro}\s+{re.escape(bits)}", text):
+        if not _macro_matches(text, macro, bits):
             diffs.append(f"gm107/dev_mmu.h mismatch for {macro} (expected {bits})")
     return diffs
 
@@ -121,7 +134,7 @@ def check_gp100_dev_mmu_hwref(
         return diffs
     text = hdr.read_text()
     for macro, bits in GP100_EXPECTED_DEFS:
-        if not re.search(rf"#define\s+{macro}\s+{re.escape(bits)}\b", text):
+        if not _macro_matches(text, macro, bits):
             diffs.append(f"gp100/dev_mmu.h mismatch for {macro} (expected {bits})")
     return diffs
 
