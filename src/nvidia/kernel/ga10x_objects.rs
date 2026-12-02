@@ -76,6 +76,7 @@ struct Tsg {
     client: u32,
     handle: u32,
     engine: u32,
+    h_vaspace: u32,
     mthd_size: u32,
     mthd: [u64; 2],
     ctx_promoted: bool,
@@ -89,14 +90,29 @@ struct Chan {
     client: u32,
     handle: u32,
     tsg: u32,
+    /// Non-zero when `channel_alloc` created an internal `0xa06c` TSG handle
+    /// for a standalone channel allocated directly under `hDevice` (`kchannelConstruct_IMPL`).
+    internal_tsg: u32,
+    h_vaspace: u32,
     chid: u32,
     inst: u64,
+    userd_pa: u64,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
     err: u64,
+    /// Byte offset inside `err` where the channel's error notifier starts (e.g. from `0x0002`
+    /// `ContextDma.offset`, matching `kchannelConstruct_IMPL` + `kchannelUpdateNotifierMem_IMPL`).
+    err_off: u64,
+    /// Byte length of the channel's error notifier region inside `err`.
+    err_size: u64,
+    /// `NvNotification` slot index (16-byte stride) where `work_submit_token` writes the doorbell token
+    /// (`kchannelUpdateWorkSubmitTokenNotifIndex_IMPL`, default `1`).
+    token_notif_idx: u32,
     /// The client's memory objects GSP-RM has the addresses of: USERD (`hUserdMemory[0]`) and the error notifier
     /// (`hObjectError`, 0 = none). The channel goes before either of them (`channel_using_memory`).
     userd_mem: u32,
     err_mem: u32,
+    /// True when allocated with `NVOS04_FLAGS_PRIVILEGED_CHANNEL_TRUE` (root/kernel).
+    privileged: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +120,7 @@ struct Share {
     client: u32,
     handle: u32,
     tsg: u32,
+    h_vaspace: u32,
     id: u32,
 }
 
@@ -342,7 +359,63 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         handle: 0,
         root: 0,
     };
-    free_tree(g, root, 0);
+    if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
+        free_tree(g, root, 0);
+    }
+}
+
+/// Duplicates a kernel-managed `0x90f1` VA space entry into `(dst_client, dst_handle)` sharing
+/// the same page-directory root `root`.
+#[inline(never)]
+pub(crate) fn vas_dup(
+    g: &mut Ga10xGpu,
+    src_client: u32,
+    src_handle: u32,
+    dst_client: u32,
+    dst_handle: u32,
+) {
+    let Some(root) = g
+        .objs
+        .vas
+        .iter()
+        .find(|v| v.handle == src_handle && v.client == src_client && v.root != 0)
+        .map(|v| v.root)
+    else {
+        return;
+    };
+    if g.objs
+        .vas
+        .iter()
+        .any(|v| v.handle == dst_handle && v.client == dst_client)
+    {
+        return;
+    }
+    if let Some(slot) = g.objs.vas.iter_mut().find(|v| v.handle == 0) {
+        *slot = Vas {
+            client: dst_client,
+            handle: dst_handle,
+            root,
+        };
+    }
+}
+
+/// Looks up the page-directory root (PD3) of a kernel-managed VA space of `client`.
+/// When `handle == 0`, returns the first active kernel-managed VA space of `client`.
+#[inline(never)]
+pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u64> {
+    if handle != 0 {
+        g.objs
+            .vas
+            .iter()
+            .find(|v| v.handle == handle && v.client == client && v.root != 0)
+            .map(|v| v.root)
+    } else {
+        g.objs
+            .vas
+            .iter()
+            .find(|v| v.handle != 0 && v.client == client && v.root != 0)
+            .map(|v| v.root)
+    }
 }
 
 // ---- channel groups, context shares, channels ----
@@ -353,7 +426,13 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = &mut g.objs.chan[i];
     c.handle = 0;
     c.client = 0;
+    c.tsg = 0;
+    c.internal_tsg = 0;
+    c.userd_pa = 0;
     c.err = 0;
+    c.err_off = 0;
+    c.err_size = 0;
+    c.token_notif_idx = 0;
     c.userd_mem = 0;
     c.err_mem = 0;
     g.mem.free(c.inst, 0x1000);
@@ -386,6 +465,7 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
         client: 0,
         handle: 0,
         tsg: 0,
+        h_vaspace: 0,
         id: 0,
     };
 }
@@ -434,6 +514,11 @@ pub(crate) fn tsg_alloc(
     if st != 0 {
         return Ok(st);
     }
+    let h_vaspace = if params.len() >= 12 {
+        fw::rd32(params, 8).unwrap_or(0)
+    } else {
+        0
+    };
     let engine = if params.len() >= 16 {
         fw::rd32(params, 12).unwrap_or(0)
     } else {
@@ -444,6 +529,7 @@ pub(crate) fn tsg_alloc(
         t.client = client;
         t.handle = object;
         t.engine = engine;
+        t.h_vaspace = h_vaspace;
         t.mthd_size = size;
         t.mthd = [0; 2];
         t.ctx_promoted = false;
@@ -519,6 +605,7 @@ pub(crate) fn ctxshare_alloc(
     let Some(id) = id else {
         return Ok(ST_INSUFFICIENT_RESOURCES);
     };
+    let h_vaspace = fw::rd32(params, 0).unwrap_or(0);
     fw::wr32(params, 8, id).map_err(|_| EINVAL)?;
     let st = g.rm_alloc(client, parent, object, 0x9067, params)?;
     if st == 0 {
@@ -527,6 +614,7 @@ pub(crate) fn ctxshare_alloc(
             client,
             handle: object,
             tsg: parent,
+            h_vaspace,
             id,
         };
     }
@@ -552,8 +640,10 @@ pub(crate) fn channel_alloc(
     userd_pa: u64,
     err_pa: u64,
     err_token: u64,
+    err_off: u64,
+    err_size: u64,
 ) -> Result<u32, i32> {
-    let t = g.objs.tsg(client, parent).ok_or(EINVAL)?;
+    let mut t = g.objs.tsg(client, parent);
     let slot = g
         .objs
         .chan
@@ -562,7 +652,57 @@ pub(crate) fn channel_alloc(
         .ok_or(ENOSPC)?;
     let chid = g.objs.free_chid(CHID_MIN).ok_or(ENOSPC)? as u32;
     let inst = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
-    let mut pb = crate::ga10x_mem::params(0x170)?;
+    // Standalone channel allocated directly under `hDevice` (`t.is_none()`):
+    // Just like `golden_run()`, GSP-RM itself creates the internal `0xa06c` physical TSG
+    // at `hPhysChannelGroup` (+0xf0) when `parent` is `hDevice`. We allocate only the
+    // sysmem method buffer (`mthdbufMem` at +0xd8) and pick an unused handle for `+0xf0`,
+    // then track it in `g.objs.tsg` locally so `work_submit_token` / `gr_object_alloc`
+    // and cleanup work identically to an explicit TSG.
+    let mut internal_tsg = 0u32;
+    let mut internal_tsg_slot = None;
+    let mut internal_mthd = 0u64;
+    let mut internal_mthd_size = 0u32;
+    if t.is_none() {
+        let Some(ts) = g.objs.tsg.iter().position(|x| x.handle == 0) else {
+            g.mem.free(inst, 0x1000);
+            return Err(ENOSPC);
+        };
+        let mut sz_buf = [0u8; 4];
+        let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+        let st_sz = match g.rm_control(ic, is, 0x2080_2a08, &mut sz_buf) {
+            Ok(st) => st,
+            Err(err) => {
+                g.mem.free(inst, 0x1000);
+                return Err(err);
+            }
+        };
+        let sz = u32::from_le_bytes(sz_buf);
+        if st_sz != 0 || sz == 0 || sz > 0x4_0000 {
+            g.mem.free(inst, 0x1000);
+            return Ok(if st_sz != 0 { st_sz } else { ST_INVALID_STATE });
+        }
+        let mthd = match g.sys.alloc(u64::from(sz)) {
+            Ok(a) => a,
+            Err(_) => {
+                g.mem.free(inst, 0x1000);
+                return Ok(ST_NO_MEMORY);
+            }
+        };
+        internal_tsg = 0x7e00_0000 | (chid & 0x00ff_ffff);
+        internal_tsg_slot = Some(ts);
+        internal_mthd = mthd;
+        internal_mthd_size = sz;
+    }
+    let mut pb = match crate::ga10x_mem::params(0x170) {
+        Ok(pb) => pb,
+        Err(err) => {
+            if internal_mthd != 0 {
+                g.sys.free(internal_mthd, u64::from(internal_mthd_size));
+            }
+            g.mem.free(inst, 0x1000);
+            return Err(err);
+        }
+    };
     let p = &mut pb.get()[..0x170];
     fw::copy(&mut p[..0x90], user);
     let admin = unsafe { nv_rs_os_capable_admin() };
@@ -573,23 +713,29 @@ pub(crate) fn channel_alloc(
     if admin {
         flags |= 1 << 5;
     }
-    let tsg = g.objs.tsg[t];
     let e = |_| EINVAL;
     fw::wr32(p, 0x14, flags).map_err(e)?;
     fw::wr32(p, 0x84, 0).map_err(e)?;
     put_memdesc(p, 0x90, inst, 0x1000, 2, 1)?; // instanceMem
     put_memdesc(p, 0xa8, userd_pa, 0x200, 2, 1)?; // userdMem
     put_memdesc(p, 0xc0, inst, 0x200, 2, 1)?; // ramfcMem
-    put_memdesc(
-        p,
-        0xd8,
-        tsg.mthd[rq as usize],
-        u64::from(tsg.mthd_size),
-        1,
-        0,
-    )?; // mthdbufMem
+    if let Some(t_idx) = t {
+        let tsg = g.objs.tsg[t_idx];
+        put_memdesc(
+            p,
+            0xd8,
+            tsg.mthd[rq as usize],
+            u64::from(tsg.mthd_size),
+            1,
+            0,
+        )?; // mthdbufMem
+    } else if internal_mthd != 0 {
+        put_memdesc(p, 0xd8, internal_mthd, u64::from(internal_mthd_size), 1, 0)?; // mthdbufMem
+        fw::wr32(p, 0xf0, internal_tsg).map_err(e)?; // hPhysChannelGroup (GSP-RM allocates it)
+    }
     if err_pa != 0 {
-        put_memdesc(p, 0xf8, err_pa, 0x1000, 1, 0)?; // errorNotifierMem
+        let sz = if err_size != 0 { err_size } else { 0x1000 };
+        put_memdesc(p, 0xf8, err_pa, sz, 1, 0)?; // errorNotifierMem
     }
     let notifier = if err_pa != 0 { 3u32 } else { 1 };
     fw::wr32(p, 0xf4, u32::from(admin) | notifier << 2 | 1 << 4).map_err(e)?;
@@ -597,28 +743,79 @@ pub(crate) fn channel_alloc(
     let st = match g.rm_alloc(client, parent, object, 0xc56f, p) {
         Ok(st) => st,
         Err(err) => {
+            if internal_mthd != 0 {
+                g.sys.free(internal_mthd, u64::from(internal_mthd_size));
+            }
             g.mem.free(inst, 0x1000);
             return Err(err);
         }
     };
     if st != 0 {
+        if internal_mthd != 0 {
+            g.sys.free(internal_mthd, u64::from(internal_mthd_size));
+        }
         g.mem.free(inst, 0x1000);
         return Ok(st);
+    }
+    if let Some(ts) = internal_tsg_slot {
+        let lt = &mut g.objs.tsg[ts];
+        lt.client = client;
+        lt.handle = internal_tsg;
+        lt.engine = fw::rd32(user, 0x80).unwrap_or(0);
+        lt.h_vaspace = fw::rd32(user, 0x1c).unwrap_or(0);
+        lt.mthd_size = internal_mthd_size;
+        lt.mthd = [internal_mthd, 0];
+        lt.ctx_promoted = false;
+        lt.ctx = [0; 3];
+        lt.subctx = 0;
+        t = Some(ts);
+    }
+    let h_share = fw::rd32(user, 0x18).unwrap_or(0);
+    let mut h_vaspace = fw::rd32(user, 0x1c).unwrap_or(0);
+    if h_vaspace == 0 && h_share != 0 {
+        if let Some(s) = g
+            .objs
+            .share
+            .iter()
+            .find(|s| s.handle == h_share && s.client == client)
+        {
+            h_vaspace = s.h_vaspace;
+        }
+    }
+    if h_vaspace == 0 {
+        if let Some(t_idx) = t {
+            h_vaspace = g.objs.tsg[t_idx].h_vaspace;
+        }
     }
     {
         let c = &mut g.objs.chan[slot];
         c.client = client;
         c.handle = object;
-        c.tsg = parent;
+        c.tsg = if internal_tsg != 0 {
+            internal_tsg
+        } else {
+            parent
+        };
+        c.internal_tsg = internal_tsg;
+        c.h_vaspace = h_vaspace;
         c.chid = chid;
         c.inst = inst;
+        c.userd_pa = userd_pa;
         c.err = if err_pa != 0 { err_token } else { 0 };
+        c.err_off = if err_pa != 0 { err_off } else { 0 };
+        c.err_size = if err_pa != 0 {
+            if err_size != 0 { err_size } else { 0x1000 }
+        } else {
+            0
+        };
+        c.token_notif_idx = 1;
         c.userd_mem = fw::rd32(user, 0x20).unwrap_or(0);
         c.err_mem = if err_pa != 0 {
             fw::rd32(user, 0).unwrap_or(0)
         } else {
             0
         };
+        c.privileged = admin;
     }
     g.objs.chid_set(chid as usize, true);
     if user.len() >= 0x88 {
@@ -993,58 +1190,130 @@ pub(crate) fn gr_object_alloc(
         }
     }
     if !g.objs.tsg[t].ctx_promoted {
-        // the parameter block is filled before the buffers are allocated, all but their addresses: after that the
-        // only early returns free them
-        let mut pb = crate::ga10x_mem::params(0x230)?;
-        let p = &mut pb.get()[..0x230];
-        let e = |_| EINVAL;
-        fw::wr32(p, 0x00, 1).map_err(e)?; // engineType GR0
-        fw::wr32(p, 0x0c, client).map_err(e)?; // hChanClient
-        fw::wr32(p, 0x10, parent).map_err(e)?; // hObject: the channel
-        let mut n = 3usize;
-        if !g.gr_global_init {
-            for id in [9u16, 10, 11] {
-                let pa = g.gr_global_pa[id as usize];
-                if pa == 0 {
-                    continue;
-                }
-                let o = 0x30 + 0x20 * n;
-                fw::wr64(p, o, pa).map_err(e)?;
-                fw::wr64(p, o + 0x10, g.gr_global_size[id as usize]).map_err(e)?;
-                fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
-                fw::wr16(p, o + 0x1c, id).map_err(e)?;
-                fw::wr8(p, o + 0x1e, 1).map_err(e)?;
-                fw::wr8(p, o + 0x1f, 1).map_err(e)?;
-                n += 1;
-            }
-        }
-        fw::wr32(p, 0x28, n as u32).map_err(e)?;
-        for k in 0..3 {
-            let o = 0x30 + 0x20 * k;
-            fw::wr64(p, o + 0x10, CTX_SIZE[k]).map_err(e)?;
-            fw::wr32(p, o + 0x18, 4).map_err(e)?; // physAttr as NVIDIA's kernel side sent it
-            fw::wr16(p, o + 0x1c, k as u16).map_err(e)?; // MAIN, PM, PATCH
-            fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
-            fw::wr8(p, o + 0x1f, 1).map_err(e)?; // bNonmapped
-        }
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let a = g.mem.alloc(CTX_SIZE[k], 0x1000);
-            let placed = a.is_some_and(|a| fw::wr64(p, 0x30 + 0x20 * k, a).is_ok());
-            if let Some(a) = a {
-                pa[k] = a;
-            }
-            if !placed {
+            let Some(a) = g.mem.alloc(CTX_SIZE[k], 0x1000) else {
                 for (a, sz) in pa.into_iter().zip(CTX_SIZE) {
                     if a != 0 {
                         g.mem.free(a, sz);
                     }
                 }
                 return Ok(ST_NO_MEMORY);
+            };
+            pa[k] = a;
+        }
+        let mut pb = crate::ga10x_mem::params(0x230)?;
+        let p = &mut pb.get()[..0x230];
+        let e = |_| EINVAL;
+        fw::wr32(p, 0x00, 1).map_err(e)?; // engineType GR0
+        fw::wr32(p, 0x0c, client).map_err(e)?; // hChanClient
+        fw::wr32(p, 0x10, parent).map_err(e)?; // hObject: the channel
+        if let Some(root) = vas_root(g, client, g.objs.chan[c].h_vaspace) {
+            // Kernel-managed 0x90f1 VA space (OpenGL/EGL/Vulkan, no UVM): map all GR context
+            // buffers into `root` at an isolated per-TSG 40-bit VA region and promote them mapped.
+            const IDS: [u16; 10] = [0, 1, 2, 3, 4, 5, 6, 9, 10, 11];
+            let base_va = 0xe0_0000_0000u64 + (t as u64) * 0x0200_0000;
+            let mut cursor = base_va;
+            let mut n = 0usize;
+            for &id in &IDS {
+                let (buf_pa, buf_sz, sys) = match id {
+                    0 => (pa[0], CTX_SIZE[0], false),
+                    1 => (pa[1], fw::align_up(CTX_SIZE[1], 0x1000), false),
+                    2 => (pa[2], CTX_SIZE[2], false),
+                    _ => (
+                        g.gr_global_pa[id as usize],
+                        g.gr_global_size[id as usize],
+                        id == 9,
+                    ),
+                };
+                if buf_pa == 0 || buf_sz == 0 {
+                    continue;
+                }
+                // Privileged channels map UNRESTRICTED_PRIV_ACCESS_MAP (11) and leave
+                // PRIV_ACCESS_MAP (10) unmapped; non-privileged channels map PRIV_ACCESS_MAP
+                // (10) and leave UNRESTRICTED_PRIV_ACCESS_MAP (11) unmapped (exact 580.178.04
+                // `kgrctxMapGlobalCtxBuffer` / `kgrctxPromoteCtx`).
+                let unmapped = if g.objs.chan[c].privileged {
+                    id == 10
+                } else {
+                    id == 11
+                };
+                // Skip the unused priv-access-map entry once golden() has already initialized
+                // globals: sending physAddr=0, va=0, bInitialize=0, bNonmapped=1 fails 0x1f.
+                if unmapped && g.gr_global_init {
+                    continue;
+                }
+                let o = 0x30 + 0x20 * n;
+                let va = if unmapped {
+                    0
+                } else {
+                    let v = fw::align_up(cursor, 0x1_0000);
+                    let mut off = 0u64;
+                    while off < buf_sz {
+                        if let Err(err) = g.mem.map4k(root, v + off, buf_pa + off, sys) {
+                            for k in 0..3 {
+                                g.mem.free(pa[k], CTX_SIZE[k]);
+                            }
+                            return Err(err);
+                        }
+                        off += 0x1000;
+                    }
+                    cursor = v + fw::align_up(buf_sz, 0x1_0000);
+                    v
+                };
+                if matches!(id, 0 | 1 | 2) || (!g.gr_global_init && matches!(id, 9 | 10 | 11)) {
+                    fw::wr64(p, o, buf_pa).map_err(e)?;
+                    fw::wr64(p, o + 0x10, buf_sz).map_err(e)?;
+                    fw::wr32(p, o + 0x18, if sys { 5 } else { 4 }).map_err(e)?;
+                    fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
+                }
+                fw::wr64(p, o + 0x08, va).map_err(e)?;
+                fw::wr16(p, o + 0x1c, id).map_err(e)?;
+                fw::wr8(p, o + 0x1f, u8::from(unmapped)).map_err(e)?; // bNonmapped
+                n += 1;
+            }
+            g.mem.fb_flush();
+            let _ = g.mem.tlb_invalidate(root);
+            fw::wr32(p, 0x28, n as u32).map_err(e)?;
+        } else {
+            let mut n = 3usize;
+            if !g.gr_global_init {
+                for id in [9u16, 10, 11] {
+                    let g_pa = g.gr_global_pa[id as usize];
+                    if g_pa == 0 {
+                        continue;
+                    }
+                    let o = 0x30 + 0x20 * n;
+                    fw::wr64(p, o, g_pa).map_err(e)?;
+                    fw::wr64(p, o + 0x10, g.gr_global_size[id as usize]).map_err(e)?;
+                    fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
+                    fw::wr16(p, o + 0x1c, id).map_err(e)?;
+                    fw::wr8(p, o + 0x1e, 1).map_err(e)?;
+                    fw::wr8(p, o + 0x1f, 1).map_err(e)?;
+                    n += 1;
+                }
+            }
+            fw::wr32(p, 0x28, n as u32).map_err(e)?;
+            for k in 0..3 {
+                let o = 0x30 + 0x20 * k;
+                fw::wr64(p, o, pa[k]).map_err(e)?;
+                fw::wr64(p, o + 0x10, CTX_SIZE[k]).map_err(e)?;
+                fw::wr32(p, o + 0x18, 4).map_err(e)?; // physAttr as NVIDIA's kernel side sent it
+                fw::wr16(p, o + 0x1c, k as u16).map_err(e)?; // MAIN, PM, PATCH
+                fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
+                fw::wr8(p, o + 0x1f, 1).map_err(e)?; // bNonmapped
             }
         }
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
+            ga10x_gsp::error(
+                g.pci,
+                b"gr_object_alloc: promote failed (class, st, h_vaspace, chid)\0",
+                u64::from(class),
+                u64::from(st.unwrap_or(u32::MAX)),
+                u64::from(g.objs.chan[c].h_vaspace),
+                u64::from(g.objs.chan[c].chid),
+            );
             for k in 0..3 {
                 g.mem.free(pa[k], CTX_SIZE[k]);
             }
@@ -1089,9 +1358,39 @@ fn ptimer(g: &Ga10xGpu) -> u64 {
     }
 }
 
+/// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (`0xc36f_010a`):
+/// stores the 16-byte `NvNotification` slot index in the channel's error notifier
+/// (`kchannelUpdateWorkSubmitTokenNotifIndex_IMPL`).
+#[inline(never)]
+pub(crate) fn set_work_submit_token_notif_index(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    index: u32,
+) -> u32 {
+    if index == 0 {
+        return ST_INVALID_ARGUMENT;
+    }
+    if let Some(c) = g.objs.chan(client, object) {
+        let cap = if g.objs.chan[c].err_size != 0 {
+            g.objs.chan[c].err_size
+        } else {
+            0x1000
+        };
+        if index == u32::MAX || u64::from(index).saturating_mul(16).saturating_add(16) > cap {
+            return 0x5b; // NV_ERR_OUT_OF_RANGE
+        }
+        g.objs.chan[c].token_notif_idx = index;
+    } else if index == u32::MAX || u64::from(index).saturating_mul(16).saturating_add(16) > 0x1000 {
+        return 0x5b; // NV_ERR_OUT_OF_RANGE
+    }
+    0
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
-/// channel's error notifier, `NvNotification` slot `NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN` (1):
+/// channel's error notifier, `NvNotification` slot `token_notif_idx` (default 1 =
+/// `NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN`):
 /// timeStamp (PTIMER ns), info32 = token, info16 = 0, status = IN_PROGRESS | 0x7fff, the status written last. libcuda
 /// reads the token there and rings the doorbell only once it has it.
 #[inline(never)]
@@ -1109,16 +1408,22 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     }
     let token = u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
     if ch.err != 0 {
-        // NvNotification slot 1: timeStamp, info32, then info16 + status (written last)
+        // NvNotification slot `token_notif_idx`: timeStamp, info32, then info16 + status (written last)
+        let slot = if ch.token_notif_idx != 0 {
+            ch.token_notif_idx
+        } else {
+            1
+        };
+        let off = ch.err_off.saturating_add(u64::from(slot) * 16);
         let ns = ptimer(g);
         let mut rec = [0u8; 12];
         let _ = fw::wr64(&mut rec, 0, ns);
         let _ = fw::wr32(&mut rec, 8, token);
         let tail = 0xffff_0000u32.to_le_bytes();
         unsafe {
-            nv_rs_rmapi_os_kernel_write(ch.err, 16, rec.as_ptr(), rec.len());
+            nv_rs_rmapi_os_kernel_write(ch.err, off, rec.as_ptr(), rec.len());
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            nv_rs_rmapi_os_kernel_write(ch.err, 28, tail.as_ptr(), tail.len());
+            nv_rs_rmapi_os_kernel_write(ch.err, off + 12, tail.as_ptr(), tail.len());
         }
     }
     Some(token)
@@ -1394,7 +1699,13 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
 #[inline(never)]
 pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     if let Some(c) = g.objs.chan(client, object) {
+        let internal_tsg = g.objs.chan[c].internal_tsg;
         chan_release(g, c);
+        if internal_tsg != 0 {
+            if let Some(t) = g.objs.tsg(client, internal_tsg) {
+                tsg_release(g, t);
+            }
+        }
     }
     if let Some(i) = g
         .objs

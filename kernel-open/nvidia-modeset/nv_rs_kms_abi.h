@@ -206,6 +206,8 @@ struct nv_rs_kms_ops {
 						 u8 compressible, u32 flags);
 	struct nv_rs_kms_memory *(*import_memory)(struct nv_rs_kms_device *dev,
 						  u64 handle_id, u64 size);
+	struct nv_rs_kms_memory *(*import_memory_fd)(struct nv_rs_kms_device *dev,
+						     u32 fd, u64 size, u8 is_vidmem);
 	int (*export_memory)(struct nv_rs_kms_device *dev,
 			     struct nv_rs_kms_memory *mem, u64 *out_handle_id);
 	int (*export_memory_fd)(struct nv_rs_kms_device *dev,
@@ -233,7 +235,7 @@ struct nv_rs_kms_ops {
 				       u64 index, u64 wait_value,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
 				       struct nv_rs_kms_semsurf_waiter **out_waiter);
-	void (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *ss,
+	bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *ss,
 				      struct nv_rs_kms_semsurf_waiter *waiter);
 
 	int (*grant_permissions)(struct nv_rs_kms_device *dev,

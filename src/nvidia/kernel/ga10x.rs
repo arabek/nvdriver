@@ -57,6 +57,17 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 /// FECS_EVENT 0x17, PRIV_ACCESS_MAP 0x18), from GSP-RM.
 pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 
+/// One bound Display Context DMA hash-table entry in `disp_instmem_pa`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DispInstBind {
+    pub used: bool,
+    pub client: u32,
+    pub ctxdma: u32,
+    pub chn_num: u32,
+    pub hash_slot: u16,
+    pub inst_32b_idx: u16,
+}
+
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
@@ -81,6 +92,11 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// Display instance memory (64 KiB VRAM, registered via `0x2080_0a49`).
+    pub disp_instmem_pa: u64,
+    /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
+    pub disp_binds: [DispInstBind; 1024],
+    pub disp_next_inst_idx: u16,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
@@ -216,9 +232,43 @@ impl Ga10xGpu {
         })
     }
 
+    /// Duplicates an existing GSP-RM object `(src_client, src_object)` into `(client, parent, object)`
+    /// via `NV_VGPU_MSG_FUNCTION_DUP_OBJECT` (`0x15`, 28-byte payload).
+    #[inline(never)]
+    pub fn rm_dup_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        use nv_rs_core::gpu::gsp_rpc::{func as rpc_func, DUP_OBJECT_PAYLOAD_BYTES};
+        let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
+        for (o, v) in [
+            (0usize, client),
+            (4, parent),
+            (8, object),
+            (12, src_client),
+            (16, src_object),
+            (20, flags),
+            (24, 0),
+        ] {
+            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+        }
+        let (res, _) = self.rpc_scratch(rpc_func::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        Ok(if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 24).unwrap_or(0x40)
+        })
+    }
+
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
     #[inline(never)]
-    fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
+    pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         match self.rm_control(c, s, cmd, params)? {
             0 => Ok(()),
@@ -368,6 +418,31 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;
+        // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
+        // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
+        if let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000) {
+            let _ = self.mem.fill(pa, 0, 0x1_0000);
+            self.mem.fb_flush();
+            let mut p = [0u8; 24];
+            let _ = fw::wr64(&mut p, 0x00, pa);
+            let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
+            let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+            let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+            let rc = self.internal_control(0x2080_0a49, &mut p);
+            ga10x_gsp::note(
+                self.pci,
+                b"display instmem: pa, size, rc\0",
+                pa,
+                0x1_0000,
+                rc.err().unwrap_or(0) as u64,
+                0,
+            );
+            if rc.is_ok() {
+                self.disp_instmem_pa = pa;
+            } else {
+                self.mem.free(pa, 0x1_0000);
+            }
+        }
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
@@ -383,6 +458,10 @@ impl Ga10xGpu {
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
             self.mem.free(pa, sz);
+        }
+        if self.disp_instmem_pa != 0 {
+            self.mem.free(self.disp_instmem_pa, 0x1_0000);
+            self.disp_instmem_pa = 0;
         }
         self.mem.fini();
         if !self.gsp.is_null() {

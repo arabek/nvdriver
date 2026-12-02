@@ -284,6 +284,180 @@ const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
     handler: 0,
 };
 
+/// 580.178.04 open-RM `DispObject` (`0x36aa0b`) and `DispCommon` (`0x41f4f2`) controls
+/// extracted from `__nvoc_exported_method_def_DispObject` / `DispCommon` in stock
+/// `nv-kernel.o_binary` (used by `nvidia-modeset.ko` on GSP-RM desktop GPUs).
+const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
+    ControlMethod {
+        class: 0x41f4f2,
+        id: 0x0073_02a0,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 48,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x41f4f2,
+        id: 0x0073_136a,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 64,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0115,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0116,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0117,
+        flags: 0x40,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0118,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 24,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0119,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0202,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 20,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0203,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 24,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0204,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 24,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0205,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0206,
+        flags: 0x40,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020a,
+        flags: 0x00,
+        access_right: 0,
+        param_size: 28,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020b,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020c,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_020d,
+        flags: 0x40,
+        access_right: 0,
+        param_size: 16,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0422,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 76,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0423,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 76,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0457,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 20,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0x5070_0709,
+        flags: 0x48,
+        access_right: 0,
+        param_size: 8,
+        handler: 0,
+    },
+    ControlMethod {
+        class: 0x36aa0b,
+        id: 0xc370_0401,
+        flags: 0x44,
+        access_right: 0,
+        param_size: 20,
+        handler: 0,
+    },
+];
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
@@ -293,6 +467,9 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
         }
     }
     if let Some(method) = METHODS.iter().find(|method| method.id == cmd) {
+        return Some(method);
+    }
+    if let Some(method) = OPEN_RM_DISP_METHODS.iter().find(|method| method.id == cmd) {
         return Some(method);
     }
     match cmd {
@@ -440,6 +617,54 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.resources[slot] = Some(dup);
         Ok(dup.object())
+    }
+
+    /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
+    /// `0x00da_0001`) under `(dst_client, dst_parent)` without requiring an active source
+    /// handle in another client.
+    pub fn alloc_internal_resource(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        let Some(dst_client_slot) = self.client_slot(dst_client) else {
+            return Err(status::INVALID_CLIENT);
+        };
+        if !self.object_exists(dst_client, dst_parent) {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        let handle = if *dst_handle == 0 {
+            self.generate_resource_handle(dst_client_slot)?
+        } else {
+            if *dst_handle == dst_client
+                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
+            {
+                return Err(status::INVALID_OBJECT_HANDLE);
+            }
+            if self.object_exists(dst_client, *dst_handle) {
+                return Err(status::INSERT_DUPLICATE_NAME);
+            }
+            *dst_handle
+        };
+        *dst_handle = handle;
+        let Some(slot) = self.resources.alloc_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        let res = Resource {
+            client: dst_client,
+            handle,
+            parent: dst_parent,
+            class,
+            internal_class: class,
+            high_priority: false,
+            invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
+        };
+        self.resources[slot] = Some(res);
+        Ok(res.object())
     }
 
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
@@ -1243,6 +1468,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
+            0x0102 => client::cpu_info(params),
+            0x0204 => client::device_ids(system, params),
+            0x0301 => client::gsync_attached_ids(params),
             client::CMD_ID_INFO => client::id_info(system, params),
             client::CMD_ID_INFO_V2 => client::id_info_v2(system, params),
             client::CMD_PROBED_IDS => client::probed_ids(system, params),

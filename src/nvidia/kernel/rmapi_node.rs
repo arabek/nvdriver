@@ -8,7 +8,7 @@
 //! on these paths touches a device.
 /// The operating-system side of memory objects (`rmapi::memory::OsMemory`).
 #[path = "rmapi_memory.rs"]
-mod memory_os;
+pub(crate) mod memory_os;
 
 use crate::protocol;
 #[cfg(not(nv_rs_edu_guest))]
@@ -430,6 +430,45 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
             } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
             _ => None,
         }
+    }
+}
+
+/// Returns `Entry::instance` for `(client, handle)` from `RMAPI_NODE_PTR` (e.g. display
+/// channel instance for `nvidia_rs_modeset.ko` `modeset_gsp_bind_ctxdma`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_class_instance(client: u32, handle: u32) -> u32 {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() {
+            return 0;
+        }
+        (&*RMAPI_NODE_PTR)
+            .classes
+            .find(client, handle)
+            .map_or(0, |e| e.instance)
+    }
+}
+
+/// Registers a `nvidia_rs_modeset.ko` VRAM scanout buffer in `RMAPI_NODE_PTR` so
+/// `0x3d05`/`0x3d06` (`EXPORT_OBJECT_TO_FD`/`IMPORT_OBJECT_FROM_FD`) can share it with
+/// Wayland/GBM clients. Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn register_modeset_video_mem(
+    client: u32,
+    device: u32,
+    handle: u32,
+    gpu_id: u32,
+    offset: u64,
+    bytes: u64,
+    pte_kind: u8,
+) -> u32 {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() {
+            return 0x56;
+        }
+        (&mut *RMAPI_NODE_PTR)
+            .register_external_video_memory(client, device, handle, gpu_id, offset, bytes, pte_kind)
+            .0
     }
 }
 

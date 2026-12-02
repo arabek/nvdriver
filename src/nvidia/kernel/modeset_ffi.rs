@@ -872,9 +872,21 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::gsp_route::modeset_gsp_register_mem(
+        let rc = crate::gsp_route::modeset_gsp_register_mem(
             gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
-        )
+        );
+        if rc == 0 && (h_class == 0 || h_class == 0x0040) {
+            let _ = crate::rmapi_node::register_modeset_video_mem(
+                h_client,
+                h_device,
+                h_memory,
+                gpu_id,
+                phys_addr,
+                size,
+                pte_kind as u8,
+            );
+        }
+        rc
     }
     #[cfg(nv_rs_edu_guest)]
     {

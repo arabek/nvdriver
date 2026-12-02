@@ -159,17 +159,30 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Sleeping poll for up to `us` microseconds (process context).
+/// Sleeping poll for up to `us` microseconds (process context): brief spin for the first 250 us
+/// so fast GSP-RM RPCs complete without scheduler sleep latency, then `sleep_us(20)`.
 pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let end = now_ns() + us * 1000;
+    let start = now_ns();
+    let spin_end = start + 250_000;
+    let end = start + us * 1000;
     loop {
         if cond() {
             return true;
         }
-        if now_ns() > end {
+        let now = now_ns();
+        if now > end {
             return cond();
         }
-        sleep_us(20);
+        if now < spin_end {
+            for _ in 0..16 {
+                core::hint::spin_loop();
+                if cond() {
+                    return true;
+                }
+            }
+        } else {
+            sleep_us(20);
+        }
     }
 }
 
@@ -414,6 +427,10 @@ pub(crate) struct Ga10xGsp {
     logs: [DmaBuf; 3],
     rmargs: DmaBuf,
     shm: DmaBuf,
+    /// Direct coherent CPU mapping of `shm` for lockless CMDQ/MSGQ polling and element copies.
+    /// Cleared in `free_all()` before `self.shm.free(...)`.
+    shm_cpu: *mut u8,
+    shm_bytes: usize,
     /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
     sysmem_flush: DmaBuf,
@@ -936,9 +953,72 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_image;
+        use nv_rs_core::gpu::{gsp_boot::GspFirmwareChipFamily, gsp_image};
         let abi = crate::gsp_bringup::gsp_abi();
         let mut last_rc = EOPNOTSUPP;
+        // Prefer the active `driver_version=` container first (`nvidia/<ver>/gsp_*.bin`) so
+        // minor 580.x/620.x system updates resolve their matching GSP-RM firmware automatically.
+        let mut ver_buf = [0u8; 64];
+        let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
+        let tail: Option<&[u8]> = match self.fw_family {
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100 => Some(b"/gsp_tu10x.bin\0"),
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y => Some(b"/gsp_ga10x.bin\0"),
+            GspFirmwareChipFamily::Null => None,
+        };
+        if ver_len > 0 {
+            if let Some(tail) = tail {
+                let prefix = b"nvidia/";
+                if prefix.len() + ver_len + tail.len() <= 96 {
+                    let mut path = [0u8; 96];
+                    let mut pos = 0usize;
+                    let mut i = 0usize;
+                    while i < prefix.len() {
+                        path[pos] = prefix[i];
+                        pos += 1;
+                        i += 1;
+                    }
+                    let mut j = 0usize;
+                    while j < ver_len {
+                        path[pos] = ver_buf[j];
+                        pos += 1;
+                        j += 1;
+                    }
+                    let mut k = 0usize;
+                    while k < tail.len() {
+                        path[pos] = tail[k];
+                        pos += 1;
+                        k += 1;
+                    }
+                    let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
+                    let rc = unsafe {
+                        nv_rs_firmware_request(
+                            self.pci,
+                            path.as_ptr(),
+                            &mut data,
+                            &mut size,
+                            &mut handle,
+                        )
+                    };
+                    if rc == 0 && !data.is_null() {
+                        let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
+                        unsafe { nv_rs_firmware_release(handle) };
+                        return r;
+                    }
+                    if !handle.is_null() {
+                        unsafe { nv_rs_firmware_release(handle) };
+                    }
+                    last_rc = if rc != 0 { rc } else { EIO };
+                }
+            }
+        }
         for release in gsp_image::releases_for_abi(abi) {
             let Some(name) = gsp_image::firmware_filename_cstr_for_release(self.fw_family, *release)
             else {
@@ -984,7 +1064,17 @@ impl Ga10xGsp {
     #[inline(never)]
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         let elf = GspFirmware::parse(file).map_err(|_| EINVAL)?;
-        if !elf.validate_version(GSP_RM_VERSION)
+        let mut ver_buf = [0u8; 64];
+        let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
+        let dyn_ok = ver_len > 0
+            && core::str::from_utf8(&ver_buf[..ver_len])
+                .ok()
+                .is_some_and(|v| {
+                    (v.starts_with("580.") || v.starts_with("620.")) && elf.validate_version(v)
+                });
+        if !dyn_ok
+            && !elf.validate_version(GSP_RM_VERSION)
+            && !elf.validate_version("580.196.07")
             && !elf.validate_version("620.70.06")
             && !elf.validate_version("620.73.04")
         {
@@ -1067,6 +1157,13 @@ impl Ga10xGsp {
         self.queues = fw::Queues::new(QUEUE_BYTES);
         self.shm
             .alloc_into(&mut self.dma, self.queues.total_bytes())?;
+        if let Ok((cpu, bytes)) = unsafe {
+            self.dma
+                .shared_cpu_ptr(&self.shm.backing, &self.shm.mapping)
+        } {
+            self.shm_cpu = cpu;
+            self.shm_bytes = bytes;
+        }
         self.rmargs.alloc_into(&mut self.dma, GSP_PAGE)?;
         fw::write_libos_arg(
             args,
@@ -1099,6 +1196,86 @@ impl Ga10xGsp {
     }
 
     // ---- RPC transport (nouveau r535/rpc.c) ----
+
+    #[inline]
+    fn shm_rd32(&self, off: u64) -> u32 {
+        if !self.shm_cpu.is_null() && (off & 3) == 0 && (off as usize) + 4 <= self.shm_bytes {
+            let v = unsafe { ptr::read_volatile(self.shm_cpu.add(off as usize).cast::<u32>()) };
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            return v;
+        }
+        self.shm.rd32(&self.dma, off)
+    }
+
+    #[inline]
+    fn shm_wr32(&self, off: u64, val: u32) -> Result<(), i32> {
+        if !self.shm_cpu.is_null() && (off & 3) == 0 && (off as usize) + 4 <= self.shm_bytes {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            unsafe {
+                ptr::write_volatile(self.shm_cpu.add(off as usize).cast::<u32>(), val);
+            }
+            return Ok(());
+        }
+        self.shm.wr32(&self.dma, off, val)
+    }
+
+    #[inline(never)]
+    fn shm_copy_fast(dst: *mut u8, src: *const u8, len: usize) {
+        let mut i = 0usize;
+        while i + 8 <= len {
+            unsafe {
+                let v = core::hint::black_box(ptr::read_unaligned(src.add(i).cast::<u64>()));
+                ptr::write_unaligned(dst.add(i).cast::<u64>(), v);
+            }
+            i += 8;
+        }
+        while i < len {
+            unsafe {
+                let v = core::hint::black_box(ptr::read(src.add(i)));
+                ptr::write(dst.add(i), v);
+            }
+            i += 1;
+        }
+    }
+
+    fn shm_write(&mut self, off: u64, src: &[u8]) -> Result<(), i32> {
+        if !self.shm_cpu.is_null()
+            && (off as usize)
+                .checked_add(src.len())
+                .is_some_and(|end| end <= self.shm_bytes)
+        {
+            if !src.is_empty() {
+                Self::shm_copy_fast(
+                    unsafe { self.shm_cpu.add(off as usize) },
+                    src.as_ptr(),
+                    src.len(),
+                );
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
+        self.shm.write(&mut self.dma, off, src)
+    }
+
+    fn shm_read(&mut self, off: u64, dst: &mut [u8]) -> Result<(), i32> {
+        if !self.shm_cpu.is_null()
+            && (off as usize)
+                .checked_add(dst.len())
+                .is_some_and(|end| end <= self.shm_bytes)
+        {
+            if !dst.is_empty() {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                Self::shm_copy_fast(
+                    dst.as_mut_ptr(),
+                    unsafe { self.shm_cpu.add(off as usize) },
+                    dst.len(),
+                );
+            }
+            return Ok(());
+        }
+        self.shm.read(&mut self.dma, off, dst)
+    }
+
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
         if payload.len() > fw::MAX_RPC_PAYLOAD {
@@ -1119,7 +1296,7 @@ impl Ga10xGsp {
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
         let q = self.queues;
         let cnt = q.count;
-        let mut wptr = self.shm.rd32(&self.dma, q.cmdq_write_ptr());
+        let mut wptr = self.shm_rd32(q.cmdq_write_ptr());
         if wptr >= cnt {
             return Err(EIO);
         }
@@ -1127,7 +1304,7 @@ impl Ga10xGsp {
         while left > 0 {
             let end = now_ns() + 1_000_000_000;
             let free = loop {
-                let rptr = self.shm.rd32(&self.dma, q.cmdq_read_ptr()) % cnt;
+                let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
                 let mut free = rptr + cnt - wptr - 1;
                 if free >= cnt {
                     free -= cnt;
@@ -1143,8 +1320,7 @@ impl Ga10xGsp {
             let step = free.min(cnt - wptr);
             let size = left.min(step as usize * GSP_PAGE as usize);
             let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
-            self.shm
-                .write(&mut self.dma, q.cmdq_entry(wptr), &elem[off..off + size])?;
+            self.shm_write(q.cmdq_entry(wptr), &elem[off..off + size])?;
             wptr += (size as u64).div_ceil(GSP_PAGE) as u32;
             if wptr == cnt {
                 wptr = 0;
@@ -1152,15 +1328,15 @@ impl Ga10xGsp {
             off += size;
             left -= size;
         }
-        self.shm.wr32(&self.dma, q.cmdq_write_ptr(), wptr)?;
+        self.shm_wr32(q.cmdq_write_ptr(), wptr)?;
         self.wr(GSP + 0xc00, 0); // NV_PGSP_QUEUE_HEAD(0): the doorbell
         Ok(())
     }
 
     fn msgq_used(&self) -> u32 {
         let q = self.queues;
-        let w = self.shm.rd32(&self.dma, q.msgq_write_ptr()) % q.count;
-        let r = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
+        let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
+        let r = self.shm_rd32(q.msgq_read_ptr()) % q.count;
         (w + q.count - r) % q.count
     }
 
@@ -1173,10 +1349,9 @@ impl Ga10xGsp {
             return Ok(None);
         }
         let q = self.queues;
-        let rptr = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
+        let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
-        self.shm
-            .read(&mut self.dma, q.msgq_entry(rptr), &mut head)?;
+        self.shm_read(q.msgq_entry(rptr), &mut head)?;
         let rpc = match fw::RpcReply::parse(&head[fw::ELEMENT_HEADER_BYTES..]) {
             Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - fw::ELEMENT_HEADER_BYTES => r,
             _ => return self.drop_message(rptr, &head),
@@ -1191,17 +1366,14 @@ impl Ga10xGsp {
         let total = (q.count - rptr) as usize * GSP_PAGE as usize - fw::ELEMENT_HEADER_BYTES;
         let first = len.min(total);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        self.shm.read(
-            &mut self.dma,
+        self.shm_read(
             q.msgq_entry(rptr) + fw::ELEMENT_HEADER_BYTES as u64,
             &mut elem[..first],
         )?;
         if first < len {
-            self.shm
-                .read(&mut self.dma, q.msgq_entry(0), &mut elem[first..len])?;
+            self.shm_read(q.msgq_entry(0), &mut elem[first..len])?;
         }
-        self.shm
-            .wr32(&self.dma, q.msgq_read_ptr(), (rptr + pages) % q.count)?;
+        self.shm_wr32(q.msgq_read_ptr(), (rptr + pages) % q.count)?;
         Ok(Some(rpc))
     }
 
@@ -1233,8 +1405,7 @@ impl Ga10xGsp {
             u64::from(elem_pages),
             u64::from(rptr),
         );
-        self.shm
-            .wr32(&self.dma, q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
+        self.shm_wr32(q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
         Ok(None)
     }
 
@@ -1269,10 +1440,10 @@ impl Ga10xGsp {
             if left == 0 {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
                 let q = self.queues;
-                let cmd_r = u64::from(self.shm.rd32(&self.dma, q.cmdq_read_ptr()));
-                let cmd_w = u64::from(self.shm.rd32(&self.dma, q.cmdq_write_ptr()));
-                let msg_r = u64::from(self.shm.rd32(&self.dma, q.msgq_read_ptr()));
-                let msg_w = u64::from(self.shm.rd32(&self.dma, q.msgq_write_ptr()));
+                let cmd_r = u64::from(self.shm_rd32(q.cmdq_read_ptr()));
+                let cmd_w = u64::from(self.shm_rd32(q.cmdq_write_ptr()));
+                let msg_r = u64::from(self.shm_rd32(q.msgq_read_ptr()));
+                let msg_w = u64::from(self.shm_rd32(q.msgq_write_ptr()));
                 self.error(
                     b"rpc timeout (fn, seq, cmdq r|w, msgq r|w)\0",
                     u64::from(function),
@@ -2127,6 +2298,8 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn free_all(&mut self) {
+        self.shm_cpu = ptr::null_mut();
+        self.shm_bytes = 0;
         let dma = &mut self.dma;
         for hs in [
             &mut self.booter_load,

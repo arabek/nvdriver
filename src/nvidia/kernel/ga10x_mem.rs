@@ -22,10 +22,51 @@ use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
+    fn nv_rs_ga10x_bar0_write_vram_ptes(
+        pci: *mut c_void,
+        offset: u64,
+        phys_start: u64,
+        step_bytes: u64,
+        flags: u64,
+        count: u32,
+    ) -> i32;
+    fn nv_rs_ga10x_bar0_write_sysmem_ptes(
+        pci: *mut c_void,
+        offset: u64,
+        dmas: *const u64,
+        flags: u64,
+        count: u32,
+    ) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
+    fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
+    fn nv_rs_pci_bar1_wc_write_words(
+        pci: *mut c_void,
+        rel_off: u64,
+        words: *const u32,
+        count: u32,
+    ) -> i32;
+    fn nv_rs_pci_bar1_wc_fill32(pci: *mut c_void, rel_off: u64, value: u32, count: u32) -> i32;
+    fn nv_rs_pci_bar1_wc_write_vram_ptes(
+        pci: *mut c_void,
+        rel_off: u64,
+        phys_start: u64,
+        step_bytes: u64,
+        flags: u64,
+        count: u32,
+    ) -> i32;
+    fn nv_rs_pci_bar1_wc_write_sysmem_ptes(
+        pci: *mut c_void,
+        rel_off: u64,
+        dmas: *const u64,
+        flags: u64,
+        count: u32,
+    ) -> i32;
 }
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
@@ -67,6 +108,8 @@ pub(crate) struct Ga10xMem {
     pub int_peak: u64,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
+    pt_wc: bool,
 }
 
 impl Ga10xMem {
@@ -98,9 +141,25 @@ impl Ga10xMem {
     }
 
     pub fn fini(&mut self) {
+        if self.pt_wc {
+            unsafe { nv_rs_pci_bar1_wc_unmap(self.regs.0) };
+            self.pt_wc = false;
+        }
         if !self.map.is_null() {
             crate::ga10x_gsp::free(self.map.cast());
             self.map = core::ptr::null_mut();
+        }
+    }
+
+    #[inline(always)]
+    fn pt_wc_off(&self, fb: u64, bytes: u64) -> Option<u64> {
+        if self.pt_wc
+            && fb >= self.int_floor
+            && fb.checked_add(bytes).is_some_and(|end| end <= self.int_top)
+        {
+            Some(fb - self.int_floor)
+        } else {
+            None
         }
     }
 
@@ -126,12 +185,57 @@ impl Ga10xMem {
         self.regs.wr(a, v);
     }
 
+    /// Writes `words` sequentially within a single 64 KiB BAR0 window (or via BAR1 WC when in kernel pool).
+    pub fn wr32_words(&self, fb: u64, words: &[u32]) {
+        if words.is_empty() {
+            return;
+        }
+        if let Some(rel) = self.pt_wc_off(fb, (words.len() as u64) * 4) {
+            if unsafe {
+                nv_rs_pci_bar1_wc_write_words(self.regs.0, rel, words.as_ptr(), words.len() as u32)
+            } == 0
+            {
+                return;
+            }
+        }
+        let a = self.window(fb);
+        for (i, &w) in words.iter().enumerate() {
+            self.regs.wr(a + (i as u32) * 4, w);
+        }
+    }
+
+    /// `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`): flushes PRAMIN/BAR0/BAR1-WC writes to VRAM so Display FE
+    /// and GPU engines observe updated instance memory and page tables immediately.
+    pub fn fb_flush(&self) {
+        self.regs.wr(0x7_0000, 1);
+        for _ in 0..1000 {
+            if self.regs.rd(0x7_0000) & 3 == 0 {
+                break;
+            }
+        }
+    }
+
     pub fn rd64(&self, fb: u64) -> u64 {
+        if (fb & 7) == 0 {
+            if let Some(rel) = self.pt_wc_off(fb, 8) {
+                let mut v = 0u64;
+                if unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, rel, &mut v) } == 0 {
+                    return v;
+                }
+            }
+        }
         let a = self.window(fb);
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
     }
 
     pub fn wr64(&self, fb: u64, v: u64) {
+        if (fb & 7) == 0 {
+            if let Some(rel) = self.pt_wc_off(fb, 8) {
+                if unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, v) } == 0 {
+                    return;
+                }
+            }
+        }
         let a = self.window(fb);
         self.regs.wr(a, v as u32);
         self.regs.wr(a + 4, (v >> 32) as u32);
@@ -140,6 +244,15 @@ impl Ga10xMem {
     /// `bytes` (4-byte multiple) of `v` from `fb`.
     #[inline(never)]
     pub fn fill(&self, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
+        if bytes > 0 && bytes <= u64::from(u32::MAX) * 4 {
+            if let Some(rel) = self.pt_wc_off(fb, bytes) {
+                if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, v, (bytes / 4) as u32) }
+                    == 0
+                {
+                    return Ok(());
+                }
+            }
+        }
         while bytes > 0 {
             let a = self.window(fb);
             let n = bytes.min(0x10_0000 - (fb & 0xffff));
@@ -152,6 +265,102 @@ impl Ga10xMem {
             bytes -= n;
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn write_vram_ptes(
+        &self,
+        pt: u64,
+        start_idx: u64,
+        phys_start: u64,
+        step_bytes: u64,
+        flags: u64,
+        count: u64,
+    ) -> Result<(), i32> {
+        if count == 0 {
+            return Ok(());
+        }
+        let dst = pt + start_idx * 8;
+        if let Some(rel) = self.pt_wc_off(dst, count * 8) {
+            let rc = unsafe {
+                nv_rs_pci_bar1_wc_write_vram_ptes(
+                    self.regs.0,
+                    rel,
+                    phys_start,
+                    step_bytes,
+                    flags,
+                    count as u32,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        let pt_bar0 = self.window(pt);
+        let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
+        let rc = unsafe {
+            nv_rs_ga10x_bar0_write_vram_ptes(
+                self.regs.0,
+                a,
+                phys_start,
+                step_bytes,
+                flags,
+                count as u32,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    #[inline(never)]
+    fn write_sysmem_ptes(
+        &self,
+        pt: u64,
+        start_idx: u64,
+        dmas: &[u64],
+        flags: u64,
+    ) -> Result<(), i32> {
+        let count = dmas.len() as u64;
+        if count == 0 {
+            return Ok(());
+        }
+        let dst = pt + start_idx * 8;
+        if let Some(rel) = self.pt_wc_off(dst, count * 8) {
+            let rc = unsafe {
+                nv_rs_pci_bar1_wc_write_sysmem_ptes(
+                    self.regs.0,
+                    rel,
+                    dmas.as_ptr(),
+                    flags,
+                    count as u32,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        let pt_bar0 = self.window(pt);
+        let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
+        let rc = unsafe {
+            nv_rs_ga10x_bar0_write_sysmem_ptes(self.regs.0, a, dmas.as_ptr(), flags, count as u32)
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    #[inline(never)]
+    fn zero_ptes(&self, pt: u64, start_idx: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let dst = pt + start_idx * 8;
+        if let Some(rel) = self.pt_wc_off(dst, count * 8) {
+            if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, 0, (count as u32) * 2) } == 0 {
+                return;
+            }
+        }
+        let pt_bar0 = self.window(pt);
+        let a = pt_bar0 + (start_idx as u32) * 8;
+        let _ =
+            unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), 0, (count as u32) * 2) };
     }
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----
@@ -335,6 +544,22 @@ impl Ga10xMem {
             return Err(e);
         }
         self.bar1_mapped = len;
+        if self.int_top <= len {
+            let wc_rc = unsafe {
+                nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)
+            };
+            if wc_rc == 0 {
+                self.pt_wc = true;
+            }
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"BAR1 PT pool WC map (floor, bytes, rc)\0",
+                self.int_floor,
+                self.int_top - self.int_floor,
+                wc_rc as u64,
+                0,
+            );
+        }
         crate::ga10x_gsp::note(
             self.regs.0,
             b"BAR1 window: VRAM 1:1 (bytes, PD2, PD1, PD0)\0",
@@ -443,20 +668,274 @@ impl Ga10xMem {
     /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
     #[inline(never)]
     pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
+        self.map4k_kind(root, va, pa, sys, 0)
+    }
+
+    /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va`, creating missing directories, and returns PD0 PA.
+    #[inline(never)]
+    fn ensure_pd0(&mut self, root: u64, va: u64) -> Result<u64, i32> {
         let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
         let pd1 = self
             .pde_child(pd2, ((va >> 38) & 0x1ff) * 8)
             .ok_or(ENOMEM)?;
-        let pd0 = self
-            .pde_child(pd1, ((va >> 29) & 0x1ff) * 8)
-            .ok_or(ENOMEM)?;
-        let pt = self
-            .pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)
-            .ok_or(ENOMEM)?;
-        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 0
-        let pte = (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 };
-        self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
+        self.pde_child(pd1, ((va >> 29) & 0x1ff) * 8).ok_or(ENOMEM)
+    }
+
+    /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va` without allocating; returns `None` if absent.
+    #[inline(never)]
+    fn find_pd0(&self, root: u64, va: u64) -> Option<u64> {
+        let walk = |table: u64, off: u64| -> Option<u64> {
+            let e = self.rd64(table + off);
+            if (e >> 1) & 3 != 0 {
+                Some(((e >> 8) & ((1 << 46) - 1)) << 12)
+            } else {
+                None
+            }
+        };
+        let pd2 = walk(root, ((va >> 47) & 3) * 8)?;
+        let pd1 = walk(pd2, ((va >> 38) & 0x1ff) * 8)?;
+        walk(pd1, ((va >> 29) & 0x1ff) * 8)
+    }
+
+    /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 4 KiB Small-PT at `pd0 + slot_off + 8`.
+    #[inline(never)]
+    fn demote_2m_to_4k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
+        let low = self.rd64(pd0 + slot_off);
+        let small_pt = self.pde_child(pd0, slot_off + 8).ok_or(ENOMEM)?;
+        if (low & 1) != 0 {
+            let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
+            let flags = low & !0x003f_ffff_ffff_ff00u64;
+            self.write_vram_ptes(small_pt, 0, base_pa, 0x1000, flags, 512)?;
+            self.wr64(pd0 + slot_off, 0);
+        }
+        Ok(small_pt)
+    }
+
+    /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 64 KiB Big-PT at `pd0 + slot_off`.
+    #[inline(never)]
+    fn demote_2m_to_64k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
+        let low = self.rd64(pd0 + slot_off);
+        let big_pt = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        if (low & 1) != 0 {
+            let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
+            let flags = low & !0x003f_ffff_ffff_ff00u64;
+            self.write_vram_ptes(big_pt, 0, base_pa, 0x1_0000, flags, 32)?;
+        }
+        self.wr64(pd0 + slot_off, pde_vid(big_pt));
+        Ok(big_pt)
+    }
+
+    /// Demotes one valid 64 KiB Big-PT entry (`big_idx` in `0..32`) into 16 × 4 KiB Small-PT entries.
+    #[inline(never)]
+    fn demote_64k_to_4k(&self, big_pt: u64, small_pt: u64, big_idx: u64) -> Result<(), i32> {
+        let entry = self.rd64(big_pt + big_idx * 8);
+        if (entry & 1) != 0 {
+            let base_pa = ((entry >> 8) & ((1 << 46) - 1)) << 12;
+            let flags = entry & !0x003f_ffff_ffff_ff00u64;
+            self.write_vram_ptes(small_pt, big_idx * 16, base_pa, 0x1000, flags, 16)?;
+            self.wr64(big_pt + big_idx * 8, 0);
+        }
         Ok(())
+    }
+
+    /// Ensures the Small-PT for `cur_va` exists and has no overlapping 2 MiB / 64 KiB entries in `[pt_idx .. pt_idx + chunk)`.
+    #[inline(never)]
+    fn prepare_small_pt(
+        &mut self,
+        root: u64,
+        cur_va: u64,
+        pt_idx: u64,
+        chunk: u64,
+    ) -> Result<u64, i32> {
+        let pd0 = self.ensure_pd0(root, cur_va)?;
+        let slot_off = ((cur_va >> 21) & 0xff) * 16;
+        let low = self.rd64(pd0 + slot_off);
+        if (low & 1) != 0 {
+            return self.demote_2m_to_4k(pd0, slot_off);
+        }
+        let small_pt = self.pde_child(pd0, slot_off + 8).ok_or(ENOMEM)?;
+        if (low >> 1) & 3 != 0 {
+            let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
+            let b0 = pt_idx >> 4;
+            let b1 = (pt_idx + chunk - 1) >> 4;
+            for bi in b0..=b1 {
+                self.demote_64k_to_4k(big_pt, small_pt, bi)?;
+            }
+        }
+        Ok(small_pt)
+    }
+
+    /// Maps one 4 KiB page at `va` with explicit MMU v2 PTE `kind` (bits 63:56; e.g. `0x06`
+    /// `NV_MMU_PTE_KIND_GENERIC_MEMORY` on Ampere for block-linear / generic surfaces).
+    #[inline(never)]
+    pub fn map4k_kind(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        sys: bool,
+        kind: u8,
+    ) -> Result<(), i32> {
+        let pt_idx = (va >> 12) & 0x1ff;
+        let pt = self.prepare_small_pt(root, va, pt_idx, 1)?;
+        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 63:56
+        let pte = (pa >> 4)
+            | 1
+            | if sys { (2 << 1) | (1 << 3) } else { 0 }
+            | (u64::from(kind) << 56);
+        self.wr64(pt + pt_idx * 8, pte);
+        Ok(())
+    }
+
+    /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
+    /// 2 MiB huge pages (PD0 low leaf PTE) and 64 KiB big pages (PD0 low Big-PT) wherever aligned,
+    /// falling back to 4 KiB Small-PT entries for unaligned head/tail regions.
+    #[inline(never)]
+    pub fn map4k_range_vram(
+        &mut self,
+        root: u64,
+        va: u64,
+        phys_start: u64,
+        pages_n: u64,
+        kind: u8,
+    ) -> Result<(), i32> {
+        let flags = 1u64 | (u64::from(kind) << 56);
+        let mut done = 0u64;
+        while done < pages_n {
+            let cur_va = va + (done << 12);
+            let cur_pa = phys_start + (done << 12);
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let slot_rem = (pages_n - done).min(512 - pt_idx);
+            let pd0 = self.ensure_pd0(root, cur_va)?;
+            let slot_off = ((cur_va >> 21) & 0xff) * 16;
+            let low = self.rd64(pd0 + slot_off);
+            let high = self.rd64(pd0 + slot_off + 8);
+
+            // Fast path 1: 2 MiB huge page in PD0 low 8 bytes (0 PT allocs, 1 GPU TLB entry).
+            if pt_idx == 0
+                && slot_rem == 512
+                && (cur_pa & 0x1f_ffff) == 0
+                && high == 0
+                && (low == 0 || (low & 1) != 0)
+            {
+                self.wr64(pd0 + slot_off, (cur_pa >> 4) | flags);
+                done += 512;
+                continue;
+            }
+
+            // Fast path 2: 64 KiB big pages in PD0 low Big-PT (32 entries/PD0, 16x fewer TLB entries).
+            if (pt_idx & 0xf) == 0 && slot_rem >= 16 && (cur_pa & 0xffff) == 0 {
+                let n_big = slot_rem >> 4;
+                let big_idx = pt_idx >> 4;
+                let big_pt = if (low & 1) != 0 {
+                    self.demote_2m_to_64k(pd0, slot_off)?
+                } else if (low >> 1) & 3 != 0 {
+                    ((low >> 8) & ((1 << 46) - 1)) << 12
+                } else {
+                    let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+                    self.wr64(pd0 + slot_off, pde_vid(p));
+                    p
+                };
+                if (high >> 1) & 3 != 0 {
+                    let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
+                    self.zero_ptes(small_pt, pt_idx, n_big * 16);
+                }
+                self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)?;
+                done += n_big * 16;
+                continue;
+            }
+
+            // Path 3: 4 KiB small pages (if VA/PA share 64 KiB alignment phase, align up to next 64 KiB boundary).
+            let chunk = if ((cur_va ^ cur_pa) & 0xffff) == 0 && (pt_idx & 0xf) != 0 {
+                slot_rem.min(16 - (pt_idx & 0xf))
+            } else {
+                slot_rem
+            };
+            let small_pt = self.prepare_small_pt(root, cur_va, pt_idx, chunk)?;
+            self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Maps a slice of 4 KiB coherent system-memory DMA addresses starting at `va`, demoting any
+    /// overlapping 2 MiB / 64 KiB VRAM entries and writing PTEs via BAR1 WC (or BAR0 fallback).
+    #[inline(never)]
+    pub fn map4k_range_sysmem(&mut self, root: u64, va: u64, dmas: &[u64]) -> Result<(), i32> {
+        let flags = 1u64 | (2 << 1) | (1 << 3);
+        let total = dmas.len() as u64;
+        let mut done = 0u64;
+        while done < total {
+            let cur_va = va + (done << 12);
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let chunk = (total - done).min(512 - pt_idx);
+            let pt = self.prepare_small_pt(root, cur_va, pt_idx, chunk)?;
+            let slice = &dmas[done as usize..(done + chunk) as usize];
+            self.write_sysmem_ptes(pt, pt_idx, slice, flags)?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
+    /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps).
+    #[inline(never)]
+    pub fn unmap4k_range(&mut self, root: u64, va: u64, pages_n: u64) {
+        let mut done = 0u64;
+        while done < pages_n {
+            let cur_va = va + (done << 12);
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let chunk = (pages_n - done).min(512 - pt_idx);
+            if let Some(pd0) = self.find_pd0(root, cur_va) {
+                let slot_off = ((cur_va >> 21) & 0xff) * 16;
+                let low = self.rd64(pd0 + slot_off);
+                let high = self.rd64(pd0 + slot_off + 8);
+                if (low & 1) != 0 {
+                    if pt_idx == 0 && chunk == 512 {
+                        self.wr64(pd0 + slot_off, 0);
+                    } else if let Ok(small_pt) = self.demote_2m_to_4k(pd0, slot_off) {
+                        self.zero_ptes(small_pt, pt_idx, chunk);
+                    }
+                } else {
+                    if (low >> 1) & 3 != 0 {
+                        let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
+                        let b0 = pt_idx >> 4;
+                        let b1 = (pt_idx + chunk - 1) >> 4;
+                        for bi in b0..=b1 {
+                            let b_start = bi * 16;
+                            let b_end = b_start + 16;
+                            let u_start = pt_idx.max(b_start);
+                            let u_end = (pt_idx + chunk).min(b_end);
+                            if u_start == b_start && u_end == b_end {
+                                self.wr64(big_pt + bi * 8, 0);
+                            } else if (self.rd64(big_pt + bi * 8) & 1) != 0 {
+                                if let Some(small_pt) = self.pde_child(pd0, slot_off + 8) {
+                                    let _ = self.demote_64k_to_4k(big_pt, small_pt, bi);
+                                    self.zero_ptes(small_pt, u_start, u_end - u_start);
+                                }
+                            }
+                        }
+                    }
+                    let cur_high = if high != 0 {
+                        high
+                    } else {
+                        self.rd64(pd0 + slot_off + 8)
+                    };
+                    if (cur_high >> 1) & 3 != 0 {
+                        let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;
+                        self.zero_ptes(small_pt, pt_idx, chunk);
+                    }
+                }
+            }
+            done += chunk;
+        }
+    }
+
+    /// Clears one 4 KiB PTE at `va` in the kernel-managed space `root` if mapped.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn unmap4k(&mut self, root: u64, va: u64) {
+        self.unmap4k_range(root, va, 1);
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0

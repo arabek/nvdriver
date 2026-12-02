@@ -501,6 +501,55 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     status::OK
 }
 
+/// 0x204 `NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS` (`cliresCtrlCmdGpuGetDeviceIds_IMPL`, 4 bytes):
+/// returns `gpumgrGetDeviceInstanceMask()` (bitmask of `1u32 << gpu.device_instance` for all
+/// attached GPUs).
+pub fn device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mut mask = 0u32;
+    for index in 0..MAX_GPUS {
+        let Some(gpu) = system.attached(index) else {
+            break;
+        };
+        if gpu.device_instance < 32 {
+            mask |= 1u32 << gpu.device_instance;
+        }
+    }
+    put(params, 0, mask);
+    status::OK
+}
+
+/// 0x301 `NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS` (`cliresCtrlCmdGsyncGetAttachedIds_IMPL`, 16 bytes):
+/// no G-Sync boards attached (`0xffff_ffff` for all 4 slots).
+pub fn gsync_attached_ids(params: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[..16].fill(0xff);
+    status::OK
+}
+
+/// 0x102 `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (108 bytes): baseline x86_64 CPU geometry
+/// (non-zero `dataCacheLineSize = 64` and `numLogicalCpus/numPhysicalCpus >= 1`).
+pub fn cpu_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < 108 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[..108].fill(0);
+    put(params, 0x00, 8); // NV0000_CTRL_SYSTEM_CPU_TYPE_P4 (generic x86_64 Intel)
+    put(params, 0x04, 0x0000_001a); // MMX | SSE | SSE2 | SFENCE
+    put(params, 0x0c, 32); // L1DataCacheSize (KiB)
+    put(params, 0x10, 256); // L2DataCacheSize (KiB)
+    put(params, 0x14, 64); // dataCacheLineSize
+    put(params, 0x18, 1); // numLogicalCpus
+    put(params, 0x1c, 1); // numPhysicalCpus
+    put(params, 0x54, 6); // family
+    put(params, 0x60, 64); // hostCacheLineSize
+    status::OK
+}
+
 /// 0x201 `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (128 bytes).
 pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     let mut count = 0;

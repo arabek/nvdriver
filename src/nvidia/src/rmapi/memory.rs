@@ -300,8 +300,9 @@ fn requested_alignment(params: &Params) -> u64 {
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
 fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> {
-    // A depth surface (type 1) needs a depth format, which a plain request has not.
-    if params.kind > 17 || params.kind == 1 {
+    // A depth surface (type 1) needs a valid depth bit-width (`NVOS32_ATTR_DEPTH != UNKNOWN`,
+    // attr[2:0] != 0); a plain request with attr == 0 is refused (`INVALID_ARGUMENT`).
+    if params.kind > 17 || (params.kind == 1 && (params.attr & 0x7) == 0) {
         return Err(status::INVALID_ARGUMENT);
     }
     match space {
@@ -693,11 +694,11 @@ fn video_request(
     if params.attr2 & 0x400 != 0 || params.flags & (FLAG_WPR1 | FLAG_WPR2) != 0 || !managed {
         return Err(status::INVALID_STATE);
     }
-    // _vidmemPmaAllocate.
-    if params.physicality() == 1 {
-        // A page list no reply shows: not established.
-        return Err(status::NOT_SUPPORTED);
-    }
+    // _vidmemPmaAllocate: satisfy explicit NONCONTIGUOUS (1) requests with a contiguous VRAM
+    // extent (valid superset; required by stock nvidia-modeset `nvKmsKapiAllocateVideoMemory`
+    // for GBM/Wayland offscreen and scanout surfaces).
+    let requested_noncontig = params.physicality() == 1;
+    let _ = requested_noncontig;
     let (mut attr, mut attr2) = (params.attr, params.attr2);
     let page = page_size(
         Space::Framebuffer,
@@ -1298,6 +1299,45 @@ pub trait OsMemory {
     fn read_kernel_callback_ex(&self, _addr: u64) -> Option<(u64, u64)> {
         None
     }
+    /// Kernel-mode `NvRmMapMemory` (`NVOS33`, `caller.is_kernel()`) for system memory:
+    /// maps the allocation into kernel virtual address space and returns `va + offset`.
+    fn kernel_map_va(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR1 video memory: `ioremap_wc` and return kernel VA.
+    fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Kernel-mode `NvRmMapMemory` (`NVOS33`, `flags & 0x4000` `MEM_SPACE_USER`): return raw BAR1 CPU physical address.
+    fn kernel_video_phys(
+        &mut self,
+        _gpu: u32,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
+    fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
+        None
+    }
+    /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR0 registers: `ioremap` and return kernel VA.
+    fn kernel_map_register(
+        &mut self,
+        _gpu: u32,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Kernel-mode `NvRmUnmapMemory` (`NVOS34`) for IO mappings (`ioremap`/`ioremap_wc`).
+    fn kernel_unmap_io(&mut self, _address: u64) {}
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.
@@ -1414,6 +1454,21 @@ pub struct Mapping {
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
+    /// True for kernel `NVOS33_FLAGS_MEM_SPACE_USER` (`0x4000`) mappings that returned a raw
+    /// BAR1 physical address without calling `ioremap_wc`.
+    pub phys_only: bool,
+}
+
+/// One dynamic GPU VA mapping created by `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on an
+/// un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaMapping {
+    pub client: u32,
+    pub space: u32,
+    pub dma: u32,
+    pub memory: u32,
+    pub base: u64,
+    pub last: u64,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -1423,6 +1478,8 @@ pub const MAPPINGS: usize = 3072;
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     pub mappings: Slab<Mapping, 0, A>,
+    pub dma_mappings: Slab<DmaMapping, 0, A>,
+    pub last_unmap_dma_size: u64,
     scratch: DynVec<Extent, A>,
 }
 
@@ -1437,6 +1494,8 @@ impl<A: RmAlloc> Table<A> {
         Self {
             objects: Slab::new(),
             mappings: Slab::new(),
+            dma_mappings: Slab::new(),
+            last_unmap_dma_size: 0,
             scratch: DynVec::new(),
         }
     }
@@ -1484,8 +1543,132 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+        for mapping in self.dma_mappings.iter().flatten() {
+            if mapping.client == client && mapping.space == space {
+                let ext = Extent {
+                    base: mapping.base,
+                    last: mapping.last,
+                };
+                if !self.scratch.try_push(ext) {
+                    return Err(status::INSUFFICIENT_RESOURCES);
+                }
+            }
+        }
         sort_extents_by_base(self.scratch.as_mut_slice());
         virtual_memory_sorted(block, heap, self.scratch.as_slice())
+    }
+    /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
+    /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
+    /// above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range.
+    pub fn alloc_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+    ) -> Option<u64> {
+        const DYN_VA_BASE: u64 = 0x1_2000_0000;
+        const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+        let align: u64 = if size >= 0x20_0000 {
+            0x20_0000
+        } else {
+            0x1_0000
+        };
+        let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Virtual {
+                space: owner,
+                range: Some(ext),
+            } = object.backing
+            {
+                if object.client == client && owner == space && !self.scratch.try_push(ext) {
+                    return None;
+                }
+            }
+        }
+        for mapping in self.dma_mappings.iter().flatten() {
+            if mapping.client == client && mapping.space == space {
+                let ext = Extent {
+                    base: mapping.base,
+                    last: mapping.last,
+                };
+                if !self.scratch.try_push(ext) {
+                    return None;
+                }
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let base = free_blocks_sorted(
+            DYN_VA_BASE,
+            DYN_VA_LIMIT,
+            self.scratch.as_slice(),
+            false,
+            |gap_lo, gap_hi| {
+                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
+                let end = cand.checked_add(span - 1)?;
+                if end <= gap_hi {
+                    Some(cand)
+                } else {
+                    None
+                }
+            },
+        )?;
+        self.dma_mappings.insert(DmaMapping {
+            client,
+            space,
+            dma,
+            memory,
+            base,
+            last: base + span - 1,
+        })?;
+        Some(base)
+    }
+    /// Records an explicit `in_va != 0` dynamic DMA mapping so subsequent allocations avoid it.
+    pub fn record_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        base: u64,
+        size: u64,
+    ) {
+        let span = size.max(0x1000);
+        let Some(last) = base.checked_add(span - 1) else {
+            return;
+        };
+        for slot in self.dma_mappings.iter_mut() {
+            if slot.is_some_and(|m| m.client == client && m.space == space && m.base == base) {
+                *slot = None;
+            }
+        }
+        let _ = self.dma_mappings.insert(DmaMapping {
+            client,
+            space,
+            dma,
+            memory,
+            base,
+            last,
+        });
+    }
+    /// Removes a dynamic DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`), recording its
+    /// exact span in `last_unmap_dma_size` for `post_unmap_memory_dma`.
+    pub fn take_dma_va(&mut self, client: u32, space: u32, va: u64) -> Option<u64> {
+        self.last_unmap_dma_size = 0;
+        let removed = self
+            .dma_mappings
+            .iter_mut()
+            .find(|slot| {
+                slot.is_some_and(|m| {
+                    m.client == client && (space == 0 || m.space == space) && m.base == va
+                })
+            })
+            .and_then(Option::take)?;
+        let size = removed.last.saturating_sub(removed.base).saturating_add(1);
+        self.last_unmap_dma_size = size;
+        Some(size)
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Object> {
         self.objects
@@ -1510,6 +1693,11 @@ impl<A: RmAlloc> Table<A> {
         self.objects.has_room()
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        for slot in self.dma_mappings.iter_mut() {
+            if slot.is_some_and(|m| m.client == client && (m.dma == handle || m.memory == handle)) {
+                *slot = None;
+            }
+        }
         self.objects
             .iter_mut()
             .find(|slot| {
@@ -1797,6 +1985,17 @@ pub fn map_flags(flags: u32) -> Result<u32, NvStatus> {
     // SKIP_SIZE_CHECK (8).
     if flags & 0x100 != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    Ok(flags)
+}
+
+/// Flag check for kernel-privileged `NV_ESC_RM_MAP_MEMORY` callers (`nvidia-modeset.ko` /
+/// `nvidia-drm.ko`): allows `MEM_SPACE_USER` (`0x4000`, physical BAR1 address for
+/// `NVKMS_KAPI_MAPPING_TYPE_USER`) and `SKIP_SIZE_CHECK` (`0x100`).
+pub fn map_flags_kernel(flags: u32) -> Result<u32, NvStatus> {
+    let flags = flags & 0xfc7f_ffff | 0x300_0000;
+    if flags & 3 == 3 || flags & (0x10 | 0x40_0000) != 0 {
+        return Err(status::INVALID_FLAGS);
     }
     Ok(flags)
 }

@@ -65,6 +65,32 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map_va(
+        token: u64,
+        offset: u64,
+        length: u64,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map_register(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map_video(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_video_phys(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        phys_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offset: u64, val_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_unmap_io(address: u64);
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
@@ -252,6 +278,74 @@ impl OsMemory for KernelOs {
             let arg = core::ptr::read_unaligned(p.add(1));
             Some((func, arg))
         }
+    }
+    fn kernel_map_va(
+        &mut self,
+        _gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        match unsafe { nv_rs_rmapi_os_kernel_map_va(pages, offset, length, &mut address) } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_map_video(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+        #[cfg(nv_rs_edu_guest)]
+        let bar1_offset = offset;
+        match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_video_phys(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut phys = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+        #[cfg(nv_rs_edu_guest)]
+        let bar1_offset = offset;
+        match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) } {
+            0 => Ok(phys),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
+        let mut val = 0u64;
+        if unsafe { nv_rs_rmapi_os_kernel_read_u64(pages, offset, &mut val) } == 0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+    fn kernel_map_register(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        match unsafe { nv_rs_rmapi_os_kernel_map_register(gpu, offset, length, &mut address) } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_unmap_io(&mut self, address: u64) {
+        unsafe { nv_rs_rmapi_os_kernel_unmap_io(address) }
     }
 }
 

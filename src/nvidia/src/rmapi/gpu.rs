@@ -2740,6 +2740,18 @@ impl GpuFacts {
         let [architecture, _, _] = self.arch();
         architecture >= 0x160
     }
+    /// `NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT` (`0x2080_1352`,
+    /// `subdeviceCtrlCmdGbGetSemaphoreSurfaceLayout_IMPL` `0x257160`) caps:
+    /// bit 0 = `isMonitoredFenceSupported`, bit 1 = `is64BitSemaphores`.
+    /// Volta (`0x140`) / Turing (`0x160`) -> `0`; Ampere (`0x170`) and newer -> `0x3`.
+    pub fn semsurf_caps(&self) -> u32 {
+        let [architecture, _, _] = self.arch();
+        if architecture >= 0x170 {
+            0x3
+        } else {
+            0x0
+        }
+    }
 }
 
 /// System-wide inputs of the commands above.
@@ -3532,6 +3544,8 @@ pub enum Kind {
     BinaryApi,
     /// 0x2 (`NV01_CONTEXT_DMA`); `instance` holds the backing `hMemory` handle.
     ContextDma,
+    /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
+    SemaphoreSurface,
     ConfidentialCompute,
     /// 0x90f1; its state is in the space table.
     VaSpace,
@@ -3568,6 +3582,14 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
+    /// Byte offset and limit for `0x0002` (`NV01_CONTEXT_DMA`, `NV_CONTEXT_DMA_ALLOCATION_PARAMS`
+    /// +0x10/+0x18); 0 for all other object kinds.
+    pub ctxdma_offset: u64,
+    pub ctxdma_limit: u64,
+    /// True for BAR0 register-window objects that also implement `INotifier` (e.g. NvDisplay
+    /// Core/Window/WindowImm/CursorImm channels `0xc*7d`/`0xc*7e`/`0xc*7b`/`0xc*7a`), allowing
+    /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x7e`) flip/awaken callbacks to bind to them.
+    pub is_notifier: bool,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -3600,12 +3622,63 @@ struct P2pEntry {
     state: P2p,
 }
 
+/// Shared backing state of an `NV_SEMAPHORE_SURFACE` (`0x00da`) across `DUP_OBJ` aliases.
+/// Backing `memory::Object` descriptors live in `GpuClasses::memory` under `(0, sem_pin)`
+/// and `(0, max_pin)` so `has_backing_ref()` keeps them alive without copying large structs.
+/// Layout matches `subdeviceCtrlCmdGbGetSemaphoreSurfaceLayout_IMPL` (`0x2080_1352`):
+/// stride `0x20`, monitored fence threshold at `+0x10`, maxSubmitted at `+0x18`.
+pub const SEMSURF_STRIDE: u64 = 0x20;
+pub const SEMSURF_MONITORED_FENCE_OFF: u64 = 0x10;
+pub const SEMSURF_MAX_SUBMITTED_OFF: u64 = 0x18;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SemSurfEntry {
+    pub id: u32,
+    pub refcount: u32,
+    pub gpu: u32,
+    pub sem_pin: u32,
+    pub max_pin: u32,
+    pub same_as_sem: bool,
+    pub is_64bit: bool,
+    pub monitored_fence: bool,
+}
+
+/// Registered waiter on an `NV_SEMAPHORE_SURFACE` (`0x00da`) slot
+/// (`NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER` `0x00da_0003` /
+/// `NV_SEMAPHORE_SURFACE_CTRL_CMD_UNREGISTER_WAITER` `0x00da_0005`, matching
+/// 580.178.04 `semsurfCtrlCmd{Register,Unregister}Waiter_IMPL`).
+#[derive(Clone, Copy, Debug)]
+pub struct SemSurfWaiter {
+    pub semsurf_id: u32,
+    pub gpu: u32,
+    pub client: u32,
+    pub index: u64,
+    pub wait_val: u64,
+    pub new_val: u64,
+    pub notify_handle: u64,
+    pub callback_fn: u64,
+    pub callback_arg: u64,
+    pub os_record: u64,
+}
+
+/// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FiredSemWaiter {
+    pub gpu: u32,
+    pub callback_fn: u64,
+    pub callback_arg: u64,
+    pub os_file: u64,
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
     spaces: Slab<SpaceEntry, 0, A>,
     p2p: Slab<P2pEntry, 0, A>,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
+    semsurfs: Slab<SemSurfEntry, 0, A>,
+    semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -3630,12 +3703,354 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             spaces: Slab::new(),
             p2p: Slab::new(),
             p2p_links: Slab::new(),
+            semsurfs: Slab::new(),
+            semsurf_waiters: Slab::new(),
+            next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
             #[cfg(test)]
             destroyed: std::vec::Vec::new(),
         }
+    }
+    pub fn find_semsurf(&self, id: u32) -> Option<SemSurfEntry> {
+        if id == 0 {
+            return None;
+        }
+        self.semsurfs.iter().flatten().find(|s| s.id == id).copied()
+    }
+    pub fn inc_semsurf_ref(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        if let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) {
+            s.refcount = s.refcount.saturating_add(1);
+        }
+    }
+    pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory) {
+        if id == 0 {
+            return;
+        }
+        let mut drop_id = None;
+        for slot in self.semsurfs.iter_mut() {
+            if let Some(s) = slot {
+                if s.id == id {
+                    s.refcount = s.refcount.saturating_sub(1);
+                    if s.refcount == 0 {
+                        drop_id = Some(id);
+                        *slot = None;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(id) = drop_id {
+            for wslot in self.semsurf_waiters.iter_mut() {
+                if wslot.is_some_and(|w| w.semsurf_id == id) {
+                    *wslot = None;
+                }
+            }
+            for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
+                if let Some(mem) = self.memory.remove(0, pin_handle) {
+                    if !self.memory.has_backing_ref(mem.gpu, mem.backing) {
+                        memory::release(&mem, os);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn add_semsurf_waiter(&mut self, waiter: SemSurfWaiter) -> bool {
+        self.semsurf_waiters.insert(waiter).is_some()
+    }
+
+    pub fn remove_semsurf_waiter(
+        &mut self,
+        semsurf_id: u32,
+        index: u64,
+        wait_val: u64,
+        notify_handle: u64,
+    ) -> bool {
+        for slot in self.semsurf_waiters.iter_mut() {
+            if let Some(w) = slot {
+                if w.semsurf_id == semsurf_id
+                    && w.index == index
+                    && w.wait_val == wait_val
+                    && w.notify_handle == notify_handle
+                {
+                    *slot = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn has_semsurf_waiters(&self) -> bool {
+        self.semsurf_waiters.iter().any(Option::is_some)
+    }
+
+    /// Returns the number of `SEMSURF_STRIDE`-byte (32 B) slots in `rec`, matching
+    /// `semsurfConstruct_IMPL` (`0x26a587` / `0x26a643`).
+    pub fn semsurf_slot_count(&self, rec: &SemSurfEntry) -> Option<u64> {
+        let sem_mem = self.memory.find(0, rec.sem_pin)?;
+        let mut slots = sem_mem.size / SEMSURF_STRIDE;
+        if !rec.is_64bit && !rec.same_as_sem && rec.max_pin != 0 {
+            let max_mem = self.memory.find(0, rec.max_pin)?;
+            slots = slots.min(max_mem.size / SEMSURF_STRIDE);
+        }
+        Some(slots)
+    }
+
+    /// Reads slot `index` of `rec` using the exact 580.178.04 `_semsurfGetValue` (`0x269700`)
+    /// algorithm: 64-bit load in 64-bit mode (`is_64bit || no maxSubmitted`), or 32-bit semaphore
+    /// combined with 64-bit `maxSubmitted` at `+0x18` in 32-bit mode.
+    #[inline(never)]
+    pub fn read_semsurf_value(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &dyn OsMemory,
+    ) -> Option<u64> {
+        Self::read_semsurf_value_in(&self.memory, rec, index, os)
+    }
+
+    #[inline(never)]
+    fn read_semsurf_value_in(
+        memory: &memory::Table<A>,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &dyn OsMemory,
+    ) -> Option<u64> {
+        let off = index.checked_mul(SEMSURF_STRIDE)?;
+        let sem_mem = memory.find(0, rec.sem_pin)?;
+        let memory::Backing::System {
+            pages: sem_pages, ..
+        } = sem_mem.backing
+        else {
+            return None;
+        };
+        if off.checked_add(SEMSURF_STRIDE)? > sem_mem.size {
+            return None;
+        }
+        if rec.is_64bit || (!rec.same_as_sem && rec.max_pin == 0) {
+            return os.kernel_read_u64(sem_pages, off);
+        }
+        let sem32 = os.kernel_read_u64(sem_pages, off)? & 0xffff_ffff;
+        let max_pages = if rec.same_as_sem {
+            sem_pages
+        } else {
+            let max_mem = memory.find(0, rec.max_pin)?;
+            let memory::Backing::System { pages, .. } = max_mem.backing else {
+                return None;
+            };
+            if off.checked_add(SEMSURF_STRIDE)? > max_mem.size {
+                return None;
+            }
+            pages
+        };
+        let mut max_sub = os.kernel_read_u64(max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)?;
+        if (max_sub & 0xffff_ffff) < sem32 {
+            max_sub = max_sub.wrapping_sub(0x1_0000_0000);
+        }
+        Some((max_sub & 0xffff_ffff_0000_0000) | sem32)
+    }
+
+    /// Writes `val` to slot `index` of `rec` using the exact 580.178.04 `_semsurfSetValue`
+    /// (`0x2697e0`) algorithm: 64-bit store in 64-bit mode, or updating `maxSubmitted` at `+0x18`
+    /// (`if val > max_sub`) before writing the 32-bit payload at `+0x00` in 32-bit mode.
+    #[inline(never)]
+    pub fn write_semsurf_value(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        val: u64,
+        os: &mut dyn OsMemory,
+    ) -> bool {
+        Self::write_semsurf_value_in(&self.memory, rec, index, val, os)
+    }
+
+    #[inline(never)]
+    fn write_semsurf_value_in(
+        memory: &memory::Table<A>,
+        rec: &SemSurfEntry,
+        index: u64,
+        val: u64,
+        os: &mut dyn OsMemory,
+    ) -> bool {
+        let Some(off) = index.checked_mul(SEMSURF_STRIDE) else {
+            return false;
+        };
+        let Some(sem_mem) = memory.find(0, rec.sem_pin) else {
+            return false;
+        };
+        let memory::Backing::System {
+            pages: sem_pages, ..
+        } = sem_mem.backing
+        else {
+            return false;
+        };
+        if off
+            .checked_add(SEMSURF_STRIDE)
+            .is_none_or(|end| end > sem_mem.size)
+        {
+            return false;
+        }
+        if rec.is_64bit || (!rec.same_as_sem && rec.max_pin == 0) {
+            return os.kernel_write(sem_mem.gpu, sem_pages, off, &val.to_le_bytes()) == status::OK;
+        }
+        let (max_gpu, max_pages) = if rec.same_as_sem {
+            (sem_mem.gpu, sem_pages)
+        } else {
+            let Some(max_mem) = memory.find(0, rec.max_pin) else {
+                return false;
+            };
+            let memory::Backing::System { pages, .. } = max_mem.backing else {
+                return false;
+            };
+            if off
+                .checked_add(SEMSURF_STRIDE)
+                .is_none_or(|end| end > max_mem.size)
+            {
+                return false;
+            }
+            (max_mem.gpu, pages)
+        };
+        if let Some(max_sub) = os.kernel_read_u64(max_pages, off + SEMSURF_MAX_SUBMITTED_OFF) {
+            if val > max_sub {
+                let _ = os.kernel_write(
+                    max_gpu,
+                    max_pages,
+                    off + SEMSURF_MAX_SUBMITTED_OFF,
+                    &val.to_le_bytes(),
+                );
+            }
+        }
+        os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes()) == status::OK
+    }
+
+    /// Updates `monitoredFenceThreshold` (`slot * 0x20 + 0x10`) to the minimum pending `wait_val`
+    /// for `(rec.id, index)` (or `u64::MAX` when no waiters remain), matching 580.178.04
+    /// `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26bf96`) & `_semsurfEventCallback` (`0x269f4f`).
+    #[inline(never)]
+    pub fn update_semsurf_threshold(&self, rec: &SemSurfEntry, index: u64, os: &mut dyn OsMemory) {
+        if !rec.monitored_fence {
+            return;
+        }
+        let Some(off) = index
+            .checked_mul(SEMSURF_STRIDE)
+            .and_then(|o| o.checked_add(SEMSURF_MONITORED_FENCE_OFF))
+        else {
+            return;
+        };
+        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
+            return;
+        };
+        let memory::Backing::System {
+            pages: sem_pages, ..
+        } = sem_mem.backing
+        else {
+            return;
+        };
+        if off.checked_add(8).is_none_or(|end| end > sem_mem.size) {
+            return;
+        }
+        let mut min_wait = u64::MAX;
+        for w in self.semsurf_waiters.iter().flatten() {
+            if w.semsurf_id == rec.id && w.index == index && w.wait_val < min_wait {
+                min_wait = w.wait_val;
+            }
+        }
+        let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &min_wait.to_le_bytes());
+    }
+
+    /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
+    /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
+    /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
+    /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
+    /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
+    /// same slot.
+    #[inline(never)]
+    pub fn poll_semsurf_waiters(
+        &mut self,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        out: &mut [FiredSemWaiter],
+    ) -> usize {
+        let mut emitted = 0usize;
+        for _pass in 0..4 {
+            let mut wrote_new = false;
+            let mut dirty_slots = [(0u32, 0u64); 16];
+            let mut dirty_count = 0usize;
+            for slot in self.semsurf_waiters.iter_mut() {
+                if emitted >= out.len() {
+                    break;
+                }
+                let Some(w) = *slot else {
+                    continue;
+                };
+                if gpu_filter.is_some_and(|g| g != w.gpu) {
+                    continue;
+                }
+                let Some(rec) = self
+                    .semsurfs
+                    .iter()
+                    .flatten()
+                    .find(|s| s.id == w.semsurf_id)
+                    .copied()
+                else {
+                    *slot = None;
+                    continue;
+                };
+                let Some(cur) = Self::read_semsurf_value_in(&self.memory, &rec, w.index, os) else {
+                    continue;
+                };
+                if cur < w.wait_val {
+                    continue;
+                }
+                *slot = None;
+                if rec.monitored_fence && dirty_count < dirty_slots.len() {
+                    let key = (rec.id, w.index);
+                    if !dirty_slots[..dirty_count].contains(&key) {
+                        dirty_slots[dirty_count] = key;
+                        dirty_count += 1;
+                    }
+                }
+                if w.new_val != 0 && w.new_val > cur {
+                    let _ =
+                        Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os);
+                    wrote_new = true;
+                }
+                let os_file = if w.os_record != 0 {
+                    self.events
+                        .os
+                        .iter()
+                        .flatten()
+                        .find(|o| o.serial == w.os_record)
+                        .map_or(0, |o| o.file)
+                } else {
+                    0
+                };
+                if w.callback_fn != 0 || os_file != 0 {
+                    out[emitted] = FiredSemWaiter {
+                        gpu: w.gpu,
+                        callback_fn: w.callback_fn,
+                        callback_arg: w.callback_arg,
+                        os_file,
+                    };
+                    emitted += 1;
+                }
+            }
+            for &(sid, idx) in &dirty_slots[..dirty_count] {
+                if let Some(rec) = self.find_semsurf(sid) {
+                    self.update_semsurf_threshold(&rec, idx, os);
+                }
+            }
+            if !wrote_new || emitted >= out.len() {
+                break;
+            }
+        }
+        emitted
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Entry> {
         self.entries
@@ -3772,6 +4187,36 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .iter_mut()
             .find(|slot| slot.is_some_and(|entry| entry.client == client && entry.handle == handle))
             .and_then(Option::take)
+    }
+
+    /// Duplicates a `SpaceEntry` (`0x90f1` `FERMI_VASPACE_A`) when `NV_ESC_RM_DUP_OBJECT`
+    /// aliases a VA space into another client (used by `libEGL_nvidia.so` / Vulkan ICD).
+    pub fn dup_space(
+        &mut self,
+        src_client: u32,
+        src_handle: u32,
+        dst_client: u32,
+        dst_handle: u32,
+    ) -> Result<(), NvStatus> {
+        let Some(src) = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == src_client && e.handle == src_handle)
+            .copied()
+        else {
+            return Ok(());
+        };
+        let Some(slot) = self.spaces.ensure_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        *slot = Some(SpaceEntry {
+            client: dst_client,
+            handle: dst_handle,
+            space: src.space,
+            directory: src.directory,
+        });
+        Ok(())
     }
 }
 
@@ -3922,6 +4367,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: get(params, 48),
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
         })
     }
 
@@ -3954,6 +4402,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
         })
     }
 
@@ -4158,7 +4609,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         bytes: u64,
         write_only: bool,
     ) -> NvStatus {
-        let Some(device) = self.device_above(object) else {
+        let Some(device) = self
+            .device_above(object)
+            .or_else(|| self.classes.ancestor_device(object.client, object.parent))
+        else {
             return status::INVALID_OBJECT_PARENT;
         };
         // Allow usermode / subdevice-master register windows on all real NVIDIA architectures.
@@ -4275,14 +4729,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         if let Some(refused) = request.refused {
-            self.os.free_pages(
-                device.gpu_id,
-                pages,
-                count,
-                request.contiguous,
-                request.cache,
-            );
-            return refused;
+            let allow_niso_display = refused == status::INVALID_STATE
+                && self.gpus.facts_mut(device.gpu_id).is_some_and(|f| {
+                    !f.is_gv100() && f.display_fuse.is_none_or(|fuse| fuse.display_present())
+                });
+            if !allow_niso_display {
+                self.os.free_pages(
+                    device.gpu_id,
+                    pages,
+                    count,
+                    request.contiguous,
+                    request.cache,
+                );
+                return refused;
+            }
         }
         if request.kernel_mapping {
             if let Err(status) = self.os.kernel_map(device.gpu_id, pages, request.size) {
@@ -4810,6 +5270,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 Kind::Channel | Kind::EngineObject | Kind::BinaryApi => {
                     Some(event::Source::Notifier)
                 }
+                Kind::Memory if entry.is_notifier => Some(event::Source::Notifier),
                 _ => None,
             }
         };
@@ -4910,7 +5371,116 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
         })
+    }
+
+    #[inline(never)]
+    fn construct_semsurf(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        let gpu_id = self
+            .classes
+            .find(object.client, object.parent)
+            .map_or(0, |parent| parent.gpu_id);
+        if params.len() >= 16 && quad(params, 8) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let h_sem = if params.len() >= 4 { get(params, 0) } else { 0 };
+        let h_max = if params.len() >= 8 { get(params, 4) } else { 0 };
+        let mut semsurf_id = 0u32;
+        if h_sem != 0 {
+            let Some(sem_mem) = self.classes.memory.find(object.client, h_sem) else {
+                return status::INVALID_OBJECT_HANDLE;
+            };
+            let (max_mem, same_as_sem) = if h_max == 0 {
+                (None, false)
+            } else if h_max == h_sem {
+                (None, true)
+            } else {
+                let Some(m) = self.classes.memory.find(object.client, h_max) else {
+                    return status::INVALID_OBJECT_HANDLE;
+                };
+                (Some(m), false)
+            };
+            let id = self.classes.next_semsurf_id;
+            self.classes.next_semsurf_id = id.wrapping_add(1).max(1);
+            let sem_pin_h = 0x8000_0000 | id;
+            let mut sem_pin = sem_mem;
+            sem_pin.client = 0;
+            sem_pin.handle = sem_pin_h;
+            sem_pin.duped = true;
+            if self.classes.memory.insert(sem_pin).is_err() {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            let max_pin_h = if let Some(mut m_pin) = max_mem {
+                let h = 0x9000_0000 | id;
+                m_pin.client = 0;
+                m_pin.handle = h;
+                m_pin.duped = true;
+                if self.classes.memory.insert(m_pin).is_err() {
+                    let _ = self.classes.memory.remove(0, sem_pin_h);
+                    return status::INSUFFICIENT_RESOURCES;
+                }
+                h
+            } else {
+                0
+            };
+            let caps = self.gpus.facts_mut(gpu_id).map_or(0, |g| g.semsurf_caps());
+            let monitored_fence = (caps & 1) != 0;
+            let is_64bit = (caps & 2) != 0;
+            let rec = SemSurfEntry {
+                id,
+                refcount: 1,
+                gpu: gpu_id,
+                sem_pin: sem_pin_h,
+                max_pin: max_pin_h,
+                same_as_sem,
+                is_64bit,
+                monitored_fence,
+            };
+            if self.classes.semsurfs.insert(rec).is_none() {
+                let _ = self.classes.memory.remove(0, sem_pin_h);
+                if max_pin_h != 0 {
+                    let _ = self.classes.memory.remove(0, max_pin_h);
+                }
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            // Match `semsurfConstruct_IMPL` (`0x26a879..0x26a8bf`): initialize every slot's
+            // monitored-fence threshold (`+0x10`) to `u64::MAX` when monitored fences are enabled.
+            if monitored_fence {
+                if let memory::Backing::System { pages, .. } = sem_mem.backing {
+                    let slots = sem_mem.size / SEMSURF_STRIDE;
+                    let init_thresh = u64::MAX.to_le_bytes();
+                    let mut i = 0u64;
+                    while i < slots {
+                        let off = i * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+                        let _ = self.os.kernel_write(sem_mem.gpu, pages, off, &init_thresh);
+                        i += 1;
+                    }
+                }
+            }
+            semsurf_id = id;
+        }
+        let st = self.classes.insert(Entry {
+            client: object.client,
+            handle: object.handle,
+            parent: object.parent,
+            kind: Kind::SemaphoreSurface,
+            gpu_id,
+            instance: semsurf_id,
+            cache_instance: None,
+            watchdog: Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        });
+        if st != status::OK && semsurf_id != 0 {
+            self.classes.release_semsurf_ref(semsurf_id, self.os);
+        }
+        st
     }
 }
 
@@ -4960,13 +5530,49 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc8b5
                 | 0xc9b5
                 | 0xcab5
-                | 0x00da
                 | 0x00e0
                 | 0x00fe
         ) || (crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
             && !matches!(
                 object.class,
-                0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71
+                0xc371
+                    | 0xc671
+                    | 0xc771
+                    | 0xc971
+                    | 0xca71
+                    | 0xcb71
+                    | 0xc373
+                    | 0xc573
+                    | 0xc673
+                    | 0xc773
+                    | 0xc973
+                    | 0xca73
+                    | 0xcb73
+                    | 0xc37d
+                    | 0xc57d
+                    | 0xc67d
+                    | 0xc77d
+                    | 0xc97d
+                    | 0xca7d
+                    | 0xcb7d
+                    | 0xc37e
+                    | 0xc57e
+                    | 0xc67e
+                    | 0xc97e
+                    | 0xca7e
+                    | 0xcb7e
+                    | 0xc37b
+                    | 0xc57b
+                    | 0xc67b
+                    | 0xc97b
+                    | 0xca7b
+                    | 0xcb7b
+                    | 0xc37a
+                    | 0xc57a
+                    | 0xc67a
+                    | 0xc97a
+                    | 0xca7a
+                    | 0xcb7a
             ))
             || (object.class == 0x79
                 && self
@@ -4992,6 +5598,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if st == status::OK && params.len() >= 12 {
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
                         entry.instance = get(params, 8);
+                        if params.len() >= 32 {
+                            entry.ctxdma_offset = quad(params, 16);
+                            entry.ctxdma_limit = quad(params, 24);
+                        }
                     }
                 }
                 st
@@ -5025,8 +5635,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_AMP_NVJPG
             | CLASS_HOPPER_NVJPG
             | CLASS_MEMORY_MULTICAST_FABRIC
-            | CLASS_SEMAPHORE_SURFACE
-            | 0x70
             | 0x90e0
             | 0x90e1
             | 0x90e7
@@ -5035,12 +5643,86 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
+            // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
+            CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
+            // `NV01_MEMORY_VIRTUAL` (`0x70`, `NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS`, 24 B):
+            // dynamic virtual-address-space handle referencing `hVASpace` at +16 (0 = device default).
+            0x70 => {
+                let Some(device) = self.device_above(object) else {
+                    return status::INVALID_OBJECT_PARENT;
+                };
+                let h_vaspace = if params.len() >= 20 {
+                    let raw = get(params, 16);
+                    if raw == u32::MAX {
+                        0
+                    } else {
+                        raw
+                    }
+                } else {
+                    0
+                };
+                let limit = if params.len() >= 16 {
+                    quad(params, 8)
+                } else {
+                    0
+                };
+                if !self.classes.memory.has_room() {
+                    return status::INSUFFICIENT_RESOURCES;
+                }
+                self.memory_entry(
+                    object,
+                    memory::Object {
+                        client: object.client,
+                        handle: object.handle,
+                        gpu: device.gpu_id,
+                        size: limit,
+                        backing: Backing::Virtual {
+                            space: h_vaspace,
+                            range: None,
+                        },
+                        p2p: 0,
+                        duped: false,
+                    },
+                )
+            }
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
             vaspace::CLASS_VASPACE => self.va_space(object, params),
             CLASS_P2P => self.p2p_object(object, params),
             vaspace::CLASS_THIRD_PARTY_P2P => self.third_party_p2p(object, params),
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
+            // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`, `regmemConstruct_IMPL`): BAR0 register space.
+            0x3f => {
+                let bar0_size = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .and_then(|f| f.bars)
+                    .map_or(0x100_0000, |b| b.bar0_size.max(0x100_0000));
+                self.register_window(object, 0, bar0_size, false)
+            }
+            // `NV01_MEMORY_LOCAL_USER` (`0xc2`, `_rmAllocMemoryLocalUser`): full-FB alias handle
+            // returning FB byte length in `params[0..8]` without reserving VRAM heap.
+            0xc2 => {
+                let st = self.child(object, Kind::BinaryApi);
+                if st == status::OK && params.len() >= 8 {
+                    let fb_bytes = self
+                        .device_above(object)
+                        .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                        .map_or(0x4_0000_0000u64, |f| {
+                            if let Some(v) = f.video {
+                                (v.last.saturating_add(1).saturating_add(0x3fff_ffff))
+                                    & !0x3fff_ffff
+                            } else if let Some(b) = f.bars {
+                                b.bar1_size.max(0x1000_0000)
+                            } else {
+                                0x4_0000_0000
+                            }
+                        });
+                    params[0..8].copy_from_slice(&fb_bytes.to_le_bytes());
+                }
+                st
+            }
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             memory::CLASS_USERMODE => {
@@ -5063,9 +5745,44 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
             // Hopper / Blackwell usermode doorbell window (`NV_VIRTUAL_FUNCTION`).
             0xc661 | 0xc761 | 0xc861 => self.register_window(object, 0x01_0000, 0x1_0000, true),
-            // NvDisplay `DispSfUser` BAR0 register window (Volta–Ada `0x690000`, Blackwell `0x6f0000`).
-            0xc371 | 0xc671 | 0xc771 => self.register_window(object, 0x69_0000, 0x1_0000, true),
-            0xc971 | 0xca71 | 0xcb71 => self.register_window(object, 0x6f_0000, 0x1_0000, true),
+            // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
+            // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
+            0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
+                self.register_window(object, 0x6f_0000, 0x1000, false)
+            }
+            0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
+                self.register_window(object, 0x64_0000, 0x1000, false)
+            }
+            // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
+            // window (`_nv040100rm`) so kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
+            0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d | 0xc37e | 0xc57e
+            | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b
+            | 0xcb7b | 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a => {
+                use crate::gpu::display::display_channels::{
+                    nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass,
+                };
+                let inst = if params.len() >= 4 { get(params, 0) } else { 0 };
+                let area = DispChannelClass::from_rm_class(object.class)
+                    .ok()
+                    .and_then(|cls| {
+                        nvdisp_v0300_channel_num(cls, inst, 0xff, 0xffff_ffff)
+                            .ok()
+                            .map(|ch| nvdisp_user_area(cls, ch))
+                    });
+                let st = match area {
+                    Some(a) if a.size != 0 => {
+                        self.register_window(object, u64::from(a.offset), u64::from(a.size), false)
+                    }
+                    _ => self.child(object, Kind::BinaryApi),
+                };
+                if st == status::OK {
+                    if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
+                        entry.instance = inst;
+                        entry.is_notifier = true;
+                    }
+                }
+                st
+            }
             // `NV_MEMORY_EXPORT` (`0x00e0`).
             0x00e0 => self.child(object, Kind::BinaryApi),
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
@@ -5217,6 +5934,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
             return;
         };
+        if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
+            self.classes.release_semsurf_ref(entry.instance, self.os);
+        }
         if entry.kind == Kind::VaSpace {
             self.classes
                 .memory
@@ -6896,6 +7616,31 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     holder.watchdog = requests;
                 }
                 result
+            }
+            // `NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT` (`0x2080_1352`, 32 B,
+            // `subdeviceCtrlCmdGbGetSemaphoreSurfaceLayout_IMPL` `0x257160`):
+            // +0x00 maxSubmittedOffset = 0x18, +0x08 monitoredFenceThresholdOffset = 0x10,
+            // +0x10 size (stride) = 0x20, +0x18 caps (0 on Volta/Turing, 3 on Ampere+).
+            ctrl_ext::CMD_FB_GET_COMPRESSION_CAPS_1352 => {
+                if params.len() < 32 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                put(params, 0, SEMSURF_MAX_SUBMITTED_OFF as u32);
+                put(params, 4, (SEMSURF_MAX_SUBMITTED_OFF >> 32) as u32);
+                put(params, 8, SEMSURF_MONITORED_FENCE_OFF as u32);
+                put(params, 12, (SEMSURF_MONITORED_FENCE_OFF >> 32) as u32);
+                put(params, 16, SEMSURF_STRIDE as u32);
+                put(params, 20, (SEMSURF_STRIDE >> 32) as u32);
+                put(params, 24, gpu.semsurf_caps());
+                status::OK
+            }
+            // Host-side `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfCtrlCmd*` in 580.178.04 open-RM):
+            // `0x00da_0001` (`REF_MEMORY`), `0x00da_0003` (`REGISTER_WAITER`), `0x00da_0004`
+            // (`SET_VALUE`), and `0x00da_0005` (`UNREGISTER_WAITER`) are handled in `Node::control()`
+            // with full caller privilege and waiter-table state; `BIND_CHANNEL`/`UNBIND_CHANNEL`
+            // succeed host-side since non-stall interrupts wake waiters across all GPU engines.
+            0x00da_0001 | 0x00da_0002 | 0x00da_0006 if object.class == CLASS_SEMAPHORE_SURFACE => {
+                status::OK
             }
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))
