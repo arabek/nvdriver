@@ -461,11 +461,10 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     let mut i = 0usize;
     while i < 4 {
         let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        cur[i] = if is_bus_error(req) {
-            saved.orig_ndiv[i]
-        } else {
-            ((req >> 4) & 0x1ff) as u16
-        };
+        if is_bus_error(req) {
+            return;
+        }
+        cur[i] = ((req >> 4) & 0x1ff) as u16;
         i += 1;
     }
 
@@ -749,5 +748,18 @@ mod tests {
         );
         assert_eq!(gpu6.pwm_writes, writes_after_downclock + 1);
         assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV));
+
+        // restore_gv100_p0 must abort before lowering VID voltage if reading any NAFLL fails.
+        let mut gpu7 = MockGv100::new(BOOT0_GV100);
+        let P0BoostStatus::Boosted { saved: saved7, .. } =
+            boost_gv100_p0(&mut gpu7, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        let pwm1_boosted = rd(&mut gpu7, VID0_PWM_1);
+        gpu7.regs
+            .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
+        restore_gv100_p0(&mut gpu7, saved7, |_| {});
+        assert_eq!(rd(&mut gpu7, VID0_PWM_1), pwm1_boosted);
     }
 }
