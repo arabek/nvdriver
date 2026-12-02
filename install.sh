@@ -165,7 +165,15 @@ if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
     echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
   done
 fi
-for m in nvidia_drm nvidia_modeset nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs; do
+for m in nvidia_drm nvidia_modeset nvidia_uvm; do
+  # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
+  # tolerate rmmod failure here so unbinding the PCI device and installing nvidia_rs can proceed cleanly.
+  module_list=$(lsmod)
+  if grep -q "^$m " <<<"$module_list"; then
+    sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
+  fi
+done
+for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
   if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
@@ -257,12 +265,13 @@ if [ "$CONFIGURE_UDEV" = "1" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
   sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
 # Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
-# Note: SYMLINK+= is intentionally omitted because nvidia-ctk cdi generate skips
+# Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
 # symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
-KERNEL=="nvidia-rs-uvm", MODE="0666"
-KERNEL=="nvidia-rs-modeset", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
+# /dev/char/195:* symlinks are published so NVML char-major-195 lookups succeed (#178).
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
+KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
+KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi
