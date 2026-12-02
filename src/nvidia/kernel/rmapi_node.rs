@@ -797,7 +797,12 @@ pub(crate) unsafe fn update_live_telemetry(
             let c = (raw_temp & 0x1ff) as i32;
             if (1..=125).contains(&c) {
                 f.temp_celsius = c;
+            } else {
+                // Fail-safe (#141): clear stale temperature when sensor reading is out of range.
+                f.temp_celsius = 0;
             }
+        } else {
+            f.temp_celsius = 0;
         }
         let read_nafll_khz = |reg: u64| -> Option<u32> {
             let v = rd(reg);
@@ -823,8 +828,21 @@ pub(crate) unsafe fn update_live_telemetry(
         if let Some(khz) = read_nafll_khz(0x13_6658) {
             f.live_nvd_khz = khz;
         }
-        if mclk_khz == 0 || mclk_khz >= 400_000 {
+        if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
+        } else if mclk_khz == 0 {
+            // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
+            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`).
+            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
+            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
+                let raw_coeff = rd(0x90_9250);
+                if (raw_coeff >> 20) != 0xbad && raw_coeff != u32::MAX && raw_coeff != 0 {
+                    let khz = nv_rs_core::gpu::hbm_clock::HbmCoeff(raw_coeff).khz();
+                    if (400_000..=1_500_000).contains(&khz) {
+                        f.live_mclk_khz = khz;
+                    }
+                }
+            }
         }
         if let Some(uv) = hw_volt_uv {
             if (500_000..=1_200_000).contains(&uv) {
@@ -890,6 +908,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -910,10 +929,37 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            let rd = |off: u64| -> u32 {
+                let mut v = 0u32;
+                let _ = nv_rs_pci_read32(pci, off, &mut v);
+                v
+            };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: user_top.saturating_sub(1),
             });
+            let uuid = nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
+                rd(0x2_125c),
+                rd(0x2_1260),
+                rd(0x2_1264),
+                rd(0x2_1268),
+                rd(0x2_126c),
+                rd(0x2_1270),
+                rd(0x2_1274),
+                rd(0x0),
+                rd(0xa00),
+            );
+            facts.uuid = uuid;
+            if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
+                facts.bios_version = bver;
+                facts.bios_oem_version = oem;
+            }
+            if profile.id.is_pascal() {
+                let ecc_ctl = rd(0x9a_050c);
+                if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
+                    facts.ecc_enabled = (ecc_ctl & 1) != 0;
+                }
+            }
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }

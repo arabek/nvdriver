@@ -3330,3 +3330,59 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         Some(gb203_id)
     );
 }
+
+#[test]
+fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
+    use crate::rmapi::nvml_ctrl;
+    // 1. Newly constructed GpuFacts must NOT fabricate a plausible healthy temperature (30/35 C):
+    //    temp_celsius starts at 0 (unknown) so fan daemons fail safe until live 0x20400 succeeds.
+    let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    assert_eq!(gp100.temp_celsius, 0);
+    // GP100 (Tesla P100) stock defaults: 715.5 MHz HBM2, 1189.5 MHz base / 1328 MHz boost.
+    assert_eq!(gp100.live_mclk_khz, 715_500);
+    assert_eq!(gp100.live_gpc_khz, 1_189_500);
+    assert_eq!(
+        GpuFacts::arch_clock_defaults(0x1300_00a1),
+        (1_189_500, 1_328_000, 715_500)
+    );
+    // GV100 (Tesla V100) preserves 1290 / 1530 / 877.5 MHz.
+    assert_eq!(
+        GpuFacts::arch_clock_defaults(0x1400_00a1),
+        (1_290_000, 1_530_000, 877_500)
+    );
+
+    // 2. thermal_channel_status fails closed with NOT_SUPPORTED when temp_celsius == 0.
+    let mut tchs = [0u8; 1832];
+    tchs[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::thermal_channel_status(0, &mut tchs),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(nvml_ctrl::thermal_channel_status(42, &mut tchs), status::OK);
+
+    // 3. thermal_system_execute_v2 leaves temp-read opcode unexecuted when temp_celsius == 0,
+    //    and succeeds once a valid live reading arrives.
+    let mut therm = [0u8; 1432];
+    therm[0..4].copy_from_slice(&1u32.to_le_bytes());
+    therm[8..12].copy_from_slice(&0x2cu32.to_le_bytes());
+    therm[20..24].copy_from_slice(&1u32.to_le_bytes());
+    therm[32..36].copy_from_slice(&0x1500u32.to_le_bytes()); // GET_THERMAL_SENSOR_TEMP
+    assert_eq!(
+        nvml_ctrl::thermal_system_execute_v2(0, &mut therm),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 0); // ok_count == 0
+    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 0); // executed == 0
+    assert_eq!(
+        u32::from_le_bytes(therm[24..28].try_into().unwrap()),
+        status::NOT_SUPPORTED.0
+    );
+
+    therm[16..20].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::thermal_system_execute_v2(42, &mut therm),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(therm[40..44].try_into().unwrap()), 42);
+}

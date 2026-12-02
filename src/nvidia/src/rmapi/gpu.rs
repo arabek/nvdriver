@@ -2651,7 +2651,25 @@ impl Default for GpuProps {
 }
 
 impl GpuFacts {
+    /// Architecture-appropriate baseline `(base_gpc_khz, boost_gpc_khz, mclk_khz)` defaults
+    /// for Pre-GSP families when no live PMU/PLL reading has overridden them (#141).
+    pub const fn arch_clock_defaults(boot0: u32) -> (u32, u32, u32) {
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        let imp = (boot0 >> 20) & 0xf;
+        match (arch, imp) {
+            // GP100 (Tesla P100 / CMP 100-100): 1189.5 MHz base, 1328 MHz boost, 715.5 MHz HBM2.
+            (0x130, 0x0) => (1_189_500, 1_328_000, 715_500),
+            // GP102..GP108 (Pascal GDDR5/GDDR5X): 1480.5 MHz base, 1582 MHz boost, 1251 MHz MCLK.
+            (0x130, _) => (1_480_500, 1_582_000, 1_251_000),
+            // GM10x / GM20x (Maxwell): 1126.5 MHz base, 1215 MHz boost, 1752 MHz MCLK.
+            (0x110 | 0x120, _) => (1_126_500, 1_215_000, 1_752_000),
+            // GV100 (Tesla V100) and default: 1290 MHz base, 1530 MHz boost, 877.5 MHz HBM2.
+            _ => (1_290_000, 1_530_000, 877_500),
+        }
+    }
+
     pub const fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
+        let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
         Self {
             boot0,
             pci_device_id: device_id,
@@ -2670,17 +2688,19 @@ impl GpuFacts {
                 remote_gpu_id: 0,
                 remote_link: 0,
             }; 6],
-            temp_celsius: 30,
+            // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
+            // never report a synthetic healthy temperature to chassis fan daemons).
+            temp_celsius: 0,
             gpu_initialized: false,
             uuid: [0; 16],
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
-            live_gpc_khz: 0x0013_af10,  // 1290 MHz
+            live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
-            live_mclk_khz: 0x000d_63bc, // 877.5 MHz
-            live_power_mw: 0,           // 0 = no live PMGR/INA3221 telemetry yet
+            live_mclk_khz: default_mclk_khz,
+            live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: crate::rmapi::nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
@@ -5862,16 +5882,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
+                let (base_gpc_khz, boost_gpc_khz, default_mclk_khz) =
+                    GpuFacts::arch_clock_defaults(gpu.boot0);
                 let gpc_khz = match idx {
-                    1 | 3 => 1_530_000, // boost 1530 MHz
-                    _ => 1_290_000,     // base 1290 MHz
+                    1 | 3 => boost_gpc_khz,
+                    _ => base_gpc_khz,
+                };
+                let mclk_khz = if gpu.live_mclk_khz >= 400_000 {
+                    gpu.live_mclk_khz
+                } else {
+                    default_mclk_khz
                 };
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);
                     let freq = match dom {
-                        0x0000_0001 => gpc_khz, // GPCCLK
-                        0x0000_0010 => 877_000, // MCLK
+                        0x0000_0001 => gpc_khz,  // GPCCLK
+                        0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,
                     };
                     put(params, base + 4, 0);
