@@ -73,9 +73,12 @@ def validate_iommu_group(bdf: str, members: Sequence[str]) -> List[str]:
 def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
     """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
 
-    Fails closed (raises `RuntimeError`) if `/proc` or any process's `fd/` directory
-    cannot be read (e.g. `PermissionError` when running unprivileged), while tolerating
-    transient `FileNotFoundError` / `ProcessLookupError` from disappearing processes or FDs.
+    Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
+    so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
+    cannot hide an active `/dev/nvidia*` holder. Fails closed (raises `RuntimeError`) if
+    `/proc`, `task/`, or any readable thread's `fd/` directory cannot be inspected (e.g.
+    `PermissionError` when running unprivileged), while tolerating transient
+    `FileNotFoundError` / `ProcessLookupError` from fully departed processes or threads.
     """
     holders: List[Tuple[int, str, str]] = []
     if not proc_root.is_dir():
@@ -86,34 +89,53 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        fd_dir = entry / "fd"
+        fd_dirs: List[Path] = [entry / "fd"]
+        task_dir = entry / "task"
         try:
-            fds = list(fd_dir.iterdir())
+            task_entries = list(task_dir.iterdir())
         except (FileNotFoundError, ProcessLookupError):
-            continue
+            task_entries = []
         except OSError as exc:
             raise RuntimeError(
-                f"Incomplete /dev/nvidia* holder scan: cannot inspect {fd_dir} ({exc}). "
+                f"Incomplete /dev/nvidia* holder scan: cannot inspect {task_dir} ({exc}). "
                 "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
             ) from exc
+        for tid_entry in task_entries:
+            if tid_entry.name.isdigit() and tid_entry.name != entry.name:
+                fd_dirs.append(tid_entry / "fd")
+
         comm = ""
-        for fd in fds:
+        found = False
+        for fd_dir in fd_dirs:
             try:
-                target = os.readlink(fd)
+                fds = list(fd_dir.iterdir())
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError as exc:
                 raise RuntimeError(
-                    f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
+                    f"Incomplete /dev/nvidia* holder scan: cannot inspect {fd_dir} ({exc}). "
                     "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                 ) from exc
-            if target.startswith("/dev/nvidia"):
-                if not comm:
-                    try:
-                        comm = (entry / "comm").read_text().strip()
-                    except OSError:
-                        comm = "?"
-                holders.append((pid, comm, target))
+            for fd in fds:
+                try:
+                    target = os.readlink(fd)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
+                        "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
+                    ) from exc
+                if target.startswith("/dev/nvidia"):
+                    if not comm:
+                        try:
+                            comm = (entry / "comm").read_text().strip()
+                        except OSError:
+                            comm = "?"
+                    holders.append((pid, comm, target))
+                    found = True
+                    break
+            if found:
                 break
     return holders
 
@@ -195,7 +217,7 @@ def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfi
     if rombar_off:
         parts.append("rombar=0")
     if romfile:
-        parts.append(f"romfile={romfile}")
+        parts.append(f"romfile={romfile.replace(',', ',,')}")
     return ",".join(parts)
 
 
@@ -403,6 +425,10 @@ def run_self_check() -> int:
         build_vfio_device_arg("0000:01:00.0", "sw_dn0", rombar_off=True, romfile="/tmp/vbios.rom")
         == "vfio-pci,host=0000:01:00.0,bus=sw_dn0,rombar=0,romfile=/tmp/vbios.rom"
     )
+    assert (
+        build_vfio_device_arg("0000:01:00.0", "rp0", romfile="/tmp/gpu,backup.rom")
+        == "vfio-pci,host=0000:01:00.0,bus=rp0,romfile=/tmp/gpu,,backup.rom"
+    )
 
     # 3. Clean unload verification across GV100, GSP-RM/Pascal, and Oops detection.
     assert evaluate_clean_unload("rust", "bringup note 47520001\nbringup note 4752001a 00000000\nNV_RS_VFIO_RMMOD_OK")
@@ -441,12 +467,34 @@ def run_self_check() -> int:
         os.symlink("/dev/nvidia0", proc / "102/fd/3")
         assert find_nvidia_dev_holders(proc) == [(102, "python3", "/dev/nvidia0")]
 
+        # Exited main thread (empty leader fd/) with live worker thread holding /dev/nvidia0.
+        (proc / "104/fd").mkdir(parents=True)
+        (proc / "104/comm").write_text("worker\n")
+        (proc / "104/task/104/fd").mkdir(parents=True)
+        (proc / "104/task/105/fd").mkdir(parents=True)
+        os.symlink("/dev/nvidia0", proc / "104/task/105/fd/4")
+        assert sorted(find_nvidia_dev_holders(proc)) == [
+            (102, "python3", "/dev/nvidia0"),
+            (104, "worker", "/dev/nvidia0"),
+        ]
+
         # Non-symlink or unreadable fd/ fails closed instead of silently skipping.
         (proc / "103").mkdir()
         (proc / "103/fd").write_text("not-a-dir")
         try:
             find_nvidia_dev_holders(proc)
             raise AssertionError("expected unreadable fd entry to fail closed")
+        except RuntimeError as exc:
+            assert "Incomplete /dev/nvidia* holder scan" in str(exc)
+
+        # Unreadable worker thread task/<tid>/fd also fails closed.
+        (proc / "103/fd").unlink()
+        (proc / "105/fd").mkdir(parents=True)
+        (proc / "105/task/106").mkdir(parents=True)
+        (proc / "105/task/106/fd").write_text("not-a-dir")
+        try:
+            find_nvidia_dev_holders(proc)
+            raise AssertionError("expected unreadable worker fd entry to fail closed")
         except RuntimeError as exc:
             assert "Incomplete /dev/nvidia* holder scan" in str(exc)
 
