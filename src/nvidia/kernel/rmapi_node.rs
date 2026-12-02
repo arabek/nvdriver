@@ -650,6 +650,46 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
 
 /// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
+/// Shared scratch buffer for BAR0 PROM InfoROM scans during GPU activation (protected by
+/// the RM API lock, keeping the scan buffers and `LiveInfoRom` completely off the kernel stack).
+#[cfg(not(nv_rs_edu_guest))]
+static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
+    nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
+
+#[cfg(not(nv_rs_edu_guest))]
+struct PciPromRegs {
+    pci: *mut core::ffi::c_void,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        unsafe extern "C" {
+            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+        }
+        let mut v = 0u32;
+        if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut v) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x25));
+        }
+        Ok(v)
+    }
+
+    fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Err(nv_rs_abi::NvStatus(0x56))
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn populate_live_inforom(
+    pci: *mut core::ffi::c_void,
+    props: &mut nv_rs_core::rmapi::gpu::GpuProps,
+) {
+    let mut regs = PciPromRegs { pci };
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    props.populate_inforom_from_prom(&mut regs, scratch);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
@@ -722,6 +762,7 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
+            populate_live_inforom(pci, &mut f.props);
             f.uuid = uuid;
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -914,6 +955,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 base: 0,
                 last: user_top.saturating_sub(1),
             });
+            populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }

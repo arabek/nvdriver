@@ -2648,6 +2648,19 @@ impl GpuProps {
             self.inforom_part = obd.part_number;
         }
     }
+
+    /// Scans live BAR0 `NV_PROM_DATA` (`0x300000..0x3fffff`) into caller-supplied
+    /// scratch storage (keeping kernel stack frames bounded) and applies any valid
+    /// InfoROM / `OBD` metadata to this GPU's RM property cache before controls dispatch.
+    #[inline(never)]
+    pub fn populate_inforom_from_prom<R: crate::gpu::registers::RegisterIo>(
+        &mut self,
+        regs: &mut R,
+        scratch: &mut crate::gpu::inforom_spi::InfoRomScanScratch,
+    ) {
+        crate::gpu::inforom_spi::scan_inforom_from_prom_with_scratch(regs, scratch);
+        self.apply_inforom(&scratch.info);
+    }
 }
 
 impl Default for GpuProps {
