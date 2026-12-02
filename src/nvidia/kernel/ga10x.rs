@@ -553,6 +553,20 @@ impl Ga10xGpu {
         true
     }
 
+    /// Records the primary GPU thermal channel index discovered from `0x2080_853a`.
+    pub(crate) fn record_hwmon_therm_ch(&mut self, ch: u8) {
+        if ch < 32 {
+            self.hwmon_therm_ch = ch;
+            self.hwmon_disc.therm_ch_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+        }
+    }
+
+    /// Returns the discovered primary GPU thermal channel index, if known.
+    pub(crate) fn primary_hwmon_therm_ch(&self) -> Option<u8> {
+        (self.hwmon_disc.therm_ch_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
+            .then_some(self.hwmon_therm_ch)
+    }
+
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
     /// Stops the batch immediately if any RPC hits a GSP transport timeout so already-decoded
     /// fields are still published without serializing further 10-second timeouts under the RM lock.

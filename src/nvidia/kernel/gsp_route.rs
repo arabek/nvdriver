@@ -647,8 +647,14 @@ pub(crate) fn pre(
     // Zero-extra-RPC hwmon mirroring: forward any telemetry reply already fetched by NVML
     // (only when GSP-RM actually copied reply bytes back into `params`).
     if copied_back {
-        let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
-        if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply(cmd, params, &mut sample) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if cmd == ht::CMD_THERMAL_CHANNEL_GET_INFO {
+            if let Some(ch) = ht::parse_thermal_channel_info(params) {
+                g.record_hwmon_therm_ch(ch);
+            }
+        }
+        let mut sample = ht::HwmonSample::default();
+        if ht::mirror_control_reply(cmd, params, g.primary_hwmon_therm_ch(), &mut sample) {
             #[cfg(not(test))]
             unsafe {
                 nv_rs_hwmon_update_sample(m.gpu, &sample);

@@ -148,9 +148,15 @@ pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> 
     }
     let mask = rd32(buf, 0x04)?;
     let idx = match ch {
-        Some(c) if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) => c as usize,
-        _ if mask != 0 => mask.trailing_zeros() as usize,
-        _ => return None,
+        Some(c) => {
+            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
+                c as usize
+            } else {
+                return None;
+            }
+        }
+        None if mask != 0 => mask.trailing_zeros() as usize,
+        None => return None,
     };
     let base = 0x28 + idx * 0x38;
     let raw = rd32(buf, base + 4)? as i32;
@@ -349,14 +355,25 @@ pub fn decode_current_pstate(buf: &[u8]) -> Option<u32> {
 
 /// Zero-extra-RPC reply sniffer: extracts any hwmon telemetry from a successful GSP-RM
 /// `RM_CONTROL` reply already issued by an NVML/CUDA client.
+///
+/// For `CMD_THERMAL_CHANNEL_GET_STATUS` (`0x2080_853b`), only mirrors temperature when
+/// `primary_therm_ch` is known (`Some(ch)`) and present in the reply's channel mask so
+/// non-GPU thermal channels (e.g. VRAM/memory channel 28) never overwrite `temp1_input`.
 #[inline(never)]
-pub fn mirror_control_reply(cmd: u32, params: &[u8], out: &mut HwmonSample) -> bool {
+pub fn mirror_control_reply(
+    cmd: u32,
+    params: &[u8],
+    primary_therm_ch: Option<u8>,
+    out: &mut HwmonSample,
+) -> bool {
     match cmd {
         CMD_THERMAL_CHANNEL_GET_STATUS => {
-            if let Some(mc) = decode_thermal_channel_status(params, None) {
-                out.temp_mc = mc;
-                out.valid_mask |= VALID_TEMP;
-                return true;
+            if let Some(ch) = primary_therm_ch {
+                if let Some(mc) = decode_thermal_channel_status(params, Some(ch)) {
+                    out.temp_mc = mc;
+                    out.valid_mask |= VALID_TEMP;
+                    return true;
+                }
             }
         }
         CMD_PMGR_PWR_MONITOR_GET_STATUS => {
@@ -552,10 +569,41 @@ mod tests {
         assert!(mirror_control_reply(
             CMD_PMGR_PWR_MONITOR_GET_STATUS,
             &pwr,
+            Some(2),
             &mut sample
         ));
         assert_eq!(sample.valid_mask & VALID_POWER, VALID_POWER);
         assert_eq!(sample.power_uw, 45_250_000);
+
+        // Thermal channel mirroring must accept only the discovered primary GPU channel (2)
+        // and ignore other channels such as memory channel 28 or an undiscovered channel.
+        let mut mem_th = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut mem_th, 28));
+        wr32(&mut mem_th, 0x28 + 28 * 0x38 + 4, 88 << 8); // 88 C memory temp
+        assert!(!mirror_control_reply(
+            CMD_THERMAL_CHANNEL_GET_STATUS,
+            &mem_th,
+            Some(2),
+            &mut sample
+        ));
+        assert!(!mirror_control_reply(
+            CMD_THERMAL_CHANNEL_GET_STATUS,
+            &mem_th,
+            None,
+            &mut sample
+        ));
+        assert_eq!(sample.valid_mask & VALID_TEMP, 0);
+        let mut gpu_th = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut gpu_th, 2));
+        wr32(&mut gpu_th, 0x28 + 2 * 0x38 + 4, 54 << 8); // 54 C GPU temp
+        assert!(mirror_control_reply(
+            CMD_THERMAL_CHANNEL_GET_STATUS,
+            &gpu_th,
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!(sample.valid_mask & VALID_TEMP, VALID_TEMP);
+        assert_eq!(sample.temp_mc, 54_000);
 
         let mut cap = [0u8; LEN_PMGR_PWR_POLICY_LIMIT_GET];
         assert!(encode_pwr_policy_limit_req(&mut cap, 0x12));
@@ -563,6 +611,7 @@ mod tests {
         assert!(mirror_control_reply(
             CMD_PMGR_PWR_POLICY_LIMIT_GET,
             &cap,
+            Some(2),
             &mut sample
         ));
         assert_eq!(sample.power_cap_uw, 60_000_000);
@@ -571,7 +620,12 @@ mod tests {
         assert!(encode_clk_get_info_v2_req(&mut clk));
         wr32(&mut clk, 8 + 8, 1_500_000); // 1500 MHz GPC
         wr32(&mut clk, 8 + 48 + 8, 6_001_000); // 6001 MHz MCLK
-        assert!(mirror_control_reply(CMD_CLK_GET_INFO_V2, &clk, &mut sample));
+        assert!(mirror_control_reply(
+            CMD_CLK_GET_INFO_V2,
+            &clk,
+            Some(2),
+            &mut sample
+        ));
         assert_eq!((sample.gpc_mhz, sample.mem_mhz), (1500, 6001));
 
         let mut util = vec![0u8; LEN_PERF_GET_UTILIZATION_V2];
@@ -582,6 +636,7 @@ mod tests {
         assert!(mirror_control_reply(
             CMD_PERF_GET_UTILIZATION_V2,
             &util,
+            Some(2),
             &mut sample
         ));
         assert_eq!((sample.gpu_util_pct, sample.mem_util_pct), (73, 41));
@@ -594,6 +649,7 @@ mod tests {
         assert!(!mirror_control_reply(
             CMD_PERF_GET_UTILIZATION_V2,
             &util_invalid,
+            Some(2),
             &mut s_invalid
         ));
         assert_eq!(s_invalid.valid_mask, 0);
@@ -607,6 +663,7 @@ mod tests {
         assert!(mirror_control_reply(
             CMD_PERF_GET_CURRENT_PSTATE,
             &ps,
+            Some(2),
             &mut sample
         ));
         assert_eq!(sample.pstate, 8);
@@ -619,11 +676,13 @@ mod tests {
         assert!(!mirror_control_reply(
             CMD_PMGR_PWR_MONITOR_GET_STATUS,
             &[0u8; 4],
+            Some(2),
             &mut sample
         ));
         assert!(!mirror_control_reply(
             CMD_PERF_GET_CURRENT_PSTATE,
             &[0u8; 4],
+            Some(2),
             &mut sample
         ));
         assert_eq!(sample.valid_mask, 0);
