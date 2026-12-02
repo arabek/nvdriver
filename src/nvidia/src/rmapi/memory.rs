@@ -3129,11 +3129,12 @@ mod tests {
         put_quad(&mut block, 64, 0x0010_0000);
         let region = VideoRegion {
             base: 0,
-            last: 0x005f_ffff,
+            last: 0x004f_ffff,
         };
         let granted = table.video_alloc(7, &mut block, &region).unwrap();
-        // Must land at 0x0050_0000 (above 0x004f_ffff), never overlapping [0x10_0000, 0x4f_ffff].
-        assert_eq!(granted.offset, 0x0050_0000);
+        // Must land at 0, below the merged extent [0x10_0000, 0x4f_ffff]; without merging,
+        // the descending walk would hand out 0x0040_0000 inside the first extent.
+        assert_eq!(granted.offset, 0);
     }
 
     #[test]
