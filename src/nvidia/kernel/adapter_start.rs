@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_profile() -> u32;
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
@@ -44,6 +45,9 @@ unsafe extern "C" {
         dev: *mut u8,
         func: *mut u8,
     ) -> bool;
+    fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1578,6 +1582,51 @@ impl stage::Services for StageOwner<'_> {
 }
 
 #[inline(never)]
+pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
+    let global = unsafe { nv_rs_force_pcie_gen() };
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
+            .min(256);
+        if n > 0 {
+            let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+            return nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf(
+                global, slice, domain, bus, dev, func,
+            );
+        }
+    }
+    global
+}
+
+/// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
+/// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
+/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+#[inline(never)]
+pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    delay_us: impl FnMut(u32),
+) -> Option<(
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+)> {
+    let req_gen = effective_force_pcie_gen(pci);
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+        req_gen,
+        device_max,
+        upstream_raw,
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        delay_us,
+    )
+}
+
+#[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
     inventory: bool,
@@ -1586,6 +1635,20 @@ fn run_first_open_stages(
 ) -> Result<(), i32> {
     if inventory {
         log_inventory(lease)?;
+    }
+    // Opt-in PCIe link-speed override for Volta / CMP 100-210 & legacy hosts (#168).
+    #[cfg(not(nv_rs_edu_guest))]
+    if level >= 1 {
+        let pci = lease.pci_token();
+        if effective_force_pcie_gen(pci) >= 2 {
+            let mut guard = unsafe { lease.lock_register_io() }?;
+            let _ = apply_opt_in_pcie_gen_override(
+                pci,
+                &mut guard,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            );
+        }
     }
     // Level 5+ needs the firmware container. Request it while the register lock
     // is not held (`request_firmware` may sleep).
@@ -1877,17 +1940,12 @@ fn boot_maxwell_pascal_pre_gsp(
         unsafe { nv_rs_vram_limit_mb() },
     );
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let req_gen = unsafe { nv_rs_force_pcie_gen() };
-    if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
-        if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
-            let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-            );
-            let _ = bif.force_link_speed_with_retrain(&mut guard, target, target, |us| unsafe {
-                nv_rs_os_busy_us(us);
-            });
-        }
-    }
+    let _ = apply_opt_in_pcie_gen_override(
+        pci,
+        &mut guard,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
     // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
     // Any pending baseline from an earlier failed restore or failed rollback lives in
     // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
