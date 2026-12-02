@@ -100,8 +100,29 @@ def is_allowed_kernel_external(sym: str) -> bool:
     return sym in ALLOWED_KERNEL_EXTERNALS or sym.startswith(ALLOWED_KERNEL_EXTERNAL_PREFIXES)
 
 
+_RELOC_ROW_RE = re.compile(r"^\s*[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+(\S+)")
+_GOT_RELOC_TYPE_RE = re.compile(r"^R_[A-Z0-9_]*GOT[A-Z0-9_]*$")
+_ARM64_SUB_SP_RE = re.compile(
+    r"\bsub\s+sp,\s*sp,\s*#(?:0x([0-9a-f]+)|(\d+))(?:\s*,\s*lsl\s*#(?:0x([0-9a-f]+)|(\d+)))?",
+    re.IGNORECASE,
+)
+_ARM64_SP_PREINDEX_RE = re.compile(r"\[sp,\s*#-(?:0x([0-9a-f]+)|(\d+))\]!", re.IGNORECASE)
+
+
 def has_got_relocation(reloc_text: str) -> bool:
-    return bool(re.search(r"\bR_[A-Z0-9_]*GOT[A-Z0-9_]*\b", reloc_text))
+    for line in reloc_text.splitlines():
+        m = _RELOC_ROW_RE.match(line)
+        if m and _GOT_RELOC_TYPE_RE.match(m.group(1)):
+            return True
+    return False
+
+
+def _parse_arm64_imm(hex_part: str | None, dec_part: str | None) -> int:
+    if hex_part is not None:
+        return int(hex_part, 16)
+    if dec_part is not None:
+        return int(dec_part, 10)
+    raise ValueError("expected hex or decimal AArch64 immediate")
 
 
 def max_conservative_function_stack_bytes(assembly: str) -> int:
@@ -118,9 +139,17 @@ def max_conservative_function_stack_bytes(assembly: str) -> int:
             frames[fn] = frames.get(fn, 0) + int(m_sub.group(1), 16)
         if re.search(r"\bpush(?:q|l)?\s", line):
             frames[fn] = frames.get(fn, 0) + 8
-        m_arm_sub = re.search(r"\bsub\s+sp,\s*sp,\s*#0x([0-9a-f]+)", line)
+        m_arm_sub = _ARM64_SUB_SP_RE.search(line)
         if m_arm_sub:
-            frames[fn] = frames.get(fn, 0) + int(m_arm_sub.group(1), 16)
+            imm = _parse_arm64_imm(m_arm_sub.group(1), m_arm_sub.group(2))
+            if m_arm_sub.group(3) is not None or m_arm_sub.group(4) is not None:
+                imm <<= _parse_arm64_imm(m_arm_sub.group(3), m_arm_sub.group(4))
+            frames[fn] = frames.get(fn, 0) + imm
+        m_arm_pre = _ARM64_SP_PREINDEX_RE.search(line)
+        if m_arm_pre:
+            frames[fn] = frames.get(fn, 0) + _parse_arm64_imm(
+                m_arm_pre.group(1), m_arm_pre.group(2)
+            )
     return max(frames.values(), default=0)
 
 

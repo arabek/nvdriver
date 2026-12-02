@@ -69,7 +69,12 @@ def _base_inputs() -> dict[str, object]:
             "                 U __x86_indirect_thunk_r11\n"
             "                 U strlen\n"
         ),
-        "module_relocs": "0000000000000010  0000000100000002 R_X86_64_PC32 0000000000000000 MY_GOT_NAMED_SYM - 4\n",
+        "module_relocs": (
+            "Relocation section '.rela.text' at offset 0x100 contains 2 entries:\n"
+            "  Offset          Info           Type           Sym. Value    Sym. Name + Addend\n"
+            "0000000000000010  0000000100000002 R_X86_64_PC32 0000000000000000 MY_GOT_NAMED_SYM - 4\n"
+            "0000000000000020  0000000200000002 R_X86_64_PC32 0000000000000000 R_GOT - 4\n"
+        ),
         "modinfo_name": "nvidia_rs\n",
         "modinfo_alias": "\n",
         "modinfo_vermagic": "7.0.0-test SMP preempt mod_unload\n",
@@ -126,6 +131,29 @@ class VerifyObjectTests(unittest.TestCase):
         report = MOD.evaluate_outputs(**inputs)
         self.assertEqual(report["largest_conservative_function_stack_bytes"], 1280)
         self.assertFalse(report["checks"]["no_stack_reservation_above_1024_bytes"])
+
+    def test_aarch64_preindex_writeback_counted_in_stack_limit(self) -> None:
+        # 16 + 0x3f0 = 1024 bytes -> passes at exact boundary.
+        ok_inputs = _base_inputs()
+        ok_inputs["assembly"] = (
+            "0000000000000000 <arm64_exact_limit>:\n"
+            "   0:\ta9bf7bfd\tstp\tx29, x30, [sp, #-16]!\n"
+            "   4:\td10fc3ff\tsub\tsp, sp, #0x3f0\n"
+        )
+        ok_report = MOD.evaluate_outputs(**ok_inputs)
+        self.assertEqual(ok_report["largest_conservative_function_stack_bytes"], 1024)
+        self.assertTrue(ok_report["checks"]["no_stack_reservation_above_1024_bytes"])
+
+        # 16 + 0x400 = 1040 bytes -> rejected.
+        over_inputs = _base_inputs()
+        over_inputs["assembly"] = (
+            "0000000000000000 <arm64_over_limit>:\n"
+            "   0:\ta9bf7bfd\tstp\tx29, x30, [sp, #-16]!\n"
+            "   4:\td11003ff\tsub\tsp, sp, #0x400\n"
+        )
+        over_report = MOD.evaluate_outputs(**over_inputs)
+        self.assertEqual(over_report["largest_conservative_function_stack_bytes"], 1040)
+        self.assertFalse(over_report["checks"]["no_stack_reservation_above_1024_bytes"])
 
     def test_find_modinfo_falls_back_to_sbin(self) -> None:
         with mock.patch.object(MOD.shutil, "which", return_value=None):
