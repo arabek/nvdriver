@@ -2157,8 +2157,8 @@ fn apply_opt_in_gp100_hbm(
             unsafe {
                 nv_rs_hbm_clock_arch_log(
                     HbmArch::Gp100.log_id(),
-                    from.khz(),
-                    to.khz(),
+                    PROFILE_GP100.coeff_khz(from),
+                    PROFILE_GP100.coeff_khz(to),
                     u32::from(from.ndiv()),
                     u32::from(to.ndiv()),
                     lock_us,

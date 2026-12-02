@@ -990,6 +990,9 @@ pub struct HbmArchProfile {
     pub plm_write_l0_mask: u32,
     pub sites: &'static [u8],
     pub expected_mdiv: u8,
+    /// Optional alternate valid stock MDIV (e.g. GP100 boards reporting `0x00013501` with
+    /// `MDIV=1, NDIV=53, PLDIV=1` feeding the fixed `/2` HBM2 divider alongside `MDIV=2`).
+    pub alt_expected_mdiv: Option<u8>,
     pub expected_pldiv: u8,
     pub min_ndiv: u8,
     pub stock_ndiv: u8,
@@ -998,6 +1001,34 @@ pub struct HbmArchProfile {
 }
 
 impl HbmArchProfile {
+    #[inline]
+    pub const fn accepts_mdiv(&self, mdiv: u8) -> bool {
+        if mdiv == self.expected_mdiv {
+            return true;
+        }
+        match self.alt_expected_mdiv {
+            Some(alt) => mdiv == alt,
+            None => false,
+        }
+    }
+
+    /// Computes effective HBM clock frequency in kHz for `coeff` under `self`.
+    /// On GP100 boards reporting `MDIV=1` (`0x00013501`, 1431 MHz VCO feeding a fixed `/2`
+    /// HBM2 clock divider), returns `13_500 * NDIV / PLDIV` (= `715_500 kHz` at `NDIV=53`).
+    #[inline]
+    pub const fn coeff_khz(&self, coeff: HbmCoeff) -> u32 {
+        match self.arch {
+            HbmArch::Gp100 if coeff.mdiv() == 1 => {
+                let p = if coeff.pldiv() == 0 {
+                    1
+                } else {
+                    coeff.pldiv() as u32
+                };
+                (13_500u32 * (coeff.ndiv() as u32)) / p
+            }
+            _ => coeff.khz(),
+        }
+    }
     #[inline]
     pub const fn site_cfg(&self, site: u8) -> u32 {
         self.fbpa_cfg_base + (site as u32) * self.fbpa_stride
@@ -1032,6 +1063,8 @@ impl HbmArchProfile {
 }
 
 /// GP100 (`Tesla P100` / `CMP 100-100`) HBM2 profile (`_nv020152rm`).
+/// Accepts both `MDIV=2` (`0x00013502`) and `MDIV=1` (`0x00013501`, 1431 MHz VCO with fixed `/2`
+/// HBM2 clock divider), preserving the board's existing `MDIV`/`PLDIV` bits on NDIV updates.
 pub const PROFILE_GP100: HbmArchProfile = HbmArchProfile {
     arch: HbmArch::Gp100,
     boot0_arch: 0x130,
@@ -1044,6 +1077,7 @@ pub const PROFILE_GP100: HbmArchProfile = HbmArchProfile {
     plm_write_l0_mask: 0,
     sites: &GP100_HBMPLL_SITES,
     expected_mdiv: STOCK_MDIV,
+    alt_expected_mdiv: Some(1),
     expected_pldiv: STOCK_PLDIV,
     min_ndiv: GP100_MIN_NDIV,
     stock_ndiv: GP100_STOCK_NDIV,
@@ -1064,6 +1098,7 @@ pub const PROFILE_GV100: HbmArchProfile = HbmArchProfile {
     plm_write_l0_mask: 0,
     sites: &GV100_HBMPLL_SITES,
     expected_mdiv: STOCK_MDIV,
+    alt_expected_mdiv: None,
     expected_pldiv: STOCK_PLDIV,
     min_ndiv: MIN_STOCK_NDIV,
     stock_ndiv: STOCK_V100_NDIV,
@@ -1084,6 +1119,7 @@ pub const PROFILE_GA100: HbmArchProfile = HbmArchProfile {
     plm_write_l0_mask: GA100_PLM_WRITE_L0,
     sites: &GA100_HBMPLL_SITES,
     expected_mdiv: 1,
+    alt_expected_mdiv: None,
     expected_pldiv: 1,
     min_ndiv: GA100_MIN_NDIV,
     stock_ndiv: GA100_STOCK_NDIV,
@@ -1228,7 +1264,7 @@ pub fn set_hbm_ndiv_for_profile(
     let Some(from) = survey_hbm_for_profile(io, profile) else {
         return HbmUnlockStatus::FailedRolledBack;
     };
-    if from.mdiv() != profile.expected_mdiv
+    if !profile.accepts_mdiv(from.mdiv())
         || from.pldiv() != profile.expected_pldiv
         || from.ndiv() < profile.min_ndiv
         || from.ndiv() > profile.max_safe_ndiv
@@ -1325,7 +1361,7 @@ impl MultiGenHbmSession {
                     state: HbmSessionState::Ready,
                     baseline: Some(from),
                     active_ndiv: to.ndiv(),
-                    current_khz: to.khz(),
+                    current_khz: profile.coeff_khz(to),
                     backoff_enabled: true,
                     needs_restore: true,
                 },
@@ -1337,7 +1373,7 @@ impl MultiGenHbmSession {
                     state: HbmSessionState::Ready,
                     baseline: None,
                     active_ndiv: current.ndiv(),
-                    current_khz: current.khz(),
+                    current_khz: profile.coeff_khz(current),
                     backoff_enabled: target_ndiv != 0,
                     needs_restore: false,
                 },
@@ -1349,7 +1385,7 @@ impl MultiGenHbmSession {
                     state: HbmSessionState::Ready,
                     baseline: None,
                     active_ndiv: base.ndiv(),
-                    current_khz: base.khz(),
+                    current_khz: profile.coeff_khz(base),
                     backoff_enabled: false,
                     needs_restore: false,
                 },
@@ -1360,7 +1396,11 @@ impl MultiGenHbmSession {
                 // attempted) or rollback to the pre-write coefficient verified. In neither case
                 // did `begin()` leave a pending restore obligation.
                 let (state, active, khz) = match survey_hbm_for_profile(io, profile) {
-                    Some(cur) => (HbmSessionState::RolledBack, cur.ndiv(), cur.khz()),
+                    Some(cur) => (
+                        HbmSessionState::RolledBack,
+                        cur.ndiv(),
+                        profile.coeff_khz(cur),
+                    ),
                     None => (HbmSessionState::ClockUnknown, base.ndiv(), 0),
                 };
                 (
@@ -1410,17 +1450,17 @@ impl MultiGenHbmSession {
                 }
                 self.needs_restore = true;
                 self.active_ndiv = to.ndiv();
-                self.current_khz = to.khz();
+                self.current_khz = self.profile.coeff_khz(to);
             }
             HbmUnlockStatus::AlreadyAtOrAbove { current } => {
                 self.active_ndiv = current.ndiv();
-                self.current_khz = current.khz();
+                self.current_khz = self.profile.coeff_khz(current);
             }
             HbmUnlockStatus::FailedRolledBack => match survey_hbm_for_profile(io, self.profile) {
                 Some(cur) if cur.ndiv() == live.ndiv() => {
                     self.state = HbmSessionState::RolledBack;
                     self.active_ndiv = cur.ndiv();
-                    self.current_khz = cur.khz();
+                    self.current_khz = self.profile.coeff_khz(cur);
                 }
                 Some(cur) => {
                     // Do not create a new restore obligation when no unrolled-back write occurred,
@@ -1464,7 +1504,7 @@ impl MultiGenHbmSession {
             return false;
         }
         self.active_ndiv = base.ndiv();
-        self.current_khz = base.khz();
+        self.current_khz = self.profile.coeff_khz(base);
         self.needs_restore = false;
         true
     }
@@ -2225,5 +2265,29 @@ mod tests {
             matches!(step, HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 55 && to.ndiv() == 53)
         );
         assert_eq!(sess.active_ndiv, 53);
+    }
+
+    #[test]
+    fn gp100_accepts_independently_captured_mdiv1_coeff_0x00013501_and_rejects_mdiv3() {
+        // Independently captured GP100 stock register value: PLDIV=1, NDIV=53 (0x35), MDIV=1.
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        mock.coeff.fill(0x0001_3501);
+
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert!(
+            matches!(st, HbmUnlockStatus::Unlocked { from, to, .. } if from.0 == 0x0001_3501 && to.0 == 0x0001_3e01)
+        );
+        assert_eq!(PROFILE_GP100.coeff_khz(HbmCoeff(0x0001_3501)), 715_500);
+        assert_eq!(sess.current_khz, 837_000);
+        assert!(sess.restore(&mut mock, |_| {}));
+        assert_eq!(mock.coeff[0], 0x0001_3501);
+        assert_eq!(sess.current_khz, 715_500);
+
+        // Unsupported MDIV=3 (0x0001_3503) is still safely skipped with zero writes.
+        let mut bad = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        bad.coeff.fill(0x0001_3503);
+        let st_bad = set_hbm_ndiv_for_profile(&mut bad, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st_bad, HbmUnlockStatus::Skipped);
+        assert_eq!(bad.writes, 0);
     }
 }

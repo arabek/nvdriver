@@ -894,7 +894,12 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
-    nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
+    {
+        int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
+        if (hbm_rc)
+            pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
+                   hbm_rc);
+    }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);

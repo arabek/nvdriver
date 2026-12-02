@@ -67,6 +67,8 @@ STEP_MHZ_BY_ARCH = {
 
 PATTERN_NAMES = ("zero", "ones", "aa55", "55aa", "addr_xor")
 DEFAULT_VERIFY_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB chunks across full allocation
+DEFAULT_LOCK_DIR = Path("/tmp")
+DEFAULT_WORKLOAD_TIMEOUT_S = 600.0
 
 
 def clock_tolerance_mhz(arch: str) -> float:
@@ -114,6 +116,8 @@ class SweepOutcome:
     gemm_digest: str = ""
     fp16_digest: str = ""
     fp32_digest: str = ""
+    thermal_exceeded: bool = False
+    workload_gpu_verified: Optional[bool] = None
     checks_run: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
@@ -282,6 +286,32 @@ def verify_all_sample_clocks(
     return True, ""
 
 
+def verify_live_reference_clocks(
+    arch: str,
+    samples: Sequence[EccSample],
+    *,
+    tolerance_mhz: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """Verifies `--no-sysfs` live-clock stability against the first valid clock sample."""
+    if not samples:
+        return False, "no telemetry samples recorded for live clock verification"
+    tol = clock_tolerance_mhz(arch) if tolerance_mhz is None else tolerance_mhz
+    ref_mhz = samples[0].mem_clock_mhz
+    if ref_mhz is None or not math.isfinite(ref_mhz):
+        return False, "initial hardware memory clock readback unavailable in --no-sysfs mode"
+    for idx, sample in enumerate(samples):
+        cur = sample.mem_clock_mhz
+        if cur is None or not math.isfinite(cur):
+            return False, f"sample #{idx}: hardware memory clock readback unavailable in --no-sysfs mode"
+        if abs(cur - ref_mhz) > tol:
+            return (
+                False,
+                f"sample #{idx}: live memory clock drifted to {cur:.1f} MHz "
+                f"(reference {ref_mhz:.1f} +/- {tol:.1f} MHz)",
+            )
+    return True, ""
+
+
 def resolve_nvidia_smi_id(
     gpu_index: int,
     *,
@@ -346,6 +376,7 @@ def evaluate_gate(
     extra_samples: Sequence[EccSample] = (),
     extra_notes: Sequence[str] = (),
     checks_run: Sequence[str] = (),
+    workload_gpu_verified: Optional[bool] = None,
 ) -> SweepOutcome:
     """Pure, deterministic fail-closed qualification gate evaluator."""
     all_samples = [ecc_before, *extra_samples, ecc_after]
@@ -406,6 +437,9 @@ def evaluate_gate(
     fp16_drifted = len(set(fp16_digests)) > 1
     fp32_drifted = len(set(fp32_digests)) > 1
     legacy_drifted = len(set(digests)) > 1
+    thermal_exceeded = (peak_gpu is not None and peak_gpu > max_temp_c) or (
+        peak_mem is not None and peak_mem > max_temp_c
+    )
 
     if not negative_control_ok:
         notes.append("negative-control 1-bit flip canary failed to trigger")
@@ -423,8 +457,10 @@ def evaluate_gate(
         verdict = "FAIL_TELEMETRY_UNAVAILABLE"
     elif effective_clock_verified is False:
         notes.append(effective_clock_note or "requested HBM clock did not apply on hardware")
+        if thermal_exceeded:
+            notes.append(f"temperature exceeded ceiling {max_temp_c}C (gpu={peak_gpu}C, mem={peak_mem}C)")
         verdict = "FAIL_CLOCK_UNAPPLIED"
-    elif (peak_gpu is not None and peak_gpu > max_temp_c) or (peak_mem is not None and peak_mem > max_temp_c):
+    elif thermal_exceeded:
         notes.append(f"temperature exceeded ceiling {max_temp_c}C (gpu={peak_gpu}C, mem={peak_mem}C)")
         verdict = "FAIL_THERMAL"
     elif byte_mismatches > 0:
@@ -470,6 +506,8 @@ def evaluate_gate(
         gemm_digest=combined_digest,
         fp16_digest=fp16_first,
         fp32_digest=fp32_first,
+        thermal_exceeded=thermal_exceeded,
+        workload_gpu_verified=workload_gpu_verified,
         checks_run=list(checks_run),
         notes=notes,
     )
@@ -481,7 +519,8 @@ def select_highest_clean_rung(
 ) -> Tuple[Optional[int], List[SweepOutcome]]:
     """Walks a descending NDIV ladder and returns `(highest_passing_ndiv, history)`.
 
-    Aborts immediately if `FAIL_THERMAL` occurs so an overheated card is not stressed further.
+    Aborts immediately if `FAIL_THERMAL` or any recorded over-temperature (`thermal_exceeded`)
+    occurs so an overheated card is not stressed further.
     """
     history: List[SweepOutcome] = []
     for ndiv in sorted(set(ladder), reverse=True):
@@ -489,7 +528,7 @@ def select_highest_clean_rung(
         history.append(outcome)
         if outcome.verdict == "PASS":
             return ndiv, history
-        if outcome.verdict == "FAIL_THERMAL":
+        if outcome.verdict == "FAIL_THERMAL" or outcome.thermal_exceeded:
             return None, history
     return None, history
 
@@ -707,6 +746,9 @@ def validate_cli_args(args: argparse.Namespace) -> Optional[str]:
             return str(exc)
     if getattr(args, "workload_only", False) and not getattr(args, "workload", "").strip():
         return "--workload-only requires a non-empty --workload command"
+    wt = getattr(args, "workload_timeout_s", DEFAULT_WORKLOAD_TIMEOUT_S)
+    if not isinstance(wt, (int, float)) or not math.isfinite(wt) or wt <= 0:
+        return f"--workload-timeout-s must be a finite positive number (got {wt})"
     return None
 
 
@@ -718,11 +760,12 @@ def sysfs_param_lock(
     lock_dir: Optional[Path] = None,
 ) -> Iterator[Optional[Path]]:
     """Acquires an interprocess exclusive lock for `param_path` before reading its baseline
-    and holds it through restore. No-op when `no_sysfs` is True."""
+    and holds it through restore. Live runs always use the fixed `DEFAULT_LOCK_DIR` independent
+    of `TMPDIR`/`TEMP`/`TMP`; offline tests may inject `lock_dir`. No-op when `no_sysfs` is True."""
     if no_sysfs:
         yield None
         return
-    base_dir = lock_dir if lock_dir is not None else Path(tempfile.gettempdir())
+    base_dir = lock_dir if lock_dir is not None else DEFAULT_LOCK_DIR
     digest = hashlib.sha256(str(param_path.resolve(strict=False)).encode("utf-8")).hexdigest()[:16]
     lock_path = base_dir / f"nvdriver-hbm-gate-{digest}.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
@@ -734,6 +777,121 @@ def sysfs_param_lock(
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def query_gpu_compute_pids_nvidia_smi(gpu_id: Union[int, str]) -> List[int]:
+    """Returns active compute-app PIDs attached to `gpu_id` via `nvidia-smi`."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    cmd = [
+        smi,
+        f"--id={gpu_id}",
+        "--query-compute-apps=pid",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    pids: List[int] = []
+    for line in proc.stdout.splitlines():
+        parsed = _parse_optional_int(line)
+        if parsed is not None and parsed > 0:
+            pids.append(parsed)
+    return pids
+
+
+def _pid_in_process_group(pid: int, pgid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pgid
+    except OSError:
+        return False
+
+
+def run_workload_command(
+    cmd: str,
+    *,
+    timeout_s: float = DEFAULT_WORKLOAD_TIMEOUT_S,
+    smi_id: Optional[str] = None,
+    check_gpu_pids_fn: Optional[Callable[[], Sequence[int]]] = None,
+    stdout_stream: object = None,
+) -> Tuple[int, bool]:
+    """Runs an external workload in its own process group with a strict timeout.
+
+    Redirects workload stdout to `sys.stderr` (or `stdout_stream`) so stdout stays pure JSON.
+    Returns `(returncode, gpu_exercised)` where `gpu_exercised` is True only if a PID in the
+    workload's process group was observed running compute work on `smi_id`.
+    """
+    env = dict(os.environ)
+    if smi_id is not None:
+        env["CUDA_VISIBLE_DEVICES"] = smi_id
+        env["NV_HBM_GATE_GPU_ID"] = smi_id
+    out_target = sys.stderr if stdout_stream is None else stdout_stream
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        stdout=out_target,
+        start_new_session=True,
+        env=env,
+    )
+    pgid = proc.pid
+    deadline = time.monotonic() + timeout_s
+    gpu_verified = False
+    pid_query = check_gpu_pids_fn
+    if pid_query is None and smi_id is not None:
+        pid_query = lambda: query_gpu_compute_pids_nvidia_smi(smi_id)  # noqa: E731
+
+    def _poll_gpu_usage() -> bool:
+        if pid_query is None:
+            return False
+        for pid in pid_query():
+            if pid == proc.pid or _pid_in_process_group(pid, pgid):
+                return True
+        return False
+
+    try:
+        while True:
+            if not gpu_verified and pid_query is not None:
+                if _poll_gpu_usage():
+                    gpu_verified = True
+            rc = proc.poll()
+            if rc is not None:
+                return rc, gpu_verified
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                return 124, gpu_verified
+            time.sleep(min(0.1, remaining))
+    except BaseException:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+
+
+def _normalize_workload_result(res: Union[int, Tuple[int, bool]]) -> Tuple[int, bool]:
+    if isinstance(res, tuple):
+        return int(res[0]), bool(res[1])
+    return int(res), False
 
 
 def run_rung_probe(
@@ -754,7 +912,7 @@ def run_rung_probe(
         [int, int, int, Callable[[int], Tuple[EccSample, bool]]],
         Tuple[int, List[str], List[str], int, List[EccSample], bool],
     ],
-    run_workload_fn: Callable[[str], int],
+    run_workload_fn: Callable[[str], Union[int, Tuple[int, bool]]],
 ) -> SweepOutcome:
     """Executes one rung qualification probe with full pre/mid/post telemetry & clock checks."""
     clock_verified: Optional[bool] = None
@@ -783,6 +941,7 @@ def run_rung_probe(
             checks_run=checks_run,
         )
 
+    live_ref_mhz: Optional[float] = None
     if not no_sysfs and ndiv is not None:
         clock_verified, clock_note = clock_matches_expected(arch, ndiv, ecc_before.mem_clock_mhz)
         if not clock_verified:
@@ -800,6 +959,24 @@ def run_rung_probe(
                 extra_notes=extra_notes,
                 checks_run=checks_run,
             )
+    else:
+        clock_verified, clock_note = verify_live_reference_clocks(arch, [ecc_before])
+        if not clock_verified:
+            return evaluate_gate(
+                arch=arch,
+                ndiv=None,
+                sweeps=0,
+                max_temp_c=max_temp_c,
+                ecc_before=ecc_before,
+                ecc_after=ecc_before,
+                byte_mismatches=0,
+                negative_control_ok=True,
+                clock_verified=False,
+                clock_note=clock_note,
+                extra_notes=extra_notes,
+                checks_run=checks_run,
+            )
+        live_ref_mhz = ecc_before.mem_clock_mhz
 
     if exceeds_thermal_ceiling(ecc_before, max_temp_c):
         return evaluate_gate(
@@ -818,6 +995,7 @@ def run_rung_probe(
 
     prev_sample = ecc_before
     had_mem_temp = ecc_before.mem_temp_c is not None
+    live_tol = clock_tolerance_mhz(arch)
 
     def _mid_sweep_check(_sweep_idx: int) -> Tuple[EccSample, bool]:
         nonlocal prev_sample, had_mem_temp
@@ -831,6 +1009,13 @@ def run_rung_probe(
         if not no_sysfs and ndiv is not None:
             clk_ok, _ = clock_matches_expected(arch, ndiv, sample.mem_clock_mhz)
             if not clk_ok:
+                return sample, True
+        elif live_ref_mhz is not None:
+            if (
+                sample.mem_clock_mhz is None
+                or not math.isfinite(sample.mem_clock_mhz)
+                or abs(sample.mem_clock_mhz - live_ref_mhz) > live_tol
+            ):
                 return sample, True
         assert prev_sample.sec_total is not None and prev_sample.ded_total is not None
         assert sample.sec_total is not None and sample.ded_total is not None
@@ -846,17 +1031,26 @@ def run_rung_probe(
     mid_samples: List[EccSample] = []
     sweeps_done = 0
     workload_rc = 0
+    workload_gpu_verified: Optional[bool] = None
 
     if workload_only:
         checks_run.append("workload_only")
         extra_notes.append("--workload-only mode ran external workload with telemetry/clock/ECC checks (PyTorch sweeps skipped)")
+        workload_gpu_verified = True
         for sweep_idx in range(sweeps):
-            workload_rc = run_workload_fn(workload)
+            workload_rc, gpu_used = _normalize_workload_result(run_workload_fn(workload))
+            if not gpu_used:
+                workload_gpu_verified = False
             sweeps_done += 1
             sample, should_abort = _mid_sweep_check(sweep_idx)
             mid_samples.append(sample)
             if workload_rc != 0 or should_abort:
                 break
+        if not workload_gpu_verified:
+            extra_notes.append(
+                "workload-only command did not produce verified compute activity on target GPU; "
+                "NDIV recommendation and live_clock_qualified withheld"
+            )
     else:
         checks_run.extend(["vram_patterns", "fp16_gemm", "fp32_gemm"])
         (
@@ -874,13 +1068,15 @@ def run_rung_probe(
         )
         if workload and mismatches == 0 and not aborted_early:
             checks_run.append("workload")
-            workload_rc = run_workload_fn(workload)
+            workload_rc, workload_gpu_verified = _normalize_workload_result(run_workload_fn(workload))
 
     ecc_after = query_telemetry_fn()
-    if not no_sysfs and ndiv is not None and clock_verified:
-        all_samples = [ecc_before, *mid_samples, ecc_after]
-        if all(s.available for s in all_samples):
+    all_samples = [ecc_before, *mid_samples, ecc_after]
+    if all(s.available for s in all_samples) and clock_verified:
+        if not no_sysfs and ndiv is not None:
             clock_verified, clock_note = verify_all_sample_clocks(arch, ndiv, all_samples)
+        else:
+            clock_verified, clock_note = verify_live_reference_clocks(arch, all_samples)
 
     return evaluate_gate(
         arch=arch,
@@ -899,6 +1095,7 @@ def run_rung_probe(
         extra_samples=mid_samples,
         extra_notes=extra_notes,
         checks_run=checks_run,
+        workload_gpu_verified=workload_gpu_verified,
     )
 
 
@@ -1396,15 +1593,117 @@ def run_self_check() -> int:
         sleep_fn=lambda _s: None,
         query_telemetry_fn=lambda: next(wo_samples),
         run_sweep_fn=_forbid_pytorch,
-        run_workload_fn=lambda cmd: (wo_runs.append(cmd), 0)[1],
+        run_workload_fn=lambda cmd: (wo_runs.append(cmd), (0, False))[1],
     )
-    _check(wo_out.verdict == "PASS" and wo_runs == ["custom-bench"] and wo_out.checks_run == ["workload_only"], f"unexpected workload-only outcome: {wo_out}")
+    _check(
+        wo_out.verdict == "PASS"
+        and wo_runs == ["custom-bench"]
+        and wo_out.checks_run == ["workload_only"]
+        and wo_out.workload_gpu_verified is False,
+        f"unexpected workload-only unverified outcome: {wo_out}",
+    )
+
+    # 18. Hot sample + clock fault stops ladder immediately; cool clock fault continues to next rung.
+    hot_clk_best, hot_clk_hist = select_highest_clean_rung(
+        [70, 67],
+        lambda nd: evaluate_gate(
+            arch="ga100",
+            ndiv=nd,
+            sweeps=1,
+            max_temp_c=85,
+            ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=60, mem_clock_mhz=1890.0),
+            extra_samples=[EccSample(sec_total=0, ded_total=0, gpu_temp_c=90, mem_clock_mhz=1836.0)],
+            ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=88, mem_clock_mhz=1890.0),
+            byte_mismatches=0,
+            clock_verified=True,
+        ),
+    )
+    _check(
+        hot_clk_best is None
+        and len(hot_clk_hist) == 1
+        and hot_clk_hist[0].verdict == "FAIL_CLOCK_UNAPPLIED"
+        and hot_clk_hist[0].thermal_exceeded,
+        f"hot clock fault must stop ladder immediately, got {hot_clk_hist}",
+    )
+    cool_clk_best, cool_clk_hist = select_highest_clean_rung(
+        [70, 67],
+        lambda nd: evaluate_gate(
+            arch="ga100",
+            ndiv=nd,
+            sweeps=1,
+            max_temp_c=85,
+            ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_clock_mhz=1809.0),
+            ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=60, mem_clock_mhz=1809.0),
+            byte_mismatches=0,
+            clock_verified=True,
+        ),
+    )
+    _check(
+        cool_clk_best == 67 and len(cool_clk_hist) == 2 and cool_clk_hist[0].verdict == "FAIL_CLOCK_UNAPPLIED",
+        f"cool clock mismatch should proceed to next rung, got {cool_clk_best} {cool_clk_hist}",
+    )
+
+    # 19. --no-sysfs verifies live clock stability against first sample (steady passes; drift or missing fails).
+    def _run_no_sysfs_clock_seq(clocks: Sequence[Optional[float]]) -> SweepOutcome:
+        seq = iter([EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_clock_mhz=c) for c in clocks])
+
+        def _clean_sweep(
+            _gpu: int,
+            _chunk: int,
+            _n: int,
+            cb: Callable[[int], Tuple[EccSample, bool]],
+        ) -> Tuple[int, List[str], List[str], int, List[EccSample], bool]:
+            s, abort = cb(0)
+            return 0, ["f16"], ["f32"], 1, [s], abort
+
+        return run_rung_probe(
+            arch="ga100",
+            gpu=0,
+            ndiv=None,
+            sweeps=1,
+            chunk_mb=64,
+            max_temp_c=85,
+            no_sysfs=True,
+            write_ndiv_fn=lambda _n: None,
+            sleep_fn=lambda _s: None,
+            query_telemetry_fn=lambda: next(seq),
+            run_sweep_fn=_clean_sweep,
+            run_workload_fn=lambda _c: (0, False),
+        )
+
+    _check(_run_no_sysfs_clock_seq([1890.0, 1890.0, 1890.0]).verdict == "PASS", "--no-sysfs steady clock must pass")
+    _check(_run_no_sysfs_clock_seq([1890.0, 1836.0, 1890.0]).verdict == "FAIL_CLOCK_UNAPPLIED", "--no-sysfs mid-soak drift must fail")
+    _check(_run_no_sysfs_clock_seq([None, None, None]).verdict == "FAIL_CLOCK_UNAPPLIED", "--no-sysfs missing clock must fail")
+
+    # 20. Workload timeout reaps process group and redirects stdout away from report stream.
+    with tempfile.TemporaryFile() as capture_out:
+        rc_fast, gpu_v = run_workload_command(
+            "echo workload-noise",
+            timeout_s=5.0,
+            stdout_stream=capture_out,
+        )
+        capture_out.seek(0)
+        _check(rc_fast == 0 and not gpu_v and b"workload-noise" in capture_out.read(), "workload stdout redirection failed")
+    rc_to, _ = run_workload_command("sleep 30", timeout_s=0.15, stdout_stream=subprocess.DEVNULL)
+    _check(rc_to == 124, f"expected timeout rc 124, got {rc_to}")
+
+    # 21. sysfs_param_lock default path is independent of TMPDIR.
+    orig_tmpdir = os.environ.get("TMPDIR")
+    try:
+        os.environ["TMPDIR"] = "/nonexistent-tmpdir-a"
+        with sysfs_param_lock(Path("/sys/module/nvidia_rs/parameters/v100_hbm_ndiv"), no_sysfs=False) as lp_a:
+            _check(lp_a is not None and lp_a.parent == DEFAULT_LOCK_DIR, "live lock must ignore TMPDIR")
+    finally:
+        if orig_tmpdir is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = orig_tmpdir
 
     print(
         json.dumps(
             {
                 "self_check": "PASS",
-                "checks": 24,
+                "checks": 30,
                 "highest_clean_gv100_mock": best,
                 "sample_outcome": asdict(ok),
             },
@@ -1430,6 +1729,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--workload-only",
         action="store_true",
         help="Run --workload without PyTorch VRAM/GEMM sweeps (retains telemetry, clock, thermal, and ECC checks)",
+    )
+    p.add_argument(
+        "--workload-timeout-s",
+        type=float,
+        default=DEFAULT_WORKLOAD_TIMEOUT_S,
+        help="Per-invocation deadline in seconds for --workload before killing its process group",
     )
     p.add_argument("--json-out", type=Path, help="Optional path to write JSON qualification report")
     p.add_argument("--no-sysfs", action="store_true", help="Skip writing sysfs NDIV (qualify current live clock)")
@@ -1490,6 +1795,7 @@ def main(argv: Sequence[str]) -> int:
     param_path = SYSFS_PARAM_BY_ARCH[args.arch]
     baseline_ndiv: Optional[int] = None
     restore_error: Optional[str] = None
+    probe_error: Optional[str] = None
     best: Optional[int] = None
     history: List[SweepOutcome] = []
 
@@ -1516,7 +1822,11 @@ def main(argv: Sequence[str]) -> int:
             run_sweep_fn=lambda gpu_i, cmb, sw, cb: run_cuda_vram_and_gemm_sweep(
                 gpu_i, cmb, sw, per_sweep_telemetry_fn=cb
             ),
-            run_workload_fn=lambda cmd: subprocess.run(cmd, shell=True).returncode,
+            run_workload_fn=lambda cmd: run_workload_command(
+                cmd,
+                timeout_s=args.workload_timeout_s,
+                smi_id=smi_id,
+            ),
         )
 
     with sysfs_param_lock(param_path, no_sysfs=args.no_sysfs):
@@ -1536,6 +1846,9 @@ def main(argv: Sequence[str]) -> int:
                 history = [live_outcome]
             else:
                 best, history = select_highest_clean_rung(rungs, _probe)
+        except Exception as exc:
+            probe_error = f"{type(exc).__name__}: {exc}"
+            print(f"ERROR: probe failed: {probe_error}", file=sys.stderr)
         finally:
             restore_error = restore_sysfs_ndiv(
                 param_path, baseline_ndiv, no_sysfs=args.no_sysfs
@@ -1543,8 +1856,23 @@ def main(argv: Sequence[str]) -> int:
             if restore_error is not None:
                 print(f"ERROR: {restore_error}", file=sys.stderr)
 
-    recommended = None if (restore_error is not None or args.no_sysfs) else best
-    live_qualified = bool(args.no_sysfs and history and history[0].verdict == "PASS")
+    passing_outcome = next((h for h in history if h.verdict == "PASS"), None)
+    workload_verified_ok = (
+        not args.workload_only
+        or (passing_outcome is not None and passing_outcome.workload_gpu_verified is True)
+    )
+    recommended = (
+        None
+        if (probe_error is not None or restore_error is not None or args.no_sysfs or not workload_verified_ok)
+        else best
+    )
+    live_qualified = bool(
+        args.no_sysfs
+        and probe_error is None
+        and history
+        and history[0].verdict == "PASS"
+        and workload_verified_ok
+    )
     report = {
         "arch": args.arch,
         "gpu": args.gpu,
@@ -1553,6 +1881,8 @@ def main(argv: Sequence[str]) -> int:
         "recommended_ndiv": recommended,
         "live_clock_qualified": live_qualified if args.no_sysfs else None,
         "workload_only": args.workload_only,
+        "workload_gpu_verified": passing_outcome.workload_gpu_verified if (args.workload_only and passing_outcome is not None) else None,
+        "probe_error": probe_error,
         "restore_ok": restore_error is None,
         "restore_error": restore_error,
         "history": [asdict(h) for h in history],
@@ -1561,9 +1891,11 @@ def main(argv: Sequence[str]) -> int:
     if args.json_out:
         args.json_out.write_text(text + "\n")
     print(text)
+    if probe_error is not None or restore_error is not None:
+        return 1
     if args.no_sysfs:
         return 0 if live_qualified else 1
-    return 0 if (recommended is not None and restore_error is None) else 1
+    return 0 if recommended is not None else 1
 
 
 if __name__ == "__main__":
