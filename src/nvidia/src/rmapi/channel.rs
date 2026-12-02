@@ -1363,7 +1363,11 @@ impl<A: RmAlloc> Table<A> {
                 size: memory.size,
                 kernel_mapped,
             }),
-            Backing::Video { offset, .. } => Some(Notifier {
+            Backing::Video {
+                offset,
+                scatter_id: 0,
+                ..
+            } => Some(Notifier {
                 memory: handle,
                 pages: 0,
                 video: Some(offset),
@@ -1611,9 +1615,14 @@ impl<A: RmAlloc> Table<A> {
                 cleanup_rm_group(self, engine);
                 return status::OBJECT_NOT_FOUND;
             };
-            let Backing::Video { offset: base, .. } = memory.backing else {
+            let Backing::Video {
+                offset: base,
+                scatter_id: 0,
+                ..
+            } = memory.backing
+            else {
                 cleanup_rm_group(self, engine);
-                // USERD in system memory is not established.
+                // USERD in system memory or non-contiguous video memory is not supported.
                 return status::NOT_SUPPORTED;
             };
             let Some(addr) = base.checked_add(userd_offset).filter(|_| {

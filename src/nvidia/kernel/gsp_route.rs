@@ -925,11 +925,12 @@ fn channel(
         .find(client, rd(p, 0x20))
         .map(|m| m.backing);
     let userd_pa = match userd {
-        Some(nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. })
-            if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) =>
-        {
-            offset + userd_off
-        }
+        Some(nv_rs_core::rmapi::memory::Backing::Video {
+            offset,
+            bytes,
+            scatter_id: 0,
+            ..
+        }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
         _ => return Ok(ST_INVALID_ARGUMENT),
     };
     let (mut err_pa, mut err_token) = (0u64, 0u64);

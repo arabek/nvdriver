@@ -1453,10 +1453,26 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     } else {
                         u64::from(obj_kind)
                     };
+                    let (mut seg_start, mut seg_end, mut seg_phys) = (0u64, 0u64, 0u64);
                     for i in 0..to_write {
                         let byte_off = offset + i * page_size;
                         let phys = if is_video {
-                            token_or_vram + byte_off
+                            if byte_off < seg_start || byte_off >= seg_end {
+                                let Some((p, avail)) = crate::rmapi_node::lookup_video_phys(
+                                    user_client,
+                                    user_obj,
+                                    byte_off,
+                                ) else {
+                                    return NvStatus::INVALID_ARGUMENT.0;
+                                };
+                                seg_start = byte_off;
+                                seg_end = byte_off.saturating_add(avail);
+                                seg_phys = p;
+                            }
+                            if seg_end - byte_off < page_size {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                            seg_phys + (byte_off - seg_start)
                         } else {
                             let mut p = 0u64;
                             if nv_rs_rmapi_os_page_dma(
@@ -1527,10 +1543,26 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                 if let Some((is_video, _mem_gpu_id, token_or_vram, _total_sz, _kind)) =
                     crate::rmapi_node::lookup_memory(user_client, user_obj)
                 {
+                    let (mut seg_start, mut seg_end, mut seg_phys) = (0u64, 0u64, 0u64);
                     for i in 0..to_write {
                         let byte_off = offset + i * page_size;
                         let phys = if is_video {
-                            token_or_vram + byte_off
+                            if byte_off < seg_start || byte_off >= seg_end {
+                                let Some((p, avail)) = crate::rmapi_node::lookup_video_phys(
+                                    user_client,
+                                    user_obj,
+                                    byte_off,
+                                ) else {
+                                    return NvStatus::INVALID_ARGUMENT.0;
+                                };
+                                seg_start = byte_off;
+                                seg_end = byte_off.saturating_add(avail);
+                                seg_phys = p;
+                            }
+                            if seg_end - byte_off < page_size {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                            seg_phys + (byte_off - seg_start)
                         } else {
                             let mut p = 0u64;
                             if nv_rs_rmapi_os_page_dma(

@@ -4214,13 +4214,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(granted) => granted,
             Err(status) => return status,
         };
-        let scrub_status = self.engine.scrub_video_memory(
-            device.gpu_id,
+        let engine = &mut *self.engine;
+        let channels = &self.classes.channels;
+        let scrub_res = self.classes.memory.visit_video_extents(
             granted.offset,
             granted.size,
-            &self.classes.channels,
+            granted.scatter_id,
+            |ext| {
+                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                let st = engine.scrub_video_memory(device.gpu_id, ext.base, len, channels);
+                if st == status::OK {
+                    Ok(())
+                } else {
+                    Err(st)
+                }
+            },
         );
-        if scrub_status != status::OK {
+        if let Err(scrub_status) = scrub_res {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
             return scrub_status;
         }
         let rc = self.memory_entry(
@@ -4235,6 +4246,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     bytes: granted.size,
                     page: granted.page,
                     pte_kind: granted.pte_kind,
+                    scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
                 duped: false,
@@ -4242,6 +4254,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         if rc == status::OK {
             copy_block(&mut params[..memory::PARAMS], &reply);
+        } else {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
         }
         rc
     }
@@ -5146,6 +5160,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .memory
                 .has_backing_ref(memory.gpu, memory.backing)
             {
+                self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
             }
         }

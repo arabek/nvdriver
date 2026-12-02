@@ -433,6 +433,25 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
+/// Resolves `byte_off` within a `0x40` video memory object to `(phys_addr, seg_avail)`,
+/// supporting both contiguous and non-contiguous scatter allocations.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_video_phys(
+    client: u32,
+    handle: u32,
+    byte_off: u64,
+) -> Option<(u64, u64)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let table = &(&*ptr).classes.memory;
+        let obj = table.find(client, handle)?;
+        table.video_phys_at(&obj, byte_off)
+    }
+}
+
 /// Commits or revokes the UVM page directory on an externally owned `0x90f1` VA space.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn set_vaspace_page_directory(
