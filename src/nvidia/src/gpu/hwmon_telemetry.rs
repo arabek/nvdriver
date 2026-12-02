@@ -269,7 +269,7 @@ pub fn decode_clk_get_info_v2(buf: &[u8]) -> (Option<u32>, Option<u32>) {
     let Some(count) = rd32(buf, 0x04) else {
         return (None, None);
     };
-    let count = (count as usize).min(31);
+    let count = (count as usize).min(32);
     let mut gpc = None;
     let mut mem = None;
     for i in 0..count {
@@ -405,6 +405,88 @@ pub fn mirror_control_reply(cmd: u32, params: &[u8], out: &mut HwmonSample) -> b
     false
 }
 
+/// Discovery state for one static hwmon sensor metadata query (all-zero = `PROBE_PENDING`).
+pub const PROBE_PENDING: u8 = 0;
+pub const PROBE_READY: u8 = 1;
+pub const PROBE_UNSUPPORTED: u8 = 2;
+
+const MAX_PROBE_BACKOFF: u8 = 32;
+
+/// Returns `true` for RM status codes indicating a control command or sub-object is permanently
+/// unsupported on this GPU/VBIOS (as opposed to a transient RPC/transport/busy failure).
+pub const fn is_permanent_unsupported_rm_status(status: u32) -> bool {
+    matches!(
+        status,
+        0x26 // NV_ERR_INVALID_COMMAND
+        | 0x51 // NV_ERR_NOT_COMPATIBLE
+        | 0x56 // NV_ERR_NOT_SUPPORTED
+        | 0x57 // NV_ERR_OBJECT_NOT_FOUND
+    )
+}
+
+/// Per-GPU static hwmon discovery state machine (valid all-zero).
+///
+/// Tracks each static query (`thermal_ch`, `temp_max`, `temp_crit`, `pwr_mon`, `pwr_policy`)
+/// independently so a transient failure on one RPC never discards already-discovered sensors
+/// or permanently disables discovery. Permanent unsupported responses are cached separately
+/// and never retried; remaining transient failures retry with exponential backoff (1, 2, 4,
+/// 8, 16, 32 polls).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HwmonDiscovery {
+    pub therm_ch_state: u8,
+    pub temp_max_state: u8,
+    pub temp_crit_state: u8,
+    pub pwr_mon_state: u8,
+    pub pwr_pol_info_state: u8,
+    pub pwr_pol_limit_state: u8,
+    pub backoff: u8,
+    pub skip_remaining: u8,
+}
+
+impl HwmonDiscovery {
+    pub const fn has_pending(&self) -> bool {
+        self.therm_ch_state == PROBE_PENDING
+            || self.temp_max_state == PROBE_PENDING
+            || self.temp_crit_state == PROBE_PENDING
+            || self.pwr_mon_state == PROBE_PENDING
+            || self.pwr_pol_info_state == PROBE_PENDING
+            || self.pwr_pol_limit_state == PROBE_PENDING
+    }
+
+    /// Returns `true` if a poll cycle should attempt still-pending static discovery queries now.
+    pub fn should_probe(&mut self) -> bool {
+        if !self.has_pending() {
+            return false;
+        }
+        if self.skip_remaining > 0 {
+            self.skip_remaining -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Updates retry backoff after a discovery pass.
+    pub fn finish_probe(&mut self, made_progress: bool) {
+        if !self.has_pending() {
+            self.backoff = 0;
+            self.skip_remaining = 0;
+            return;
+        }
+        if made_progress {
+            self.backoff = 1;
+            self.skip_remaining = 0;
+        } else {
+            let next = if self.backoff == 0 {
+                1
+            } else {
+                self.backoff.saturating_mul(2).min(MAX_PROBE_BACKOFF)
+            };
+            self.backoff = next;
+            self.skip_remaining = next;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,5 +602,55 @@ mod tests {
         let mut pwr = vec![0u8; 16];
         wr32(&mut pwr, 0x08, 0xffff_ffff); // bus-lost sentinel
         assert_eq!(decode_pwr_monitor_status(&pwr), None);
+    }
+
+    #[test]
+    fn clock_decoder_reads_slot_31_when_count_is_32() {
+        let mut clk = vec![0u8; LEN_CLK_GET_INFO_V2];
+        wr32(&mut clk, 0x04, 32);
+        wr32(&mut clk, 8 + 4, CLK_DOMAIN_GPCCLK);
+        wr32(&mut clk, 8 + 8, 1_800_000);
+        let slot31 = 8 + 31 * 48;
+        wr32(&mut clk, slot31 + 4, CLK_DOMAIN_MCLK);
+        wr32(&mut clk, slot31 + 8, 7_000_000);
+        assert_eq!(decode_clk_get_info_v2(&clk), (Some(1800), Some(7000)));
+        // Counts > 32 clamp to 32 without out-of-bounds.
+        wr32(&mut clk, 0x04, 99);
+        assert_eq!(decode_clk_get_info_v2(&clk), (Some(1800), Some(7000)));
+    }
+
+    #[test]
+    fn discovery_retries_transient_with_backoff_and_caches_permanent() {
+        let mut d = HwmonDiscovery::default();
+        assert!(d.has_pending());
+        // Poll 1: total transient failure -> backoff becomes 1 (skip next 1 poll).
+        assert!(d.should_probe());
+        d.finish_probe(false);
+        assert_eq!((d.backoff, d.skip_remaining), (1, 1));
+        assert!(!d.should_probe()); // skipped
+        assert!(d.should_probe()); // retried
+                                   // Poll 2: still failing -> backoff doubles to 2.
+        d.finish_probe(false);
+        assert_eq!((d.backoff, d.skip_remaining), (2, 2));
+        assert!(!d.should_probe());
+        assert!(!d.should_probe());
+        assert!(d.should_probe());
+        // Poll 3: partial progress (thermal ready, temp limits unsupported; power still pending).
+        d.therm_ch_state = PROBE_READY;
+        d.temp_max_state = PROBE_UNSUPPORTED;
+        d.temp_crit_state = PROBE_UNSUPPORTED;
+        d.finish_probe(true);
+        assert_eq!((d.backoff, d.skip_remaining), (1, 0));
+        assert!(d.has_pending());
+        // Poll 4: remaining power slots resolve -> discovery completes and never runs again.
+        assert!(d.should_probe());
+        d.pwr_mon_state = PROBE_READY;
+        d.pwr_pol_info_state = PROBE_UNSUPPORTED;
+        d.pwr_pol_limit_state = PROBE_UNSUPPORTED;
+        d.finish_probe(true);
+        assert!(!d.has_pending());
+        assert!(!d.should_probe());
+        assert!(is_permanent_unsupported_rm_status(0x56));
+        assert!(!is_permanent_unsupported_rm_status(0x40));
     }
 }

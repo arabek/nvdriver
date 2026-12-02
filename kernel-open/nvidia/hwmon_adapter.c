@@ -69,7 +69,7 @@ static u32 nv_rs_hwmon_gpu_id(struct pci_dev *pdev)
 {
     return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
            ((u32)pdev->bus->number << 8) |
-           (u32)pdev->devfn;
+           (u32)PCI_SLOT(pdev->devfn);
 }
 
 static void nv_rs_hwmon_apply_sample(struct nv_rs_hwmon_slot *slot,
