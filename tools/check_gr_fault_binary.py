@@ -7,7 +7,7 @@ warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
 from unicorn.x86_const import *
-ROOT=Path(__file__).resolve().parents[1];ARTIFACT=resolve_580_binary()
+ROOT=Path(__file__).resolve().parents[1];ARTIFACT=resolve_580_binary(verify=True)
 TEXT=0x10000000;DATA=0x30000000;STACK=0x40000000;STUB=0x50000000;STOP=0x60000000
 GPU=DATA;CONTEXT=DATA+0x10000;NODE=DATA+0x12000;UNICAST=DATA+0x20000;PARSED=DATA+0x30000
 names=['_nv041138rm','_nv041124rm','_nv040797rm'];hooks={}

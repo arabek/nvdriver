@@ -17,7 +17,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--check", action="store_true")
 options = parser.parse_args()
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACT = resolve_580_binary()
+ARTIFACT = resolve_580_binary(verify=True)
 TEXT, BSS, DATA, STACK, STOP = 0x10000000, 0x20000000, 0x30000000, 0x40000000, 0x50000000
 with ARTIFACT.open('rb') as stream:
     elf = ELFFile(stream)

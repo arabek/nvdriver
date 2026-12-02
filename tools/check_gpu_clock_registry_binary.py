@@ -10,7 +10,7 @@ from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
 from unicorn.x86_const import *
 p=argparse.ArgumentParser();p.add_argument('--check',action='store_true');p.add_argument('--dump-private-images');options=p.parse_args()
-R=Path(__file__).resolve().parents[1];P=resolve_580_binary()
+R=Path(__file__).resolve().parents[1];P=resolve_580_binary(verify=True)
 TEXT=0x10000000;RO=0x18000000;DATA=0x24000000;STACK=0x40000000;STUB=0x50000000;STOP=0x60000000
 meta=json.loads((R/'reports/gpu-clock-object-metadata.json').read_text())
 names=['_nv020155rm','_nv029329rm','_nv020198rm','_nv021074rm','_nv021109rm','_nv021101rm','_nv020153rm','_nv020711rm','_nv020712rm','_nv020418rm','_nv045098rm']+['_nv'+name+'rm' for name in meta['deactivation_method_offsets']]

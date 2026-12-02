@@ -12,7 +12,7 @@ from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
 from unicorn.x86_const import *
 parser=argparse.ArgumentParser();parser.add_argument('--check',action='store_true');options=parser.parse_args()
 R=Path(__file__).resolve().parents[1]
-P=resolve_580_binary()
+P=resolve_580_binary(verify=True)
 TEXT=0x10000000;RO=0x18000000;DATA=0x30000000;STACK=0x40000000;STUB=0x50000000;STOP=0x60000000
 GPU=DATA;MMU=DATA+0x10000;FAMILY=DATA+0x20000;BUS=DATA+0x30000;INSTANCE=DATA+0x40000;LEVELS=DATA+0x50000;DESC=DATA+0x60000;FMT64=DATA+0x70000;FMT128=DATA+0x71000
 names=['_nv039507rm','_nv039556rm','_nv039394rm','_nv039387rm'];hooks={}

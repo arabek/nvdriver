@@ -21,7 +21,6 @@ relocated, so no callee is selected by hand; the KernelBus, KernelGmmu,
 MemoryManager, KernelMemorySystem and OBJBUS tables come from running their
 original binders with chip HAL 0x23 and RM HAL 2, and the page-table format
 from the original constructor steps (_nv040763rm, _nv040773rm, the KernelGmmu
-from _binary_path import resolve_580_binary
 functions at +1c0, +1a8, +1a0, +188, _nv040782rm and +1c8).
 
 Fixture-supplied: register access (_nv053907rm, _nv053912rm) backed by a
@@ -50,6 +49,8 @@ import json
 from pathlib import Path
 import struct
 import warnings
+
+from _binary_path import resolve_580_binary
 
 warnings.filterwarnings("ignore", category=UserWarning)
 from elftools.elf.elffile import ELFFile  # noqa: E402

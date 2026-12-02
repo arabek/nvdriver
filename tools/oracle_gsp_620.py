@@ -9,14 +9,21 @@ import subprocess
 import sys
 import tempfile
 
-_ANALYSIS_ROOT = os.environ.get("NV_RS_ANALYSIS_ROOT")
-_DEFAULT_OPEN_GPU = (
-    os.path.join(_ANALYSIS_ROOT, "reference", "open-gpu-kernel-modules")
-    if _ANALYSIS_ROOT
-    else "/home/geodd/open-gpu-kernel-modules"
-)
-OPEN_GPU_ROOT = os.environ.get("OPEN_GPU_ROOT", _DEFAULT_OPEN_GPU)
+def _default_open_gpu_root() -> str:
+    analysis_root = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if analysis_root:
+        for rel in (
+            os.path.join("reference", "open-gpu-kernel-modules"),
+            os.path.join("reference", f"open-gpu-kernel-modules-{EXPECTED_SOURCE_VERSION}"),
+        ):
+            candidate = os.path.join(analysis_root, rel)
+            if os.path.isdir(candidate):
+                return candidate
+    return "/home/geodd/open-gpu-kernel-modules"
+
+
 EXPECTED_SOURCE_VERSION = "620.70.06"
+OPEN_GPU_ROOT = os.environ.get("OPEN_GPU_ROOT") or _default_open_gpu_root()
 
 C_PROBE = r"""
 #include <stdio.h>
