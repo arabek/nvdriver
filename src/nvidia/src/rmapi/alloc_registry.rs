@@ -479,6 +479,117 @@ mod tests {
         assert!(!ledger.is_live_gen(0, gen0));
         assert!(ledger.is_live_gen(0, gen_reused));
     }
+
+    #[test]
+    fn sysmem_page_pool_preserves_lifo_hot_pop_fifo_cold_trim_and_repack() {
+        let mut pool = SysmemPagePool::new();
+        let mut slots = [0usize; 4];
+
+        // Reject null page pointer.
+        assert_eq!(pool.push(&mut slots, 0), Err(false));
+        assert_eq!(pool.len(), 0);
+
+        // Push 4 pages: [10, 20, 30, 40].
+        for p in [10, 20, 30, 40] {
+            assert_eq!(pool.push(&mut slots, p), Ok(()));
+        }
+        assert_eq!(pool.len(), 4);
+        // Full -> Err(true) signals caller to grow & repack.
+        assert_eq!(pool.push(&mut slots, 50), Err(true));
+
+        // Hot pop is LIFO (returns 40).
+        assert_eq!(pool.pop_hot(&mut slots), Some(40));
+        assert_eq!(pool.len(), 3);
+
+        // Cold trim evicts oldest (10), advancing head -> wraparound on next pushes.
+        assert_eq!(pool.pop_cold_for_trim(&mut slots, 2), Some(10));
+        assert_eq!(pool.pop_cold_for_trim(&mut slots, 2), None);
+        assert_eq!(pool.len(), 2); // logical order: [20, 30]
+
+        // Push across wraparound boundary: logical order [20, 30, 50, 60].
+        assert_eq!(pool.push(&mut slots, 50), Ok(()));
+        assert_eq!(pool.push(&mut slots, 60), Ok(()));
+        assert_eq!(pool.push(&mut slots, 70), Err(true));
+
+        // Repack wrapped ring into larger slice preserving exact logical order.
+        let mut grown = [0usize; 8];
+        assert!(pool.repack(&slots, &mut grown));
+        assert_eq!(pool.push(&mut grown, 70), Ok(()));
+        assert_eq!(pool.len(), 5); // [20, 30, 50, 60, 70]
+
+        // Hot pop returns 70; cold trim to 1 evicts 20, 30, 50, leaving [60].
+        assert_eq!(pool.pop_hot(&mut grown), Some(70));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), Some(20));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), Some(30));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), Some(50));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), None);
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 0), Some(60));
+        assert_eq!(pool.pop_hot(&mut grown), None);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn uvm_cpu_dma_ledger_handles_races_page_free_hot_unplug_and_drain() {
+        let mut slots = [None; 4];
+        let r1 = UvmCpuDmaRecord {
+            cpu_ptr: 0x1000,
+            page: 0xaa01,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x5000_0000,
+        };
+        let r2 = UvmCpuDmaRecord {
+            cpu_ptr: 0x1000,
+            page: 0xaa01,
+            gpu_id: 2,
+            dev: 0xd2,
+            dma: 0x6000_0000,
+        };
+        let r3 = UvmCpuDmaRecord {
+            cpu_ptr: 0x2000,
+            page: 0xaa02,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x5000_1000,
+        };
+
+        // Invalid zero pointers rejected.
+        assert_eq!(
+            UvmCpuDmaLedger::insert(&mut slots, UvmCpuDmaRecord { cpu_ptr: 0, ..r1 }),
+            Err(None)
+        );
+        assert_eq!(UvmCpuDmaLedger::insert(&mut slots, r1), Ok(()));
+        assert_eq!(UvmCpuDmaLedger::insert(&mut slots, r2), Ok(()));
+        assert_eq!(UvmCpuDmaLedger::insert(&mut slots, r3), Ok(()));
+
+        // Duplicate (cpu_ptr, gpu_id) insert race returns existing DMA address.
+        let r1_dup = UvmCpuDmaRecord {
+            dma: 0x9999_0000,
+            ..r1
+        };
+        assert_eq!(
+            UvmCpuDmaLedger::insert(&mut slots, r1_dup),
+            Err(Some(0x5000_0000))
+        );
+        assert_eq!(UvmCpuDmaLedger::find(&slots, 0x1000, 1), Some(0x5000_0000));
+        assert_eq!(UvmCpuDmaLedger::find(&slots, 0x1000, 2), Some(0x6000_0000));
+
+        // Hot-unplug of device 0xd1 drains both r1 and r3 without touching 0xd2.
+        assert_eq!(UvmCpuDmaLedger::pop_for_dev(&mut slots, 0xd1), Some(r1));
+        assert_eq!(UvmCpuDmaLedger::pop_for_dev(&mut slots, 0xd1), Some(r3));
+        assert_eq!(UvmCpuDmaLedger::pop_for_dev(&mut slots, 0xd1), None);
+        assert_eq!(UvmCpuDmaLedger::find(&slots, 0x1000, 1), None);
+        assert_eq!(UvmCpuDmaLedger::find(&slots, 0x1000, 2), Some(0x6000_0000));
+
+        // Page-free drains remaining r2 on 0x1000.
+        assert_eq!(UvmCpuDmaLedger::pop_for_cpu(&mut slots, 0x1000), Some(r2));
+        assert_eq!(UvmCpuDmaLedger::pop_for_cpu(&mut slots, 0x1000), None);
+
+        // Slot reuse + module-exit drain via pop_any.
+        assert_eq!(UvmCpuDmaLedger::insert(&mut slots, r3), Ok(()));
+        assert_eq!(UvmCpuDmaLedger::pop_any(&mut slots), Some(r3));
+        assert_eq!(UvmCpuDmaLedger::pop_any(&mut slots), None);
+    }
 }
 
 /// One-shot per-file mmap context record owned by [`FileMappingLedger`].
@@ -723,5 +834,201 @@ impl GpuSlotLedger {
             return None;
         }
         Some((s.bar1 + aligned_off, s.bar1 + raw_off))
+    }
+}
+
+/// Pure `#![no_std]` ring-deque page-pool ledger replacing `LIST_HEAD(nv_rs_sysmem_pool)`,
+/// `nv_rs_sysmem_pool_pages`, and `LIST_HEAD(reclaim)` in `kernel-open/nvidia/rmapi_node.c` (#142).
+///
+/// Preserves O(1) LIFO hot-cache pops (`pop_hot`) and O(1) FIFO oldest-page trims
+/// (`pop_cold_for_trim`) without any Linux `struct list_head` manipulation in C.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SysmemPagePool {
+    head: usize,
+    count: usize,
+}
+
+impl SysmemPagePool {
+    pub const fn new() -> Self {
+        Self { head: 0, count: 0 }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn reset(&mut self) {
+        self.head = 0;
+        self.count = 0;
+    }
+
+    /// Pushes `page` to the hot (tail) end of the pool.
+    /// Returns `Err(false)` if `page == 0`, or `Err(true)` if `slots` is full and must grow.
+    pub fn push(&mut self, slots: &mut [usize], page: usize) -> Result<(), bool> {
+        if page == 0 {
+            return Err(false);
+        }
+        let cap = slots.len();
+        if cap == 0 || self.count >= cap {
+            return Err(true);
+        }
+        let idx = (self.head + self.count) % cap;
+        slots[idx] = page;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Linearizes active ring entries from `old` into `new[0..count]` and resets `head = 0`.
+    pub fn repack(&mut self, old: &[usize], new: &mut [usize]) -> bool {
+        if new.len() < self.count {
+            return false;
+        }
+        let old_cap = old.len();
+        if self.count > 0 && old_cap == 0 {
+            return false;
+        }
+        for (dst_idx, dst) in new.iter_mut().take(self.count).enumerate() {
+            let src_idx = (self.head + dst_idx) % old_cap;
+            *dst = core::hint::black_box(old[src_idx]);
+        }
+        self.head = 0;
+        true
+    }
+
+    /// Pops the most recently pushed (hot-cache) page from the tail.
+    pub fn pop_hot(&mut self, slots: &mut [usize]) -> Option<usize> {
+        let cap = slots.len();
+        if self.count == 0 || cap == 0 {
+            return None;
+        }
+        self.count -= 1;
+        let idx = (self.head + self.count) % cap;
+        let page = slots[idx];
+        slots[idx] = 0;
+        if self.count == 0 {
+            self.head = 0;
+        }
+        Some(page)
+    }
+
+    /// Evicts one oldest (cold) page from the head while `self.count > retain`.
+    pub fn pop_cold_for_trim(&mut self, slots: &mut [usize], retain: usize) -> Option<usize> {
+        let cap = slots.len();
+        if self.count <= retain || cap == 0 {
+            return None;
+        }
+        let page = slots[self.head];
+        slots[self.head] = 0;
+        self.head = (self.head + 1) % cap;
+        self.count -= 1;
+        if self.count == 0 {
+            self.head = 0;
+        }
+        Some(page)
+    }
+}
+
+/// One UVM CPU-page-to-GPU-DMA mapping record owned by [`UvmCpuDmaLedger`] (#142).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UvmCpuDmaRecord {
+    pub cpu_ptr: usize,
+    pub page: usize,
+    pub gpu_id: u32,
+    pub dev: usize,
+    pub dma: u64,
+}
+
+/// Pure `#![no_std]` UVM CPU-to-DMA mapping registry replacing `DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht)`
+/// and `HLIST_HEAD(dead)` lists in `kernel-open/nvidia/uvm_node.c` (#142).
+pub struct UvmCpuDmaLedger;
+
+impl UvmCpuDmaLedger {
+    /// Looks up an existing DMA address for `(cpu_ptr, gpu_id)`.
+    pub fn find(slots: &[Option<UvmCpuDmaRecord>], cpu_ptr: usize, gpu_id: u32) -> Option<u64> {
+        if cpu_ptr == 0 {
+            return None;
+        }
+        for rec in slots.iter().flatten() {
+            if rec.cpu_ptr == cpu_ptr && rec.gpu_id == gpu_id {
+                return Some(rec.dma);
+            }
+        }
+        None
+    }
+
+    /// Inserts `rec` unless `(rec.cpu_ptr, rec.gpu_id)` is already mapped.
+    ///
+    /// Returns:
+    /// - `Ok(())` on insertion
+    /// - `Err(Some(existing_dma))` if another thread raced and already mapped `(cpu_ptr, gpu_id)`
+    /// - `Err(None)` if `rec` has null pointers or `slots` is full and must grow.
+    pub fn insert(
+        slots: &mut [Option<UvmCpuDmaRecord>],
+        rec: UvmCpuDmaRecord,
+    ) -> Result<(), Option<u64>> {
+        if rec.cpu_ptr == 0 || rec.page == 0 || rec.dev == 0 {
+            return Err(None);
+        }
+        if let Some(existing) = Self::find(slots, rec.cpu_ptr, rec.gpu_id) {
+            return Err(Some(existing));
+        }
+        let slot = slots.iter_mut().find(|s| s.is_none()).ok_or(None)?;
+        *slot = Some(rec);
+        Ok(())
+    }
+
+    /// Pops one mapping belonging to `cpu_ptr` (called in a loop on page free).
+    pub fn pop_for_cpu(
+        slots: &mut [Option<UvmCpuDmaRecord>],
+        cpu_ptr: usize,
+    ) -> Option<UvmCpuDmaRecord> {
+        if cpu_ptr == 0 {
+            return None;
+        }
+        for slot in slots.iter_mut() {
+            if let Some(rec) = *slot {
+                if rec.cpu_ptr == cpu_ptr {
+                    *slot = None;
+                    return Some(rec);
+                }
+            }
+        }
+        None
+    }
+
+    /// Pops one mapping belonging to `dev` (called in a loop on GPU hot-unplug).
+    pub fn pop_for_dev(
+        slots: &mut [Option<UvmCpuDmaRecord>],
+        dev: usize,
+    ) -> Option<UvmCpuDmaRecord> {
+        if dev == 0 {
+            return None;
+        }
+        for slot in slots.iter_mut() {
+            if let Some(rec) = *slot {
+                if rec.dev == dev {
+                    *slot = None;
+                    return Some(rec);
+                }
+            }
+        }
+        None
+    }
+
+    /// Pops any remaining mapping (called in a loop on UVM node exit).
+    pub fn pop_any(slots: &mut [Option<UvmCpuDmaRecord>]) -> Option<UvmCpuDmaRecord> {
+        for slot in slots.iter_mut() {
+            if let Some(rec) = slot.take() {
+                return Some(rec);
+            }
+        }
+        None
     }
 }

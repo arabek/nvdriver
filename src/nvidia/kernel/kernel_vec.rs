@@ -145,6 +145,27 @@ impl<T> KernelVec<T> {
         Some(idx)
     }
 
+    /// Allocates a zero-initialized slab of exactly `count` elements (usable for `Copy` /
+    /// zero-valid types such as `usize` page-pointer ring buffers). Returns `None` on OOM.
+    #[inline(never)]
+    pub fn new_zeroed(count: usize) -> Option<Self> {
+        let elem_size = mem::size_of::<T>();
+        if count == 0 || elem_size == 0 {
+            return None;
+        }
+        let bytes = count.checked_mul(elem_size)?;
+        // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed memory or NULL on OOM.
+        let raw = unsafe { nv_rs_uvm_kvzalloc(bytes) };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Self {
+            ptr: raw.cast::<T>(),
+            len: count,
+            cap: count,
+        })
+    }
+
     /// Frees the backing kernel allocation and resets length/capacity to 0.
     /// Caller is responsible for releasing any resources owned by elements first.
     pub fn clear_and_free(&mut self) {
