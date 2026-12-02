@@ -132,6 +132,36 @@ class TestSymbolConformance(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     uvm_check.parse_modversions(Path("/fake.ko"))
 
+    def test_parse_modversions_detects_extended_modversions_sections_in_real_elf(self) -> None:
+        cases = (
+            (
+                "pair",
+                '.section __version_ext_crcs,"a"\n.long 0x12345678\n'
+                '.section __version_ext_names,"a"\n.asciz "nvUvmInterfaceSessionCreate"\n',
+            ),
+            (
+                "crcs_only",
+                '.section __version_ext_crcs,"a"\n.long 0x12345678\n',
+            ),
+            (
+                "names_only",
+                '.section __version_ext_names,"a"\n.asciz "nvUvmInterfaceSessionCreate"\n',
+            ),
+        )
+        with tempfile.TemporaryDirectory(prefix="nvrs-ext-modver-test-") as tmpdir:
+            for label, asm in cases:
+                src = Path(tmpdir) / f"{label}.s"
+                obj = Path(tmpdir) / f"{label}.ko"
+                src.write_text(f".text\n.globl dummy\ndummy:\n  ret\n{asm}")
+                subprocess.check_call(["as", "-o", str(obj), str(src)])
+                for mod in (uvm_check, ms_check):
+                    self.assertTrue(
+                        mod.has_modversions_section(obj),
+                        f"{mod.__name__} failed to detect extended modversions for {label}",
+                    )
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        mod.parse_modversions(obj)
+
 
 if __name__ == "__main__":
     unittest.main()

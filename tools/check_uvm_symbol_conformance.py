@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -69,9 +70,18 @@ def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
     return defined, undefined
 
 
+MODVERSION_SECTION_NAMES = frozenset({
+    "__versions",
+    "__version_ext_crcs",
+    "__version_ext_names",
+})
+_SECTION_HEADER_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)")
+
+
 def has_modversions_section(ko_path: Path) -> bool:
     for line in run("readelf", "-SW", str(ko_path)).splitlines():
-        if "__versions" in line.split():
+        m = _SECTION_HEADER_RE.match(line)
+        if m and m.group(1) in MODVERSION_SECTION_NAMES:
             return True
     return False
 
