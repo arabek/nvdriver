@@ -2823,14 +2823,9 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        let total = if vram_bytes >= 256 * 1024 * 1024 {
-            vram_bytes
-        } else {
-            16 * 1024 * 1024 * 1024
-        };
-        let reserved = (total / 8).min(512 * 1024 * 1024);
-        self.vram_floor = total.saturating_sub(reserved);
-        self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
+        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        self.vram_floor = floor;
+        self.vram_cursor = cursor;
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();

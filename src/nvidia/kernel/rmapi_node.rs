@@ -1125,8 +1125,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             raw_vram,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        let reserved = (total_vram / 8).min(512 * 1024 * 1024);
-        let user_top = total_vram.saturating_sub(reserved);
+        let (_legacy_cursor, _legacy_floor, legacy_video_last) =
+            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -1144,7 +1144,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
-                last: user_top.saturating_sub(1),
+                last: legacy_video_last,
             });
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);

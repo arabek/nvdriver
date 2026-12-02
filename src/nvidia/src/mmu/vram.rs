@@ -214,6 +214,38 @@ pub const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
+/// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
+/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 48 MiB top guard.
+/// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
+///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
+///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
+#[inline]
+pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
+    if vram_bytes == 0 {
+        let top = 16 * 1024 * 1024 * 1024u64;
+        let floor = top - 512 * 1024 * 1024;
+        let cursor = top - 48 * 1024 * 1024;
+        return (cursor, floor, floor - 1);
+    }
+    if vram_bytes >= 512 * 1024 * 1024 {
+        let reserved = if vram_bytes / 8 < 512 * 1024 * 1024 {
+            (vram_bytes / 8) & !0xfff
+        } else {
+            512 * 1024 * 1024
+        };
+        let floor = vram_bytes.saturating_sub(reserved);
+        let cursor = vram_bytes.saturating_sub(48 * 1024 * 1024);
+        return (cursor, floor, floor.saturating_sub(1));
+    }
+    let top = vram_bytes & !0xfff;
+    let reserved = (top / 8) & !0xfff;
+    let floor = top.saturating_sub(reserved);
+    let top_guard = (reserved / 4) & !0xfff;
+    let cursor = top.saturating_sub(top_guard);
+    (cursor, floor, floor.saturating_sub(1))
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -707,6 +739,24 @@ mod tests {
             assert!(video_last < floor, "small_mb={small_mb}");
             assert!(floor < cursor, "small_mb={small_mb}");
             assert!(cursor < limit, "small_mb={small_mb}");
+        }
+
+        // legacy_vram_window preserves small clamped limits (< 256 MiB / < 512 MiB) instead of
+        // jumping up to 16 GiB, keeping video_last < floor < cursor < limit.
+        assert_eq!(
+            legacy_vram_window(0),
+            (
+                (16u64 << 30) - (48 << 20),
+                (16u64 << 30) - (512 << 20),
+                (16u64 << 30) - (512 << 20) - 1,
+            )
+        );
+        for mb in [16u64, 64, 128, 256, 512, 4096] {
+            let limit = mb << 20;
+            let (cursor, floor, video_last) = legacy_vram_window(limit);
+            assert!(video_last < floor, "legacy mb={mb}");
+            assert!(floor < cursor, "legacy mb={mb}");
+            assert!(cursor < limit, "legacy mb={mb}");
         }
     }
 }
