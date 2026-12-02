@@ -6,7 +6,7 @@ root=Path(__file__).resolve().parents[1]
 args=sys.argv[1:];obj=Path(args[0]) if args else root/'kernel-open/nvidia/nv-rust.o_binary';module=Path(args[1]) if len(args)>1 else root/'kernel-open/nvidia_rs.ko';object_only='--object-only' in args;committed_run=not args
 # Binutils headings are parsed below; keep their output independent of the user locale.
 def run(*args):return subprocess.check_output(args,text=True,env=dict(os.environ,LC_ALL="C"))
-EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF,SHN_LORESERVE,SHN_XINDEX,SHT_SYMTAB_SHNDX=4,2,2,4,9,0,0xff00,0xffff,18
+EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF,SHN_LORESERVE,SHN_XINDEX,SHT_SYMTAB_SHNDX,STT_FUNC,STT_SECTION=4,2,2,4,9,0,0xff00,0xffff,18,2,3
 # A relocation target's identity comes from the ELF tables, not from the names a tool prints: a
 # printed string can be another entity's 256-character truncation, so it attributes nothing. objdump
 # is still the source of instruction boundaries, and a disassembly header whose printed form belongs
@@ -20,18 +20,20 @@ shnum=eh[12] if eh[12] and eh[12]<SHN_LORESERVE else h0[5]
 shstrndx=eh[13] if eh[13]<SHN_LORESERVE else h0[6]
 shnames=blob(shstrndx)
 shlist=[sh(i) for i in range(shnum)];sections=[(cstr(shnames,s[0]),s[2],s[7]) for s in shlist]
-elf_symbols={}
+elf_symbols={};func_entries=set()
 for i,s in enumerate(shlist):
  if s[1]==SYMTAB:
   body=blob(i);names=blob(s[6])
   shndx=next((blob(j) for j,t in enumerate(shlist) if t[1]==SHT_SYMTAB_SHNDX and t[6]==i),None)
   for k in range(s[5]//(s[9] or 1)):
-   e=struct.unpack('<IBBHQQ',body[k*s[9]:k*s[9]+s[9]]);idx=e[3]
-   raw_index=e[3]   # st_shndx as written, before SHN_XINDEX expansion
+   e=struct.unpack('<IBBHQQ',body[k*s[9]:k*s[9]+s[9]])
+   st_type=e[1]&0xf;raw_index=e[3]   # st_shndx as written, before SHN_XINDEX expansion
    idx=struct.unpack('<I',shndx[k*4:k*4+4])[0] if raw_index==SHN_XINDEX and shndx else raw_index
-   elf_symbols[k]=(idx,e[4],cstr(names,e[0]),raw_index)
+   elf_symbols[k]=(idx,e[4],cstr(names,e[0]),raw_index,st_type)
+   if st_type==STT_FUNC and raw_index!=SHN_UNDEF and not (SHN_LORESERVE<=raw_index<SHN_XINDEX) and idx<shnum:
+    func_entries.add((idx,e[4]))
   break
-export_names={n for _,_,n,raw_index in elf_symbols.values() if n and raw_index!=SHN_UNDEF}
+export_names={n for _,_,n,raw_index,_ in elf_symbols.values() if n and raw_index!=SHN_UNDEF}
 elf_relocs=[]
 for i,s in enumerate(shlist):
  if s[1] in (RELA,REL):
@@ -71,11 +73,14 @@ for line in assembly.splitlines():
 data_relocs=[];unresolved=[];ambiguous_targets=[]
 for sec,sym,off,addend in elf_relocs:
  if not sections[sec][1]&ALLOC or sections[sec][1]&EXEC:continue
- target,value,name=sec,0,sections[sec][0]
+ # __patchable_function_entries is kernel call-padding metadata (CONFIG_CALL_PADDING),
+ # pointing to the pre-entry NOP prefix rather than an indirect-call target.
+ if sections[sec][0]=='__patchable_function_entries':continue
+ target,value,name,st_type=sec,0,sections[sec][0],STT_SECTION
  if sym:
   e=elf_symbols.get(sym)
   if not e:continue
-  target,value,name,raw_index=e
+  target,value,name,raw_index,st_type=e
   if target is None:unresolved.append((name,value+addend));continue
   if SHN_LORESERVE<=raw_index<SHN_XINDEX:continue   # a reserved st_shndx is a special value, not a section reference
   if target>=shnum:continue
@@ -84,7 +89,12 @@ for sec,sym,off,addend in elf_relocs:
  addr=value+addend
  if target in unattributable:ambiguous_targets.append((name,addr));continue
  key=(target,addr)
- if key in instr_at:data_relocs.append((name,0 if addend==0 else 1,instr_at[key]))
+ # Under CONFIG_CALL_PADDING (-Z patchable-function-entry=N,N), a per-function code section
+ # starts with N single-byte NOPs (0x90) before the STT_FUNC entry at +N, so section-relative
+ # function-pointer relocations carry addend == N while targeting the exact function entry.
+ ts=shlist[target]
+ padded_entry=addend>0 and st_type==STT_SECTION and value==0 and key in func_entries and ts[5]>=addr and raw[ts[4]:ts[4]+addr]==b'\x90'*addr
+ if key in instr_at:data_relocs.append((name,0 if (addend==0 or padded_entry) else 1,instr_at[key]))
  else:unresolved.append((name,addr))
 kcfg=Path(os.environ.get('KERNEL_OUTPUT',f"/lib/modules/{os.uname().release}/build"))/'.config'
 kcfg_txt=kcfg.read_text(errors='ignore') if kcfg.exists() else ''
