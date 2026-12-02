@@ -473,3 +473,40 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         }
     }
 }
+
+void nv_rs_hwmon_mark_polled(u32 gpu_id)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            WRITE_ONCE(slot->last_poll_jiffies, jiffies);
+            WRITE_ONCE(slot->has_poll, true);
+            return;
+        }
+    }
+}
+
+void nv_rs_hwmon_set_limits(u32 gpu_id,
+                            u32 power_cap_mw,
+                            u32 temp_max_c,
+                            u32 temp_crit_c)
+{
+    struct nv_rs_hwmon_sample s;
+
+    memset(&s, 0, sizeof(s));
+    if (power_cap_mw != 0) {
+        s.power_cap_uw = (u64)power_cap_mw * 1000ULL;
+        s.valid_mask |= NV_RS_HWMON_VALID_POWER_CAP;
+    }
+    if (temp_max_c != 0) {
+        s.temp_max_mc = (s32)(temp_max_c * 1000u);
+        s.valid_mask |= NV_RS_HWMON_VALID_TEMP_MAX;
+    }
+    if (temp_crit_c != 0) {
+        s.temp_crit_mc = (s32)(temp_crit_c * 1000u);
+        s.valid_mask |= NV_RS_HWMON_VALID_TEMP_CRIT;
+    }
+    nv_rs_hwmon_update_sample(gpu_id, &s);
+}

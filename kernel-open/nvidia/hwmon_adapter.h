@@ -52,4 +52,13 @@ void nv_rs_hwmon_update(u32 gpu_id,
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);
 
+/* Update per-GPU power cap and thermal limits (non-zero arguments replace current values). */
+void nv_rs_hwmon_set_limits(u32 gpu_id,
+                            u32 power_cap_mw,
+                            u32 temp_max_c,
+                            u32 temp_crit_c);
+
+/* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
+void nv_rs_hwmon_mark_polled(u32 gpu_id);
+
 #endif
