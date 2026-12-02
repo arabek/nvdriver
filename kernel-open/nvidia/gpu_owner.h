@@ -48,5 +48,6 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci);
 u32 nv_rs_force_pcie_gen(void);
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
+u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 #endif

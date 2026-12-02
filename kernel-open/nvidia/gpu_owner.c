@@ -136,13 +136,16 @@ module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_ge
 MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)");
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
 {
-    size_t n;
+    size_t n, i;
     if (!out || cap == 0)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(force_pcie_gen_map, sizeof(force_pcie_gen_map));
     if (n > cap)
         n = cap;
-    memcpy(out, force_pcie_gen_map, n);
+    for (i = 0; i < n; i++)
+        out[i] = (u8)force_pcie_gen_map[i];
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
@@ -159,6 +162,21 @@ u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
     if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
         return 0;
     return lnkcap & PCI_EXP_LNKCAP_SLS;
+}
+u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    u16 lnkctl2 = 0;
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    if (!bridge || !pci_is_pcie(bridge))
+        return 0;
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
+        return 0;
+    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {

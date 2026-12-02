@@ -43,6 +43,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
@@ -1609,23 +1610,17 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
 )> {
-    use nv_rs_core::gpu::pcie_bif::{resolve_upstream_max_speed, PcieBifState, PcieSpeed};
     let req_gen = effective_force_pcie_gen(pci);
-    let requested = PcieSpeed::from_raw(req_gen as u8)?;
-    if requested < PcieSpeed::Gen2 {
-        return None;
-    }
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
-    let effective = requested.min(device_max).min(upstream_max);
-    if effective < PcieSpeed::Gen2 {
-        return None;
-    }
-    let _ = unsafe { nv_rs_pci_upstream_set_target_gen(pci, effective as u32) };
-    let bif = PcieBifState::new(device_max);
-    bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us)
-        .ok()
-        .map(|(before, after)| (before, effective, after))
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+        req_gen,
+        device_max,
+        upstream_raw,
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        delay_us,
+    )
 }
 
 #[inline(never)]
