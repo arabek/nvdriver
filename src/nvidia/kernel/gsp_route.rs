@@ -1601,13 +1601,9 @@ fn post_unmap_memory_dma(node: &mut Node, top: &[u8]) {
     let mem_size = node.classes.memory.find(client, handle).map(|m| m.size);
     let unmap_len = match (req_size, mem_size) {
         (0, Some(sz)) => sz,
-        (req, Some(sz)) if req <= sz => req,
         (req, Some(sz)) => sz.min(req),
         (_, None) => return,
     };
-    // Cap single unmap to 64 GiB (16M 4 KiB pages) to prevent kernel soft-lockup under lock.
-    const MAX_UNMAP_BYTES: u64 = 64u64 << 30;
-    let unmap_len = unmap_len.min(MAX_UNMAP_BYTES);
     if (va & 0xfff) != 0 || va.checked_add(unmap_len).is_none() {
         return;
     }

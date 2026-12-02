@@ -310,15 +310,6 @@ impl SysmemPageTree {
                     if let Some(pt) = self.find_child(p0, i0) {
                         let pt_cpu = self.pages.as_slice()[pt].cpu;
                         unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, 0) };
-                    } else {
-                        // A 2 MiB THP leaf PDE0 has no 4 KiB PT child: clear the PDE0 leaf
-                        // entry so it can never remain valid after a sub-2M or 4K unmap.
-                        let slot_off = u32::from(i0) * 16;
-                        let p0_cpu = self.pages.as_slice()[p0].cpu;
-                        unsafe {
-                            nv_rs_uvm_write64(p0_cpu, slot_off, 0);
-                            nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
-                        }
                     }
                 }
             }
@@ -1354,7 +1345,7 @@ impl Backend for KernelUvmBackend {
             .iter_mut()
             .find(|e| e.active && e.owner == owner && e.base == base)
         {
-            free_managed_range_slot(slot);
+            free_managed_range_slot(slot, false);
         }
         Ok(())
     }
@@ -1466,11 +1457,59 @@ impl ManagedRange {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DeferredManagedFree {
+    pages: usize,
+    cpu_pages: *mut *mut c_void,
+}
+
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+static mut DEFERRED_MANAGED_FREES: KernelVec<DeferredManagedFree> = KernelVec::new();
 static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn free_managed_range_slot(slot: &mut ManagedRange) {
+fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
+    if !ptr_array.is_null() {
+        for i in 0..pages {
+            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+            if !cpu.is_null() {
+                unsafe { nv_rs_uvm_free_pt_page(cpu) };
+            }
+        }
+        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
+    }
+}
+
+fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
+    let deferred = unsafe { &mut *ptr::addr_of_mut!(DEFERRED_MANAGED_FREES) };
+    let need_flush = TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
+        || !deferred.is_empty();
+    if !need_flush {
+        return;
+    }
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let mut all_flushed = true;
+    for tree in trees.iter() {
+        if tree.active {
+            if rmapi_lock_held {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                all_flushed = false;
+            }
+        }
+    }
+    if !all_flushed {
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        return;
+    }
+    TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+    for entry in deferred.iter() {
+        free_managed_backing_pages(entry.pages, entry.cpu_pages);
+    }
+    deferred.clear_and_free();
+}
+
+fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     if !slot.active {
         return;
     }
@@ -1487,31 +1526,39 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
         }
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux.
+    let mut all_flushed = true;
     for tree in trees.iter() {
         if tree.active && tree.owner == owner {
-            if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            if rmapi_lock_held {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                all_flushed = false;
             }
         }
     }
-    // 3. Free backing host pages and pointer array.
-    if !ptr_array.is_null() {
-        for i in 0..pages {
-            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-            if !cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(cpu) };
-            }
+    // 3. Free backing host pages only after GPU TLB invalidation has completed.
+    //    If trylock contended under mmap_lock, defer freeing until the next
+    //    TLB flush under nv_rs_rmapi_lock so GPU DMA can never hit freed pages.
+    if all_flushed {
+        free_managed_backing_pages(pages, ptr_array);
+    } else {
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        if !ptr_array.is_null() {
+            let deferred = unsafe { &mut *ptr::addr_of_mut!(DEFERRED_MANAGED_FREES) };
+            let _ = deferred.push(DeferredManagedFree {
+                pages,
+                cpu_pages: ptr_array,
+            });
         }
-        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
     }
     *slot = ManagedRange::empty();
 }
 
-fn free_managed_ranges_for_owner(owner: usize) {
+fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     for slot in table.iter_mut() {
         if slot.active && slot.owner == owner {
-            free_managed_range_slot(slot);
+            free_managed_range_slot(slot, rmapi_lock_held);
         }
     }
 }
@@ -1762,14 +1809,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
         }
-        if TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
-            let trees = &*ptr::addr_of!(PAGE_TREES);
-            for tree in trees.iter() {
-                if tree.active {
-                    rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys);
-                }
-            }
-        }
+        drain_deferred_tlb_and_frees(true);
         let slice = if length == 0 {
             &mut []
         } else {
@@ -1880,7 +1920,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let mut backend = KernelUvmBackend;
         let _ = (&mut *file).release(&mut backend);
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
-        free_managed_ranges_for_owner(owner);
+        free_managed_ranges_for_owner(owner, true);
+        drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }
@@ -1894,9 +1935,12 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
-            free_managed_range_slot(slot);
+            free_managed_range_slot(slot, false);
         }
         ranges.clear_and_free();
+
+        drain_deferred_tlb_and_frees(false);
+        (&mut *ptr::addr_of_mut!(DEFERRED_MANAGED_FREES)).clear_and_free();
 
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
 

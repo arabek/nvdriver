@@ -2,6 +2,8 @@
 #ifndef NV_RS_UVM_BRIDGE_EXPORTS_H
 #define NV_RS_UVM_BRIDGE_EXPORTS_H
 
+#include "nv_uvm_abi.h"
+
 /* Prototypes for all 81 exported nvUvmInterface* symbols (-Wmissing-prototypes on Linux 6.8+). */
 NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps);
 void nvUvmInterfaceDeRegisterUvmOps(void);
