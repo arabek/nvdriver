@@ -254,15 +254,75 @@ EOF
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
-  echo "== configure udev drop-in /dev/nvidia* symlinks =="
+  echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
   sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
 # Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="nvidiactl"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="nvidia%n"
+# Note: SYMLINK+= is intentionally omitted because nvidia-ctk cdi generate skips
+# symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
+KERNEL=="nvidia-rs-uvm", MODE="0666"
+KERNEL=="nvidia-rs-modeset", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
+fi
+
+if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "== install boot-time /dev/nvidia* bind-mount service (Docker/CDI compatible) =="
+  sudo install -m 0755 tools/bind_dev_nodes.sh /usr/local/sbin/nvdriver-bind-dev-nodes
+  sudo tee /etc/systemd/system/nvdriver-devnodes.service >/dev/null <<'EOF'
+[Unit]
+Description=Bind-mount nvidia_rs character devices onto /dev/nvidia*
+After=systemd-modules-load.service systemd-udev-trigger.service
+Before=docker.service containerd.service nvidia-cdi-refresh.service nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -c /dev/nvidia-rs-rmapi-ctl ] && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/local/sbin/nvdriver-bind-dev-nodes --bind
+ExecStop=/usr/local/sbin/nvdriver-bind-dev-nodes --unbind
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload 2>/dev/null || true
+  sudo systemctl enable nvdriver-devnodes.service 2>/dev/null || true
+
+  # If NVIDIA Container Toolkit's nvidia-cdi-refresh.service is present, ensure the
+  # generated CDI spec includes a read-only /dev/char bind mount so NVML inside
+  # containers can resolve misc-major nvidia_rs nodes (#159).
+  if systemctl list-unit-files nvidia-cdi-refresh.service 2>/dev/null | grep -q nvidia-cdi-refresh; then
+    sudo tee /usr/local/sbin/nvdriver-cdi-patch >/dev/null <<'EOF'
+#!/bin/sh
+set -eu
+CDI="${1:-/var/run/cdi/nvidia.yaml}"
+[ -f "$CDI" ] || exit 0
+grep -q 'containerPath: /dev/char' "$CDI" && exit 0
+python3 - "$CDI" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text()
+entry = "        - hostPath: /dev/char\n          containerPath: /dev/char\n          options:\n            - ro\n            - nosuid\n            - rbind\n"
+if "    mounts:\n" in txt:
+    txt = txt.replace("    mounts:\n", "    mounts:\n" + entry, 1)
+elif "containerEdits:\n" in txt:
+    txt = txt.replace("containerEdits:\n", "containerEdits:\n    mounts:\n" + entry, 1)
+else:
+    txt += "\ncontainerEdits:\n    mounts:\n" + entry
+p.write_text(txt)
+PY
+EOF
+    sudo chmod 0755 /usr/local/sbin/nvdriver-cdi-patch
+    sudo install -d -m 0755 /etc/systemd/system/nvidia-cdi-refresh.service.d
+    sudo tee /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf >/dev/null <<'EOF'
+[Unit]
+After=nvdriver-devnodes.service
+[Service]
+ExecStartPost=/usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml
+EOF
+    sudo systemctl daemon-reload 2>/dev/null || true
+  fi
 fi
 
 echo "== reload =="

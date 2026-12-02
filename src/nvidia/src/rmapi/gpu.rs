@@ -5715,7 +5715,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
             CMD_NVLINK_STATUS => {
-                crate::gpu::nvlink::encode_status_gv100(entry.gpu_id, &gpu.nvlink_links, params)
+                let local_pci = gpu.pci_device_id;
+                let links = gpu.nvlink_links;
+                let mut remote_pcis = [local_pci; 6];
+                for (i, link) in links.iter().enumerate() {
+                    if link.active && link.remote_gpu_id != 0 {
+                        if let Some(rf) = self.gpus.facts_mut(link.remote_gpu_id) {
+                            if rf.pci_device_id != 0 {
+                                remote_pcis[i] = rf.pci_device_id;
+                            }
+                        }
+                    }
+                }
+                crate::gpu::nvlink::encode_status_gv100_with_pci(
+                    entry.gpu_id,
+                    local_pci,
+                    &links,
+                    &remote_pcis,
+                    params,
+                )
             }
             // 0x20809001 `_nv057541rm` [A][O]: NV2080_CTRL_CMD_CLK_GET_DOMAINS (8 bytes).
             CMD_CLK_GET_DOMAINS => {
