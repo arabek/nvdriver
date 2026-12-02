@@ -7,7 +7,7 @@
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::multi_gpu::PeerLink;
 use crate::uvm::interface_abi::{
-    arch_uvm_classes, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
+    arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
     UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
     UvmGpuClientInfo, UvmGpuConfComputeCaps, UvmGpuCopyEngineCaps, UvmGpuCopyEnginesCaps,
     UvmGpuEccInfo, UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo, UvmGpuP2PCapsParams,
@@ -568,7 +568,7 @@ impl UvmInterfaceRegistry {
             .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?
             .desc;
         let (host_class, ce_class, compute_class, access_cntr_buffer_count) =
-            arch_uvm_classes(g.family);
+            arch_uvm_classes_for_chip(g.family, g.gpu_arch, g.gpu_implementation);
         Ok(UvmGpuInfo {
             name: g.name,
             uuid: g.uuid,
@@ -1230,7 +1230,8 @@ impl UvmInterfaceRegistry {
     /// `nvUvmInterfaceInitAccessCntrInfo` (`nv_uvm_interface.c:912-932`).
     pub fn init_access_cntr_info(&mut self, device: u64) -> Result<UvmGpuAccessCntrInfo, NvStatus> {
         let g = *self.device_gpu(device)?;
-        let (_, _, _, count) = arch_uvm_classes(g.family);
+        let (_, _, _, count) =
+            arch_uvm_classes_for_chip(g.family, g.gpu_arch, g.gpu_implementation);
         if count == 0 {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
@@ -2635,6 +2636,84 @@ mod tests {
         ] {
             assert_eq!(usermode_time_bar0_offsets(fam), (0x00bb_0080, 0x00bb_0084));
         }
+    }
+
+    #[test]
+    fn get_gpu_info_uses_per_chip_uvm_classes_for_ampere_and_pascal() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+
+        let mut ga100 = UvmGpuDescriptor::tesla_v100_32gb([0x70u8; 16]);
+        ga100.family = ArchFamily::Ampere;
+        ga100.gpu_arch = 0x170;
+        ga100.gpu_implementation = 0x0;
+        reg.add_probed_gpu(ga100).unwrap();
+
+        let mut ga102 = UvmGpuDescriptor::tesla_v100_32gb([0x72u8; 16]);
+        ga102.family = ArchFamily::Ampere;
+        ga102.gpu_arch = 0x170;
+        ga102.gpu_implementation = 0x2;
+        reg.add_probed_gpu(ga102).unwrap();
+
+        let mut gp100 = UvmGpuDescriptor::tesla_v100_32gb([0x30u8; 16]);
+        gp100.family = ArchFamily::Pascal;
+        gp100.gpu_arch = 0x130;
+        gp100.gpu_implementation = 0x0;
+        reg.add_probed_gpu(gp100).unwrap();
+
+        let mut gp102 = UvmGpuDescriptor::tesla_v100_32gb([0x32u8; 16]);
+        gp102.family = ArchFamily::Pascal;
+        gp102.gpu_arch = 0x130;
+        gp102.gpu_implementation = 0x2;
+        reg.add_probed_gpu(gp102).unwrap();
+
+        let client = UvmGpuClientInfo {
+            h_client: 0xc1d0_0001,
+            h_smc_part_ref: 0,
+        };
+
+        let info_ga100 = reg.get_gpu_info(&ga100.uuid, client).unwrap();
+        assert_eq!(
+            (
+                info_ga100.host_class,
+                info_ga100.ce_class,
+                info_ga100.compute_class,
+                info_ga100.access_cntr_buffer_count
+            ),
+            (0xc56f, 0xc6b5, 0xc6c0, 1)
+        );
+
+        let info_ga102 = reg.get_gpu_info(&ga102.uuid, client).unwrap();
+        assert_eq!(
+            (
+                info_ga102.host_class,
+                info_ga102.ce_class,
+                info_ga102.compute_class,
+                info_ga102.access_cntr_buffer_count
+            ),
+            (0xc56f, 0xc7b5, 0xc7c0, 1)
+        );
+
+        let info_gp100 = reg.get_gpu_info(&gp100.uuid, client).unwrap();
+        assert_eq!(
+            (
+                info_gp100.host_class,
+                info_gp100.ce_class,
+                info_gp100.compute_class,
+                info_gp100.access_cntr_buffer_count
+            ),
+            (0xc06f, 0xc0b5, 0xc0c0, 0)
+        );
+
+        let info_gp102 = reg.get_gpu_info(&gp102.uuid, client).unwrap();
+        assert_eq!(
+            (
+                info_gp102.host_class,
+                info_gp102.ce_class,
+                info_gp102.compute_class,
+                info_gp102.access_cntr_buffer_count
+            ),
+            (0xc06f, 0xc1b5, 0xc1c0, 0)
+        );
     }
 
     #[test]
