@@ -41,6 +41,9 @@ const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
 const CONTROL_FLAG_SERIALIZED: u32 = 4;
 
+/// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
+pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
+
 /// Who issued the request: the file it came through (the original compares the client's
 /// `nv_file_private_t` with the caller's) and whether the caller is an administrator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +59,13 @@ pub struct Caller {
     /// The request is the kernel-built allocation of `NV_ESC_RM_ALLOC_MEMORY` (class 0x71
     /// with a pinned page array), which user callers cannot issue themselves.
     pub pinned: bool,
+}
+
+impl Caller {
+    /// True when the request originates from an in-kernel RM client (`RS_PRIV_LEVEL_KERNEL`).
+    pub const fn is_kernel(&self) -> bool {
+        self.owner == KERNEL_MODESET_OWNER
+    }
 }
 
 /// One object as class code sees it.

@@ -66,6 +66,22 @@ pub(crate) struct PendingModeset {
     pub unplug_mask: u32,
 }
 
+/// Deferred `NV01_EVENT_KERNEL_CALLBACK` (`0x78`) / `EX` (`0x7e`) invocation decoded from
+/// GSP `EVENT_POST_EVENT` (`0x1003`) under `nv_rs_rmapi_lock` and invoked after lock release.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingKernelCb {
+    pub class: u32,
+    pub h_event: u32,
+    pub data: u32,
+    pub status: u32,
+    pub callback_fn: u64,
+    pub callback_arg: u64,
+    pub plug_mask: u32,
+    pub unplug_mask: u32,
+}
+
+const KERNEL_CB_RING: usize = 8;
+
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
     unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
@@ -126,6 +142,11 @@ pub(crate) struct Events {
     /// Hotplug/unplug displayId masks queued from GSP `EVENT_POST_EVENT` (`0x1003`) under `nv_rs_rmapi_lock`.
     hotplug_plug_pending: AtomicU32,
     hotplug_unplug_pending: AtomicU32,
+    /// SPSC ring of deferred `0x78`/`0x7e` kernel event callbacks (producer: `nv_rs_gpu_events`
+    /// under `nv_rs_rmapi_lock`; consumer: `ga10x_thread` outside all RM locks).
+    kcb_ring: [core::cell::UnsafeCell<PendingKernelCb>; KERNEL_CB_RING],
+    kcb_head: AtomicU32,
+    kcb_tail: AtomicU32,
     irqs: AtomicU64,
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
@@ -203,7 +224,61 @@ impl Events {
         }
     }
 
-    /// Dispatches any pending VBLANK and hotplug events to `modeset_ffi`.
+    /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
+    pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) {
+        let tail = self.kcb_tail.load(Ordering::Relaxed);
+        let head = self.kcb_head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= KERNEL_CB_RING as u32 {
+            return;
+        }
+        unsafe {
+            *self.kcb_ring[(tail as usize) % KERNEL_CB_RING].get() = cb;
+        }
+        self.kcb_tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
+    /// Matches `osEventNotificationWithInfo` (`0x10d130`) in 580.178.04 `nv-kernel.o_binary`.
+    #[inline(never)]
+    pub(crate) fn dispatch_kernel_cbs(&self) {
+        loop {
+            let head = self.kcb_head.load(Ordering::Relaxed);
+            let tail = self.kcb_tail.load(Ordering::Acquire);
+            if head == tail {
+                break;
+            }
+            let cb = unsafe { *self.kcb_ring[(head as usize) % KERNEL_CB_RING].get() };
+            self.kcb_head.store(head.wrapping_add(1), Ordering::Release);
+            if cb.callback_fn == 0 {
+                continue;
+            }
+            unsafe {
+                if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
+                    let f: extern "C" fn(*mut c_void) =
+                        core::mem::transmute(cb.callback_fn as usize);
+                    f(core::ptr::null_mut());
+                } else if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
+                    let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
+                        core::mem::transmute(cb.callback_fn as usize);
+                    let mut hp_data = [cb.plug_mask, cb.unplug_mask];
+                    let ev_ptr = if cb.plug_mask != 0 || cb.unplug_mask != 0 {
+                        hp_data.as_mut_ptr().cast::<c_void>()
+                    } else {
+                        core::ptr::null_mut()
+                    };
+                    f(
+                        cb.callback_arg as usize as *mut c_void,
+                        ev_ptr,
+                        cb.h_event,
+                        cb.data,
+                        cb.status,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Dispatches any pending VBLANK, hotplug, and kernel-callback events outside RM locks.
     ///
     /// # Safety
     /// Caller MUST NOT hold `nv_rs_rmapi_lock` or `nv_rs_rm_api_lock` (strict lock order).
@@ -211,6 +286,7 @@ impl Events {
     pub(crate) fn dispatch_modeset_pending(&self) {
         let pm = self.take_pending_modeset();
         dispatch_one_modeset(pm);
+        self.dispatch_kernel_cbs();
     }
 }
 

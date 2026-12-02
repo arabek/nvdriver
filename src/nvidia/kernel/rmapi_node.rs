@@ -1967,12 +1967,36 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
 /// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia_rs_modeset.ko`
 /// against the live `ControlNode` and GSP-RM (caller holds `nv_rs_rmapi_lock`).
 ///
-/// `ops_cmd` layout (`nv-kernel.o_binary` `rm_kernel_rmapi_op`):
-/// - `+0x00`: `u32` NVOS opcode (`0x00`=NVOS00/RM_FREE, `0x02`=NVOS02/RM_ALLOC_MEMORY,
-///   `0x15`=NVOS21/RM_ALLOC, `0x20`=NVOS32/RM_VID_HEAP_CONTROL, `0x21`=NVOS33/RM_MAP_MEMORY,
-///   `0x22`=NVOS34/RM_UNMAP_MEMORY, `0x2e`=NVOS46/RM_MAP_MEMORY_DMA,
-///   `0x2f`=NVOS47/RM_UNMAP_MEMORY_DMA, `0x36`=NVOS54/RM_CONTROL, `0x37`=NVOS55/RM_DUP_OBJECT)
-/// - `+0x08`: `NVOSxx_PARAMETERS` struct (with kernel virtual pointers for nested params)
+/// Looks up the `gpu_id` associated with an RM object `(client, handle)` under `nv_rs_rmapi_lock`.
+#[inline(never)]
+pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !unsafe { valid(node) } {
+        return None;
+    }
+    let node = unsafe { &*node };
+    node.classes.find(client, handle).map(|e| e.gpu_id)
+}
+
+/// `ops_cmd` layout verified against 580.178.04 `nv-kernel.o_binary` `rm_kernel_rmapi_op` (`0x115430`):
+/// - `+0x00`: `u32` NVOS opcode:
+///   - `0x00` = NVOS00 (`RM_FREE`, `0x10` B inline at `+8`)
+///   - `0x02` = NVOS02 (`RM_ALLOC_MEMORY`, `0x38` B inline at `+8`, device-node semantics)
+///   - `0x15` = NVOS64 (`RM_ALLOC` / `Nv04AllocWithAccessKernel`, `0x30` B inline at `+8`, `status` at `+0x28`)
+///   - `0x20` = NVOS32 (`RM_VID_HEAP_CONTROL`, **pointer** at `+8` to `0xb8` B `NVOS32_PARAMETERS`)
+///   - `0x21` = NVOS33 (`RM_MAP_MEMORY`, `0x38` B inline at `+8`)
+///   - `0x22` = NVOS34 (`RM_UNMAP_MEMORY`, `0x20` B inline at `+8`)
+///   - `0x27` = NVOS39 (`RM_ALLOC_CONTEXT_DMA2`, `0x38` B inline at `+8`)
+///   - `0x2e` = NVOS46 (`RM_MAP_MEMORY_DMA`, `0x40` B inline at `+8`)
+///   - `0x2f` = NVOS47 (`RM_UNMAP_MEMORY_DMA`, `0x30` B inline at `+8`)
+///   - `0x31` = NVOS49 (`RM_BIND_CONTEXT_DMA`, `0x10` B inline at `+8`)
+///   - `0x36` = NVOS54 (`RM_CONTROL`, `0x20` B inline at `+8`)
+///   - `0x37` = NVOS55 (`RM_DUP_OBJECT`, `0x1c` B inline at `+8`)
+///   - `0x3d` = NVOS61 (`AddVblankCallback`, handled in `modeset_ffi::nv_rs_modeset_op`)
+///   - `0x3e` = NVOS57 (`RM_SHARE`, `0x18` B inline at `+8`)
 #[inline(never)]
 pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
     unsafe {
@@ -1987,21 +2011,33 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             return;
         }
         let op = *(ops_cmd as *const u32);
-        let (escape, top_len) = match op {
-            0x00 => (0x29u32, 0x10usize), // NVOS00 -> NV_ESC_RM_FREE
-            0x02 => (0x27u32, 0x28usize), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
-            0x15 => (0x2bu32, 0x20usize), // NVOS21 -> NV_ESC_RM_ALLOC
-            0x20 => (0x4au32, 0x98usize), // NVOS32 -> NV_ESC_RM_VID_HEAP_CONTROL
-            0x21 => (0x4eu32, 0x30usize), // NVOS33 -> NV_ESC_RM_MAP_MEMORY
-            0x22 => (0x4fu32, 0x20usize), // NVOS34 -> NV_ESC_RM_UNMAP_MEMORY
-            0x2e => (0x57u32, 0x30usize), // NVOS46 -> NV_ESC_RM_MAP_MEMORY_DMA
-            0x2f => (0x58u32, 0x28usize), // NVOS47 -> NV_ESC_RM_UNMAP_MEMORY_DMA
-            0x36 => (0x2au32, 0x20usize), // NVOS54 -> NV_ESC_RM_CONTROL
-            0x37 => (0x34u32, 0x1cusize), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
+        let (escape, top_len, control_node, is_ptr) = match op {
+            0x00 => (0x29u32, 0x10usize, true, false), // NVOS00 -> NV_ESC_RM_FREE
+            0x02 => (0x27u32, 0x38usize, false, false), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
+            0x15 => (0x2bu32, 0x30usize, true, false), // NVOS64 -> NV_ESC_RM_ALLOC
+            0x20 => (0x4au32, 0xb8usize, true, true),  // NVOS32* -> NV_ESC_RM_VID_HEAP_CONTROL
+            0x21 => (0x4eu32, 0x38usize, true, false), // NVOS33 -> NV_ESC_RM_MAP_MEMORY
+            0x22 => (0x4fu32, 0x20usize, true, false), // NVOS34 -> NV_ESC_RM_UNMAP_MEMORY
+            0x27 => (0x54u32, 0x38usize, true, false), // NVOS39 -> NV_ESC_RM_ALLOC_CONTEXT_DMA2
+            0x2e => (0x57u32, 0x40usize, true, false), // NVOS46 -> NV_ESC_RM_MAP_MEMORY_DMA
+            0x2f => (0x58u32, 0x30usize, true, false), // NVOS47 -> NV_ESC_RM_UNMAP_MEMORY_DMA
+            0x31 => (0x59u32, 0x10usize, true, false), // NVOS49 -> NV_ESC_RM_BIND_CONTEXT_DMA
+            0x36 => (0x2au32, 0x20usize, true, false), // NVOS54 -> NV_ESC_RM_CONTROL
+            0x37 => (0x34u32, 0x1cusize, true, false), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
+            0x3e => (0x35u32, 0x18usize, true, false), // NVOS57 -> NV_ESC_RM_SHARE
             _ => return,
         };
-        let top = slice::from_raw_parts_mut((ops_cmd as *mut u8).add(8), top_len);
-        const MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400; // "MODESET\0"
+        let top_ptr = if is_ptr {
+            let p = *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8;
+            if p.is_null() {
+                return;
+            }
+            p
+        } else {
+            (ops_cmd as *mut u8).add(8)
+        };
+        let top = slice::from_raw_parts_mut(top_ptr, top_len);
+        const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
         let call = Call {
             caller: Caller {
                 owner: MODESET_OWNER,
@@ -2011,7 +2047,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 pinned: false,
             },
             escape,
-            control_node: true,
+            control_node,
         };
         let (params_ptr, params_len) = match (&mut *node).prepare(&call, top) {
             Step::Finish(_) => return,

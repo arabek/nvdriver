@@ -242,6 +242,17 @@ impl OsMemory for KernelOs {
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }
+    fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
+        if addr == 0 {
+            return None;
+        }
+        unsafe {
+            let p = addr as *const u64;
+            let func = core::ptr::read_unaligned(p);
+            let arg = core::ptr::read_unaligned(p.add(1));
+            Some((func, arg))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

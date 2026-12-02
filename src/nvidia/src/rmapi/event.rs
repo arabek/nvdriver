@@ -70,11 +70,17 @@ pub enum Source {
 pub struct Event {
     pub client: u32,
     pub handle: u32,
+    /// Event class (`0x79` OS event, `0x78` kernel callback, `0x7e` kernel callback ex).
+    pub class: u32,
     /// `hSrcResource`.
     pub source: u32,
     pub notify_index: u32,
-    /// The OS event record the event posts to.
+    /// The OS event record the event posts to (`0` for kernel callback events).
     pub record: u64,
+    /// Kernel callback function pointer (`0x78`: `data`, `0x7e`: `NVOS10_EVENT_KERNEL_CALLBACK_EX.func`).
+    pub callback_fn: u64,
+    /// Kernel callback opaque arg (`0x7e`: `NVOS10_EVENT_KERNEL_CALLBACK_EX.arg`).
+    pub callback_arg: u64,
     /// With `NONSTALL_INTR`: the event is also on the non-stall list of an engine.
     pub nonstall: bool,
 }
@@ -159,6 +165,9 @@ pub struct Request<'a> {
     pub client: u32,
     pub handle: u32,
     pub class: u32,
+    pub kernel: bool,
+    /// Decoded `(func, arg)` for `CLASS_KERNEL_CALLBACK_EX` (`0x7e`) when `kernel == true`.
+    pub kernel_cb_ex: Option<(u64, u64)>,
     pub params: &'a mut [u8],
 }
 
@@ -270,9 +279,9 @@ impl<A: RmAlloc> Table<A> {
         purged
     }
 
-    /// The Event constructor for a caller without kernel privilege, after
-    /// [`fixup`]. `source` says what `hSrcResource` of the client is: `None` when it does
-    /// not exist or does not implement `INotifier`.
+    /// The Event constructor (`eventConstruct_IMPL`, 580.178.04), after [`fixup`].
+    /// `source` says what `hSrcResource` of the client is: `None` when it does not exist
+    /// or does not implement `INotifier`.
     pub fn construct(
         &mut self,
         request: &mut Request,
@@ -284,8 +293,12 @@ impl<A: RmAlloc> Table<A> {
         }
         match request.class {
             CLASS_OS_EVENT => {}
-            // Kernel callbacks need a kernel caller.
-            CLASS_KERNEL_CALLBACK | CLASS_KERNEL_CALLBACK_EX => return status::ILLEGAL_ACTION,
+            // Kernel callbacks require RS_PRIV_LEVEL_KERNEL (`eventConstruct_IMPL` 0x326ef3).
+            CLASS_KERNEL_CALLBACK | CLASS_KERNEL_CALLBACK_EX => {
+                if !request.kernel {
+                    return status::ILLEGAL_ACTION;
+                }
+            }
             _ => return status::INVALID_CLASS,
         }
         let (notifier_client, source_handle, notify_index) =
@@ -298,15 +311,29 @@ impl<A: RmAlloc> Table<A> {
         let Some(kind) = source(source_handle) else {
             return status::INVALID_OBJECT;
         };
-        // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
-        let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
-        let Some(record) = u32::try_from(fd)
-            .ok()
-            .and_then(|fd| self.record(request.client, fd))
-        else {
-            return status::OBJECT_NOT_FOUND;
+        let (record_serial, callback_fn, callback_arg) = match request.class {
+            CLASS_OS_EVENT => {
+                // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
+                let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let Some(record) = u32::try_from(fd)
+                    .ok()
+                    .and_then(|fd| self.record(request.client, fd))
+                else {
+                    return status::OBJECT_NOT_FOUND;
+                };
+                params[16..24].copy_from_slice(&record.serial.to_le_bytes());
+                (record.serial, 0, 0)
+            }
+            CLASS_KERNEL_CALLBACK => {
+                let func = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                (0, func, 0)
+            }
+            CLASS_KERNEL_CALLBACK_EX => {
+                let (func, arg) = request.kernel_cb_ex.unwrap_or((0, 0));
+                (0, func, arg)
+            }
+            _ => return status::INVALID_CLASS,
         };
-        params[16..24].copy_from_slice(&record.serial.to_le_bytes());
         // registerEventNotification.
         let nonstall = notify_index & FLAG_NONSTALL_INTR != 0;
         if nonstall {
@@ -323,9 +350,12 @@ impl<A: RmAlloc> Table<A> {
         *slot = Some(Event {
             client: request.client,
             handle: request.handle,
+            class: request.class,
             source: source_handle,
             notify_index,
-            record: record.serial,
+            record: record_serial,
+            callback_fn,
+            callback_arg,
             nonstall,
         });
         status::OK

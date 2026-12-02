@@ -4780,11 +4780,26 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x79 (and 0x05 after the fixup) under any object (`event::Table::construct`).
-    fn event(&mut self, object: &ObjectRef, class: u32, params: &mut [u8]) -> NvStatus {
+    fn event(
+        &mut self,
+        object: &ObjectRef,
+        class: u32,
+        kernel: bool,
+        params: &mut [u8],
+    ) -> NvStatus {
+        let kernel_cb_ex = if kernel
+            && class == event::CLASS_KERNEL_CALLBACK_EX
+            && params.len() >= event::PARAMS
+        {
+            let ptr = u64::from_le_bytes(params[16..24].try_into().unwrap());
+            self.os.read_kernel_callback_ex(ptr)
+        } else {
+            None
+        };
         let classes = &mut *self.classes;
         let entries = &classes.entries;
         let client = object.client;
-        // Objects that implement INotifier.
+        // Objects that implement INotifier (Subdevice, Channel, EngineObject, and display/sync BinaryApi).
         let source = |handle: u32| {
             let entry = entries
                 .iter()
@@ -4792,7 +4807,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .find(|entry| entry.client == client && entry.handle == handle)?;
             match entry.kind {
                 Kind::Subdevice => Some(event::Source::Subdevice),
-                Kind::Channel | Kind::EngineObject => Some(event::Source::Notifier),
+                Kind::Channel | Kind::EngineObject | Kind::BinaryApi => {
+                    Some(event::Source::Notifier)
+                }
                 _ => None,
             }
         };
@@ -4801,6 +4818,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 client,
                 handle: object.handle,
                 class,
+                kernel,
+                kernel_cb_ex,
                 params,
             },
             &source,
@@ -5076,7 +5095,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT
             | event::CLASS_KERNEL_CALLBACK
-            | event::CLASS_KERNEL_CALLBACK_EX => self.event(object, object.class, params),
+            | event::CLASS_KERNEL_CALLBACK_EX => {
+                self.event(object, object.class, scope.caller.is_kernel(), params)
+            }
             // No other class has a constructor yet.
             _ => status::NOT_SUPPORTED,
         }

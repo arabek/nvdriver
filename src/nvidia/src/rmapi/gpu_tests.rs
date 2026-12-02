@@ -3675,3 +3675,316 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
         assert!(heap_kib > 0, "HEAP KiB should be populated");
     }
 }
+
+#[test]
+fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_common() {
+    use super::memory::{MappingContext, NoOs, OsMemory, OsToken};
+    use nv_rs_abi::NvStatus;
+
+    struct CbOs {
+        ex_ptr: u64,
+        func: u64,
+        arg: u64,
+    }
+    impl OsMemory for CbOs {
+        fn alloc_pages(
+            &mut self,
+            a: u32,
+            b: u64,
+            c: u64,
+            d: bool,
+            e: u32,
+            f: i32,
+        ) -> Result<OsToken, NvStatus> {
+            NoOs.alloc_pages(a, b, c, d, e, f)
+        }
+        fn free_pages(&mut self, a: u32, b: OsToken, c: u64, d: bool, e: u32) {
+            NoOs.free_pages(a, b, c, d, e)
+        }
+        fn kernel_map(&mut self, a: u32, b: OsToken, c: u64) -> Result<(), NvStatus> {
+            NoOs.kernel_map(a, b, c)
+        }
+        fn kernel_unmap(&mut self, a: u32, b: OsToken) {
+            NoOs.kernel_unmap(a, b)
+        }
+        fn user_map(
+            &mut self,
+            a: OsToken,
+            b: u64,
+            c: u32,
+            d: u64,
+            e: u32,
+        ) -> Result<u64, NvStatus> {
+            NoOs.user_map(a, b, c, d, e)
+        }
+        fn user_unmap(&mut self, a: OsToken, b: u64) {
+            NoOs.user_unmap(a, b)
+        }
+        fn match_offset(&mut self, a: OsToken, b: u64) -> Option<u64> {
+            NoOs.match_offset(a, b)
+        }
+        fn add_context(&mut self, a: &MappingContext) -> NvStatus {
+            NoOs.add_context(a)
+        }
+        fn lock_user_pages(&mut self, a: u64, b: u64, c: bool) -> Result<OsToken, NvStatus> {
+            NoOs.lock_user_pages(a, b, c)
+        }
+        fn unlock_user_pages(&mut self, a: OsToken, b: u64, c: bool) {
+            NoOs.unlock_user_pages(a, b, c)
+        }
+        fn lookup_user_io(&mut self, a: u64, b: u64) -> NvStatus {
+            NoOs.lookup_user_io(a, b)
+        }
+        fn register_user_pages(
+            &mut self,
+            a: u32,
+            b: OsToken,
+            c: u64,
+            d: bool,
+        ) -> Result<OsToken, NvStatus> {
+            NoOs.register_user_pages(a, b, c, d)
+        }
+        fn unregister_user_pages(&mut self, a: u32, b: OsToken, c: u64) {
+            NoOs.unregister_user_pages(a, b, c)
+        }
+        fn reserve_page_tables(&mut self, a: u32, b: u64, c: u64) -> NvStatus {
+            NoOs.reserve_page_tables(a, b, c)
+        }
+        fn flush_gpu_cache(&mut self, a: u32) {
+            NoOs.flush_gpu_cache(a)
+        }
+        fn map_video(&mut self, a: u32, b: u64, c: u64, d: i32) -> Result<u64, NvStatus> {
+            NoOs.map_video(a, b, c, d)
+        }
+        fn unmap_video(&mut self, a: u32, b: u64) {
+            NoOs.unmap_video(a, b)
+        }
+        fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
+            if addr == self.ex_ptr {
+                Some((self.func, self.arg))
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus
+        .add(gsp_gpu(0, 0x0100, 0x2208, 0x1720_00a1))
+        .unwrap();
+    node.gpu_open(0).unwrap();
+    let mut os = CbOs {
+        ex_ptr: 0xffff_8880_0000_1230,
+        func: 0xffff_ffff_c001_2340,
+        arg: 0xffff_8880_dead_beef,
+    };
+    let mut writes = UserWrites::default();
+
+    let kcaller = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        pid: 0,
+        admin: true,
+        gpu_access: u32::MAX,
+        pinned: false,
+    };
+    let ucaller = Caller {
+        owner: 0x1111,
+        pid: 100,
+        admin: true,
+        gpu_access: u32::MAX,
+        pinned: false,
+    };
+
+    let alloc64 = |node: &mut Node,
+                   os: &mut CbOs,
+                   who: Caller,
+                   root: u32,
+                   parent: u32,
+                   new: u32,
+                   class: u32,
+                   params: &mut [u8],
+                   writes: &mut UserWrites|
+     -> u32 {
+        let mut top = [0u8; 0x30];
+        top[0..4].copy_from_slice(&root.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[8..12].copy_from_slice(&new.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        if !params.is_empty() {
+            top[16..24].copy_from_slice(&1u64.to_le_bytes());
+            top[32..36].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let _ = node.execute_full(
+            os,
+            &mut super::channel::NoEngine,
+            &call,
+            &mut top,
+            params,
+            &mut [],
+            writes,
+        );
+        u32::from_le_bytes(top[40..44].try_into().unwrap())
+    };
+
+    // Allocate kernel client, device, subdevice, and DispCommon (0x0073).
+    let kclient = root(&mut node, &kcaller);
+    let mut dev_p = device_block(kclient);
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            kcaller,
+            kclient,
+            kclient,
+            0x80,
+            0x80,
+            &mut dev_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut sub_p = [0u8; 4];
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            kcaller,
+            kclient,
+            0x80,
+            0x2080,
+            0x2080,
+            &mut sub_p,
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            kcaller,
+            kclient,
+            0x80,
+            0x73,
+            0x0073,
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+
+    // 1. Userspace caller is rejected with ILLEGAL_ACTION (0x5d) for 0x7e.
+    let uclient = root(&mut node, &ucaller);
+    let mut udev_p = device_block(uclient);
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            ucaller,
+            uclient,
+            uclient,
+            0x80,
+            0x80,
+            &mut udev_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut usub_p = [0u8; 4];
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            ucaller,
+            uclient,
+            0x80,
+            0x2080,
+            0x2080,
+            &mut usub_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut uev = [0u8; 24];
+    uev[0..4].copy_from_slice(&uclient.to_le_bytes());
+    uev[8..12].copy_from_slice(&0x7eu32.to_le_bytes());
+    uev[12..16].copy_from_slice(&0x70u32.to_le_bytes());
+    uev[16..24].copy_from_slice(&os.ex_ptr.to_le_bytes());
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            ucaller,
+            uclient,
+            0x2080,
+            0x9001,
+            0x05,
+            &mut uev,
+            &mut writes
+        ),
+        status::ILLEGAL_ACTION.0
+    );
+
+    // 2. Kernel caller succeeds registering 0x7e on DispCommon (0x0073) with decoded (func, arg).
+    let mut kev_ex = [0u8; 24];
+    kev_ex[0..4].copy_from_slice(&kclient.to_le_bytes());
+    kev_ex[8..12].copy_from_slice(&0x7eu32.to_le_bytes());
+    kev_ex[12..16].copy_from_slice(&0x70u32.to_le_bytes());
+    kev_ex[16..24].copy_from_slice(&os.ex_ptr.to_le_bytes());
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            kcaller,
+            kclient,
+            0x73,
+            0x9002,
+            0x05,
+            &mut kev_ex,
+            &mut writes
+        ),
+        0
+    );
+    let rec = node
+        .classes
+        .events
+        .event(kclient, 0x9002)
+        .expect("0x7e registered");
+    assert_eq!(rec.class, 0x7e);
+    assert_eq!(rec.callback_fn, os.func);
+    assert_eq!(rec.callback_arg, os.arg);
+
+    // 3. Kernel caller succeeds registering 0x78 on Subdevice with direct func ptr.
+    let mut kev = [0u8; 24];
+    kev[0..4].copy_from_slice(&kclient.to_le_bytes());
+    kev[8..12].copy_from_slice(&0x78u32.to_le_bytes());
+    kev[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    kev[16..24].copy_from_slice(&0xffff_ffff_c002_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc64(
+            &mut node,
+            &mut os,
+            kcaller,
+            kclient,
+            0x2080,
+            0x9003,
+            0x78,
+            &mut kev,
+            &mut writes
+        ),
+        0
+    );
+    let rec78 = node
+        .classes
+        .events
+        .event(kclient, 0x9003)
+        .expect("0x78 registered");
+    assert_eq!(rec78.class, 0x78);
+    assert_eq!(rec78.callback_fn, 0xffff_ffff_c002_0000);
+    assert_eq!(rec78.callback_arg, 0);
+}

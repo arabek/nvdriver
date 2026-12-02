@@ -1297,7 +1297,19 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         && e.client == pe.client
                         && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
-                        if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record)
+                        if e.callback_fn != 0 {
+                            g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                                class: e.class,
+                                h_event: e.handle,
+                                data: pe.data,
+                                status: 0,
+                                callback_fn: e.callback_fn,
+                                callback_arg: e.callback_arg,
+                                plug_mask: pe.plug_mask,
+                                unplug_mask: pe.unplug_mask,
+                            });
+                        } else if let Some(os) =
+                            events.os.iter().flatten().find(|o| o.serial == e.record)
                         {
                             nv_rs_rmapi_file_post(os.file);
                         }

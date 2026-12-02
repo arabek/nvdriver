@@ -1293,6 +1293,11 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Reads a kernel-space `NVOS10_EVENT_KERNEL_CALLBACK_EX` (`{ func, arg }`) pair
+    /// for class `0x7e` (`NV01_EVENT_KERNEL_CALLBACK_EX`) when invoked by a kernel caller.
+    fn read_kernel_callback_ex(&self, _addr: u64) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.

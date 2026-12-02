@@ -184,7 +184,8 @@ struct nvdisp_pio_ch_alloc_params {
 	u64 p_control;
 };
 
-/* Exact rm_kernel_rmapi_op command wrappers. */
+/* Exact rm_kernel_rmapi_op command wrappers (580.178.04 `rm_kernel_rmapi_op`:
+ * op=0x15 carries 48-byte NVOS64_PARAMETERS with `status` at +0x28). */
 struct nv_rm_op_alloc_cmd {
 	u32 op;
 	u32 pad;
@@ -193,6 +194,9 @@ struct nv_rm_op_alloc_cmd {
 	u32 h_new;
 	u32 h_class;
 	u64 p_alloc_params;
+	u64 p_rights_requested;
+	u32 params_size;
+	u32 flags;
 	u32 status;
 	u32 pad2;
 };
