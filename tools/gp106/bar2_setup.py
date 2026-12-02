@@ -35,7 +35,7 @@ HARNESS = ROOT / "tools/check_gpu_bar2_setup_binary.py"
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 BINDINGS = ROOT / "reports/gv100-engine-hal-bindings.json"
 OUT = ROOT / "target/gp106-bar2"
-REPORT = ROOT / "reports/gp106-bar2-setup-original.json"
+REPORT = ROOT / "target/gp106-reports/gp106-bar2-setup-original.json"
 GV100, GP106, RM_HAL = 0x23, 0x20, 2
 CLASSES = ("KernelBus", "KernelGmmu", "MemoryManager", "KernelMemorySystem", "OBJBUS")
 BUS_BYTES, GPU_BYTES = 0xB400, 0x1000
@@ -44,7 +44,7 @@ BUS_BYTES, GPU_BYTES = 0xB400, 0x1000
 def load_harness():
     """Definitions of the frozen GV100 harness, with the binary path injected."""
     default = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
-    binary = Path(os.environ.get("NV_RS_ORIGINAL_BINARY", default))
+    binary = Path(os.environ.get("NV_RS_ORIGINAL_BINARY", os.environ.get("NV_RS_ORIGINAL", default)))
     if not binary.is_absolute():
         binary = (ROOT / binary).resolve()
     source = HARNESS.read_text()
@@ -457,6 +457,7 @@ def main():
                  "model, allocation addresses, timeouts, the BAR2 mapping cache and the "
                  "level-2 cache service are fixture-supplied; no hardware executed.",
     }
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text(json.dumps(report, indent=2) + "\n")
     print(f"{len(rows)} GP106 BAR2 setup cases ({failed} with a nonzero status); "
           f"{len(differences)} differ from GV100")
