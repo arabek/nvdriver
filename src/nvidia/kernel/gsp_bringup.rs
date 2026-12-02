@@ -29,8 +29,8 @@ use nv_rs_core::{
     gpu::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
-            reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
-            PageRun,
+            reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
+            GspRadix3Layout, PageRun,
         },
         gsp_image,
         gsp_rpc::{
@@ -1843,13 +1843,17 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                     } => {
                         final_rate = TensorFp32Rate::Full;
                         unsafe {
-                            nv_rs_ada_tensor_unlock_log(gpu_id, 1, probe.plm, ss0_after, ss1_after);
+                            nv_rs_ada_tensor_unlock_log(
+                                gpu_id, 1, probe.plm, ss0_after, ss1_after,
+                            );
                         }
                     }
                     AdaUnlockStatus::AlreadyUnlocked => {
                         final_rate = TensorFp32Rate::Full;
                         unsafe {
-                            nv_rs_ada_tensor_unlock_log(gpu_id, 2, probe.plm, probe.ss0, probe.ss1);
+                            nv_rs_ada_tensor_unlock_log(
+                                gpu_id, 2, probe.plm, probe.ss0, probe.ss1,
+                            );
                         }
                     }
                     AdaUnlockStatus::PlmLocked { plm } => unsafe {
