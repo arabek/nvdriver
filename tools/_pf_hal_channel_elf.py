@@ -27,9 +27,9 @@ def require(cond: bool, msg: str) -> None:
 
 
 def discover_rm_object(explicit: str | None = None) -> Path:
-    candidates: list[Path] = []
     if explicit:
-        candidates.append(Path(explicit).expanduser())
+        return Path(explicit).expanduser().resolve()
+    candidates: list[Path] = []
     env_obj = os.environ.get("NV_RS_RM_OBJECT")
     if env_obj:
         candidates.append(Path(env_obj).expanduser())
