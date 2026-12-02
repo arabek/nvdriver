@@ -36,6 +36,7 @@ class CargoTestRunnersTest(unittest.TestCase):
                 fake = Path(tmp) / "bin/cargo"
                 fake.parent.mkdir(parents=True)
                 fake.write_text("", encoding="utf-8")
+                fake.chmod(0o755)
                 with (
                     mock.patch.dict(os.environ, {"CARGO_HOME": tmp}, clear=True),
                     mock.patch.object(shutil, "which", return_value=None),

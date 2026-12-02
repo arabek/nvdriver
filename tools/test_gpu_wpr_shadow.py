@@ -21,7 +21,7 @@ def find_cargo() -> str:
         candidates.append(Path(os.environ['CARGO_HOME']) / 'bin/cargo')
     candidates.append(Path.home() / '.cargo/bin/cargo')
     for candidate in candidates:
-        if candidate.is_file():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     raise SystemExit('cargo not found; set CARGO, CARGO_HOME, or add cargo to PATH')
 
