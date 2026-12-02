@@ -141,25 +141,22 @@ mod tests {
         l2.set_max_sysmem_ways(&mut regs, 10).unwrap();
         assert_eq!(regs.mgmt3 & 0x1f, 10);
 
-        let mut bad = L2CachePartition::gv100();
-        bad.total_ways = 0;
-        assert_eq!(
-            bad.set_persisting_l2_bytes(&mut regs, 0),
-            Err(NvStatus(0x40))
-        );
-
         let mut wide = L2CachePartition::gv100();
         wide.total_ways = 64;
         assert_eq!(wide.set_max_sysmem_ways(&mut regs, 32), Err(NvStatus(0x1f)));
 
-        let mut lost = MockL2Regs {
-            mgmt2: u32::MAX,
-            mgmt3: u32::MAX,
-        };
+        regs.mgmt2 = u32::MAX;
+        regs.mgmt3 = u32::MAX;
         assert_eq!(
-            l2.set_persisting_l2_bytes(&mut lost, 0),
+            l2.set_persisting_l2_bytes(&mut regs, 1024 * 1024),
             Err(NvStatus(0x0f))
         );
-        assert_eq!(l2.set_max_sysmem_ways(&mut lost, 8), Err(NvStatus(0x0f)));
+        assert_eq!(l2.set_max_sysmem_ways(&mut regs, 8), Err(NvStatus(0x0f)));
+
+        l2.total_ways = 0;
+        assert_eq!(
+            l2.set_persisting_l2_bytes(&mut regs, 0),
+            Err(NvStatus(0x40))
+        );
     }
 }

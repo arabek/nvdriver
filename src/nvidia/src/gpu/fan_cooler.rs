@@ -85,8 +85,9 @@ impl FanCoolerState {
         }
         let span_t = u32::from(self.max_temp_c.saturating_sub(self.zero_rpm_start_temp_c)).max(1);
         let delta_t = u32::from(temp_c.saturating_sub(self.zero_rpm_start_temp_c));
-        let span_d = u32::from(max_duty - min_duty);
-        let duty = (u32::from(min_duty) + (delta_t * span_d) / span_t).min(max_duty as u32) as u8;
+        let span_d = u32::from(max_duty.saturating_sub(min_duty));
+        let duty =
+            (u32::from(min_duty) + (delta_t * span_d) / span_t).min(u32::from(max_duty)) as u8;
         self.current_duty_pct = duty;
         duty
     }
@@ -173,16 +174,13 @@ mod tests {
         assert_eq!(regs.pwm1, PWM1_SETTING_NEW_BIT | 750);
         assert_eq!(fan.read_tach_rpm(&mut regs).unwrap(), 2000);
 
-        // Duty clamp and GPU-lost detection.
-        let mut clamped = FanCoolerState::new();
-        clamped.max_duty_pct = 150;
-        assert_eq!(clamped.evaluate_curve(90), 100);
-        let mut lost = MockFanRegs {
-            pwm0: u32::MAX,
-            pwm1: 0,
-            tach0: u32::MAX,
-        };
-        assert_eq!(clamped.apply_pwm_duty(&mut lost, 50), Err(NvStatus(0x0f)));
-        assert_eq!(clamped.read_tach_rpm(&mut lost), Err(NvStatus(0x0f)));
+        // Over-range max_duty_pct is clamped to 100%, and lost GPU reads fail cleanly.
+        fan.mode = FanMode::AutoCurve;
+        fan.max_duty_pct = 150;
+        assert_eq!(fan.evaluate_curve(90), 100);
+        regs.pwm0 = u32::MAX;
+        regs.tach0 = u32::MAX;
+        assert_eq!(fan.apply_pwm_duty(&mut regs, 50), Err(NvStatus(0x0f)));
+        assert_eq!(fan.read_tach_rpm(&mut regs), Err(NvStatus(0x0f)));
     }
 }
