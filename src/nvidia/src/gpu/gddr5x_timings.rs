@@ -372,7 +372,10 @@ fn entry_is_well_formed(entry: &[u8]) -> bool {
     };
     let lhs = trim_ascii(&entry[..eq]);
     let rhs = trim_ascii(&entry[eq + 1..]);
-    if parse_dec_u32(rhs).is_none() {
+    let Some(raw) = parse_dec_u32(rhs) else {
+        return false;
+    };
+    if Gddr5xTimingProfile::from_raw(raw).is_none() {
         return false;
     }
     let dot = match lhs.iter().rposition(|&b| b == b'.') {
@@ -499,6 +502,14 @@ fn rollback_to_baseline<R: RegisterIo + ?Sized>(
     io: &mut R,
     baseline: &Gddr5xTimingSnapshot,
 ) -> Result<(), Gddr5xTimingError> {
+    match read_checked(io, PMC_BOOT_0) {
+        Ok(boot0) if boot0 == baseline.boot0 => {}
+        _ => {
+            return Err(Gddr5xTimingError::RollbackFailed {
+                baseline: *baseline,
+            });
+        }
+    }
     let w3 = io.write32(FBPA_CONFIG3, baseline.config3);
     let w4 = io.write32(FBPA_CONFIG4, baseline.config4);
     if w3.is_err() || w4.is_err() {
@@ -739,7 +750,9 @@ mod tests {
             let call_idx = self.writes.len() + 1;
             self.writes.push((offset, value));
             if self.fail_write_on_call == Some(call_idx)
-                || self.fail_all_writes_from_call.is_some_and(|n| call_idx >= n)
+                || self
+                    .fail_all_writes_from_call
+                    .is_some_and(|n| call_idx >= n)
             {
                 return Err(NvStatus(0x40));
             }
@@ -898,31 +911,51 @@ mod tests {
         let mut io_cfg4 = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
         io_cfg4.fail_all_writes_from_call = Some(2);
         let err_cfg4 = apply_profile(&mut io_cfg4, Gddr5xTimingProfile::Aggressive).unwrap_err();
-        assert!(matches!(err_cfg4, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4));
+        assert!(
+            matches!(err_cfg4, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4)
+        );
 
         // Trigger 2: Verify fails AND rollback readback remains corrupted -> RollbackFailed { baseline }.
         let mut io_persist = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
         io_persist.corrupt_readback_reg = Some((FBPA_CONFIG4, 0xbadf_5040));
-        let err_persist = apply_profile(&mut io_persist, Gddr5xTimingProfile::Aggressive).unwrap_err();
-        assert!(matches!(err_persist, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4));
+        let err_persist =
+            apply_profile(&mut io_persist, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        assert!(
+            matches!(err_persist, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4)
+        );
 
         // Trigger 3: CONFIG3 write fails -> rollback attempted; if rollback succeeds returns Io, else RollbackFailed.
         let mut io_cfg3_ok = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
         io_cfg3_ok.fail_write_on_call = Some(1);
-        let err_cfg3_ok = apply_profile(&mut io_cfg3_ok, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        let err_cfg3_ok =
+            apply_profile(&mut io_cfg3_ok, Gddr5xTimingProfile::Aggressive).unwrap_err();
         assert_eq!(err_cfg3_ok, Gddr5xTimingError::Io(NvStatus(0x40)));
         assert_eq!(io_cfg3_ok.regs[&FBPA_CONFIG3], STOCK_CFG3);
         assert_eq!(io_cfg3_ok.regs[&FBPA_CONFIG4], STOCK_CFG4);
 
         let mut io_cfg3_fail = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
         io_cfg3_fail.fail_all_writes_from_call = Some(1);
-        let err_cfg3_fail = apply_profile(&mut io_cfg3_fail, Gddr5xTimingProfile::Aggressive).unwrap_err();
-        assert!(matches!(err_cfg3_fail, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4));
+        let err_cfg3_fail =
+            apply_profile(&mut io_cfg3_fail, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        assert!(
+            matches!(err_cfg3_fail, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4)
+        );
+
+        // Trigger 4: Post-write PMC_BOOT_0 canary mismatch -> rollback_to_baseline must recheck
+        // PMC_BOOT_0 before issuing rollback writes and return RollbackFailed { baseline }.
+        let mut io_canary = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
+        io_canary.corrupt_readback_reg = Some((PMC_BOOT_0, BOOT0_GP100_A1));
+        let err_canary =
+            apply_profile(&mut io_canary, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        assert!(
+            matches!(err_canary, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4)
+        );
+        assert_eq!(io_canary.writes.len(), 2);
     }
 
     #[test]
     fn per_bdf_map_overrides_global_profile_and_supports_zero_exclusion() {
-        let map = b"0000:01:00.0=2,02:00.0=0,03:00.0=99";
+        let map = b"0000:01:00.0=2,02:00.0=0";
         // Global Mild (1), BDF 01:00.0 -> Aggressive (2).
         assert_eq!(
             effective_profile_for_bdf(1, map, 0, 0x01, 0, 0),
@@ -933,15 +966,25 @@ mod tests {
             effective_profile_for_bdf(1, map, 0, 0x02, 0, 0),
             Gddr5xTimingProfile::Stock
         );
-        // Invalid value 99 fails closed to Stock.
-        assert_eq!(
-            effective_profile_for_bdf(1, map, 0, 0x03, 0, 0),
-            Gddr5xTimingProfile::Stock
-        );
         // Unlisted card inherits global Mild (1).
         assert_eq!(
             effective_profile_for_bdf(1, map, 0, 0x04, 0, 0),
             Gddr5xTimingProfile::Mild
+        );
+        // Invalid profile ID (99) anywhere in the map fails closed to Stock for EVERY card,
+        // including unlisted cards that would otherwise inherit the global profile.
+        let invalid_profile_map = b"01:00.0=99,02:00.0=0";
+        assert_eq!(
+            effective_profile_for_bdf(1, invalid_profile_map, 0, 0x01, 0, 0),
+            Gddr5xTimingProfile::Stock
+        );
+        assert_eq!(
+            effective_profile_for_bdf(1, invalid_profile_map, 0, 0x02, 0, 0),
+            Gddr5xTimingProfile::Stock
+        );
+        assert_eq!(
+            effective_profile_for_bdf(1, invalid_profile_map, 0, 0x04, 0, 0),
+            Gddr5xTimingProfile::Stock
         );
         // Malformed entry (`01:00.0=x`) fails closed to Stock for EVERY card (including unlisted ones).
         assert_eq!(
