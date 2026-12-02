@@ -965,11 +965,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
                             .gpu_uuid_by_id(mem_gpu_id)
                             .or_else(|| iface.device_uuid(device))
                             .unwrap_or([0u8; 16]);
+                        #[cfg(not(nv_rs_edu_guest))]
+                        let contig = u8::from(
+                            is_video
+                                && crate::rmapi_node::is_video_memory_contiguous(
+                                    user_client,
+                                    user_memory,
+                                ),
+                        );
+                        #[cfg(nv_rs_edu_guest)]
+                        let contig = u8::from(is_video);
                         (
                             u32::from(pte_kind),
                             u8::from(!is_video),
                             1u8,
-                            u8::from(is_video),
+                            contig,
                             4096u64,
                             if is_video { token_or_vram } else { 0 },
                             sz,

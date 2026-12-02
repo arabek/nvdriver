@@ -583,6 +583,25 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
+/// Returns `true` when `(client, handle)` is a physically contiguous `0x40` video allocation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn is_video_memory_contiguous(client: u32, handle: u32) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        matches!(
+            (&*ptr)
+                .classes
+                .memory
+                .find(client, handle)
+                .map(|o| o.backing),
+            Some(nv_rs_core::rmapi::memory::Backing::Video { scatter_id: 0, .. })
+        )
+    }
+}
+
 /// Visits every physical sub-range of a `0x40` video memory object overlapping
 /// `[start_off, start_off + length)` in a single O(S) pass over the scatter chain,
 /// passing `(delta_from_start, phys_addr, chunk_len)` to `visit`.
