@@ -897,6 +897,8 @@ pub fn hash_bdf_clock_map_bytes_for_domain(spec: &[u8], default_domain: u16) -> 
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         if let Some((dom_opt, b, d, f, val)) = parse_bdf_entry_bytes(entry) {
             let dom = dom_opt.unwrap_or(default_domain);
+            // Hash the NDIV value that the consumer applies (clamped to u8::MAX).
+            let val = val.min(255);
             let canonical = [
                 1u8,
                 (dom & 0xff) as u8,
@@ -1301,6 +1303,10 @@ mod tests {
         assert!(tracker_a.observe(snap("0000:82:00.0=80, 0000:81:00.0=81", 78, 1, 4, 0x81)));
         // Editing another GPU's value still does NOT trigger GPU A.
         assert!(!tracker_a.observe(snap("0000:82:00.0=78, 0000:81:00.0=81", 78, 1, 5, 0x81)));
+        // Values above 255 clamp to 255 in the consumer, so 256 and 255 must hash identically
+        // and be treated as an explicit re-apply rather than another GPU's edit.
+        let mut tracker_hi = HbmWriteTracker::new(snap("81:00.0=256,82:00.0=80", 0, 0, 1, 0x81));
+        assert!(tracker_hi.observe(snap("81:00.0=255,82:00.0=80", 0, 0, 2, 0x81)));
 
         // GPU C (0x83, not in map) IS governed by global v100_hbm_ndiv, and is NOT
         // disturbed by map edits for A/B.
