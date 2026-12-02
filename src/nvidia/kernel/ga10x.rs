@@ -102,6 +102,13 @@ pub(crate) struct Ga10xGpu {
     pub hwmon_temp_crit_c: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubdevCtrlErr {
+    Transport,
+    RmTransient,
+    RmPermanent,
+}
+
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
@@ -214,16 +221,18 @@ impl Ga10xGpu {
         Ok(st)
     }
 
-    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
-    /// an error the caller keeps its own answer).
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
+    /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
+    /// carried at least `h + params.len()` bytes (so `params` contains firmware output rather than
+    /// the unchanged request buffer).
     #[inline(never)]
-    pub fn rm_control(
+    pub fn rm_control_with_copyback(
         &mut self,
         client: u32,
         object: u32,
         cmd: u32,
         params: &mut [u8],
-    ) -> Result<u32, i32> {
+    ) -> Result<(u32, bool), i32> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len)?;
@@ -237,13 +246,30 @@ impl Ga10xGpu {
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res
-        } else {
+        } else if n >= h {
             fw::rd32(b, 12).unwrap_or(0x40)
+        } else {
+            0x40
         };
-        if st == 0 && len > 0 && n >= h + len {
+        let copied_back = st == 0 && len > 0 && n >= h + len;
+        if copied_back {
             fw::copy(params, &b[h..h + len]);
         }
-        Ok(st)
+        Ok((st, copied_back))
+    }
+
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
+    /// an error the caller keeps its own answer).
+    #[inline(never)]
+    pub fn rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        self.rm_control_with_copyback(client, object, cmd, params)
+            .map(|(st, _)| st)
     }
 
     /// `FREE` (`rpc_free_v03_00`): the RM status.
@@ -283,54 +309,51 @@ impl Ga10xGpu {
     }
 
     /// Executes an internal GSP-RM subdevice control directly in `self.scratch` (zero stack
-    /// array, zero heap allocation). Distinguishes `Ok(reply)` from `Err(true)` (permanent RM
-    /// unsupported status) vs `Err(false)` (transient RPC/transport/RM failure).
+    /// array, zero heap allocation). Distinguishes transport failures (e.g. GSP RPC timeout)
+    /// from permanent RM unsupported statuses vs transient RM failures.
     #[inline(never)]
     fn scratch_subdev_control_status(
         &mut self,
         cmd: u32,
         len: usize,
         fill: impl FnOnce(&mut [u8]),
-    ) -> Result<&[u8], bool> {
+    ) -> Result<&[u8], SubdevCtrlErr> {
         let h = RM_CONTROL_HEADER_BYTES;
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
-        let b = self.scratch(h + len).map_err(|_| false)?;
-        fw::wr32(b, 0, client).map_err(|_| false)?;
-        fw::wr32(b, 4, subdev).map_err(|_| false)?;
-        fw::wr32(b, 8, cmd).map_err(|_| false)?;
-        fw::wr32(b, 16, len as u32).map_err(|_| false)?;
+        let b = self
+            .scratch(h + len)
+            .map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 0, client).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 4, subdev).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 8, cmd).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 16, len as u32).map_err(|_| SubdevCtrlErr::Transport)?;
         fill(&mut b[h..h + len]);
         let (res, n) = self
             .rpc_scratch(function::GSP_RM_CONTROL, h + len)
-            .map_err(|_| false)?;
+            .map_err(|_| SubdevCtrlErr::Transport)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res
-        } else {
+        } else if n >= h + len {
             fw::rd32(b, 12).unwrap_or(0x40)
+        } else {
+            0x40
         };
         if st == 0 && n >= h + len {
             Ok(&b[h..h + len])
+        } else if nv_rs_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status(st) {
+            Err(SubdevCtrlErr::RmPermanent)
         } else {
-            Err(nv_rs_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status(st))
+            Err(SubdevCtrlErr::RmTransient)
         }
-    }
-
-    #[inline(never)]
-    fn scratch_subdev_control(
-        &mut self,
-        cmd: u32,
-        len: usize,
-        fill: impl FnOnce(&mut [u8]),
-    ) -> Option<&[u8]> {
-        self.scratch_subdev_control_status(cmd, len, fill).ok()
     }
 
     /// Probes any still-pending static thermal/power channel indices and thermal limits from
     /// GSP-RM, preserving previously discovered values, caching permanent unsupported results
-    /// separately, and backing off on transient failures.
+    /// separately, backing off on transient failures, and stopping immediately on a GSP
+    /// transport failure (`returns false`) so a hung RPC does not serialize further timeouts.
     #[inline(never)]
-    fn probe_hwmon_static(&mut self) {
+    fn probe_hwmon_static(&mut self) -> bool {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let mut progress = false;
 
@@ -349,11 +372,15 @@ impl Ga10xGpu {
                     }
                     progress = true;
                 }
-                Err(true) => {
+                Err(SubdevCtrlErr::RmPermanent) => {
                     self.hwmon_disc.therm_ch_state = ht::PROBE_UNSUPPORTED;
                     progress = true;
                 }
-                Err(false) => {}
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
             }
         }
         if self.hwmon_disc.temp_max_state == ht::PROBE_PENDING {
@@ -373,11 +400,15 @@ impl Ga10xGpu {
                     }
                     progress = true;
                 }
-                Err(true) => {
+                Err(SubdevCtrlErr::RmPermanent) => {
                     self.hwmon_disc.temp_max_state = ht::PROBE_UNSUPPORTED;
                     progress = true;
                 }
-                Err(false) => {}
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
             }
         }
         if self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING {
@@ -397,11 +428,15 @@ impl Ga10xGpu {
                     }
                     progress = true;
                 }
-                Err(true) => {
+                Err(SubdevCtrlErr::RmPermanent) => {
                     self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
                     progress = true;
                 }
-                Err(false) => {}
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
             }
         }
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_PENDING {
@@ -419,11 +454,15 @@ impl Ga10xGpu {
                     }
                     progress = true;
                 }
-                Err(true) => {
+                Err(SubdevCtrlErr::RmPermanent) => {
                     self.hwmon_disc.pwr_mon_state = ht::PROBE_UNSUPPORTED;
                     progress = true;
                 }
-                Err(false) => {}
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
             }
         }
         if self.hwmon_disc.pwr_pol_info_state == ht::PROBE_PENDING {
@@ -441,20 +480,30 @@ impl Ga10xGpu {
                     }
                     progress = true;
                 }
-                Err(true) => {
+                Err(SubdevCtrlErr::RmPermanent) => {
                     self.hwmon_disc.pwr_pol_info_state = ht::PROBE_UNSUPPORTED;
                     progress = true;
                 }
-                Err(false) => {}
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
             }
         }
         if self.hwmon_disc.pwr_pol_info_state != ht::PROBE_PENDING
             && self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_PENDING
         {
-            // Verify which semantic policy index (table hint, RTP=1, TGP=0, MXP=2) answers `0x2080_a61f`.
+            // Verify which semantic policy index (table hint, boot-discovered TGP, RTP=1, TGP=0, MXP=2)
+            // answers `0x2080_a61f`.
             let candidates = [
                 if self.hwmon_disc.pwr_pol_info_state == ht::PROBE_READY {
                     self.hwmon_pwr_policy_hint
+                } else {
+                    0xff
+                },
+                if self.pwr_tgp_valid {
+                    self.pwr_tgp_policy_idx
                 } else {
                     0xff
                 },
@@ -481,10 +530,14 @@ impl Ga10xGpu {
                             break;
                         }
                     }
-                    Err(false) => {
+                    Err(SubdevCtrlErr::RmTransient) => {
                         saw_transient = true;
                     }
-                    Err(true) => {}
+                    Err(SubdevCtrlErr::RmPermanent) => {}
+                    Err(SubdevCtrlErr::Transport) => {
+                        self.hwmon_disc.finish_probe(progress);
+                        return false;
+                    }
                 }
             }
             if let Some(idx) = chosen {
@@ -497,15 +550,20 @@ impl Ga10xGpu {
             }
         }
         self.hwmon_disc.finish_probe(progress);
+        true
     }
 
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
+    /// Stops the batch immediately if any RPC hits a GSP transport timeout so already-decoded
+    /// fields are still published without serializing further 10-second timeouts under the RM lock.
     #[inline(never)]
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        if self.hwmon_disc.should_probe() {
-            self.probe_hwmon_static();
-        }
+        let transport_ok = if self.hwmon_disc.should_probe() {
+            self.probe_hwmon_static()
+        } else {
+            true
+        };
         let mut s = ht::HwmonSample::default();
         if self.hwmon_disc.temp_max_state == ht::PROBE_READY && self.hwmon_temp_max_mc > 0 {
             s.temp_max_mc = self.hwmon_temp_max_mc;
@@ -515,94 +573,121 @@ impl Ga10xGpu {
             s.temp_crit_mc = self.hwmon_temp_crit_mc;
             s.valid_mask |= ht::VALID_TEMP_CRIT;
         }
+        if !transport_ok {
+            return s;
+        }
         if self.hwmon_disc.therm_ch_state == ht::PROBE_READY {
             let ch = self.hwmon_therm_ch;
-            if let Some(rsp) = self.scratch_subdev_control(
+            match self.scratch_subdev_control_status(
                 ht::CMD_THERMAL_CHANNEL_GET_STATUS,
                 ht::LEN_THERMAL_CHANNEL_GET_STATUS,
                 |buf| {
                     let _ = ht::encode_thermal_channel_status_req(buf, ch);
                 },
             ) {
-                if let Some(mc) = ht::decode_thermal_channel_status(rsp, Some(ch)) {
-                    s.temp_mc = mc;
-                    s.valid_mask |= ht::VALID_TEMP;
+                Ok(rsp) => {
+                    if let Some(mc) = ht::decode_thermal_channel_status(rsp, Some(ch)) {
+                        s.temp_mc = mc;
+                        s.valid_mask |= ht::VALID_TEMP;
+                    }
                 }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
             }
         }
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY && self.hwmon_pwr_mask != 0 {
             let mask = self.hwmon_pwr_mask;
-            if let Some(rsp) = self.scratch_subdev_control(
+            match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
                 ht::LEN_PMGR_PWR_MONITOR_GET_STATUS,
                 |buf| {
                     let _ = ht::encode_pwr_monitor_status_req(buf, mask);
                 },
             ) {
-                if let Some(uw) = ht::decode_pwr_monitor_status(rsp) {
-                    s.power_uw = uw;
-                    s.valid_mask |= ht::VALID_POWER;
+                Ok(rsp) => {
+                    if let Some(uw) = ht::decode_pwr_monitor_status(rsp) {
+                        s.power_uw = uw;
+                        s.valid_mask |= ht::VALID_POWER;
+                    }
                 }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
             }
         }
         if self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
             let idx = self.hwmon_pwr_policy_idx;
-            if let Some(rsp) = self.scratch_subdev_control(
+            match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
                 ht::LEN_PMGR_PWR_POLICY_LIMIT_GET,
                 |buf| {
                     let _ = ht::encode_pwr_policy_limit_req(buf, idx);
                 },
             ) {
-                if let Some(uw) = ht::decode_pwr_policy_limit(rsp) {
-                    s.power_cap_uw = uw;
-                    s.valid_mask |= ht::VALID_POWER_CAP;
+                Ok(rsp) => {
+                    if let Some(uw) = ht::decode_pwr_policy_limit(rsp) {
+                        s.power_cap_uw = uw;
+                        s.valid_mask |= ht::VALID_POWER_CAP;
+                    }
                 }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
             }
         }
-        if let Some(rsp) = self.scratch_subdev_control(
+        match self.scratch_subdev_control_status(
             ht::CMD_CLK_GET_INFO_V2,
             ht::LEN_CLK_GET_INFO_V2,
             |buf| {
                 let _ = ht::encode_clk_get_info_v2_req(buf);
             },
         ) {
-            let (gpc, mem) = ht::decode_clk_get_info_v2(rsp);
-            if let Some(m) = gpc {
-                s.gpc_mhz = m;
-                s.valid_mask |= ht::VALID_GPC_CLK;
+            Ok(rsp) => {
+                let (gpc, mem) = ht::decode_clk_get_info_v2(rsp);
+                if let Some(m) = gpc {
+                    s.gpc_mhz = m;
+                    s.valid_mask |= ht::VALID_GPC_CLK;
+                }
+                if let Some(m) = mem {
+                    s.mem_mhz = m;
+                    s.valid_mask |= ht::VALID_MEM_CLK;
+                }
             }
-            if let Some(m) = mem {
-                s.mem_mhz = m;
-                s.valid_mask |= ht::VALID_MEM_CLK;
-            }
+            Err(SubdevCtrlErr::Transport) => return s,
+            Err(_) => {}
         }
-        if let Some(rsp) = self.scratch_subdev_control(
+        match self.scratch_subdev_control_status(
             ht::CMD_PERF_GET_UTILIZATION_V2,
             ht::LEN_PERF_GET_UTILIZATION_V2,
             |buf| {
                 let _ = ht::encode_perf_util_v2_req(buf);
             },
         ) {
-            let (gpu, mem) = ht::decode_perf_util_v2(rsp);
-            if let Some(p) = gpu {
-                s.gpu_util_pct = p;
-                s.valid_mask |= ht::VALID_GPU_UTIL;
+            Ok(rsp) => {
+                let (gpu, mem) = ht::decode_perf_util_v2(rsp);
+                if let Some(p) = gpu {
+                    s.gpu_util_pct = p;
+                    s.valid_mask |= ht::VALID_GPU_UTIL;
+                }
+                if let Some(p) = mem {
+                    s.mem_util_pct = p;
+                    s.valid_mask |= ht::VALID_MEM_UTIL;
+                }
             }
-            if let Some(p) = mem {
-                s.mem_util_pct = p;
-                s.valid_mask |= ht::VALID_MEM_UTIL;
-            }
+            Err(SubdevCtrlErr::Transport) => return s,
+            Err(_) => {}
         }
-        if let Some(rsp) = self.scratch_subdev_control(
+        match self.scratch_subdev_control_status(
             ht::CMD_PERF_GET_CURRENT_PSTATE,
             ht::LEN_PERF_GET_CURRENT_PSTATE,
             |_| {},
         ) {
-            if let Some(ps) = ht::decode_current_pstate(rsp) {
-                s.pstate = ps;
-                s.valid_mask |= ht::VALID_PSTATE;
+            Ok(rsp) => {
+                if let Some(ps) = ht::decode_current_pstate(rsp) {
+                    s.pstate = ps;
+                    s.valid_mask |= ht::VALID_PSTATE;
+                }
             }
+            Err(SubdevCtrlErr::Transport) => return s,
+            Err(_) => {}
         }
         s
     }

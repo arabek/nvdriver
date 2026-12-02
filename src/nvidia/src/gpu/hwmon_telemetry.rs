@@ -97,10 +97,17 @@ fn wr32(buf: &mut [u8], off: usize, val: u32) {
     }
 }
 
-/// Converts NVIDIA S24.8 fixed-point Celsius to millidegrees Celsius.
+/// Converts NVIDIA S24.8 fixed-point Celsius to millidegrees Celsius in `i64`
+/// so callers can validate range before narrowing to `i32`.
+#[inline(always)]
+pub fn fxp24_8_to_millic_i64(raw: i32) -> i64 {
+    (i64::from(raw) * 1000) >> 8
+}
+
+/// Converts NVIDIA S24.8 fixed-point Celsius to millidegrees Celsius, saturating on overflow.
 #[inline(always)]
 pub fn fxp24_8_to_millic(raw: i32) -> i32 {
-    (((i64::from(raw)) * 1000) >> 8) as i32
+    fxp24_8_to_millic_i64(raw).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Extracts the primary GPU thermal channel index from a `0x2080_853a` reply.
@@ -147,9 +154,9 @@ pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> 
     };
     let base = 0x28 + idx * 0x38;
     let raw = rd32(buf, base + 4)? as i32;
-    let mc = fxp24_8_to_millic(raw);
+    let mc = fxp24_8_to_millic_i64(raw);
     if (-40_000..=150_000).contains(&mc) && mc != 0 {
-        Some(mc)
+        Some(mc as i32)
     } else {
         None
     }
@@ -170,9 +177,9 @@ pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
         return None;
     }
     let raw = rd32(buf, 0x04)? as i32;
-    let mc = fxp24_8_to_millic(raw);
+    let mc = fxp24_8_to_millic_i64(raw);
     if (30_000..=150_000).contains(&mc) {
-        Some(mc)
+        Some(mc as i32)
     } else {
         None
     }
@@ -305,6 +312,9 @@ pub fn encode_perf_util_v2_req(buf: &mut [u8]) -> bool {
 
 /// Decodes `(gpu_util_pct, mem_util_pct)` from a `0x2080_a097` reply.
 pub fn decode_perf_util_v2(buf: &[u8]) -> (Option<u32>, Option<u32>) {
+    if rd32(buf, 0x48c).unwrap_or(0) == 0 {
+        return (None, None);
+    }
     let Some(n) = rd32(buf, 0x00) else {
         return (None, None);
     };
@@ -566,6 +576,7 @@ mod tests {
 
         let mut util = vec![0u8; LEN_PERF_GET_UTILIZATION_V2];
         assert!(encode_perf_util_v2_req(&mut util));
+        wr32(&mut util, 0x48c, 1); // validity word non-zero
         wr32(&mut util, 8, 73);
         wr32(&mut util, 24, 41);
         assert!(mirror_control_reply(
@@ -574,6 +585,22 @@ mod tests {
             &mut sample
         ));
         assert_eq!((sample.gpu_util_pct, sample.mem_util_pct), (73, 41));
+
+        // Zero validity word at 0x48c must reject echoed selectors even with 0% values.
+        let mut util_invalid = vec![0u8; LEN_PERF_GET_UTILIZATION_V2];
+        assert!(encode_perf_util_v2_req(&mut util_invalid));
+        assert_eq!(decode_perf_util_v2(&util_invalid), (None, None));
+        let mut s_invalid = HwmonSample::default();
+        assert!(!mirror_control_reply(
+            CMD_PERF_GET_UTILIZATION_V2,
+            &util_invalid,
+            &mut s_invalid
+        ));
+        assert_eq!(s_invalid.valid_mask, 0);
+
+        // Non-zero validity word with 0% utilization must report Some(0).
+        wr32(&mut util_invalid, 0x48c, 1);
+        assert_eq!(decode_perf_util_v2(&util_invalid), (Some(0), Some(0)));
 
         let mut ps = [0u8; LEN_PERF_GET_CURRENT_PSTATE];
         wr32(&mut ps, 0, 1 << 8); // P8
@@ -603,6 +630,17 @@ mod tests {
         let mut pwr = vec![0u8; 16];
         wr32(&mut pwr, 0x08, 0xffff_ffff); // bus-lost sentinel
         assert_eq!(decode_pwr_monitor_status(&pwr), None);
+
+        // Raw S24.8 value that would wrap around i32 into a plausible ~32.7 C reading must be rejected.
+        let overflow_raw = 1_099_520_000i32 as u32;
+        let mut st = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut st, 0));
+        wr32(&mut st, 0x28 + 4, overflow_raw);
+        assert_eq!(decode_thermal_channel_status(&st, Some(0)), None);
+        let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
+        assert!(encode_thermal_event_temp_req(&mut ev, THERMAL_EVENT_SLOWDOWN));
+        wr32(&mut ev, 0x04, overflow_raw);
+        assert_eq!(decode_thermal_event_temp(&ev), None);
     }
 
     #[test]

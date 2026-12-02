@@ -22,6 +22,7 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/spinlock.h>
 #include <linux/sysfs.h>
 #include "hwmon_adapter.h"
 
@@ -46,6 +47,8 @@ struct nv_rs_hwmon_slot {
     struct pci_dev *pdev;
     struct device *hwmon_dev;
     struct mutex poll_lock;
+    spinlock_t sample_lock;
+    u64 mirror_seq;
     bool has_poll;
     unsigned long last_poll_jiffies;
     atomic_t valid_mask;
@@ -108,7 +111,9 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 {
     unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
     unsigned long ttl;
+    unsigned long flags;
     struct nv_rs_hwmon_sample sample;
+    u64 seq_before;
     u32 gpu_id;
     int rc;
 
@@ -131,12 +136,19 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 
     gpu_id = READ_ONCE(slot->gpu_id);
     memset(&sample, 0, sizeof(sample));
+    /* Lock order: poll_lock -> rmapi_node_lock -> sample_lock. */
     nv_rs_rmapi_node_lock();
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    seq_before = slot->mirror_seq;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
     rc = nv_rs_ga10x_hwmon_poll(gpu_id, &sample);
+    if (rc == 0) {
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        if (slot->mirror_seq == seq_before)
+            nv_rs_hwmon_apply_sample(slot, &sample);
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+    }
     nv_rs_rmapi_node_unlock();
-
-    if (rc == 0)
-        nv_rs_hwmon_apply_sample(slot, &sample);
 
     WRITE_ONCE(slot->last_poll_jiffies, jiffies);
     WRITE_ONCE(slot->has_poll, true);
@@ -357,6 +369,8 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     }
 
     mutex_init(&slot->poll_lock);
+    spin_lock_init(&slot->sample_lock);
+    slot->mirror_seq = 0;
     slot->gpu_id = gpu_id;
     slot->pdev = pdev;
     slot->has_poll = false;
@@ -463,12 +477,11 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            unsigned long flags;
+            spin_lock_irqsave(&slot->sample_lock, flags);
+            slot->mirror_seq++;
             nv_rs_hwmon_apply_sample(slot, sample);
-            if ((sample->valid_mask & (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER)) ==
-                (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER)) {
-                WRITE_ONCE(slot->last_poll_jiffies, jiffies);
-                WRITE_ONCE(slot->has_poll, true);
-            }
+            spin_unlock_irqrestore(&slot->sample_lock, flags);
             return;
         }
     }
