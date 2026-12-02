@@ -122,9 +122,13 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     if effective < PcieSpeed::Gen2 {
         return None;
     }
+    let bif = PcieBifState::new(device_max);
+    let before = bif.read_link_status(io).ok()?.speed;
+    if before >= effective {
+        return Some((before, effective, before));
+    }
     let prev_upstream = get_upstream_tls();
     let set_rc = set_upstream_tls(effective as u32);
-    let bif = PcieBifState::new(device_max);
     match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
         Ok((before, after)) => Some((before, effective, after)),
         Err(_) => {
@@ -412,6 +416,35 @@ mod tests {
         assert_eq!(writes, 0);
         assert_eq!(upstream_tls, 1);
         assert_eq!(regs.lcs2, 1);
+
+        // Link already running faster than effective target (e.g. Gen5 with Gen4 device_max)
+        // must not lower the upstream bridge target speed.
+        let mut gen5_regs = MockBifRegs {
+            lcs: (16 << 20) | (5 << 16), // Gen5 x16
+            lcs2: 5,
+        };
+        let mut gen5_upstream_tls = 5u32;
+        let mut gen5_writes = 0u32;
+        let gen5_res = apply_pcie_gen_override_with_upstream(
+            5,
+            PcieSpeed::Gen4,
+            5,
+            || 5,
+            |v| {
+                gen5_upstream_tls = v;
+                gen5_writes += 1;
+                0
+            },
+            &mut gen5_regs,
+            |_| {},
+        );
+        assert_eq!(
+            gen5_res,
+            Some((PcieSpeed::Gen5, PcieSpeed::Gen4, PcieSpeed::Gen5))
+        );
+        assert_eq!(gen5_writes, 0);
+        assert_eq!(gen5_upstream_tls, 5);
+        assert_eq!(gen5_regs.lcs2, 5);
 
         // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1.
         let mut stuck = MockBifRegs {
