@@ -152,7 +152,11 @@ if FIRMWARE.exists():
         INSTALLED.parent.mkdir(parents=True, exist_ok=True)
         INSTALLED.write_bytes(FIRMWARE.read_bytes())
     report["firmware_container_sha256"] = hashlib.sha256(INSTALLED.read_bytes()).hexdigest()
-log_before = len(kernel_log())
+# The kernel log is a fixed-size ring. Once it has wrapped, a line count taken here stays
+# about the same as old lines drop off, so slicing by it returns few or none of the lines
+# this run adds. A unique marker written to /dev/kmsg finds where this run starts instead.
+log_marker = f"nvdriver run_hardware_first_open {arguments.label} {os.getpid()} {time.time_ns()}"
+Path("/dev/kmsg").write_text(log_marker + "\n")
 failure = None
 loaded = False
 try:
@@ -194,7 +198,14 @@ finally:
     report["steps"].append(step)
     if step["exit_code"] != 0 and failure is None:
         failure = "restore failed"
-lines = kernel_log()[log_before:]
+lines = kernel_log()
+starts = [index for index, line in enumerate(lines) if log_marker in line]
+if starts:
+    lines = lines[starts[-1] + 1:]
+else:
+    lines = []
+    if failure is None:
+        failure = "kernel log marker not found: the log wrapped past the start of this run"
 report["kernel_log"] = [line for line in lines if "nvidia_rs" in line or bdf in line
                         or "inventory" in line]
 # One pass is logged at entry; a second follows when a bring-up level ran.
