@@ -102,11 +102,14 @@ impl Ga10xMem {
         self.int_floor = self.int_top - internal;
         let natural_client_last = self.int_floor - 1;
         let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);
-        self.client_last = nv_rs_core::mmu::vram::clamp_client_heap_last(
+        let Some(client_last) = nv_rs_core::mmu::vram::clamp_client_heap_last(
             info.heap_base,
             natural_client_last,
             limit_mb,
-        );
+        ) else {
+            return Err(ENOSPC);
+        };
+        self.client_last = client_last;
         let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
         if p.is_null() {
             return Err(ENOMEM);

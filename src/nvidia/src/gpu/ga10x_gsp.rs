@@ -1959,8 +1959,8 @@ mod tests {
         let heap_base = 0x20_0000u64;
         let natural_last = phys.nonwpr_addr - 1;
         let clamped_last =
-            crate::mmu::vram::clamp_client_heap_last(heap_base, natural_last, 40_960);
-        assert_eq!(clamped_last, heap_base + (40_960u64 << 20) - 1);
+            crate::mmu::vram::clamp_client_heap_last(heap_base, natural_last, 40_960).unwrap();
+        assert_eq!(clamped_last, (40_960u64 << 20) - 1);
         assert!(clamped_last < phys.nonwpr_addr);
         assert!(phys.wpr2_addr > (60u64 << 30));
     }

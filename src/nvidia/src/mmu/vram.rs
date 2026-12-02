@@ -155,26 +155,34 @@ pub fn effective_vram_limit_mb_for_bdf(
     }
 }
 
-/// Clamps a GSP-RM client heap end address `[heap_base, natural_last]` downward to
-/// `limit_mb` MiB while leaving WPR2 / FRTS / internal top-of-VRAM allocations intact
-/// (`#174`: single source of truth for `client_last`, `Node` allocator, `FB_GET_INFO_V2`,
-/// and `NVOS32_FUNCTION_INFO`).
+/// Clamps a GSP-RM client heap end address `[heap_base, natural_last]` downward to an
+/// absolute VRAM ceiling of `limit_mb` MiB (`limit_bytes - 1`) while leaving WPR2 / FRTS /
+/// internal top-of-VRAM allocations intact (`#174`: single source of truth for `client_last`,
+/// `Node` allocator, `FB_GET_INFO_V2`, and `NVOS32_FUNCTION_INFO`).
+///
+/// Returns `None` if `natural_last < heap_base` or the configured ceiling falls below
+/// `heap_base` (empty client heap), so callers reject or avoid publishing an inverted range.
 #[inline]
-pub const fn clamp_client_heap_last(heap_base: u64, natural_last: u64, limit_mb: u32) -> u64 {
-    if limit_mb == 0 || natural_last <= heap_base {
-        return natural_last;
+pub const fn clamp_client_heap_last(
+    heap_base: u64,
+    natural_last: u64,
+    limit_mb: u32,
+) -> Option<u64> {
+    if natural_last < heap_base {
+        return None;
     }
-    let limit_bytes = (limit_mb as u64) << 20;
-    let clamped_last = heap_base.saturating_add(limit_bytes).saturating_sub(1);
-    if clamped_last < natural_last {
-        if clamped_last < heap_base {
-            heap_base
-        } else {
-            clamped_last
-        }
+    if limit_mb == 0 {
+        return Some(natural_last);
+    }
+    let ceiling = ((limit_mb as u64) << 20).saturating_sub(1);
+    if ceiling < heap_base {
+        return None;
+    }
+    Some(if ceiling < natural_last {
+        ceiling
     } else {
         natural_last
-    }
+    })
 }
 
 /// Computes `(vram_cursor, vram_floor, video_last)` for a GV100-class VRAM ceiling:
@@ -648,21 +656,29 @@ mod tests {
             32768
         );
 
-        // GSP-RM client_last clamping keeps WPR2/internal top intact while clamping client heap.
+        // GSP-RM client_last clamping uses limit_bytes - 1 as an absolute VRAM ceiling,
+        // keeps WPR2/internal top intact, and returns None when the ceiling falls below heap_base.
         let heap_base = 0x20_0000u64;
         let natural_last = (63u64 << 30) - 1;
         assert_eq!(
             clamp_client_heap_last(heap_base, natural_last, 0),
-            natural_last
+            Some(natural_last)
         );
         assert_eq!(
             clamp_client_heap_last(heap_base, natural_last, 40960),
-            heap_base + (40960u64 << 20) - 1
+            Some((40960u64 << 20) - 1)
+        );
+        // Limits whose absolute ceiling falls below heap_base (2 MiB) yield an empty heap (None).
+        assert_eq!(clamp_client_heap_last(heap_base, natural_last, 1), None);
+        assert_eq!(clamp_client_heap_last(heap_base, natural_last, 2), None);
+        assert_eq!(
+            clamp_client_heap_last(heap_base, natural_last, 3),
+            Some((3u64 << 20) - 1)
         );
         // Clamping above natural_last never expands past GSP-reserved top-of-VRAM.
         assert_eq!(
             clamp_client_heap_last(heap_base, natural_last, 81920),
-            natural_last
+            Some(natural_last)
         );
 
         // Discovered::with_vram_limit_mb preserves WPR & partition count while clamping downward only.

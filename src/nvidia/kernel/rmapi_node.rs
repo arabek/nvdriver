@@ -942,7 +942,7 @@ pub(crate) unsafe fn activate_runtime(
                 gpu_id,
                 uuid,
                 f.pci_device_id,
-                vram_usable,
+                clamped_vram,
                 nv_rs_pci_pdev(pci) as usize,
                 bar0_mapped as usize,
                 fault_ring_cpu,
@@ -1116,11 +1116,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return;
         }
-        let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
+        let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes
         } else {
             16 * 1024 * 1024 * 1024
         };
+        let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            raw_vram,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
         let reserved = (total_vram / 8).min(512 * 1024 * 1024);
         let user_top = total_vram.saturating_sub(reserved);
         let mut legacy_uuid = [0u8; 16];
