@@ -764,13 +764,7 @@ impl Ga10xGsp {
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             let dmem = &mut elem[..dmem_len];
             fw::copy(dmem, &image[u.imem_size as usize..]);
-            let cmd_off = fw::patch_fwsec_dmem(
-                dmem,
-                interface,
-                cmd,
-                self.layout.frts_addr,
-                self.layout.frts_size,
-            )
+            let cmd_off = fw::patch_fwsec_dmem(dmem, interface, cmd, self.layout.frts_addr)
             .map_err(|e| {
                 self.error(
                     b"FWSEC: DMEM mapper refused (error, command)\0",
@@ -1066,20 +1060,14 @@ impl Ga10xGsp {
     // ---- RPC transport (nouveau r535/rpc.c) ----
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
-        if payload.len() > fw::MAX_RPC_PAYLOAD {
+        // 620.7x firmware only accepts MCTP+NVDM elements, 580 firmware only the legacy element header;
+        // `gsp_abi` selects which, as it does for the boot transport.
+        let abi = crate::gsp_bringup::gsp_abi();
+        if payload.len() > fw::max_rpc_payload(abi) {
             return Err(E2BIG);
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        let total = fw::align_up(
-            (fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES + payload.len()) as u64,
-            GSP_PAGE,
-        ) as usize;
-        fw::zero(&mut elem[..total]);
-        fw::copy(
-            &mut elem[fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES..],
-            payload,
-        );
-        let len = fw::frame_element(elem, function, payload.len(), rpc_seq, self.cmdq_seq)
+        let len = fw::frame_element_abi(elem, function, payload, rpc_seq, self.cmdq_seq, abi)
             .map_err(fw_errno)?;
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
         let q = self.queues;
@@ -1137,28 +1125,32 @@ impl Ga10xGsp {
         if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
             return Ok(None);
         }
+        let abi = crate::gsp_bringup::gsp_abi();
+        let hdr = fw::element_header_bytes(abi);
         let q = self.queues;
         let rptr = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
         self.shm
             .read(&mut self.dma, q.msgq_entry(rptr), &mut head)?;
-        let rpc = match fw::RpcReply::parse(&head[fw::ELEMENT_HEADER_BYTES..]) {
-            Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - fw::ELEMENT_HEADER_BYTES => r,
+        let rpc = match fw::parse_reply_abi(&head, abi) {
+            Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - hdr => r,
             _ => return self.drop_message(rptr, &head),
         };
         // GSP-RM moves its write pointer once the whole element is in place; a message longer than that is no good
-        let pages =
-            (fw::ELEMENT_HEADER_BYTES + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32;
+        let pages = match fw::element_pages(&head, abi) {
+            Ok(p) if (p as usize) * GSP_PAGE as usize >= hdr + rpc.length as usize => p,
+            _ => (hdr + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32,
+        };
         if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
             return self.drop_message(rptr, &head);
         }
         let len = rpc.length as usize;
-        let total = (q.count - rptr) as usize * GSP_PAGE as usize - fw::ELEMENT_HEADER_BYTES;
+        let total = (q.count - rptr) as usize * GSP_PAGE as usize - hdr;
         let first = len.min(total);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         self.shm.read(
             &mut self.dma,
-            q.msgq_entry(rptr) + fw::ELEMENT_HEADER_BYTES as u64,
+            q.msgq_entry(rptr) + hdr as u64,
             &mut elem[..first],
         )?;
         if first < len {
@@ -1175,10 +1167,13 @@ impl Ga10xGsp {
     /// transport stops (`running` off), since the read pointer cannot be placed again.
     #[inline(never)]
     fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<Option<fw::RpcReply>, i32> {
+        let abi = crate::gsp_bringup::gsp_abi();
         let q = self.queues;
-        let elem_pages = fw::rd32(head, 40).unwrap_or(0);
-        let length = fw::rd32(head, fw::ELEMENT_HEADER_BYTES + 8).unwrap_or(0);
-        let function = fw::rd32(head, fw::ELEMENT_HEADER_BYTES + 12).unwrap_or(0);
+        let elem_pages = fw::element_pages(head, abi).unwrap_or(0);
+        let (length, function) = match fw::parse_reply_abi(head, abi) {
+            Ok(r) => (r.length, r.function),
+            Err(_) => (0, 0),
+        };
         let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
         if elem_pages == 0 || elem_pages > max_pages || elem_pages > self.msgq_used() {
             self.error(
