@@ -929,13 +929,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         map_len,
                         |cur, phys, chunk| {
                             let dst_va = va.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                            let st = engine.map_default_vram(
-                                gpu,
-                                dst_va,
-                                phys,
-                                chunk,
-                                pte_kind,
-                            );
+                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, pte_kind);
                             if st == status::OK {
                                 mapped_bytes = mapped_bytes.saturating_add(chunk);
                                 Ok(())

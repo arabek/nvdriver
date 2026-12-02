@@ -44,6 +44,9 @@ unsafe extern "C" {
         to_ndiv: u32,
         lock_us: u32,
     );
+    fn nv_rs_gddr5x_timing_profile() -> u32;
+    fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_pci_bdf(
         pci: *mut core::ffi::c_void,
         domain: *mut u16,
@@ -1920,11 +1923,36 @@ fn boot_maxwell_pascal_pre_gsp(
             }
         }
     }
+    // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
+    // Any pending baseline from an earlier failed restore or failed rollback lives in
+    // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
+    // new tuning or ACR/FECS bring-up.
+    if profile.id.is_pascal() {
+        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
+                clear_retained_gddr5x_baseline(pci);
+            } else {
+                return Err(-5);
+            }
+        }
+        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
+            Gddr5xApplyOutcome::Unchanged => {}
+            Gddr5xApplyOutcome::Applied(snap) => {
+                retain_gddr5x_baseline(pci, snap);
+            }
+            Gddr5xApplyOutcome::RollbackFailed(snap) => {
+                retain_gddr5x_baseline(pci, snap);
+                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
+                    clear_retained_gddr5x_baseline(pci);
+                }
+                return Err(-5);
+            }
+        }
+    }
 
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
-
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
@@ -1999,6 +2027,11 @@ fn boot_maxwell_pascal_pre_gsp(
                     lease.clear_gp100_hbm_baseline();
                 }
             }
+            if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
+                    clear_retained_gddr5x_baseline(pci);
+                }
+            }
             return Err(err);
         }
     };
@@ -2030,7 +2063,7 @@ fn boot_maxwell_pascal_pre_gsp(
                     _ => break,
                 }
             }
-            let mut hbm_restore_err: Option<i32> = None;
+            let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
@@ -2038,7 +2071,16 @@ fn boot_maxwell_pascal_pre_gsp(
                             if restore_gp100_hbm_baseline(pci, &mut g, base) {
                                 lease.clear_gp100_hbm_baseline();
                             } else {
-                                hbm_restore_err = Some(-5);
+                                restore_err = Some(-5);
+                            }
+                        }
+                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
+                                .is_ok()
+                            {
+                                clear_retained_gddr5x_baseline(pci);
+                            } else if restore_err.is_none() {
+                                restore_err = Some(-5);
                             }
                         }
                         if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
@@ -2051,37 +2093,53 @@ fn boot_maxwell_pascal_pre_gsp(
                     Err(err) => {
                         if lease.gp100_hbm_baseline().is_some() {
                             nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
-                            hbm_restore_err = Some(err);
+                            restore_err = Some(err);
+                        }
+                        if load_retained_gddr5x_baseline(pci).is_some() && restore_err.is_none() {
+                            restore_err = Some(err);
                         }
                     }
                 }
             }
             crate::rmapi_node::deactivate_runtime(pci);
-            return match hbm_restore_err {
+            return match restore_err {
                 Some(err) => Err(err),
                 None => Ok(()),
             };
         }
     }
 
-    let mut hbm_restore_err: Option<i32> = None;
-    if let Some(base) = lease.gp100_hbm_baseline() {
+    let mut restore_err: Option<i32> = None;
+    let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
+    let has_gddr5x = load_retained_gddr5x_baseline(pci).is_some();
+    if has_gp100_hbm || has_gddr5x {
         match unsafe { lease.lock_register_io() } {
             Ok(mut g) => {
-                if restore_gp100_hbm_baseline(pci, &mut g, base) {
-                    lease.clear_gp100_hbm_baseline();
-                } else {
-                    hbm_restore_err = Some(-5);
+                if let Some(base) = lease.gp100_hbm_baseline() {
+                    if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                        lease.clear_gp100_hbm_baseline();
+                    } else {
+                        restore_err = Some(-5);
+                    }
+                }
+                if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
+                        clear_retained_gddr5x_baseline(pci);
+                    } else if restore_err.is_none() {
+                        restore_err = Some(-5);
+                    }
                 }
             }
             Err(err) => {
-                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
-                hbm_restore_err = Some(err);
+                if has_gp100_hbm {
+                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+                }
+                restore_err = Some(err);
             }
         }
     }
 
-    if let Some(err) = hbm_restore_err {
+    if let Some(err) = restore_err {
         Err(err)
     } else if runtime {
         Ok(())
@@ -2171,6 +2229,160 @@ fn apply_opt_in_gp100_hbm(
             Gp100HbmTuneOutcome::FailedUnverified { baseline: from }
         }
         _ => Gp100HbmTuneOutcome::Unchanged,
+    }
+}
+
+struct RetainedGddr5xBaseline {
+    bdf_key: core::sync::atomic::AtomicU64,
+    boot0: core::sync::atomic::AtomicU32,
+    config3: core::sync::atomic::AtomicU32,
+    config4: core::sync::atomic::AtomicU32,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
+    bdf_key: core::sync::atomic::AtomicU64::new(0),
+    boot0: core::sync::atomic::AtomicU32::new(0),
+    config3: core::sync::atomic::AtomicU32::new(0),
+    config4: core::sync::atomic::AtomicU32::new(0),
+};
+
+static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
+
+fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        (1u64 << 63)
+            | (u64::from(dom) << 16)
+            | (u64::from(bus) << 8)
+            | (u64::from(dev) << 3)
+            | u64::from(func)
+    } else {
+        (1u64 << 62) | (pci as usize as u64)
+    }
+}
+
+fn retain_gddr5x_baseline(
+    pci: *mut core::ffi::c_void,
+    snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
+) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            // Preserve the original factory snapshot if already retained.
+            return;
+        }
+    }
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot
+            .bdf_key
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.boot0.store(snap.boot0, Ordering::Release);
+            slot.config3.store(snap.config3, Ordering::Release);
+            slot.config4.store(snap.config4, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn load_retained_gddr5x_baseline(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot> {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            let boot0 = slot.boot0.load(Ordering::Acquire);
+            if boot0 == 0 {
+                return None;
+            }
+            return Some(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot {
+                boot0,
+                fbio_broadcast: 0,
+                timing1_refresh: 0,
+                config0: 0,
+                config1: 0,
+                config2: 0,
+                config3: slot.config3.load(Ordering::Acquire),
+                config4: slot.config4.load(Ordering::Acquire),
+            });
+        }
+    }
+    None
+}
+
+fn clear_retained_gddr5x_baseline(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            slot.boot0.store(0, Ordering::Release);
+            slot.config3.store(0, Ordering::Release);
+            slot.config4.store(0, Ordering::Release);
+            slot.bdf_key.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+enum Gddr5xApplyOutcome {
+    Unchanged,
+    Applied(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
+    RollbackFailed(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
+}
+
+/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
+/// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
+#[inline(never)]
+fn apply_opt_in_gddr5x_timings(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Gddr5xApplyOutcome {
+    use nv_rs_core::gpu::gddr5x_timings::{
+        Gddr5xTimingError, Gddr5xTimingProfile, apply_profile, effective_profile_for_bdf,
+    };
+    let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
+    let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
+        .min(256);
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    let target = if map_len > 0
+        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
+    {
+        let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+        effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
+    } else {
+        Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
+    };
+    if target == Gddr5xTimingProfile::Stock {
+        return Gddr5xApplyOutcome::Unchanged;
+    }
+    match apply_profile(guard, target) {
+        Ok(outcome) => {
+            unsafe {
+                nv_rs_gddr5x_timing_log(
+                    outcome.profile.as_u32(),
+                    u32::from(outcome.from_t0),
+                    u32::from(outcome.to_t0),
+                    u32::from(outcome.from_t1),
+                    u32::from(outcome.to_t1),
+                );
+            }
+            Gddr5xApplyOutcome::Applied(outcome.snapshot)
+        }
+        Err(Gddr5xTimingError::RollbackFailed { baseline }) => {
+            Gddr5xApplyOutcome::RollbackFailed(baseline)
+        }
+        Err(_) => Gddr5xApplyOutcome::Unchanged,
     }
 }
 

@@ -391,7 +391,19 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     dev_ptr: *mut c_void,
     dm_ptr: *mut c_void,
 ) -> bool {
+    if alloc_ptr.is_null() || dev_ptr.is_null() || dm_ptr.is_null() {
+        return false;
+    }
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    if DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) != 0
+    {
+        return false;
+    }
     if DmaMapLedger::insert(
         slots.as_mut_slice(),
         alloc_ptr as usize,

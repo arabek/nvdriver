@@ -32,6 +32,7 @@ bool nv_rs_runtime_engines(void);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
 bool nv_rs_unlock_ada_tensor(void);
+void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
 bool nv_rs_dyn_bar1_p2p(void);
 bool nv_rs_disable_ecc(void);
 bool nv_rs_unpriv_profiling(void);
@@ -77,4 +78,7 @@ size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_ga100_hbm_ndiv(void);
 size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
+u32 nv_rs_gddr5x_timing_profile(void);
+size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
+void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 #endif
