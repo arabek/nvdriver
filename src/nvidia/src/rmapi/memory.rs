@@ -412,6 +412,44 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     }
 }
 
+/// Merges overlapping or duplicate sorted extents in-place and returns the deduplicated length.
+/// Guarantees the prefix is strictly disjoint and monotonically ordered by both `base` and `last`,
+/// which is required by descending (`FLAG_REVERSE`) walks in `free_blocks_sorted`.
+fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
+    if extents.is_empty() {
+        return 0;
+    }
+    let mut write = 0usize;
+    for read in 1..extents.len() {
+        let next = extents[read];
+        if next.base <= extents[write].last {
+            if next.last > extents[write].last {
+                extents[write].last = next.last;
+            }
+        } else {
+            write += 1;
+            extents[write] = next;
+        }
+    }
+    write + 1
+}
+
+/// Counts whole `page`-aligned bytes inside the inclusive interval `[low, high]` without overflow.
+fn whole_aligned_bytes(low: u64, high: u64, page: u64) -> u64 {
+    if page == 0 {
+        return 0;
+    }
+    let Some(start) = low.div_ceil(page).checked_mul(page) else {
+        return 0;
+    };
+    if high < start {
+        return 0;
+    }
+    let span = high - start;
+    let pages = span / page + u64::from(span % page == page - 1);
+    pages.saturating_mul(page)
+}
+
 /// O(N) free-block walk over a pre-sorted (by `base`, non-overlapping) slice of `Extent`s.
 fn free_blocks_sorted<R>(
     first: u64,
@@ -556,6 +594,9 @@ pub fn first_fit(
     align: u64,
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Option<u64> {
+    if size == 0 || align == 0 {
+        return None;
+    }
     free_blocks(first, last, used, false, |low, high| {
         let start = low.checked_add(align - 1)? / align * align;
         let end = start.checked_add(size - 1)?;
@@ -572,6 +613,9 @@ pub fn last_fit(
     align: u64,
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Option<u64> {
+    if size == 0 || align == 0 {
+        return None;
+    }
     free_blocks(first, last, used, true, |low, high| {
         let start = (high - low).checked_sub(size - 1)?.checked_add(low)? / align * align;
         (start >= low).then_some(start)
@@ -580,12 +624,12 @@ pub fn last_fit(
 
 /// Bytes of whole `page`-aligned pages that are free in `[first, last]`.
 fn free_pages(first: u64, last: u64, page: u64, used: &dyn Fn(usize) -> Option<Extent>) -> u64 {
+    if page == 0 {
+        return 0;
+    }
     let mut total = 0u64;
     free_blocks(first, last, used, false, |low, high| -> Option<()> {
-        let start = low.div_ceil(page) * page;
-        if high >= start {
-            total += (high - start + 1) / page * page;
-        }
+        total = total.saturating_add(whole_aligned_bytes(low, high, page));
         None
     });
     total
@@ -611,7 +655,7 @@ pub fn heap_fit(
         }
         let (block_lo, block_hi) = (low.max(range.base), high.min(range.last));
         let start = if down {
-            block_hi.wrapping_sub(size).wrapping_add(1) / align * align
+            block_hi.checked_sub(size - 1)? / align * align
         } else {
             block_lo.checked_add(align - 1)? / align * align
         };
@@ -795,10 +839,7 @@ fn video_request(
         } else if let Some(sorted) = sorted_used {
             let mut total = 0u64;
             free_blocks_sorted(first, last, sorted, false, |low, high| -> Option<()> {
-                let start = low.div_ceil(frame_page) * frame_page;
-                if high >= start {
-                    total += (high - start + 1) / frame_page * frame_page;
-                }
+                total = total.saturating_add(whole_aligned_bytes(low, high, frame_page));
                 None
             });
             total
@@ -1071,7 +1112,7 @@ fn virtual_request(
                 }
                 let (block_lo, block_hi) = (low.max(range.base), high.min(range.last));
                 let start = if down {
-                    block_hi.wrapping_sub(size).wrapping_add(1) / align * align
+                    block_hi.checked_sub(size - 1)? / align * align
                 } else {
                     block_lo.checked_add(align - 1)? / align * align
                 };
@@ -1496,10 +1537,10 @@ impl<A: RmAlloc> Table<A> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
             if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu {
+                if object.gpu == gpu && bytes != 0 {
                     let ext = Extent {
                         base: offset,
-                        last: offset + (bytes - 1),
+                        last: offset.saturating_add(bytes - 1),
                     };
                     if !self.scratch.try_push(ext) {
                         return Err(status::INSUFFICIENT_RESOURCES);
@@ -1508,7 +1549,8 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        video_sorted(block, region, self.scratch.as_slice())
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        video_sorted(block, region, &self.scratch.as_slice()[..merged_len])
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
     pub fn virtual_alloc(
@@ -1531,7 +1573,8 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        virtual_memory_sorted(block, heap, self.scratch.as_slice())
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        virtual_memory_sorted(block, heap, &self.scratch.as_slice()[..merged_len])
     }
     pub fn find(&self, client: u32, handle: u32) -> Option<Object> {
         self.objects
@@ -2076,5 +2119,63 @@ mod tests {
             table.video_heap_stats(7, region),
             Ok((0x1400_0000, 0x1000_0000))
         );
+    }
+
+    #[test]
+    fn reverse_video_alloc_merges_overlapping_extents_and_guards_zero_inputs() {
+        assert_eq!(first_fit(0, 0xffff, 0, 0x1000, &none), None);
+        assert_eq!(first_fit(0, 0xffff, 0x1000, 0, &none), None);
+        assert_eq!(last_fit(0, 0xffff, 0, 0x1000, &none), None);
+        assert_eq!(last_fit(0, 0xffff, 0x1000, 0, &none), None);
+        assert_eq!(whole_aligned_bytes(u64::MAX - 0x10, u64::MAX, PAGE_64K), 0);
+
+        let mut table: Table = Table::new();
+        // Two overlapping extents where the second has a larger `base` but smaller `last`:
+        // without merging, a FLAG_REVERSE scan would hand out space inside the first extent.
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x0040_0000,
+                backing: Backing::Video {
+                    offset: 0x0010_0000,
+                    bytes: 0x0040_0000,
+                    page: PAGE_64K,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 2,
+                handle: 2,
+                gpu: 7,
+                size: 0x0010_0000,
+                backing: Backing::Video {
+                    offset: 0x0020_0000,
+                    bytes: 0x0010_0000,
+                    page: PAGE_64K,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: true,
+            })
+            .unwrap();
+
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, FLAG_REVERSE);
+        put(&mut block, 24, 0x1100_0000); // VIDMEM + 64K + contiguous
+        put_quad(&mut block, 64, 0x0010_0000);
+        let region = VideoRegion {
+            base: 0,
+            last: 0x005f_ffff,
+        };
+        let granted = table.video_alloc(7, &mut block, &region).unwrap();
+        // Must land at 0x0050_0000 (above 0x004f_ffff), never overlapping [0x10_0000, 0x4f_ffff].
+        assert_eq!(granted.offset, 0x0050_0000);
     }
 }
