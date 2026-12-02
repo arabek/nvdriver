@@ -1,0 +1,158 @@
+# GPU Bring-Up & Hardware Testing Guide
+
+This guide explains how contributors can safely test `nvdriver` on new NVIDIA GPU families (Maxwell through Blackwell), capture actionable diagnostic reports, and follow the REA-first parity workflow.
+
+---
+
+## 1. Bricking Risk & Hardware Safety
+
+- **No permanent bricking risk:** `nvdriver` **never** flashes VBIOS, InfoROM, SPI ROM, or fuses. All register writes are volatile and cleared on power cycle.
+- **Worst-case failure mode:** On untested silicon, a bug in engine bring-up or GSP-RM boot can cause a GPU hang, a host kernel oops, or leave the card in a state where stock `nvidia.ko` requires a reboot / power cycle to re-initialize.
+- **Golden rules for safe testing:**
+  1. **Prefer a disposable VFIO QEMU/KVM VM** (`tools/vm/run_vfio_guest.py`) whenever your host has IOMMU enabled. A guest panic or hang exits in ~3 seconds without tainting or rebooting your host kernel.
+  2. **Never reset a GPU via sysfs** (`.../reset`, `.../remove` + rescan, or `setpci` bridge resets) on a host where stock `nvidia.ko` may be reloaded — many boards cannot recover without a full power cycle.
+  3. **Stop all GPU services before unbinding stock `nvidia.ko`:** Ensure no display manager, `nvidia-persistenced`, container, or compute process holds `/dev/nvidia*` open before unbinding.
+  4. **Use timeouts on every `/dev/nvidia*` command:** Run `timeout 15 nvidia-smi` / `timeout 15 ./probe` so an uninterruptible open does not stall your script.
+  5. **Keep an SSH / root console open** and pass `pci_target=<bdf>` to bind only the single GPU under test.
+
+---
+
+## 2. Driver Versions, ABI & Firmware
+
+| Branch / Component | Status in `nvdriver` | Notes |
+|---|---|---|
+| **`580.178.04`** | **Primary parity baseline** | Default target for Pre-GSP (`GM10x`–`GV100`), GSP-RM (`TU10x`–`GB20x`), `nvidia-uvm` bridge, and `nvidia-modeset` bridge. |
+| **Other `580.x` (e.g. `580.196.07`)** | Supported via `driver_version=<ver>` | Pass `driver_version=580.196.07` so userspace `libcuda.so` / `libnvidia-ml.so` version checks match. Bridge CRCs require matching stock `.ko` modules on the host. |
+| **`620.73.04` / `620.70.06`** | GSP / `STOCK_ABI` support | `Makefile` auto-detects `STOCK_ABI` from `modinfo -F version nvidia`; see [docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md). |
+
+### Extracting Firmware Blobs
+
+- **Pre-GSP (Maxwell / Pascal / Volta):** Extract the firmware pack from NVIDIA's `580.178.04` package into `/lib/firmware/nvidia/nvdriver/`:
+  ```bash
+  python3 tools/extract_firmware.py --help
+  ```
+- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `580.178.04` `gsp_*.bin` (and RISC-V bootloader if needed) under `/lib/firmware/nvidia/580.178.04/` and boot with `gsp_abi=580`.
+
+---
+
+## 3. Step 1 — Run the Offline Validation Gate First
+
+Before touching any physical GPU, verify that the tree builds cleanly and passes all offline checks and software QEMU EDU guest tests:
+
+```bash
+# Full 31-check offline gate (Rust unit/oracle tests, kernel module hygiene, QEMU EDU)
+sh tools/validate_all.sh
+
+# Or run the core checks directly:
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+make modules
+python3 tools/check_native_codegen.py
+python3 tools/vm/run_guest.py
+python3 tools/vm/run_guest.py --iommu
+```
+
+Key kernel-module hygiene invariants enforced automatically by `tools/check_kernel_module.py`:
+- **0** unsupported GOT relocations (`R_X86_64_GOTPCREL`)
+- **0** calls to `memcpy` / `memset` / `memmove` in Rust objects
+- **0** SIMD / x87 / FPU register usage
+- Fixed function stack frames **<= 1,024 bytes**
+- Full kernel hardening compatibility (retpoline, rethunk, SLS, IBT, `CONFIG_CALL_PADDING`)
+
+---
+
+## 4. Step 2 — Disposable VFIO QEMU/KVM Testing (Recommended)
+
+### Prerequisites
+1. Enable IOMMU in kernel cmdline (`intel_iommu=on iommu=pt` on Intel, `amd_iommu=on iommu=pt` on AMD) and reboot.
+2. Verify your GPU's PCI BDF and IOMMU group:
+   ```bash
+   lspci -nnD | grep -i nvidia
+   ls -la /sys/bus/pci/devices/0000:01:00.0/iommu_group/devices/
+   ```
+   Single-function server cards (V100/P100/P40) have only `.0`; consumer cards (Turing–Blackwell) typically share the group with sibling functions on the same slot (`.1` HDA audio, `.2` USB-C, `.3` UCSI).
+3. Stop any process holding `/dev/nvidia*` open (`lsof /dev/nvidia*` or `fuser -v /dev/nvidia*`).
+
+### Run Inside a Disposable VM
+```bash
+# Example: Volta / Pascal headless card
+python3 tools/vm/run_vfio_guest.py \
+  --bdf 0000:b3:00.0 \
+  --cmd 'timeout 15 nvidia-smi -q | head -n 60'
+
+# Example: Turing / Ampere / Ada / Blackwell consumer card (use --rombar-off if host ROM hangs)
+python3 tools/vm/run_vfio_guest.py \
+  --bdf 0000:01:00.0 \
+  --rombar-off \
+  --modparams 'gsp_abi=580' \
+  --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite'
+```
+
+Logs and structured JSON results are saved automatically under `reports/vfio-guest-<bdf>-rust.{log,json}`.
+
+---
+
+## 5. Step 3 — Bare-Metal Staged Bring-Up (`BRINGUP=0..9`)
+
+When testing directly on bare metal (or inside a VM to isolate which boot stage fails), start conservatively and increase one stage at a time:
+
+| Parameter | Behavior |
+|---|---|
+| `bringup=0 runtime_engines=0` | Software-only gate — zero hardware register writes. |
+| `bringup=1..3` | `MC` engine enable, `PTIMER` init, pre-stage engine reset. |
+| `bringup=4` | `BAR2` page-table & instance-block setup. |
+| `bringup=5` | `NVDEC` HS Falcon run + reset. |
+| `bringup=6` | `PFIFO` host load + unload. |
+| `bringup=7` | `PGRAPH` InitLocked / StateLoad / StateUnload with BAR2 bound. |
+| `bringup=8` | `OBJACR` Load / Unload on SEC2 / PMU. |
+| `bringup=9` | Full LS PMU / SEC2 / FECS / GPCCS + golden GR context + reverse-order unload. |
+| `runtime_engines=1` | Full bring-up + persistent runtime engines for `nvidia-smi` / CUDA / UVM. |
+
+Example manual bare-metal smoke test on a single GPU (`0000:01:00.0`):
+```bash
+sudo insmod kernel-open/nvidia_rs.ko \
+  pci_target=0000:01:00.0 \
+  driver_version=580.178.04 \
+  runtime_engines=1
+
+# Inspect bring-up notes and any rejected RM controls
+dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
+
+# Test NVML and CUDA with short timeouts
+timeout 15 nvidia-smi
+timeout 15 python3 -c 'import ctypes; cu=ctypes.CDLL("libcuda.so.1"); print("cuInit:", cu.cuInit(0))'
+
+# Clean unload
+sudo sh -c 'echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind'
+sudo rmmod nvidia_rs
+```
+
+### Decoding Common `bringup note` & RM Control Logs
+- `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
+- `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
+- `47530001`..`47530003`: GSP-RM boot milestones.
+- `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`) or `0x57` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture.
+
+---
+
+## 6. Step 4 — Filing a GPU Bring-Up Report
+
+When opening a **GPU Bring-Up Report** issue on GitHub, please include:
+1. **Hardware & environment:** `lspci -nnD | grep -i nvidia`, `uname -r`, distro, and installed NVIDIA userspace version (`modinfo -F version nvidia` or `nvidia-smi --version`).
+2. **Exact commit & build command:** `git rev-parse --short HEAD` and whether you ran in VFIO or bare metal.
+3. **`dmesg` excerpt:** `dmesg | grep -E 'nvidia_rs|NVRM|BUG|Oops|Call Trace'` covering load, workload, and unload.
+4. **Userspace results:** Output of `nvidia-smi`, `cuInit`, and the first failing RM/UVM control hex code (if any).
+5. **Stock baseline comparison (optional):** Output of the same command under stock `nvidia.ko` for side-by-side parity reference.
+
+---
+
+## 7. Step 5 — Exact-Logic REA Workflow (Fixing Divergences)
+
+`nvdriver` follows a strict **REA-first** discipline — never guess register offsets, bitmasks, or RM status codes:
+
+1. Locate the failing RM control code (e.g. `0x20802a0a`) in `src/nvidia/src/rmapi/control_table.rs` to find its `580.178.04` handler index (`_nv<N>rm`).
+2. Disassemble / decompile `_nv<N>rm` and its HAL callees in NVIDIA `580.178.04`'s `nv-kernel.o_binary` (using Ghidra / `objdump -dr`) to recover exact struct layouts, field offsets, per-architecture HAL tables, and error ordering.
+3. Implement the clean-room Rust algorithm in `#![no_std]`, add unit tests covering every architecture branch and error code, and verify `tools/validate_all.sh` + `make modules` before re-testing on hardware.
+
+See [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) and [docs/REPLAY_TESTING.md](REPLAY_TESTING.md) for current architecture parity status and offline replay testing details.
