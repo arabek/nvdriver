@@ -1296,10 +1296,11 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
     gpu_id: u32,
     runlist: u32,
     entries: &[(u16, u16, u64, u64)],
-) {
+) -> nv_rs_abi::NvStatus {
     unsafe {
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_submit_ce_runlist(runlist, entries);
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_submit_ce_runlist(runlist, entries),
+            None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
 }
@@ -1309,14 +1310,20 @@ pub(crate) unsafe fn uvm_hw_submit_ce_runlist(
     _gpu_id: u32,
     _runlist: u32,
     _entries: &[(u16, u16, u64, u64)],
-) {
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(gpu_id: u32, hw_tsg_id: u32, hw_chid: u32) {
+pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
+    gpu_id: u32,
+    hw_tsg_id: u32,
+    hw_chid: u32,
+) -> nv_rs_abi::NvStatus {
     unsafe {
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid);
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid),
+            None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
 }
@@ -1326,20 +1333,30 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     _gpu_id: u32,
     _hw_tsg_id: u32,
     _hw_chid: u32,
-) {
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(gpu_id: u32, hw_chid: u32) {
+pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
+    gpu_id: u32,
+    hw_chid: u32,
+) -> nv_rs_abi::NvStatus {
     unsafe {
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_finish_unbind_ce_channel(hw_chid);
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_finish_unbind_ce_channel(hw_chid),
+            None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(_gpu_id: u32, _hw_chid: u32) {}
+pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
+    _gpu_id: u32,
+    _hw_chid: u32,
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_set_page_directory(
