@@ -88,6 +88,8 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
+    fn nv_rs_idle_pstate() -> bool;
+    fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
         domain: *mut u16,
@@ -2609,7 +2611,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                 }
                                 let mut seen_instability_epoch =
-                                    crate::rmapi_node::hbm_instability_epoch();
+                                    crate::rmapi_node::hbm_instability_epoch(unsafe {
+                                        nv_rs_pci_gpu_id(io.registers.pci_token())
+                                    });
                                 let mut live_mclk_khz = hbm_session.current_khz;
                                 let init_ecc =
                                     nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(io.registers);
@@ -2633,6 +2637,13 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         Some(live_volt_uv),
                                     );
                                 }
+                                let mut idle_gov = pmu_pmgr::IdlePstateGovernor::new();
+                                let mut power_cap_gov =
+                                    nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
+                                        300_000,
+                                        74,
+                                        applied_gpc_ndiv,
+                                    );
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
@@ -2677,15 +2688,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             &ecc,
                                         );
                                     }
+                                    let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
                                     if ecc.total_sbe > prev_ecc_sbe || ecc.total_dbe > prev_ecc_dbe
                                     {
                                         prev_ecc_sbe = ecc.total_sbe;
                                         prev_ecc_dbe = ecc.total_dbe;
-                                        crate::rmapi_node::signal_hbm_instability();
+                                        crate::rmapi_node::signal_hbm_instability(this_gpu_id);
                                     }
                                     // Adaptive HBM2 auto-backoff on instability (CE timeout / ECC / RC fault)
                                     // plus bidirectional live sysfs tuning (up or down), guarded by HbmSession.
-                                    let cur_epoch = crate::rmapi_node::hbm_instability_epoch();
+                                    let cur_epoch =
+                                        crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
                                     let new_hbm = effective_v100_hbm_ndiv(regs.pci_token());
                                     let step_status = if let Some(st) = hbm_session.on_user_request(
                                         regs,
@@ -2730,9 +2743,53 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             );
                                     }
                                     let hw_util = pmu_pmgr::sample_hw_idle_utilization(regs);
+                                    // Opt-in built-in headless idle P-state governor (#169): step
+                                    // GPC down to boot clock (555 MHz) after idle_pstate_delay_s of
+                                    // 0% utilization and restore P0 boost immediately on activity.
+                                    let util_pct = hw_util.map(|(g, _)| g).unwrap_or(100);
+                                    if let Some(new_mode) = idle_gov.tick(
+                                        unsafe { nv_rs_idle_pstate() },
+                                        unsafe { nv_rs_idle_pstate_delay_s() },
+                                        util_pct,
+                                    ) {
+                                        let target_ndiv = match new_mode {
+                                            pmu_pmgr::IdlePstateMode::LowPower => 74u16, // 555 MHz
+                                            pmu_pmgr::IdlePstateMode::Active => {
+                                                applied_gpc_ndiv.max(74)
+                                            }
+                                        };
+                                        let _ = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                            regs,
+                                            target_ndiv,
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
+                                        );
+                                    }
                                     let hw_power_mw = ina3221_loc.and_then(|(port, addr)| {
                                         runtime_ina3221_poll(regs, port, addr)
                                     });
+                                    // Live `nvidia-smi -pl` power-limit enforcement (#136):
+                                    // closed-loop GPC NAFLL stepping with INA3221 power, or
+                                    // proportional open-loop GPC cap when no sensor is present.
+                                    let target_pl_mw =
+                                        crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
+                                    if target_pl_mw != 0 && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
+                                        let pl_gpc =
+                                            power_cap_gov.tick(target_pl_mw, new_gpc, hw_power_mw);
+                                        if pl_gpc != applied_gpc_ndiv && pl_gpc > 0 {
+                                            if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                ..
+                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                regs,
+                                                pl_gpc,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            ) {
+                                                applied_gpc_ndiv = pl_gpc;
+                                                if let Some(ref mut st) = p0_restore {
+                                                    st.cur_gpc_ndiv = pl_gpc;
+                                                }
+                                            }
+                                        }
+                                    }
                                     unsafe {
                                         crate::rmapi_node::update_live_telemetry(
                                             regs.pci_token(),

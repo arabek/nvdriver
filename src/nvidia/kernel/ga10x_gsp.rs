@@ -52,6 +52,9 @@ unsafe extern "C" {
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
+    fn nv_rs_unlock_ada_tensor() -> bool;
+    fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_vram_limit_mb() -> u32;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -1649,7 +1652,7 @@ impl Ga10xGsp {
         // preventing `FWSEC-FRTS` error `0xbf`. Fall back to `read_vram_bytes_for_family` when
         // `0x1183a4` is unpopulated (e.g. Turing).
         let usable_fb_mb = self.rd(0x11_83a4);
-        let fb_mb = if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
+        let raw_fb_mb = if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
             usable_fb_mb
         } else {
             self.boot_id
@@ -1660,6 +1663,11 @@ impl Ga10xGsp {
                 .map(|bytes| (bytes >> 20) as u32)
                 .unwrap_or(0)
         };
+        let vram_lim = unsafe { nv_rs_vram_limit_mb() };
+        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(
+            u64::from(raw_fb_mb) << 20,
+            vram_lim,
+        ) >> 20) as u32;
         let has_frts =
             !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
         self.layout = fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
@@ -1767,7 +1775,11 @@ impl Ga10xGsp {
         if !ad102_scrubber_needed(&mut io).unwrap_or(false) {
             return Ok(());
         }
-        let (data, size, handle) = match self.request_fw_path("nvidia/ad102/sec2/scrubber-580.bin")
+        let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
+            .unwrap_or("nvidia/ad102/gsp/scrubber-580.bin");
+        let (data, size, handle) = match self
+            .request_fw_path(primary)
+            .or_else(|_| self.request_fw_path("nvidia/ad102/sec2/scrubber-580.bin"))
         {
             Ok(fw) => fw,
             Err(e) => {
@@ -1786,7 +1798,7 @@ impl Ga10xGsp {
         let build_res = self.booter_build_from_blob(3, blob, true);
         unsafe { nv_rs_firmware_release(handle) };
         build_res?;
-        let run_res = self.run(3, SEC2, 0, None);
+        let run_res = self.run(3, SEC2, 0, Some(0));
         self.frts.buf.free(&mut self.dma);
         let (m0, m1) = run_res?;
         let scratch15 = self.rd(0x11_80fc);
@@ -1893,6 +1905,40 @@ impl Ga10xGsp {
 
         let t0 = now_ns();
         let meta_dma = self.wpr_meta.addr();
+        // Opt-in pre-GSP Ada SM Speed-Select FP32-accumulate Tensor unlock (#173) on default ga10x_gsp=1 path.
+        if unsafe { nv_rs_unlock_ada_tensor() } {
+            let mut io = PciRegIo(self.pci);
+            let st = nv_rs_core::gpu::ada_tensor_unlock::try_unlock_ada_tensor(&mut io);
+            let tag = match st {
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::Unlocked { .. } => 1u64,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::AlreadyUnlocked => 2,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::PlmLocked { .. } => 3,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::UnsupportedArch { .. } => 4,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::BusError => 5,
+            };
+            self.note(b"pre-GSP tensor speed-select (status)\0", tag, 0, 0, 0);
+        }
+        // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
+        let req_gen = unsafe { nv_rs_force_pcie_gen() };
+        if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
+            if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
+                let mut io = PciRegIo(self.pci);
+                let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+                );
+                if let Ok((before, after)) =
+                    bif.force_link_speed_with_retrain(&mut io, target, target, sleep_us)
+                {
+                    self.note(
+                        b"PCIe link speed override (before, target, after)\0",
+                        before as u64,
+                        target as u64,
+                        after as u64,
+                        0,
+                    );
+                }
+            }
+        }
         if self.is_fmc_boot() {
             // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
             let mut io = PciRegIo(self.pci);

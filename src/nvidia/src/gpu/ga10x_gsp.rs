@@ -125,6 +125,19 @@ pub const fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
 }
 
+/// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
+/// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
+/// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
+/// (`0x20800a2a` offset `0x164`, `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCTX_COUNT`).
+pub const fn main_ctx_buffer_size(base_size: u32, max_subctx: u32, per_subctx_header: bool) -> u64 {
+    let base = base_size as u64;
+    if per_subctx_header {
+        align_up(base, GSP_PAGE) + ((max_subctx as u64) << 12)
+    } else {
+        base
+    }
+}
+
 // ---- VBIOS: where FWSEC is ----
 
 /// The FWSEC descriptor's place in the VBIOS read through the PROM window (nouveau `nvbios` + `nvkm_gsp_fwsec`).
@@ -963,19 +976,41 @@ pub const SYSTEM_INFO_BYTES: usize = 0x3a8;
 ///
 /// Returns `(image_bytes, code_offset, data_offset, manifest_offset)`.
 pub fn parse_riscv_bootloader(bytes: &[u8]) -> Result<(&[u8], u32, u32, u32)> {
-    // nvfw_bin_hdr: vendor_id (0x10de), version (1), total_size, header_offset, header_size, data_offset, data_size
-    if bytes.len() >= 28 && rd32(bytes, 0)? == 0x10de && rd32(bytes, 4)? == 1 {
+    if bytes.is_empty() {
+        return Err(Error::Truncated);
+    }
+    // `nvfw_bin_hdr` (24 bytes, matching `parse_booter` and linux-firmware `bootloader-*.bin`):
+    // +0 vendor_id (0x10de), +4 version (1), +8 total_size, +12 header_offset,
+    // +16 data_offset, +20 data_size.
+    // Check vendor magic independently of total length so truncated wrappers return Truncated
+    // instead of falling through to the raw-image path.
+    if bytes.len() >= 4 && rd32(bytes, 0)? == 0x10de {
+        let version = rd32(bytes, 4)?;
+        if version != 1 {
+            return Err(Error::Unsupported);
+        }
         let hdr_off = rd32(bytes, 12)? as usize;
-        let hdr_len = rd32(bytes, 16)? as usize;
-        let data_off = rd32(bytes, 20)? as usize;
-        let data_len = rd32(bytes, 24)? as usize;
-        let hdr = span(bytes, hdr_off, hdr_len)?;
+        let data_off = rd32(bytes, 16)? as usize;
+        let data_len = rd32(bytes, 20)? as usize;
+        if data_len == 0 {
+            return Err(Error::BadLayout);
+        }
         let img = span(bytes, data_off, data_len)?;
-        if hdr.len() >= 0x38 {
-            let manifest_offset = rd32(hdr, 0x20)?;
-            let data_offset = rd32(hdr, 0x28)?;
-            let code_offset = rd32(hdr, 0x30)?;
-            return Ok((img, code_offset, data_offset, manifest_offset));
+        // `RM_RISCV_UCODE_DESC` sits at `hdr_off` (typically 0x18..0x6c, 84 bytes).
+        if hdr_off != 0 && hdr_off.checked_add(0x34).is_some_and(|e| e <= data_off) {
+            let desc_ver = rd32(bytes, hdr_off)?;
+            if desc_ver >= 5 {
+                let manifest_offset = rd32(bytes, hdr_off + 0x20)?;
+                let data_offset = rd32(bytes, hdr_off + 0x28)?;
+                let code_offset = rd32(bytes, hdr_off + 0x30)?;
+                if manifest_offset as usize >= data_len
+                    || data_offset as usize >= data_len
+                    || code_offset as usize >= data_len
+                {
+                    return Err(Error::BadLayout);
+                }
+                return Ok((img, code_offset, data_offset, manifest_offset));
+            }
         }
         return Ok((img, 0, 0, 0));
     }
@@ -1380,22 +1415,26 @@ mod tests {
 
     #[test]
     fn parse_riscv_bootloader_handles_nvfw_bin_hdr_and_raw() {
-        let mut blob = vec![0u8; 0x120];
+        let mut blob = vec![0u8; 0x6c + 0x5000];
+        let total_len = blob.len() as u32;
         wr32(&mut blob, 0, 0x10de).unwrap();
         wr32(&mut blob, 4, 1).unwrap();
-        wr32(&mut blob, 8, 0x120).unwrap();
-        wr32(&mut blob, 12, 0x20).unwrap(); // hdr_off
-        wr32(&mut blob, 16, 0x40).unwrap(); // hdr_len
-        wr32(&mut blob, 20, 0x80).unwrap(); // data_off
-        wr32(&mut blob, 24, 0xa0).unwrap(); // data_len
-        wr32(&mut blob, 0x20 + 0x20, 0x100).unwrap(); // manifest_offset
-        wr32(&mut blob, 0x20 + 0x28, 0x800).unwrap(); // data_offset
-        wr32(&mut blob, 0x20 + 0x30, 0x1800).unwrap(); // code_offset
-        blob[0x80] = 0xab;
+        wr32(&mut blob, 8, total_len).unwrap();
+        wr32(&mut blob, 12, 0x18).unwrap(); // hdr_off
+        wr32(&mut blob, 16, 0x6c).unwrap(); // data_off
+        wr32(&mut blob, 20, 0x5000).unwrap(); // data_len
+        wr32(&mut blob, 0x18, 5).unwrap(); // RM_RISCV_UCODE_DESC version 5
+        wr32(&mut blob, 0x18 + 0x20, 0x0).unwrap(); // manifest_offset
+        wr32(&mut blob, 0x18 + 0x28, 0x800).unwrap(); // data_offset
+        wr32(&mut blob, 0x18 + 0x30, 0x4800).unwrap(); // code_offset
+        blob[0x6c] = 0xab;
         let (img, code, data, manifest) = parse_riscv_bootloader(&blob).unwrap();
-        assert_eq!(img.len(), 0xa0);
+        assert_eq!(img.len(), 0x5000);
         assert_eq!(img[0], 0xab);
-        assert_eq!((code, data, manifest), (0x1800, 0x800, 0x100));
+        assert_eq!((code, data, manifest), (0x4800, 0x800, 0x0));
+
+        // Truncated nvfw_bin_hdr must fail with Truncated rather than falling back to raw.
+        assert_eq!(parse_riscv_bootloader(&blob[..12]), Err(Error::Truncated));
 
         let raw = [0x11u8, 0x22, 0x33, 0x44];
         let (img2, c2, d2, m2) = parse_riscv_bootloader(&raw).unwrap();
@@ -1445,5 +1484,16 @@ mod tests {
         assert_eq!(buf[0x7e], 1);
         assert_eq!(buf[0x34a], 1);
         assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);
+    }
+
+    #[test]
+    fn main_ctx_buffer_size_includes_subctx_headers() {
+        // AD107 (RTX 4060): 0x20800a32 engine[0]=0x9d800, max_subctx=64, per_subctx_header=true
+        // -> align_up(0x9d800, 4K) + 64 * 4K = 0x9e000 + 0x40000 = 0xde000.
+        assert_eq!(main_ctx_buffer_size(0x9_d800, 64, true), 0xde000);
+        // GA102 (RTX 3090): 0x156000 + 64 * 4K = 0x196000.
+        assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
+        // Without per-subcontext header support, keep the raw base size.
+        assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
     }
 }

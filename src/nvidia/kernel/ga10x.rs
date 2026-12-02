@@ -70,6 +70,10 @@ pub(crate) struct Ga10xGpu {
     scratch: *mut u8,
     pub gr_size: [u32; GR_ENGINE_IDS],
     pub gr_align: [u32; GR_ENGINE_IDS],
+    /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCTX_COUNT` (`0x20800a2a` engine 0 offset `0x164`).
+    pub gr_max_subctx: u32,
+    /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PER_SUBCTX_HEADER_SUPPORT` (`0x20800a48` engine 0).
+    pub gr_per_subctx_header: bool,
     /// The GPU's global GR buffers by PROMOTE_CTX id: BUNDLE_CB 3, PAGEPOOL 4, ATTRIBUTE_CB 5, RTV_CB 6 (video
     /// memory), FECS_EVENT 9 (system memory), PRIV_ACCESS_MAP 10, UNRESTRICTED_PRIV_ACCESS_MAP 11 (video memory).
     pub gr_global_pa: [u64; 12],
@@ -93,15 +97,27 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).boot_id }
     }
 
-    /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes queried from GSP-RM via
-    /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (`0x20800a32`), falling back
-    /// to architecture defaults only when a slot is 0.
+    /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
+    /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
+    /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
+    /// pages (`align_up(main, 4K) + max_subctx * 4K`) when `0x20800a48` reports
+    /// `bPerSubctxHeaderSupported` and `0x20800a2a` (`+0x164`) reports `max_subctx`.
+    /// Falls back to architecture defaults only when a queried slot is 0.
     pub fn ctx_sizes(&self) -> [u64; 3] {
         let fallback = self
             .boot_id()
             .arch_family()
             .map(crate::ga10x_objects::ctx_sizes_for_family)
             .unwrap_or([0x19_6000, 0x1_1b00, 0x5000]);
+        let main = if self.gr_size[0] != 0 {
+            fw::main_ctx_buffer_size(
+                self.gr_size[0],
+                self.gr_max_subctx,
+                self.gr_per_subctx_header,
+            )
+        } else {
+            fallback[0]
+        };
         let pick = |queried: u32, fb: u64| {
             if queried != 0 {
                 u64::from(queried)
@@ -110,7 +126,7 @@ impl Ga10xGpu {
             }
         };
         [
-            pick(self.gr_size[0], fallback[0]),
+            main,
             pick(self.gr_size[9], fallback[1]),
             pick(self.gr_size[0x10], fallback[2]),
         ]
@@ -290,22 +306,42 @@ impl Ga10xGpu {
     }
 
     /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (0x20800a32): `engineContextBuffersInfo[8][0x1a]`
-    /// of { size, alignment }; GR0's kept. Then the global buffers.
+    /// of { size, alignment }; GR0's kept. Also queries `0x20800a2a` (`max_subctx` at `+0x164`) and
+    /// `0x20800a48` (`bPerSubctxHeaderSupported`) as in `kgraphicsLoadStaticInfo_KERNEL`. Then the global buffers.
     #[inline(never)]
     fn gr_buffer_info(&mut self) -> Result<(), i32> {
-        let mut p = crate::ga10x_mem::params(0x680)?;
+        let mut p = crate::ga10x_mem::params(0xe80)?;
         self.internal_control(0x2080_0a32, &mut p.get()[..0x680])?;
-        let b = p.get();
-        for i in 0..GR_ENGINE_IDS {
-            self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
-            self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+        {
+            let b = p.get();
+            for i in 0..GR_ENGINE_IDS {
+                self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
+                self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+            }
         }
+        {
+            let b = &mut p.get()[..0xe80];
+            fw::zero(b);
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            if self.rm_control(c, s, 0x2080_0a2a, b)? == 0 {
+                self.gr_max_subctx = fw::rd32(b, 0x164).unwrap_or(0);
+            }
+        }
+        {
+            let b = &mut p.get()[..8];
+            fw::zero(b);
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            if self.rm_control(c, s, 0x2080_0a48, b)? == 0 {
+                self.gr_per_subctx_header = fw::rd8(b, 0).unwrap_or(0) != 0;
+            }
+        }
+        let ctx = self.ctx_sizes();
         ga10x_gsp::note(
             self.pci,
             b"GR0 context buffers: main, PM, patch, FECS event\0",
-            u64::from(self.gr_size[0]),
-            u64::from(self.gr_size[9]),
-            u64::from(self.gr_size[0x10]),
+            ctx[0],
+            ctx[1],
+            ctx[2],
             u64::from(self.gr_size[0x17]),
         );
         const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];

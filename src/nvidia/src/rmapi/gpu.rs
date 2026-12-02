@@ -2736,6 +2736,14 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         architecture == 0x170 && implementation >= 2
     }
+    /// Any Turing–Blackwell GPU driven through GSP-RM (`TU10x`/`TU11x`, `GA100`/`GA10x`,
+    /// `AD10x`, `GH100`, `GB10x`/`GB20x`).
+    pub fn is_gsp_rm(&self) -> bool {
+        matches!(
+            self.arch()[0],
+            0x160 | 0x170 | 0x180 | 0x190 | 0x1a0 | 0x1b0
+        )
+    }
 }
 
 /// System-wide inputs of the commands above.
@@ -4894,18 +4902,44 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         params: &mut [u8],
         scope: &Scope,
     ) -> NvStatus {
-        // On a GA10x GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs makes them there, or fails the
-        // allocation); nvdriver keeps a plain child for the handle: channel groups, context shares, channels, compute
-        // and copy objects, and events below them.
-        if matches!(object.class, 0xa06c | 0x9067 | 0xc56f | 0xc7c0 | 0xc7b5)
-            || (object.class == 0x79
-                && self
-                    .classes
-                    .find(object.client, object.parent)
-                    .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
+        // On a Turing–Blackwell GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs makes them there,
+        // or fails the allocation); nvdriver keeps a plain child for the handle: channel groups, context shares,
+        // channels, compute/3D and copy objects, and events below them.
+        if matches!(
+            object.class,
+            0xa06c
+                | 0x9067
+                | 0xc46f
+                | 0xc56f
+                | 0xc86f
+                | 0xc96f
+                | 0xca6f
+                | 0xc5c0
+                | 0xc6c0
+                | 0xc7c0
+                | 0xc9c0
+                | 0xcbc0
+                | 0xcdc0
+                | 0xc597
+                | 0xc697
+                | 0xc797
+                | 0xc997
+                | 0xcb97
+                | 0xcd97
+                | 0xc5b5
+                | 0xc6b5
+                | 0xc7b5
+                | 0xc8b5
+                | 0xc9b5
+                | 0xcab5
+        ) || (object.class == 0x79
+            && self
+                .classes
+                .find(object.client, object.parent)
+                .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
         {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
-                if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_ga10x()) {
+                if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_gsp_rm()) {
                     return self.child(object, Kind::BinaryApi);
                 }
             }
@@ -5681,7 +5715,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
             CMD_NVLINK_STATUS => {
-                crate::gpu::nvlink::encode_status_gv100(entry.gpu_id, &gpu.nvlink_links, params)
+                let local_pci = gpu.pci_device_id;
+                let links = gpu.nvlink_links;
+                let mut remote_pcis = [local_pci; 6];
+                for (i, link) in links.iter().enumerate() {
+                    if link.active && link.remote_gpu_id != 0 {
+                        if let Some(rf) = self.gpus.facts_mut(link.remote_gpu_id) {
+                            if rf.pci_device_id != 0 {
+                                remote_pcis[i] = rf.pci_device_id;
+                            }
+                        }
+                    }
+                }
+                crate::gpu::nvlink::encode_status_gv100_with_pci(
+                    entry.gpu_id,
+                    local_pci,
+                    &links,
+                    &remote_pcis,
+                    params,
+                )
             }
             // 0x20809001 `_nv057541rm` [A][O]: NV2080_CTRL_CMD_CLK_GET_DOMAINS (8 bytes).
             CMD_CLK_GET_DOMAINS => {

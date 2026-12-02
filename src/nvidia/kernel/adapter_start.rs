@@ -32,6 +32,8 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_vram_limit_mb() -> u32;
+    fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1856,10 +1858,26 @@ fn boot_maxwell_pascal_pre_gsp(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
+    let raw_vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
         guard.read(reg).ok()
     })
     .unwrap_or(16 * 1024 * 1024 * 1024);
+    let vram_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
+        raw_vram_bytes,
+        unsafe { nv_rs_vram_limit_mb() },
+    );
+    // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
+    let req_gen = unsafe { nv_rs_force_pcie_gen() };
+    if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
+        if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
+            let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            );
+            let _ = bif.force_link_speed_with_retrain(&mut guard, target, target, |us| unsafe {
+                nv_rs_os_busy_us(us);
+            });
+        }
+    }
     let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
     let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
 

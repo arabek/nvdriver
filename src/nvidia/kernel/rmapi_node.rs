@@ -1257,18 +1257,118 @@ pub(crate) unsafe fn update_live_ecc(
     }
 }
 
-/// Monotonic counter incremented on GPU instability events (CE scrub timeout, ECC poison,
-/// or RC fault) so GV100's adaptive HBM2 auto-backoff steps down automatically.
-static HBM_INSTABILITY_EPOCH: AtomicU32 = AtomicU32::new(0);
+/// Per-GPU monotonic instability counters incremented on GPU instability events (CE scrub timeout,
+/// ECC poison, or RC fault) so GV100's adaptive HBM2 auto-backoff steps down only the affected GPU
+/// instead of cascading across all GPUs on a multi-GPU host (#160).
+struct HbmInstabilitySlot {
+    gpu_id: AtomicU32,
+    epoch: AtomicU32,
+}
 
-#[inline]
-pub(crate) fn signal_hbm_instability() {
-    HBM_INSTABILITY_EPOCH.fetch_add(1, Ordering::Release);
+impl HbmInstabilitySlot {
+    const fn empty() -> Self {
+        Self {
+            gpu_id: AtomicU32::new(0),
+            epoch: AtomicU32::new(0),
+        }
+    }
+}
+
+const HBM_INSTABILITY_SLOTS: usize = 16;
+static HBM_INSTABILITY_EPOCHS: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
+    [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
+
+fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
+    if gpu_id == 0 {
+        return None;
+    }
+    for slot in &HBM_INSTABILITY_EPOCHS {
+        let cur = slot.gpu_id.load(Ordering::Acquire);
+        if cur == gpu_id {
+            return Some(slot);
+        }
+        if cur == 0 && allocate {
+            if slot
+                .gpu_id
+                .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                || slot.gpu_id.load(Ordering::Acquire) == gpu_id
+            {
+                return Some(slot);
+            }
+        }
+    }
+    None
 }
 
 #[inline]
-pub(crate) fn hbm_instability_epoch() -> u32 {
-    HBM_INSTABILITY_EPOCH.load(Ordering::Acquire)
+pub(crate) fn signal_hbm_instability(gpu_id: u32) {
+    if let Some(slot) = hbm_instability_slot(gpu_id, true) {
+        slot.epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn hbm_instability_epoch(gpu_id: u32) -> u32 {
+    hbm_instability_slot(gpu_id, false)
+        .map(|slot| slot.epoch.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Per-GPU enforced power limit in mW (`#136`: updated when `nvidia-smi -pl` executes `0x2080e61e`,
+/// polled by the 1 Hz `pmu_bringup.rs` governor loop).
+struct PowerLimitSlot {
+    gpu_id: AtomicU32,
+    limit_mw: AtomicU32,
+}
+
+impl PowerLimitSlot {
+    const fn empty() -> Self {
+        Self {
+            gpu_id: AtomicU32::new(0),
+            limit_mw: AtomicU32::new(0),
+        }
+    }
+}
+
+static GPU_POWER_LIMITS: [PowerLimitSlot; HBM_INSTABILITY_SLOTS] =
+    [const { PowerLimitSlot::empty() }; HBM_INSTABILITY_SLOTS];
+
+fn power_limit_slot(gpu_id: u32, allocate: bool) -> Option<&'static PowerLimitSlot> {
+    if gpu_id == 0 {
+        return None;
+    }
+    for slot in &GPU_POWER_LIMITS {
+        let cur = slot.gpu_id.load(Ordering::Acquire);
+        if cur == gpu_id {
+            return Some(slot);
+        }
+        if cur == 0 && allocate {
+            if slot
+                .gpu_id
+                .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                || slot.gpu_id.load(Ordering::Acquire) == gpu_id
+            {
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn set_gpu_power_limit_mw(gpu_id: u32, limit_mw: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        slot.limit_mw.store(limit_mw, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
+    power_limit_slot(gpu_id, false)
+        .map(|slot| slot.limit_mw.load(Ordering::Acquire))
+        .unwrap_or(0)
 }
 
 /// `error_notifier`. Returns the number of channels notified.
@@ -1307,8 +1407,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             gpu.props.last_mmu_fault_info = 0x8012_0080;
         }
         let mut os = KernelOs;
-        // Signal adaptive HBM2 stability backoff on any live RC / ECC poison fault.
-        signal_hbm_instability();
+        // Signal adaptive HBM2 stability backoff on this GPU only on any live RC / ECC poison fault.
+        signal_hbm_instability(gpu_id);
         // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
         if xid_code == 94 || xid_code == 95 {
             static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
@@ -1896,6 +1996,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 owner,
                 value,
             );
+            // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor (#136).
+            if value == 0 && escape == 0x2a && top.len() >= 32 {
+                let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+                if cmd == 0x2080_e61e && st == 0 {
+                    if let Some(gid) =
+                        (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
+                    {
+                        if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
+                            set_gpu_power_limit_mw(gid, f.power_limit_mw);
+                        }
+                    }
+                }
+            }
         }
         #[cfg(nv_rs_edu_guest)]
         let value = (&mut *node).execute_full(
