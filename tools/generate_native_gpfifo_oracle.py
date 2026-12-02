@@ -175,42 +175,56 @@ if(result!=(lo|((NvU64)hi<<32))){fprintf(stderr,"C36F mismatch\\n");return 1;}pr
         + "];\n"
     )
     out = ROOT / "tests/oracles/native-gpfifo-vectors.rs"
+    files = [
+        uvm_dir / n
+        for n in [
+            "uvm_hal.c",
+            "uvm_maxwell_host.c",
+            "uvm_push_macros.h",
+            "clc36f.h",
+            "cla16f.h",
+            "uvm_channel.c",
+        ]
+    ]
+    report = dict(
+        passed=True,
+        inheritance=chain,
+        resolved_setter=setter,
+        turing_override=entries["TURING_CHANNEL_GPFIFO_A"][1],
+        kernel_privilege_bit=8,
+        cases=50,
+        files={str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files},
+        scope="Actual shipped580 C setter body compiled unchanged with lifecycle/assert adapters and its HWVALUE/HWCONST macros; C36F class independently checks resulting word. Exact ordinary kernel-owned privileged UVM/acceptance-channel policy, not user CUDA channels or GPU execution.",
+        ramfc_requirement="Configure actual kernel channel privilege (selected027974 sets RAMFC HCE_CTRL0xe4 bit5).",
+        rust_format="HostFormat::MaxwellKernel",
+    )
+    report_path = ROOT / "reports/native-gpfifo-privilege-proof.json"
     if args.check:
         if not out.is_file() or out.read_text() != generated:
             raise SystemExit("Native Volta GPFIFO vectors differ")
+        if not report_path.is_file():
+            raise SystemExit(f"Missing native GPFIFO privilege-proof report: {report_path}")
+        existing = json.loads(report_path.read_text())
+        for key in (
+            "passed",
+            "inheritance",
+            "resolved_setter",
+            "turing_override",
+            "kernel_privilege_bit",
+            "cases",
+            "scope",
+            "ramfc_requirement",
+            "rust_format",
+        ):
+            if existing.get(key) != report[key]:
+                raise SystemExit(f"Native GPFIFO privilege-proof report differs for {key!r}")
+        existing_hashes = {Path(k).name: v for k, v in existing.get("files", {}).items()}
+        expected_hashes = {Path(k).name: v for k, v in report["files"].items()}
+        if existing_hashes != expected_hashes:
+            raise SystemExit("Native GPFIFO privilege-proof report file hashes differ")
     else:
         out.write_text(generated)
-        files = [
-            uvm_dir / n
-            for n in [
-                "uvm_hal.c",
-                "uvm_maxwell_host.c",
-                "uvm_push_macros.h",
-                "clc36f.h",
-                "cla16f.h",
-                "uvm_channel.c",
-            ]
-        ]
-        (ROOT / "reports/native-gpfifo-privilege-proof.json").write_text(
-            json.dumps(
-                dict(
-                    passed=True,
-                    inheritance=chain,
-                    resolved_setter=setter,
-                    turing_override=entries["TURING_CHANNEL_GPFIFO_A"][1],
-                    kernel_privilege_bit=8,
-                    cases=50,
-                    files={
-                        str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files
-                    },
-                    scope="Actual shipped580 C setter body compiled unchanged with lifecycle/assert adapters and its HWVALUE/HWCONST macros; C36F class independently checks resulting word. Exact ordinary kernel-owned privileged UVM/acceptance-channel policy, not user CUDA channels or GPU execution.",
-                    ramfc_requirement="Configure actual kernel channel privilege (selected027974 sets RAMFC HCE_CTRL0xe4 bit5).",
-                    rust_format="HostFormat::MaxwellKernel",
-                ),
-                indent=2,
-            )
-            + "\n"
-        )
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
     print("50 actual shipped580 inherited Volta GPFIFO setter/class cases passed")
     return 0
 

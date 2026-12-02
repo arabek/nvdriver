@@ -140,25 +140,39 @@ def main(argv=None) -> int:
     )
     out_path = ROOT / "src/nvidia/src/gpu/host_time_oracle_vectors.rs"
     report_path = ROOT / "reports/host-time-oracle.json"
+    report = {
+        "passed": True,
+        "vectors": len(rows),
+        "source_sha256": {
+            str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in (header, source)
+        },
+        "functions": [
+            "unchanged nv_sleep_us",
+            "unchanged os_schedule",
+            "RM nanosecond argument conversion modeled from _nv049597 instructions",
+        ],
+        "scope": "Compiled shipped Linux source with context, busy-delay, scheduler and diagnostic recorder mocks. No actual delay/sleep or GPU execution.",
+    }
     if options.check:
         if not out_path.is_file() or out_path.read_text() != code:
             raise SystemExit(f"OS service vectors changed: {out_path}")
+        if not report_path.is_file():
+            raise SystemExit(f"Missing host-time oracle report: {report_path}")
+        existing = json.loads(report_path.read_text())
+        for key in ("passed", "vectors", "functions", "scope"):
+            if existing.get(key) != report[key]:
+                raise SystemExit(f"Host-time oracle report differs for {key!r}")
+        existing_hashes = {
+            Path(k).name: v for k, v in existing.get("source_sha256", {}).items()
+        }
+        expected_hashes = {
+            Path(k).name: v for k, v in report["source_sha256"].items()
+        }
+        if existing_hashes != expected_hashes:
+            raise SystemExit("Host-time oracle report source_sha256 differs")
     else:
         out_path.write_text(code)
-        report = {
-            "passed": True,
-            "vectors": len(rows),
-            "source_sha256": {
-                str(p): hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in (header, source)
-            },
-            "functions": [
-                "unchanged nv_sleep_us",
-                "unchanged os_schedule",
-                "RM nanosecond argument conversion modeled from _nv049597 instructions",
-            ],
-            "scope": "Compiled shipped Linux source with context, busy-delay, scheduler and diagnostic recorder mocks. No actual delay/sleep or GPU execution.",
-        }
         report_path.write_text(json.dumps(report, indent=2) + "\n")
     print(len(rows), "original Linux OS delay/schedule vectors")
     return 0
