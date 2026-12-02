@@ -81,6 +81,19 @@ class TestLsfOracles(unittest.TestCase):
             }
             with self.assertRaises(SystemExit):
                 helper.retain_json(p, drifted, check=True)
+            # Changing the repository-relative directory must be rejected even with matching basename.
+            moved_dir = {
+                "records": [
+                    {
+                        "engine": "FECS",
+                        "image_file": "/other/checkout/analysis/other-dir/fecs-original-image.bin",
+                        "layout_file": "/other/checkout/analysis/lsf-580/fecs-original-layout.bin",
+                        "image_sha256": "abc",
+                    }
+                ]
+            }
+            with self.assertRaises(SystemExit):
+                helper.retain_json(p, moved_dir, check=True)
             # JSON type changes (e.g. false vs 0) must be treated as drift.
             p2 = Path(td) / "types.json"
             p2.write_text('{"physical_gpu_access": false}\n')

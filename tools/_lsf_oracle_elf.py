@@ -76,12 +76,24 @@ def retain_bytes(path: Path, data: bytes, check: bool) -> None:
         path.write_bytes(data)
 
 
+def _strip_checkout_root(path_str: str) -> str:
+    norm = path_str.replace("\\", "/")
+    root_prefix = str(ROOT).replace("\\", "/").rstrip("/") + "/"
+    if norm.startswith(root_prefix):
+        return norm[len(root_prefix) :]
+    for anchor in ("/analysis/", "/reports/", "/src/", "/tests/"):
+        idx = norm.find(anchor)
+        if idx >= 0:
+            return norm[idx + 1 :]
+    return norm
+
+
 def _normalize_report_paths(obj):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
             if k in ("image_file", "layout_file") and isinstance(v, str):
-                out[k] = Path(v).name
+                out[k] = _strip_checkout_root(v)
             else:
                 out[k] = _normalize_report_paths(v)
         return out
