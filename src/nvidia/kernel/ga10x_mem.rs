@@ -466,7 +466,7 @@ impl Ga10xMem {
         Some(child)
     }
 
-    /// Read-only lookup of a child page-table directory (returns `None` when absent).
+    /// Looks up the child table of an MMU v2 directory entry without allocating.
     fn pde_child_ro(&self, table: u64, off: u64) -> Option<u64> {
         let e = self.rd64(table + off);
         if (e >> 1) & 3 != 0 {
@@ -478,9 +478,16 @@ impl Ga10xMem {
 
     /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2
     /// (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B, 28:21; the small-page table in the upper 8
-    /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
+    /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory. `kind`: `NV_MMU_VER2_PTE_KIND` (bits 63:56).
     #[inline(never)]
-    pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
+    pub fn map4k_kind(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        sys: bool,
+        kind: u8,
+    ) -> Result<(), i32> {
         let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
         let pd1 = self
             .pde_child(pd2, ((va >> 38) & 0x1ff) * 8)
@@ -491,13 +498,22 @@ impl Ga10xMem {
         let pt = self
             .pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)
             .ok_or(ENOMEM)?;
-        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 0
-        let pte = (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 };
+        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 63:56
+        let pte = (pa >> 4)
+            | 1
+            | if sys { (2 << 1) | (1 << 3) } else { 0 }
+            | (u64::from(kind) << 56);
         self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
         Ok(())
     }
 
-    /// Clears the 4 KiB PTE at `va` in the kernel-managed space with root `root`, if mapped.
+    /// Maps one 4 KiB page with kind 0 (pitch).
+    #[inline(never)]
+    pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
+        self.map4k_kind(root, va, pa, sys, 0)
+    }
+
+    /// Clears one 4 KiB PTE at `va` in the kernel-managed space with root `root`, if present.
     #[inline(never)]
     pub fn unmap4k(&mut self, root: u64, va: u64) {
         let Some(pd2) = self.pde_child_ro(root, ((va >> 47) & 3) * 8) else {
