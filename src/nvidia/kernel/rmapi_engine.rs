@@ -422,14 +422,7 @@ impl EngineArchMode {
 /// On 32 GiB V100 (`0x8_0000_0000`) this yields `(0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)`.
 /// On 16 GiB V100 (`0x4_0000_0000`) this yields `(0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)`.
 pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
-    let top = if vram_usable >= 0x4000_0000 {
-        vram_usable
-    } else {
-        0x8_0000_0000
-    };
-    let cursor = top - 0x0300_0000;
-    let floor = top - 0x2000_0000;
-    (cursor, floor, floor - 1)
+    nv_rs_core::mmu::vram::gv100_vram_window(vram_usable)
 }
 
 /// Live hardware state of one initialized GPU behind the RM API node.

@@ -165,6 +165,35 @@ pub const fn clamp_client_heap_last(heap_base: u64, natural_last: u64, limit_mb:
     }
 }
 
+/// Computes `(vram_cursor, vram_floor, video_last)` for a GV100-class VRAM ceiling:
+/// - `vram_usable == 0` (unprobed fallback): assumes 32 GiB (`0x8_0000_0000`).
+/// - `vram_usable >= 1 GiB`: reserves top 48 MiB (`0x0300_0000`) for placement/PMU/WPR,
+///   places the internal downward allocator in `[top - 512 MiB .. top - 48 MiB)`, and
+///   exposes `[0 .. top - 512 MiB)` as the RM user video heap.
+/// - `0 < vram_usable < 1 GiB` (e.g. a small `vram_limit_mb` clamp): scales the reserved
+///   headroom and internal window proportionally inside `[0, vram_usable)` so neither the
+///   allocator window nor `video_last` ever exceeds the clamped limit.
+#[inline]
+pub const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
+    if vram_usable == 0 {
+        let top = 0x8_0000_0000u64;
+        let cursor = top - 0x0300_0000;
+        let floor = top - 0x2000_0000;
+        return (cursor, floor, floor - 1);
+    }
+    if vram_usable >= 0x4000_0000 {
+        let cursor = vram_usable - 0x0300_0000;
+        let floor = vram_usable - 0x2000_0000;
+        return (cursor, floor, floor - 1);
+    }
+    let top = vram_usable & !0xfff;
+    let reserve_top = (top / 16) & !0xfff;
+    let engine_span = (top / 4) & !0xfff;
+    let cursor = top.saturating_sub(reserve_top);
+    let floor = cursor.saturating_sub(engine_span);
+    (cursor, floor, floor.saturating_sub(1))
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -613,5 +642,23 @@ mod tests {
         assert_eq!(clamped.partitions(), disc.partitions());
         assert_eq!(clamped.protected(), disc.protected());
         assert_eq!(disc.with_vram_limit_mb(256).bytes(), disc.bytes());
+
+        // gv100_vram_window keeps cursor/floor/video_last within [0, clamped_vram) even for
+        // sub-1 GiB limits instead of falling back to 32 GiB.
+        assert_eq!(
+            gv100_vram_window(0),
+            (0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)
+        );
+        assert_eq!(
+            gv100_vram_window(16u64 << 30),
+            (0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)
+        );
+        for small_mb in [16u64, 64, 256, 512, 768] {
+            let limit = small_mb << 20;
+            let (cursor, floor, video_last) = gv100_vram_window(limit);
+            assert!(video_last < floor, "small_mb={small_mb}");
+            assert!(floor < cursor, "small_mb={small_mb}");
+            assert!(cursor < limit, "small_mb={small_mb}");
+        }
     }
 }
