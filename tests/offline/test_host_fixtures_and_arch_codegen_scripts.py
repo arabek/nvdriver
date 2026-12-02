@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,8 +19,17 @@ class TestHostFixturesAndArchCodegenScripts(unittest.TestCase):
 
     def test_missing_rustc_fails_loudly_instead_of_false_green(self):
         with tempfile.TemporaryDirectory() as empty_home:
+            # Build an isolated PATH with only the basic non-rustc POSIX utilities
+            # needed by the script prologues so a system /usr/bin/rustc cannot leak in.
+            bin_dir = Path(empty_home) / "bin"
+            bin_dir.mkdir()
+            for tool in ("sh", "dirname", "mkdir", "pwd"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    os.symlink(resolved, bin_dir / tool)
+            sh_bin = str(bin_dir / "sh") if (bin_dir / "sh").exists() else "/bin/sh"
             env = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "PATH": str(bin_dir),
                 "HOME": empty_home,
                 "CARGO_HOME": str(Path(empty_home) / "no-cargo"),
             }
@@ -28,7 +38,7 @@ class TestHostFixturesAndArchCodegenScripts(unittest.TestCase):
                 "tools/test_gpu_arch_codegen.sh",
             ):
                 proc = subprocess.run(
-                    ["sh", str(ROOT / rel)],
+                    [sh_bin, str(ROOT / rel)],
                     env=env,
                     capture_output=True,
                     text=True,
