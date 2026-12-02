@@ -2,10 +2,12 @@
 """Offline unit tests for UVM & modeset symbol conformance checks (#180)."""
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -110,6 +112,18 @@ class TestSymbolConformance(unittest.TestCase):
         report = ms_check.evaluate_conformance(**inputs)
         self.assertFalse(report["passed"])
         self.assertFalse(report["checks"]["all_stock_modeset_drm_modversions_crcs_match"])
+        self.assertEqual(report["missing_modversions_inputs"], ["stock_modeset"])
+        self.assertEqual(report["crc_mismatches"], [])
+
+    def test_modeset_reports_missing_stock_drm_modversions_separately_from_crc_mismatches(self) -> None:
+        inputs = self._modeset_base_inputs(modversions=True)
+        inputs["stock_drm_crcs"] = None
+        report = ms_check.evaluate_conformance(**inputs)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["checks"]["all_stock_modeset_drm_modversions_crcs_match"])
+        self.assertEqual(report["missing_modversions_inputs"], ["stock_drm"])
+        # stock modeset and bridge CRCs for nvidia_get_rm_ops are equal, so crc_mismatches stays empty.
+        self.assertEqual(report["crc_mismatches"], [])
 
     def test_parse_modversions_returns_none_when_versions_section_absent(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nvrs-modver-test-") as tmpdir:
@@ -117,20 +131,27 @@ class TestSymbolConformance(unittest.TestCase):
             obj = Path(tmpdir) / "empty.ko"
             src.write_text(".text\n.globl dummy\ndummy:\n  ret\n")
             subprocess.check_call(["as", "-o", str(obj), str(src)])
-            self.assertIsNone(uvm_check.parse_modversions(obj))
-            self.assertIsNone(ms_check.parse_modversions(obj))
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                self.assertIsNone(uvm_check.parse_modversions(obj))
+                self.assertIsNone(ms_check.parse_modversions(obj))
+            self.assertEqual(err_buf.getvalue(), "")
 
-    def test_parse_modversions_raises_when_versions_section_present_but_modprobe_fails(self) -> None:
+    def test_parse_modversions_raises_and_prints_stderr_when_versions_section_present(self) -> None:
         fake_fail = subprocess.CompletedProcess(
             args=["modprobe", "--dump-modversions", "/fake.ko"],
             returncode=1,
             stdout="",
-            stderr="modprobe: ERROR: unexpected failure\n",
+            stderr="modprobe: ERROR: malformed __versions section\n",
         )
-        with mock.patch.object(uvm_check.subprocess, "run", return_value=fake_fail):
-            with mock.patch.object(uvm_check, "has_modversions_section", return_value=True):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    uvm_check.parse_modversions(Path("/fake.ko"))
+        for mod in (uvm_check, ms_check):
+            err_buf = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", return_value=fake_fail):
+                with mock.patch.object(mod, "has_modversions_section", return_value=True):
+                    with redirect_stderr(err_buf):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            mod.parse_modversions(Path("/fake.ko"))
+            self.assertIn("malformed __versions section", err_buf.getvalue())
 
     def test_parse_modversions_detects_extended_modversions_sections_in_real_elf(self) -> None:
         cases = (

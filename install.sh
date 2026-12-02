@@ -170,7 +170,11 @@ for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
   # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
   module_list=$(lsmod)
   if grep -q "^$m " <<<"$module_list"; then
-    sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
+    if [ "$CONFIGURE_MODPROBE" = "1" ]; then
+      sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
+    else
+      sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+    fi
   fi
 done
 for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do

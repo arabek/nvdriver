@@ -98,6 +98,8 @@ def parse_modversions(path: Path) -> dict[str, str] | None:
         if proc.returncode != 0:
             if not has_modversions_section(ko):
                 return None
+            if proc.stderr:
+                print(proc.stderr, file=sys.stderr, end="")
             raise subprocess.CalledProcessError(
                 proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
             )
