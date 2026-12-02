@@ -46,9 +46,10 @@ else
     MODULES=""
     for candidate in \
         "$ROOT/kernel-open/nvidia_rs.ko" \
-        "$ROOT/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
-        "$ROOT/kernel-open/nvidia-modeset/nvidia_rs_modeset.ko" \
-        "$ROOT/kernel-open/nvidia-drm/nvidia_rs_drm.ko"
+        "$ROOT/kernel-open/nvidia_rs_modeset.ko" \
+        "$ROOT/kernel-open/nvidia_rs_drm.ko" \
+        "$ROOT/kernel-open/nvidia_rs_peermem.ko" \
+        "$ROOT/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
     do
         if [ -f "$candidate" ]; then
             MODULES="$MODULES $candidate"
