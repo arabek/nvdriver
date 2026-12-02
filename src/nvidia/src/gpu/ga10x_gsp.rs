@@ -194,15 +194,26 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
         }
         let image = (|| -> Result<(u32, u8, bool)> {
             let p = b
-                .checked_add(usize::from(rd16(rom, b + 0x18)?))
+                .checked_add(usize::from(rd16(
+                    rom,
+                    b.checked_add(0x18).ok_or(Error::Truncated)?,
+                )?))
                 .ok_or(Error::Truncated)?;
-            let mut size = u32::from(rd16(rom, p + 0x10)?) * 512;
-            let kind = rd8(rom, p + 0x14)?;
-            let mut last = rd8(rom, p + 0x15)? & 0x80 != 0;
-            let n = (p + usize::from(rd16(rom, p + 0xa)?) + 0xf) & !0xf;
+            let mut size =
+                u32::from(rd16(rom, p.checked_add(0x10).ok_or(Error::Truncated)?)?) * 512;
+            let kind = rd8(rom, p.checked_add(0x14).ok_or(Error::Truncated)?)?;
+            let mut last = rd8(rom, p.checked_add(0x15).ok_or(Error::Truncated)?)? & 0x80 != 0;
+            let n = p
+                .checked_add(usize::from(rd16(
+                    rom,
+                    p.checked_add(0xa).ok_or(Error::Truncated)?,
+                )?))
+                .and_then(|v| v.checked_add(0xf))
+                .ok_or(Error::Truncated)?
+                & !0xf;
             if kind != 0x70 && rd32(rom, n).ok() == Some(NPDE) {
-                size = u32::from(rd16(rom, n + 8)?) * 512;
-                last = rd8(rom, n + 0xa)? & 0x80 != 0;
+                size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
+                last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
             }
             Ok((size, kind, last))
         })();
@@ -225,14 +236,17 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
         .windows(5)
         .position(|w| w[0] == 0xff && w[1] == 0xb8 && w[2] == b'B' && w[3] == b'I' && w[4] == b'T')
         .ok_or(Error::NotFound)?;
-    let entry_len = usize::from(rd8(rom, bit + 9)?);
-    let entries = usize::from(rd8(rom, bit + 10)?);
+    let entry_len = usize::from(rd8(rom, bit.checked_add(9).ok_or(Error::Truncated)?)?);
+    let entries = usize::from(rd8(rom, bit.checked_add(10).ok_or(Error::Truncated)?)?);
     if entry_len < 6 {
         return Err(Error::Unsupported);
     }
     let mut table = 0u32;
     for i in 0..entries {
-        let e = bit + 12 + i * entry_len;
+        let e = i
+            .checked_mul(entry_len)
+            .and_then(|d| bit.checked_add(12)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         let ent = span(rom, e, 6)?;
         if ent[0] == b'p' && ent[1] == 2 && rd16(ent, 2)? >= 4 {
             table = v.rd32(rom, u32::from(rd16(ent, 4)?))?;
@@ -241,16 +255,19 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
     if table == 0 {
         return Err(Error::NotFound);
     }
-    let header = u32::from(v.rd8(rom, table + 1)?);
-    let len = u32::from(v.rd8(rom, table + 2)?);
-    let count = u32::from(v.rd8(rom, table + 3)?);
+    let header = u32::from(v.rd8(rom, table.checked_add(1).ok_or(Error::Truncated)?)?);
+    let len = u32::from(v.rd8(rom, table.checked_add(2).ok_or(Error::Truncated)?)?);
+    let count = u32::from(v.rd8(rom, table.checked_add(3).ok_or(Error::Truncated)?)?);
     if len < 6 {
         return Err(Error::Unsupported);
     }
     for i in 0..count {
-        let e = table + header + i * len;
+        let e = i
+            .checked_mul(len)
+            .and_then(|d| table.checked_add(header)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         if v.rd8(rom, e)? == FALCON_APP_FWSEC {
-            let data = v.rd32(rom, e + 2)?;
+            let data = v.rd32(rom, e.checked_add(2).ok_or(Error::Truncated)?)?;
             v.desc = v.translate(data);
             return Ok(v);
         }
