@@ -3437,6 +3437,49 @@ fn oem_board_info_ctrl_returns_live_inforom_obd_when_present() {
     assert_eq!(&oem_live[0x04..0x12], b"V100-SXM2-32GB");
     assert_eq!(&oem_live[0x1c..0x26], b"0322718017");
     assert_eq!(&oem_live[0x44..0x51], b"699-2G503-020");
+
+    // A later rescan with valid InfoROM but no OBD object must clear cached OBD fields
+    // (and after GPU control cache flush on re-activation, 0x2080_013f returns NOT_SUPPORTED).
+    let mut ir_no_obd = crate::gpu::inforom_spi::LiveInfoRom::empty();
+    ir_no_obd.valid = true;
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir_no_obd);
+    if let Some(instance) = node.gpus.instance_of(0xb300) {
+        node.cache.flush(instance as u8);
+    }
+    let mut oem_no_obd = [0xbbu8; 136];
+    let st_no_obd = ctrl(&mut node, 0x2080_013f, &mut oem_no_obd);
+    assert_eq!(st_no_obd, status::NOT_SUPPORTED.0);
+    assert!(oem_no_obd.iter().all(|&b| b == 0));
+
+    // Re-populate OBD, then rescan with an invalid snapshot: must clear all cached InfoROM state.
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir);
+    let mut oem_repop = [0u8; 136];
+    assert_eq!(ctrl(&mut node, 0x2080_013f, &mut oem_repop), status::OK.0);
+    let ir_invalid = crate::gpu::inforom_spi::LiveInfoRom::empty();
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir_invalid);
+    if let Some(instance) = node.gpus.instance_of(0xb300) {
+        node.cache.flush(instance as u8);
+    }
+    let mut oem_invalid = [0xccu8; 136];
+    let st_invalid = ctrl(&mut node, 0x2080_013f, &mut oem_invalid);
+    assert_eq!(st_invalid, status::NOT_SUPPORTED.0);
+    assert!(oem_invalid.iter().all(|&b| b == 0));
+    let props = &node.gpus.facts_mut(0xb300).unwrap().props;
+    assert!(!props.inforom_valid);
+    assert!(!props.inforom_obd_valid);
+    assert_eq!(props.inforom_build_date, 0);
 }
 
 #[test]

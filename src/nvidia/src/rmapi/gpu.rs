@@ -2633,8 +2633,16 @@ impl GpuProps {
         }
     }
 
-    /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache.
+    /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache,
+    /// clearing any previous scan first so stale InfoROM / OBD fields never survive a rescan.
     pub fn apply_inforom(&mut self, ir: &crate::gpu::inforom_spi::LiveInfoRom) {
+        self.inforom_valid = false;
+        self.inforom_obd_valid = false;
+        self.inforom_build_date = 0;
+        clear(&mut self.inforom_img_version);
+        clear(&mut self.inforom_marketing);
+        clear(&mut self.inforom_serial);
+        clear(&mut self.inforom_part);
         if !ir.valid {
             return;
         }
