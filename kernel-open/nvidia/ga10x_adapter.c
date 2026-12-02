@@ -101,10 +101,14 @@ struct nv_rs_ga10x_pci_info {
     u64 bar_len[6];
     u32 io_bars;
     u16 vendor, device, subsystem_vendor, subsystem_device;
-    u8 revision, pad[3];
+    u8 revision, flr_supported, bar0_64b, behind_bridge;
     u32 dev_id;
     u64 max_user_va;
     u64 page_size;
+    u32 domain;
+    u32 link_cap;
+    u8 is_passthru;
+    u8 pad2[7];
 };
 
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out);
@@ -112,6 +116,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
     u16 cmd = 0;
+    u32 devcap = 0;
     int i;
 
     if (!pdev || !out)
@@ -129,9 +134,18 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     out->subsystem_vendor = pdev->subsystem_vendor;
     out->subsystem_device = pdev->subsystem_device;
     out->revision = pdev->revision;
+    if (pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP, &devcap) == 0)
+        out->flr_supported = (devcap & PCI_EXP_DEVCAP_FLR) ? 1u : 0u;
+    out->bar0_64b = (pci_resource_flags(pdev, 0) & IORESOURCE_MEM_64) ? 1u : 0u;
+    out->behind_bridge = (pdev->bus && pdev->bus->self) ? 1u : 0u;
     out->dev_id = pci_dev_id(pdev);
     out->max_user_va = TASK_SIZE;
     out->page_size = PAGE_SIZE;
+    out->domain = (u32)pci_domain_nr(pdev->bus);
+    pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &out->link_cap);
+#ifdef CONFIG_X86
+    out->is_passthru = boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u;
+#endif
     return 0;
 }
 

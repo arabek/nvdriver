@@ -561,6 +561,16 @@ pub struct FbLayout {
 /// `NV_USABLE_FB_SIZE_IN_MB` (0x1183a4) and `NV_PDISP_VGA_WORKSPACE_BASE` (0x625f04): the FB size, the VGA
 /// workspace and the FRTS region below it.
 pub fn fb_layout(usable_fb_mb: u32, vga_workspace: u32) -> Result<FbLayout> {
+    fb_layout_for_family(usable_fb_mb, vga_workspace, true)
+}
+
+/// Family-aware FB layout: GA100 (`has_frts = false`) has no FWSEC-FRTS region (`frts_size = 0`,
+/// matching `_nv041327rm`), whereas TU10x/GA10x/AD10x reserve 1 MiB (`0x10_0000`) below the VGA workspace.
+pub fn fb_layout_for_family(
+    usable_fb_mb: u32,
+    vga_workspace: u32,
+    has_frts: bool,
+) -> Result<FbLayout> {
     if usable_fb_mb == 0 || usable_fb_mb == u32::MAX || usable_fb_mb & 0xbad0_0000 == 0xbad0_0000 {
         return Err(Error::BadLayout);
     }
@@ -579,7 +589,7 @@ pub fn fb_layout(usable_fb_mb: u32, vga_workspace: u32) -> Result<FbLayout> {
             a
         }
     };
-    let frts_size = 0x10_0000;
+    let frts_size = if has_frts { 0x10_0000 } else { 0 };
     Ok(FbLayout {
         fb_size,
         vga_addr,
@@ -948,21 +958,75 @@ pub mod function {
 /// `GspSystemInfo` (580.178.04: 0x3a8 bytes).
 pub const SYSTEM_INFO_BYTES: usize = 0x3a8;
 
-/// What `GSP_SET_SYSTEM_INFO` carries from the PCI device (nouveau `r535_gsp_rpc_set_system_info`).
+/// Parses an external GSP RISC-V bootloader firmware blob: either an `nvfw_bin_hdr` + `RM_RISCV_UCODE_DESC`
+/// container (as packaged in linux-firmware `bootloader-580.bin`) or a raw flat RISC-V binary.
+///
+/// Returns `(image_bytes, code_offset, data_offset, manifest_offset)`.
+pub fn parse_riscv_bootloader(bytes: &[u8]) -> Result<(&[u8], u32, u32, u32)> {
+    // nvfw_bin_hdr: vendor_id (0x10de), version (1), total_size, header_offset, header_size, data_offset, data_size
+    if bytes.len() >= 28 && rd32(bytes, 0)? == 0x10de && rd32(bytes, 4)? == 1 {
+        let hdr_off = rd32(bytes, 12)? as usize;
+        let hdr_len = rd32(bytes, 16)? as usize;
+        let data_off = rd32(bytes, 20)? as usize;
+        let data_len = rd32(bytes, 24)? as usize;
+        let hdr = span(bytes, hdr_off, hdr_len)?;
+        let img = span(bytes, data_off, data_len)?;
+        if hdr.len() >= 0x38 {
+            let manifest_offset = rd32(hdr, 0x20)?;
+            let data_offset = rd32(hdr, 0x28)?;
+            let code_offset = rd32(hdr, 0x30)?;
+            return Ok((img, code_offset, data_offset, manifest_offset));
+        }
+        return Ok((img, 0, 0, 0));
+    }
+    Ok((bytes, 0, 0, 0))
+}
+
+/// Returns `(pciConfigMirrorBase, pciConfigMirrorSize)` for `GspSystemInfo` (`+0x50/+0x54`)
+/// matching stock 580.178.04 (`NV_PBUS_PCI_NV_0` = `0x88000` on Turing/Ampere/Ada, `0x92000` on Hopper,
+/// `0` on Blackwell where BAR0 PCI config mirroring is removed).
+pub const fn pci_config_mirror_for_family(
+    family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
+) -> (u32, u32) {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+    match family {
+        GspFirmwareChipFamily::Tu10x
+        | GspFirmwareChipFamily::Tu11x
+        | GspFirmwareChipFamily::Ga100
+        | GspFirmwareChipFamily::Ga10x
+        | GspFirmwareChipFamily::Ad10x => (0x08_8000, 0x1000),
+        GspFirmwareChipFamily::Gh100 => (0x09_2000, 0x1000),
+        GspFirmwareChipFamily::Gb10x
+        | GspFirmwareChipFamily::Gb10y
+        | GspFirmwareChipFamily::Gb20x
+        | GspFirmwareChipFamily::Gb20y
+        | GspFirmwareChipFamily::Null => (0, 0),
+    }
+}
+
+/// What `GSP_SET_SYSTEM_INFO` carries from the PCI device (nouveau `r535_gsp_rpc_set_system_info`
+/// & stock 580.178.04 `kgspPopulateGspRmInitMessage` / `GspSystemInfo`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SystemInfo {
     pub bar0: u64,
     pub bar1: u64,
     pub bar3: u64,
     pub io: u64,
-    /// `pci_dev_id`: bus << 8 | devfn.
+    /// `gpuEncodeDomainBusDevice(domain, bus, PCI_SLOT(devfn))`: `(domain << 32) | (bus << 8) | slot`.
     pub bdf: u64,
     pub max_user_va: u64,
+    pub pci_config_mirror_base: u32,
+    pub pci_config_mirror_size: u32,
     pub vendor: u16,
     pub device: u16,
     pub subsystem_vendor: u16,
     pub subsystem_device: u16,
     pub revision: u8,
+    pub behind_bridge: bool,
+    pub flr_supported: bool,
+    pub bar0_64b: bool,
+    pub is_passthru: bool,
+    pub link_cap: u32,
     pub host_page_size: u64,
 }
 
@@ -974,8 +1038,8 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     wr64(out, 0x18, s.io)?;
     wr64(out, 0x20, s.bdf)?;
     wr64(out, 0x48, s.max_user_va)?;
-    wr32(out, 0x50, 0x08_8000)?; // pciConfigMirrorBase
-    wr32(out, 0x54, 0x1000)?; // pciConfigMirrorSize
+    wr32(out, 0x50, s.pci_config_mirror_base)?; // pciConfigMirrorBase
+    wr32(out, 0x54, s.pci_config_mirror_size)?; // pciConfigMirrorSize
     wr32(out, 0x58, u32::from(s.device) << 16 | u32::from(s.vendor))?;
     wr32(
         out,
@@ -983,6 +1047,12 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
         u32::from(s.subsystem_device) << 16 | u32::from(s.subsystem_vendor),
     )?;
     wr32(out, 0x60, u32::from(s.revision))?;
+    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PCIe root port / sysmem access)
+    wr8(out, 0x7c, u8::from(s.behind_bridge))?; // bGpuBehindBridge
+    wr8(out, 0x7d, u8::from(s.flr_supported))?; // bFlrSupported
+    wr8(out, 0x7e, u8::from(s.bar0_64b))?; // b64bBar0Supported
+    wr8(out, 0x34a, u8::from(s.is_passthru))?; // bIsPassthru
+    wr32(out, 0x384, s.link_cap)?; // PCI_EXP_LNKCAP
     wr64(out, 0x398, s.host_page_size)
 }
 
@@ -1306,5 +1376,74 @@ mod tests {
         r.write_upper(&mut t, 0x10_0000).unwrap();
         assert_eq!(rd64(&t, 0).unwrap(), 0x10_1000);
         assert_eq!(rd64(&t, 0x1000 + 35 * 8).unwrap(), 0x10_0000 + 37 * 0x1000);
+    }
+
+    #[test]
+    fn parse_riscv_bootloader_handles_nvfw_bin_hdr_and_raw() {
+        let mut blob = vec![0u8; 0x120];
+        wr32(&mut blob, 0, 0x10de).unwrap();
+        wr32(&mut blob, 4, 1).unwrap();
+        wr32(&mut blob, 8, 0x120).unwrap();
+        wr32(&mut blob, 12, 0x20).unwrap(); // hdr_off
+        wr32(&mut blob, 16, 0x40).unwrap(); // hdr_len
+        wr32(&mut blob, 20, 0x80).unwrap(); // data_off
+        wr32(&mut blob, 24, 0xa0).unwrap(); // data_len
+        wr32(&mut blob, 0x20 + 0x20, 0x100).unwrap(); // manifest_offset
+        wr32(&mut blob, 0x20 + 0x28, 0x800).unwrap(); // data_offset
+        wr32(&mut blob, 0x20 + 0x30, 0x1800).unwrap(); // code_offset
+        blob[0x80] = 0xab;
+        let (img, code, data, manifest) = parse_riscv_bootloader(&blob).unwrap();
+        assert_eq!(img.len(), 0xa0);
+        assert_eq!(img[0], 0xab);
+        assert_eq!((code, data, manifest), (0x1800, 0x800, 0x100));
+
+        let raw = [0x11u8, 0x22, 0x33, 0x44];
+        let (img2, c2, d2, m2) = parse_riscv_bootloader(&raw).unwrap();
+        assert_eq!(img2, &raw);
+        assert_eq!((c2, d2, m2), (0, 0, 0));
+    }
+
+    #[test]
+    fn system_info_and_ga100_fb_layout_match_multi_gen() {
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+        assert_eq!(
+            pci_config_mirror_for_family(GspFirmwareChipFamily::Tu10x),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_family(GspFirmwareChipFamily::Gh100),
+            (0x09_2000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20x),
+            (0, 0)
+        );
+
+        let ga100 = fb_layout_for_family(40960, 1, false).unwrap();
+        assert_eq!(ga100.frts_size, 0);
+
+        let mut buf = vec![0u8; SYSTEM_INFO_BYTES];
+        let s = SystemInfo {
+            bdf: (1u64 << 32) | (0xb3 << 8) | 2,
+            pci_config_mirror_base: 0x09_2000,
+            pci_config_mirror_size: 0x1000,
+            behind_bridge: true,
+            flr_supported: true,
+            bar0_64b: true,
+            is_passthru: true,
+            link_cap: 0x0043_f104,
+            host_page_size: 4096,
+            ..SystemInfo::default()
+        };
+        write_system_info(&mut buf, &s).unwrap();
+        assert_eq!(rd64(&buf, 0x20).unwrap(), s.bdf);
+        assert_eq!(rd32(&buf, 0x50).unwrap(), 0x09_2000);
+        assert_eq!(rd32(&buf, 0x54).unwrap(), 0x1000);
+        assert_eq!(rd64(&buf, 0x70).unwrap(), 1);
+        assert_eq!(buf[0x7c], 1);
+        assert_eq!(buf[0x7d], 1);
+        assert_eq!(buf[0x7e], 1);
+        assert_eq!(buf[0x34a], 1);
+        assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);
     }
 }

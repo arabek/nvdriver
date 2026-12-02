@@ -505,9 +505,15 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r),
     );
-    // a GSP-RM refusal: nvdriver's own answer
-    if r != Ok(0) {
-        return None;
+    // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
+    // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
+    match r {
+        Ok(0) => {}
+        Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
+        Ok(st) => {
+            wr(top, 28, st);
+            return Some(0);
+        }
     }
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
@@ -710,7 +716,7 @@ fn post_alloc(
             } else if class == 0x9067 {
                 objs::ctxshare_alloc(g, client, parent, object, p)
             } else if is_gsp_channel_class(class) {
-                channel(node, g, client, parent, object, p)
+                channel(node, g, client, parent, object, class, p)
             } else if is_gsp_gr_class(class) {
                 match subdevice_of(client, par.gpu) {
                     Some(sub) => objs::gr_object_alloc(g, client, sub, parent, object, class, p),
@@ -830,12 +836,14 @@ fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] (+0x20) + userdOffset[0] (+0x40), which must be video memory
 /// with the 512-byte USERD inside it; the error notifier = hObjectError (+0), its first system-memory page.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn channel(
     node: &mut Node,
     g: &mut Ga10xGpu,
     client: u32,
     parent: u32,
     object: u32,
+    class: u32,
     p: &mut [u8],
 ) -> Result<u32, i32> {
     let userd_off = u64::from(rd(p, 0x40)) | u64::from(rd(p, 0x44)) << 32;
@@ -869,7 +877,7 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
-    objs::channel_alloc(g, client, parent, object, p, userd_pa, err_pa, err_token)
+    objs::channel_alloc(g, client, parent, object, class, p, userd_pa, err_pa, err_token)
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
