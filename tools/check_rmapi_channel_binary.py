@@ -1705,14 +1705,17 @@ def main():
     for case in cases:
         lines += case.lines
     text = "\n".join(lines) + "\n"
-    OUT.mkdir(parents=True, exist_ok=True)
     if "--only" in sys.argv:
         sys.stdout.write(text if "--print" in sys.argv else "")
         if "--summary" in sys.argv:
             print("\n".join(summary(lines)))
     elif "--check" in sys.argv:
-        assert TARGET.read_text() == text, "channel oracle differs from the checked copy"
+        if not TARGET.is_file():
+            raise SystemExit(f"channel oracle missing: {TARGET}")
+        if TARGET.read_text() != text:
+            raise SystemExit(f"channel oracle differs from the checked copy: {TARGET}")
     else:
+        OUT.mkdir(parents=True, exist_ok=True)
         TARGET.write_text(text)
     kinds = {}
     for line in text.splitlines():

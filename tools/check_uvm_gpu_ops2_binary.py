@@ -1386,12 +1386,15 @@ def main():
             channel_cases(world)]
     for run in runs:
         lines += run.lines
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
     target = OUT / "original-gpu-ops2.txt"
     if "--check" in sys.argv:
-        assert target.read_text() == text, "oracle differs from the checked copy"
+        if not target.is_file():
+            raise SystemExit(f"oracle missing: {target}")
+        if target.read_text() != text:
+            raise SystemExit(f"oracle differs from the checked copy: {target}")
     else:
+        OUT.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     print(json.dumps(dict(
         original_sha256=DIGEST, oracle=str(target.relative_to(ROOT)),

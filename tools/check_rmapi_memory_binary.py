@@ -926,10 +926,13 @@ def main():
         lines += case.lines
     text = "\n".join(lines) + "\n"
     target = OUT / "original-rmapi-memory.txt"
-    OUT.mkdir(parents=True, exist_ok=True)
     if "--check" in sys.argv:
-        assert target.read_text() == text, "memory oracle differs from the checked copy"
+        if not target.is_file():
+            raise SystemExit(f"memory oracle missing: {target}")
+        if target.read_text() != text:
+            raise SystemExit(f"memory oracle differs from the checked copy: {target}")
     else:
+        OUT.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     kinds = {}
     for line in text.splitlines():

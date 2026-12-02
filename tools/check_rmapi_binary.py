@@ -1879,7 +1879,19 @@ def slice3_sequences(client, good, pattern):
     return cases
 
 
+def _verify_or_write_oracle(path, text, check, label):
+    if check:
+        if not path.is_file():
+            raise SystemExit(f"{label} missing: {path}")
+        if path.read_text() != text:
+            raise SystemExit(f"{label} differs from the checked copy: {path}")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
 def main():
+    check = "--check" in sys.argv
     lines = ["# Original RM API escape path under instruction emulation; see "
              "tools/check_rmapi_binary.py", f"# original sha256 {DIGEST}"]
     dispatcher = dispatcher_table()
@@ -1887,22 +1899,15 @@ def main():
     cases = client_sequences()
     for case in cases:
         lines += case.lines
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
     target = OUT / "original-rmapi.txt"
-    if "--check" in sys.argv:
-        assert target.read_text() == text, "oracle differs from the checked copy"
-    else:
-        target.write_text(text)
+    _verify_or_write_oracle(target, text, check, "oracle")
     operations = sum(1 for line in text.splitlines() if line[:2] in ("A ", "L ", "F ", "C "))
     # The GPU-backed cases run last: they replace the fabricated system by the original's.
     gpu_cases = gpu_sequences()
     gpu_text = "\n".join(lines[:2] + [line for case in gpu_cases for line in case.lines]) + "\n"
     gpu_target = OUT / "original-rmapi-gpu.txt"
-    if "--check" in sys.argv:
-        assert gpu_target.read_text() == gpu_text, "GPU oracle differs from the checked copy"
-    else:
-        gpu_target.write_text(gpu_text)
+    _verify_or_write_oracle(gpu_target, gpu_text, check, "GPU oracle")
     gpu_operations = sum(1 for line in gpu_text.splitlines()
                          if line[:2] in ("A ", "L ", "F ", "C ", "R "))
     report = dict(original_sha256=DIGEST, oracle=str(target.relative_to(ROOT)),

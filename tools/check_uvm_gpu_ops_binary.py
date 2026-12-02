@@ -700,12 +700,15 @@ def main():
     lines += class_table(WORLD)
     lines += session_cases()
     lines += gpu_info_cases()
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
     target = OUT / "original-gpu-ops.txt"
     if "--check" in sys.argv:
-        assert target.read_text() == text, "oracle differs from the checked copy"
+        if not target.is_file():
+            raise SystemExit(f"oracle missing: {target}")
+        if target.read_text() != text:
+            raise SystemExit(f"oracle differs from the checked copy: {target}")
     else:
+        OUT.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     import hashlib
     print(json.dumps(dict(
