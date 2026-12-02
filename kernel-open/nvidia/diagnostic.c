@@ -224,7 +224,12 @@ static int __init nvidia_rs_init(void)
     status=nv_rs_event_workqueue_init();
     if(status)goto fail_queue;
     status = nv_rs_software_manager_init();
-    if (status) goto fail_event_wq;
+    if (status) {
+        int unwind_err = nv_rs_software_manager_shutdown();
+        if (unwind_err)
+            pr_warn("nvidia_rs: partial software manager unwind failed (%d)\n", unwind_err);
+        goto fail_event_wq;
+    }
     /* RM API control node and UVM node: registered before the PCI driver. */
     status = nv_rs_rmapi_node_init();
     if (status) goto fail_software_manager;
