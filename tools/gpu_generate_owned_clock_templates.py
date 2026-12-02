@@ -26,7 +26,7 @@ def find_rustfmt(repo_root):
         return Path(os.environ['RUSTFMT'])
     rustup = shutil.which('rustup')
     if rustup:
-        res = subprocess.run([rustup, 'which', 'rustfmt'], capture_output=True, text=True)
+        res = subprocess.run([rustup, 'which', 'rustfmt'], cwd=str(repo_root), capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip():
             return Path(res.stdout.strip())
     which = shutil.which('rustfmt')

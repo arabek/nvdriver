@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -69,6 +70,31 @@ class TestPortableToolchainTools(unittest.TestCase):
                     os.environ.pop("NV_RS_RM_OBJECT", None)
                 else:
                     os.environ["NV_RS_RM_OBJECT"] = old
+
+    def test_find_rustfmt_runs_rustup_in_repo_root(self) -> None:
+        for rel in (
+            "tools/gpu_generate_owned_clock_templates.py",
+            "tools/gpu_generate_clock_cache_data.py",
+        ):
+            mod = load_module("gen_mod", rel)
+            fake_res = subprocess.CompletedProcess(
+                args=["/usr/bin/rustup", "which", "rustfmt"],
+                returncode=0,
+                stdout="/toolchains/pinned/bin/rustfmt\n",
+                stderr="",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("RUSTFMT", None)
+                with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/rustup"):
+                    with mock.patch.object(mod.subprocess, "run", return_value=fake_res) as run_mock:
+                        got = mod.find_rustfmt(ROOT)
+            self.assertEqual(str(got), "/toolchains/pinned/bin/rustfmt")
+            self.assertEqual(run_mock.call_args.kwargs.get("cwd"), str(ROOT))
+
+    def test_timer_state_load_prefers_clippy_beside_explicit_rustc(self) -> None:
+        script_text = (ROOT / "tools/timer-state-load-test.sh").read_text()
+        self.assertIn('RUSTC_DIR=$(dirname -- "$RUSTC")', script_text)
+        self.assertIn('if [ -x "$RUSTC_DIR/clippy-driver" ]; then', script_text)
 
 
 if __name__ == "__main__":
