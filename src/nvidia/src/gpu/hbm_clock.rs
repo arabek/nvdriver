@@ -804,6 +804,35 @@ fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
+fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u32)> {
+    let entry = trim_ascii_bytes(entry_raw);
+    if entry.is_empty() {
+        return None;
+    }
+    let eq_pos = find_byte(entry, b'=')?;
+    let bdf = trim_ascii_bytes(&entry[..eq_pos]);
+    let val = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..]))?;
+    let dot_pos = rfind_byte(bdf, b'.')?;
+    let func = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
+    let dev_part = &bdf[..dot_pos];
+    let c1 = find_byte(dev_part, b':')?;
+    let after_c1 = &dev_part[c1 + 1..];
+    let (dom_opt, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
+        Some(c2) => {
+            let d_tail = &after_c1[c2 + 1..];
+            if find_byte(d_tail, b':').is_some() {
+                return None;
+            }
+            let dom = parse_hex_u16(&dev_part[..c1])?;
+            (Some(dom), &after_c1[..c2], d_tail)
+        }
+        None => (None, &dev_part[..c1], after_c1),
+    };
+    let bus = parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok())?;
+    let dev = parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok())?;
+    Some((dom_opt, bus, dev, func, val))
+}
+
 /// Pure byte-slice parser for comma-separated per-PCI-BDF clock overrides such as
 /// `b"0000:81:00.0=67,82:00.0=82"` (avoids pulling prebuilt `libcore` `from_utf8`/`memchr`
 /// into `#![no_std]` kernel objects under `-Z function-return=thunk-extern`).
@@ -822,54 +851,10 @@ pub fn parse_bdf_clock_override_bytes(
             None => (rest, &[][..]),
         };
         rest = next;
-        let entry = trim_ascii_bytes(entry_raw);
-        if entry.is_empty() {
-            continue;
-        }
-        let Some(eq_pos) = find_byte(entry, b'=') else {
+        let Some((dom_opt, b, d, f, val)) = parse_bdf_entry_bytes(entry_raw) else {
             continue;
         };
-        let bdf = trim_ascii_bytes(&entry[..eq_pos]);
-        let Some(val) = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..])) else {
-            continue;
-        };
-        let Some(dot_pos) = rfind_byte(bdf, b'.') else {
-            continue;
-        };
-        let Some(f) = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok()) else {
-            continue;
-        };
-        if f != func {
-            continue;
-        }
-        let dev_part = &bdf[..dot_pos];
-        let Some(c1) = find_byte(dev_part, b':') else {
-            continue;
-        };
-        let after_c1 = &dev_part[c1 + 1..];
-        let (dom_ok, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
-            Some(c2) => {
-                let d_tail = &after_c1[c2 + 1..];
-                if find_byte(d_tail, b':').is_some() {
-                    continue;
-                }
-                let Some(dom) = parse_hex_u16(&dev_part[..c1]) else {
-                    continue;
-                };
-                (dom == domain, &after_c1[..c2], d_tail)
-            }
-            None => (true, &dev_part[..c1], after_c1),
-        };
-        if !dom_ok {
-            continue;
-        }
-        let (Some(b), Some(d)) = (
-            parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok()),
-            parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok()),
-        ) else {
-            continue;
-        };
-        if b == bus && d == dev {
+        if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
             matched = Some(val);
         }
     }
@@ -890,19 +875,71 @@ pub fn parse_bdf_clock_override(
     parse_bdf_clock_override_bytes(spec.as_bytes(), domain, bus, dev, func)
 }
 
-/// FNV-1a 64-bit hash of a trimmed `v100_hbm_ndiv_map` byte buffer, used to
-/// distinguish an explicit same-map re-write from an edit to a different GPU's
-/// entry without retaining a 256-byte buffer on the monitor thread's stack.
-pub fn hash_bdf_clock_map_bytes(spec: &[u8]) -> u64 {
-    let trimmed = trim_ascii_bytes(spec);
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut i = 0;
-    while i < trimmed.len() {
-        hash ^= u64::from(trimmed[i]);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-        i += 1;
+/// Canonical order- and format-independent 64-bit hash of a `v100_hbm_ndiv_map`
+/// byte buffer, treating short `bb:dd.f=val` entries as having `default_domain`
+/// so equivalent parsed rewrites (e.g. `81:00.0=81` vs `0000:81:00.0=81` or
+/// whitespace/order changes) hash identically while edits to another GPU's value
+/// produce a distinct hash.
+pub fn hash_bdf_clock_map_bytes_for_domain(spec: &[u8], default_domain: u16) -> u64 {
+    let mut acc = 0u64;
+    let mut count = 0u64;
+    let mut rest = spec;
+    while !rest.is_empty() {
+        let (entry_raw, next) = match find_byte(rest, b',') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let entry = trim_ascii_bytes(entry_raw);
+        if entry.is_empty() {
+            continue;
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        if let Some((dom_opt, b, d, f, val)) = parse_bdf_entry_bytes(entry) {
+            let dom = dom_opt.unwrap_or(default_domain);
+            let canonical = [
+                1u8,
+                (dom & 0xff) as u8,
+                (dom >> 8) as u8,
+                b,
+                d,
+                f,
+                (val & 0xff) as u8,
+                ((val >> 8) & 0xff) as u8,
+                ((val >> 16) & 0xff) as u8,
+                ((val >> 24) & 0xff) as u8,
+            ];
+            let mut i = 0;
+            while i < canonical.len() {
+                h ^= u64::from(canonical[i]);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                i += 1;
+            }
+        } else {
+            // Preserve unparseable tokens in the hash so edits to malformed entries stay distinct.
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            let mut i = 0;
+            while i < entry.len() {
+                h ^= u64::from(entry[i]);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                i += 1;
+            }
+        }
+        // Finalize per-entry avalanche before commutative accumulation.
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        acc = acc.wrapping_add(h);
+        count += 1;
     }
-    hash
+    acc ^ count.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// Canonical 64-bit hash of a `v100_hbm_ndiv_map` byte buffer assuming PCI domain 0
+/// for short `bb:dd.f=val` entries.
+pub fn hash_bdf_clock_map_bytes(spec: &[u8]) -> u64 {
+    hash_bdf_clock_map_bytes_for_domain(spec, 0)
 }
 
 /// Snapshot of the HBM NDIV sysfs parameters as seen by one GPU.
@@ -1258,6 +1295,12 @@ mod tests {
 
         // Unrelated global v100_hbm_ndiv write does NOT disturb map-governed GPU A.
         assert!(!tracker_a.observe(snap("81:00.0=81,82:00.0=80", 78, 1, 3, 0x81)));
+
+        // Equivalent parsed map rewrites (short vs full domain BDF, whitespace, entry order)
+        // MUST be recognized as an explicit re-apply for GPU A.
+        assert!(tracker_a.observe(snap("0000:82:00.0=80, 0000:81:00.0=81", 78, 1, 4, 0x81)));
+        // Editing another GPU's value still does NOT trigger GPU A.
+        assert!(!tracker_a.observe(snap("0000:82:00.0=78, 0000:81:00.0=81", 78, 1, 5, 0x81)));
 
         // GPU C (0x83, not in map) IS governed by global v100_hbm_ndiv, and is NOT
         // disturbed by map edits for A/B.
