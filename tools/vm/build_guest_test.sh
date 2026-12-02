@@ -14,8 +14,39 @@ cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/rom_fw_test.c" "$ROOT/tes
 cp "$ROOT/tests/vm/rom_cpu_test.c" "$ROOT/tests/vm/fault_word_test.c" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
 cp "$ROOT/tests/dma-mock/page_table_oracle.c" "$ROOT/abi/mmu/volta_dev_mmu.h" "$ROOT/abi/mmu/gp100_dev_ram.h" "$ROOT/abi/mmu/gv100_dev_ram.h" "$OUT/"
 cd "$ROOT"
+# Same header tree as the production build (utils.mk: SYSOUT / SYSSRC / KERNEL_OUTPUT).
+KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build}}}
+KERNEL_CONFIG="$KERNEL_BUILD/.config"
 RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
 RUSTFLAGS="--cfg=nv_rs_build_product_resolved --cfg=nv_rs_edu_guest --edition=2024 --target=x86_64-unknown-none -C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=kernel -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096 -C no-redzone=yes -C force-frame-pointers=yes -C overflow-checks=yes -C embed-bitcode=yes"
+# Mirror utils.mk kernel mitigation flags so the EDU guest module links and loads cleanly
+# on IBT / call-padding / rethunk / retpoline / SLS kernels (e.g. Arch 7.x, Ubuntu 7.0).
+if [ -r "$KERNEL_CONFIG" ]; then
+    if grep -q '^CONFIG_X86_KERNEL_IBT=y$' "$KERNEL_CONFIG" 2>/dev/null; then
+        RUSTFLAGS="$RUSTFLAGS -Z cf-protection=branch -C jump-tables=no"
+        export RUSTC_BOOTSTRAP=1
+    fi
+    if grep -Eq '^CONFIG_MITIGATION_RETHUNK=y$|^CONFIG_RETHUNK=y$' "$KERNEL_CONFIG" 2>/dev/null; then
+        RUSTFLAGS="$RUSTFLAGS -Z function-return=thunk-extern"
+        export RUSTC_BOOTSTRAP=1
+    fi
+    if grep -Eq '^CONFIG_MITIGATION_RETPOLINE=y$|^CONFIG_RETPOLINE=y$' "$KERNEL_CONFIG" 2>/dev/null; then
+        RUSTFLAGS="$RUSTFLAGS -Z retpoline-external-thunk -C jump-tables=no -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk"
+        export RUSTC_BOOTSTRAP=1
+    fi
+    if grep -Eq '^CONFIG_MITIGATION_SLS=y$|^CONFIG_SLS=y$' "$KERNEL_CONFIG" 2>/dev/null; then
+        RUSTFLAGS="$RUSTFLAGS -C target-feature=+harden-sls-ret,+harden-sls-ijmp"
+    fi
+    if grep -q '^CONFIG_CALL_PADDING=y$' "$KERNEL_CONFIG" 2>/dev/null; then
+        PAD_BYTES=$(sed -n 's/^CONFIG_FUNCTION_PADDING_BYTES=\([0-9][0-9]*\)$/\1/p' "$KERNEL_CONFIG" 2>/dev/null | head -n 1)
+        PAD_BYTES=${PAD_BYTES:-16}
+        RUSTFLAGS="$RUSTFLAGS -Z patchable-function-entry=${PAD_BYTES},${PAD_BYTES}"
+        export RUSTC_BOOTSTRAP=1
+    fi
+    if grep -q '^CONFIG_FUNCTION_ALIGNMENT_16B=y$' "$KERNEL_CONFIG" 2>/dev/null; then
+        RUSTFLAGS="$RUSTFLAGS -C llvm-args=-align-all-functions=4"
+    fi
+fi
 "$RUSTC" $RUSTFLAGS --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$OUT/libnv_rs_abi.rlib"
 "$RUSTC" $RUSTFLAGS --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$OUT/libnv_rs_abi.rlib" -o "$OUT/libnv_rs_core.rlib"
 "$RUSTC" $RUSTFLAGS --crate-name vm_rust_backing --crate-type=staticlib -C lto=fat tests/vm/rust_backing.rs --extern nv_rs_abi="$OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$OUT/libnv_rs_core.rlib" -L dependency="$OUT" -o "$OUT/libvm_rust_backing.a"
@@ -35,8 +66,6 @@ targets += rust_backing.o
 $(obj)/rust_backing.o: $(src)/rust_backing.o_binary FORCE
 	$(call if_changed,rustcopy)
 MAKEFILE
-# Same header tree as the production build (utils.mk: SYSOUT / SYSSRC / KERNEL_OUTPUT).
-KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build}}}
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
 make -C "$KERNEL_BUILD" M="$OUT" modules

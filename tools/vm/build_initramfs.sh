@@ -4,13 +4,54 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
-cp "${BUSYBOX:-/usr/bin/busybox}" "$FS/bin/busybox"
+
+BUSYBOX_BIN=${BUSYBOX:-$(command -v busybox 2>/dev/null || echo /usr/bin/busybox)}
+if [ ! -x "$BUSYBOX_BIN" ]; then
+    echo "error: busybox executable not found at $BUSYBOX_BIN (set BUSYBOX=...)" >&2
+    exit 1
+fi
+
+# Copy the dynamic loader and shared libraries needed by a dynamically linked
+# binary (e.g. distro busybox on Arch/CachyOS/Fedora without busybox-static).
+# No-op for statically linked executables.
+stage_elf_deps() {
+    bin=$1
+    root=$2
+    command -v ldd >/dev/null 2>&1 || return 0
+    ldd_out=$(ldd "$bin" 2>/dev/null || true)
+    case "$ldd_out" in
+        ""|*"not a dynamic executable"*|*"statically linked"*) return 0 ;;
+    esac
+    printf '%s\n' "$ldd_out" | awk '{
+        for (i = 1; i <= NF; i++) {
+            if (substr($i, 1, 1) == "/") print $i;
+        }
+    }' | sort -u | while IFS= read -r lib; do
+        [ -r "$lib" ] || continue
+        rel=${lib#/}
+        mkdir -p "$root/$(dirname "$rel")"
+        if [ -L "$lib" ]; then
+            real=$(readlink -f "$lib")
+            if [ -r "$real" ]; then
+                cp -L "$real" "$root/$rel"
+            fi
+        else
+            cp "$lib" "$root/$rel"
+        fi
+    done
+}
+
+cp "$BUSYBOX_BIN" "$FS/bin/busybox"
+stage_elf_deps "$BUSYBOX_BIN" "$FS"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
+stage_elf_deps "$FS/rmapi_test" "$FS"
+
 # Kernel image: NV_RS_VMLINUZ if set, else the copy next to the modules (Arch family,
-# world-readable), else /boot/vmlinuz-<release> (Debian/Ubuntu/Fedora, root-only on some).
+# world-readable), else /boot/vmlinuz-<release> directly if readable, else via sudo.
 if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
 elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
+elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
 else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
 if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
 cat > "$FS/init" <<'INIT'
