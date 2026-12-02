@@ -33,6 +33,7 @@ pub const MAX_UVM_CHANNELS: usize = 256;
 pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
 pub const MAX_UVM_ALLOCS: usize = 1024;
 pub const MAX_UVM_ACCESS_CNTRS: usize = 32;
+pub const MAX_UVM_ACCESS_BITS_BUFS: usize = 32;
 pub const MAX_UVM_DUPED_HANDLES: usize = 2048;
 pub const MAX_UVM_RETAINED_CHANNELS: usize = 512;
 pub const MAX_UVM_FAULT_INFOS: usize = 32;
@@ -231,6 +232,12 @@ struct AccessCntrSlot {
     threshold: u32,
 }
 
+#[derive(Clone, Copy)]
+struct AccessBitsBufSlot {
+    handle: u64,
+    device_handle: u64,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct DupedHandleSlot {
@@ -282,6 +289,7 @@ pub struct UvmInterfaceRegistry {
     paging_channels: [Option<PagingChannelSlot>; MAX_UVM_PAGING_CHANNELS],
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
     access_cntrs: [Option<AccessCntrSlot>; MAX_UVM_ACCESS_CNTRS],
+    access_bits_bufs: [Option<AccessBitsBufSlot>; MAX_UVM_ACCESS_BITS_BUFS],
     duped_handles: [Option<DupedHandleSlot>; MAX_UVM_DUPED_HANDLES],
     retained_channels: [Option<RetainedChannelSlot>; MAX_UVM_RETAINED_CHANNELS],
     fault_infos: [Option<FaultInfoSlot>; MAX_UVM_FAULT_INFOS],
@@ -315,6 +323,7 @@ impl UvmInterfaceRegistry {
             paging_channels: [None; MAX_UVM_PAGING_CHANNELS],
             allocs: [None; MAX_UVM_ALLOCS],
             access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
+            access_bits_bufs: [None; MAX_UVM_ACCESS_BITS_BUFS],
             duped_handles: [None; MAX_UVM_DUPED_HANDLES],
             retained_channels: [None; MAX_UVM_RETAINED_CHANNELS],
             fault_infos: [None; MAX_UVM_FAULT_INFOS],
@@ -439,9 +448,16 @@ impl UvmInterfaceRegistry {
         for slot in &mut self.sessions {
             if slot.is_some_and(|s| s.handle == session) {
                 *slot = None;
-                for dev in &mut self.devices {
-                    if dev.is_some_and(|d| d.session_handle == session) {
-                        *dev = None;
+                for idx in 0..MAX_UVM_DEVICES {
+                    if let Some(d) = self.devices[idx] {
+                        if d.session_handle == session {
+                            self.device_destroy(d.handle);
+                        }
+                    }
+                }
+                for p2p in self.p2p_objects.iter_mut() {
+                    if p2p.is_some_and(|p| p.session_handle == session) {
+                        *p2p = None;
                     }
                 }
                 return NvStatus::OK;
@@ -499,6 +515,31 @@ impl UvmInterfaceRegistry {
                 if vas.device_handle == device {
                     let _ = self.address_space_destroy(vas.handle);
                 }
+            }
+        }
+        for slot in self.access_bits_bufs.iter_mut() {
+            if slot.is_some_and(|s| s.device_handle == device) {
+                *slot = None;
+            }
+        }
+        for slot in self.access_cntrs.iter_mut() {
+            if slot.is_some_and(|s| s.device_handle == device) {
+                *slot = None;
+            }
+        }
+        for slot in self.duped_handles.iter_mut() {
+            if slot.is_some_and(|s| s.device_handle == device) {
+                *slot = None;
+            }
+        }
+        for slot in self.fault_infos.iter_mut() {
+            if slot.is_some_and(|s| s.device_handle == device) {
+                *slot = None;
+            }
+        }
+        for slot in self.p2p_objects.iter_mut() {
+            if slot.is_some_and(|p| p.dev1 == device || p.dev2 == device) {
+                *slot = None;
             }
         }
     }
@@ -2072,33 +2113,58 @@ impl UvmInterfaceRegistry {
         NvStatus::OK
     }
 
-    /// R620 `nvUvmInterfaceAccessBitsBufAlloc`: allocates a per-GPU access-bits tracking
-    /// buffer handle (`Blackwell+` / R620 `nvidia-uvm.ko`).
+    /// R620 `nvUvmInterfaceAccessBitsBufAlloc`: allocates a tracked per-GPU access-bits
+    /// buffer slot (`Blackwell+` / R620 `nvidia-uvm.ko`), released on `access_bits_buf_free`,
+    /// `device_destroy`, or `session_destroy`.
     pub fn access_bits_buf_alloc(&mut self, device: u64) -> Result<u64, NvStatus> {
         let _ = self.device_gpu(device)?;
-        let handle = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
-        Ok(handle)
+        let handle = self.alloc_handle();
+        for slot in self.access_bits_bufs.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(AccessBitsBufSlot {
+                    handle,
+                    device_handle: device,
+                });
+                return Ok(handle);
+            }
+        }
+        Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
-    /// R620 `nvUvmInterfaceAccessBitsBufFree`: releases an access-bits buffer handle.
+    /// R620 `nvUvmInterfaceAccessBitsBufFree`: releases a tracked access-bits buffer slot.
     pub fn access_bits_buf_free(&mut self, device: u64, handle: u64) -> NvStatus {
         if handle == 0 {
             return NvStatus::INVALID_ARGUMENT;
         }
-        match self.device_gpu(device) {
-            Ok(_) => NvStatus::OK,
-            Err(st) => st,
+        if let Err(st) = self.device_gpu(device) {
+            return st;
         }
+        for slot in self.access_bits_bufs.iter_mut() {
+            if slot.is_some_and(|s| s.handle == handle && s.device_handle == device) {
+                *slot = None;
+                return NvStatus::OK;
+            }
+        }
+        NV_ERR_INVALID_OBJECT_HANDLE
     }
 
-    /// R620 `nvUvmInterfaceAccessBitsBufDump`: dumps pending access-bits entries (`0` on clean).
+    /// R620 `nvUvmInterfaceAccessBitsBufDump`: validates the live `(device, handle)` slot
+    /// and fails closed with `NV_ERR_NOT_SUPPORTED` until hardware access-bits ring dumping
+    /// is wired (never fabricates a zero snapshot).
     pub fn access_bits_buf_dump(&mut self, device: u64, handle: u64) -> Result<u32, NvStatus> {
         if handle == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let _ = self.device_gpu(device)?;
-        Ok(0)
+        let valid = self
+            .access_bits_bufs
+            .iter()
+            .flatten()
+            .any(|s| s.handle == handle && s.device_handle == device);
+        if !valid {
+            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+        }
+        Err(NV_ERR_NOT_SUPPORTED)
     }
 
     /// R620 `nvUvmInterfaceRegisterUvmEvents`: registers UVM event callbacks (`cookie != 0`).
@@ -2518,10 +2584,68 @@ mod tests {
         // R620 5 new nvUvmInterface* symbols: AccessBitsBuf* + Register/DeRegisterUvmEvents.
         let ab = reg.access_bits_buf_alloc(h32).unwrap();
         assert_ne!(ab, 0);
-        assert_eq!(reg.access_bits_buf_dump(h32, ab), Ok(0));
+        // Dump fails closed with NV_ERR_NOT_SUPPORTED (no fabricated zero snapshot).
+        assert_eq!(reg.access_bits_buf_dump(h32, ab), Err(NV_ERR_NOT_SUPPORTED));
+        // Wrong device cannot dump or free another device's access-bits buffer.
+        assert_eq!(
+            reg.access_bits_buf_dump(h16, ab),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
+        assert_eq!(
+            reg.access_bits_buf_free(h16, ab),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
         assert_eq!(reg.access_bits_buf_free(h32, ab), NvStatus::OK);
+        // Double-free and dump-after-free are rejected.
+        assert_eq!(
+            reg.access_bits_buf_free(h32, ab),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.access_bits_buf_dump(h32, ab),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
         assert_eq!(reg.register_uvm_events(0x1234), NvStatus::OK);
         reg.deregister_uvm_events();
         assert!(!reg.uvm_callbacks_registered());
+    }
+
+    #[test]
+    fn access_bits_slots_released_on_device_and_session_destroy() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x99u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (sess1, _) = reg.session_create().unwrap();
+        let dev1 = reg.device_create(sess1, &uuid).unwrap();
+
+        // Fill every access-bits slot on dev1, verifying exhaustion returns INSUFFICIENT_RESOURCES.
+        for _ in 0..MAX_UVM_ACCESS_BITS_BUFS {
+            assert!(reg.access_bits_buf_alloc(dev1).is_ok());
+        }
+        assert_eq!(
+            reg.access_bits_buf_alloc(dev1),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+
+        // Destroying dev1 must release all of its access-bits buffer slots.
+        reg.device_destroy(dev1);
+        let dev2 = reg.device_create(sess1, &uuid).unwrap();
+        for _ in 0..MAX_UVM_ACCESS_BITS_BUFS {
+            assert!(reg.access_bits_buf_alloc(dev2).is_ok());
+        }
+        assert_eq!(
+            reg.access_bits_buf_alloc(dev2),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+
+        // Destroying the owning session must cascade through device_destroy and release
+        // all access-bits buffer slots (plus child resources) owned by its devices.
+        assert_eq!(reg.session_destroy(sess1), NvStatus::OK);
+        let (sess2, _) = reg.session_create().unwrap();
+        let dev3 = reg.device_create(sess2, &uuid).unwrap();
+        let h = reg.access_bits_buf_alloc(dev3).unwrap();
+        assert_eq!(reg.access_bits_buf_dump(dev3, h), Err(NV_ERR_NOT_SUPPORTED));
+        assert_eq!(reg.access_bits_buf_free(dev3, h), NvStatus::OK);
     }
 }
