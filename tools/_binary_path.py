@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 
 REFERENCE_580_SHA256 = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL_580_BINARY = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
 LEGACY_580_BINARY = Path(
     "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary"
 )
 SYSTEM_580_CANDIDATES = (
+    LOCAL_580_BINARY,
     Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
     Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
 )
@@ -30,9 +33,9 @@ def verify_580_binary(path: Path, expected_sha256: str = REFERENCE_580_SHA256) -
 
 
 def resolve_580_binary(*, verify: bool = False) -> Path:
-    """Resolve `nv-kernel.o_binary` via env overrides, system `/usr/src`, or legacy path."""
+    """Resolve `nv-kernel.o_binary` via env overrides, local target, system `/usr/src`, or legacy path."""
     path: Path | None = None
-    explicit = os.environ.get("NV_RS_580_BINARY")
+    explicit = os.environ.get("NV_RS_580_BINARY") or os.environ.get("NV_RS_ORIGINAL")
     if explicit:
         path = Path(explicit)
     else:
