@@ -288,17 +288,16 @@ static int __init nv_rs_drm_init(void)
 
     /* Register one DRM device per NVIDIA display/3D PCI GPU (skipping HDA audio / USB functions). */
     while (nv_rs_drm_count < NV_RS_DRM_MAX_DEVICES &&
-           (pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
+           (pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
         struct nv_rs_drm_slot *slot;
 
         if (!nv_rs_drm_is_nvidia_gpu(pdev))
             continue;
         slot = &nv_rs_drm_slots[nv_rs_drm_count];
         slot->pci_dev = pci_dev_get(pdev);
-        slot->gpu_id = ((u32)pci_domain_nr(pdev->bus) << 16) |
+        slot->gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
                        ((u32)pdev->bus->number << 8) |
-                       ((u32)PCI_SLOT(pdev->devfn) << 3) |
-                       (u32)PCI_FUNC(pdev->devfn);
+                       (u32)PCI_SLOT(pdev->devfn);
         nv_rs_drm_count++;
         ret = nv_rs_drm_register_slot(slot, &pdev->dev);
         if (ret) {
