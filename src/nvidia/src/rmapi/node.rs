@@ -1968,12 +1968,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: a GV100 whose display fuse this driver has not read yet.
+    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .is_some_and(|facts| facts.is_gv100() && facts.display_fuse.is_none())
+            .is_some_and(|facts| facts.is_pre_gsp() && facts.display_fuse.is_none())
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -2002,7 +2002,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
             &fs_words,
         ));
-        facts.ecc_enabled = (values[22] & 1) != 0;
+        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
             if (val >> 20) != 0xbad && (val & 0xff) == 3 {
@@ -2010,9 +2010,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         facts.active_nvlink_mask = active_nvlink_mask;
+        // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         let tsense = values[29];
-        if (tsense >> 20) != 0xbad {
-            let c = crate::gpu::thermal_power::NvTemp::from_tsense_raw(tsense).whole_celsius();
+        if (tsense >> 20) != 0xbad && tsense != u32::MAX {
+            let c = (tsense & 0x1ff) as i32;
             if (1..=125).contains(&c) {
                 facts.temp_celsius = c;
             }

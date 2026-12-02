@@ -1930,7 +1930,9 @@ fn boot_maxwell_pascal_pre_gsp(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         unsafe extern "C" {
-            fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
+            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         }
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
@@ -1939,8 +1941,27 @@ fn boot_maxwell_pascal_pre_gsp(
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
             crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            nv_rs_runtime_park(pci);
+            loop {
+                match nv_rs_runtime_park_wait(pci) {
+                    0 => break,
+                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
+                    3 => nv_rs_runtime_hshub_complete(pci, -95),
+                    _ => break,
+                }
+            }
+            if profile.id.is_pascal() {
+                if let Ok(mut g) = lease.lock_register_io() {
+                    if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
+                        mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                        false,
+                    ) {
+                        let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                    }
+                }
+            }
             crate::rmapi_node::deactivate_runtime(pci);
         }
         return Ok(());
