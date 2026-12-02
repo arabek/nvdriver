@@ -2009,12 +2009,19 @@ impl LiveEngine {
                 if self.scrub_ce_submit(n, seq, 100_000, runlists) == ScrubCeOutcome::Done {
                     self.scrub_ce.seq = seq;
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
+                } else {
+                    // Self-test never touched any user VRAM (only internal SCRUB_SEM_VA).
+                    // Disable CE scrubber cleanly and fall back to PRAMIN CPU scrub instead of
+                    // leaving `retire_pending = true` permanently (fixes #134 after stock unload).
+                    self.scrub_ce.active = false;
+                    self.scrub_ce.retire_pending = false;
                 }
             }
             _ => {
-                if self.stop_scrub_ce(runlists) {
-                    unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
-                }
+                let _ = self.stop_scrub_ce(runlists);
+                self.scrub_ce.active = false;
+                self.scrub_ce.retire_pending = false;
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
             }
         }
     }

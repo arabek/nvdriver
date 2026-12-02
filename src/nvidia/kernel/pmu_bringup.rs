@@ -2638,6 +2638,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     );
                                 }
                                 let mut idle_gov = pmu_pmgr::IdlePstateGovernor::new();
+                                let mut power_cap_gov =
+                                    nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
+                                        300_000,
+                                        74,
+                                        applied_gpc_ndiv,
+                                    );
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
@@ -2761,6 +2767,29 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     let hw_power_mw = ina3221_loc.and_then(|(port, addr)| {
                                         runtime_ina3221_poll(regs, port, addr)
                                     });
+                                    // Live `nvidia-smi -pl` power-limit enforcement (#136):
+                                    // closed-loop GPC NAFLL stepping with INA3221 power, or
+                                    // proportional open-loop GPC cap when no sensor is present.
+                                    let target_pl_mw =
+                                        crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
+                                    if target_pl_mw != 0 && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
+                                        let pl_gpc =
+                                            power_cap_gov.tick(target_pl_mw, new_gpc, hw_power_mw);
+                                        if pl_gpc != applied_gpc_ndiv && pl_gpc > 0 {
+                                            if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                ..
+                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                regs,
+                                                pl_gpc,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            ) {
+                                                applied_gpc_ndiv = pl_gpc;
+                                                if let Some(ref mut st) = p0_restore {
+                                                    st.cur_gpc_ndiv = pl_gpc;
+                                                }
+                                            }
+                                        }
+                                    }
                                     unsafe {
                                         crate::rmapi_node::update_live_telemetry(
                                             regs.pci_token(),
