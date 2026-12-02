@@ -71,10 +71,17 @@ def validate_iommu_group(bdf: str, members: Sequence[str]) -> List[str]:
 
 
 def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open."""
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+
+    Fails closed (raises `RuntimeError`) if `/proc` or any process's `fd/` directory
+    cannot be read (e.g. `PermissionError` when running unprivileged), while tolerating
+    transient `FileNotFoundError` / `ProcessLookupError` from disappearing processes or FDs.
+    """
     holders: List[Tuple[int, str, str]] = []
-    if not proc_root.exists():
-        return holders
+    if not proc_root.is_dir():
+        raise RuntimeError(
+            f"Cannot scan {proc_root} for active /dev/nvidia* holders (not a directory)"
+        )
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -82,14 +89,24 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
         fd_dir = entry / "fd"
         try:
             fds = list(fd_dir.iterdir())
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
+        except OSError as exc:
+            raise RuntimeError(
+                f"Incomplete /dev/nvidia* holder scan: cannot inspect {fd_dir} ({exc}). "
+                "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
+            ) from exc
         comm = ""
         for fd in fds:
             try:
                 target = os.readlink(fd)
-            except OSError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
+                    "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
+                ) from exc
             if target.startswith("/dev/nvidia"):
                 if not comm:
                     try:
@@ -408,7 +425,32 @@ def run_self_check() -> int:
         assert resolve_host_kmod(kbase, "kernel/fs/9p/9p.ko", {"kernel/fs/9p/9p.ko"}) == ("builtin", None)
         assert resolve_host_kmod(kbase, "kernel/fs/missing.ko", set()) == ("missing", None)
 
-    print(json.dumps({"self_check": "PASS", "checks": 4}, indent=2))
+    # 5. Active /dev/nvidia* holder scan: detects holders, tolerates vanishing pids, fails closed on errors.
+    with tempfile.TemporaryDirectory() as td:
+        proc = Path(td)
+        # Disappearing process (pid dir without fd/) is tolerated.
+        (proc / "100").mkdir()
+        # Clean process with non-nvidia fd.
+        (proc / "101/fd").mkdir(parents=True)
+        os.symlink("/dev/null", proc / "101/fd/0")
+        assert find_nvidia_dev_holders(proc) == []
+
+        # Process holding /dev/nvidia0 is detected.
+        (proc / "102/fd").mkdir(parents=True)
+        (proc / "102/comm").write_text("python3\n")
+        os.symlink("/dev/nvidia0", proc / "102/fd/3")
+        assert find_nvidia_dev_holders(proc) == [(102, "python3", "/dev/nvidia0")]
+
+        # Non-symlink or unreadable fd/ fails closed instead of silently skipping.
+        (proc / "103").mkdir()
+        (proc / "103/fd").write_text("not-a-dir")
+        try:
+            find_nvidia_dev_holders(proc)
+            raise AssertionError("expected unreadable fd entry to fail closed")
+        except RuntimeError as exc:
+            assert "Incomplete /dev/nvidia* holder scan" in str(exc)
+
+    print(json.dumps({"self_check": "PASS", "checks": 5}, indent=2))
     return 0
 
 
