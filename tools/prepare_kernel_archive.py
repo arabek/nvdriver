@@ -31,12 +31,25 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
             raise ValueError(f"unrecognised nm archive output: {line}")
         member, symbol, kind = match.groups()
         exports.setdefault(member, set()).add((symbol, kind))
-    remove = [member for member, symbols in exports.items() if any(s == "strlen" for s, _ in symbols)]
-    members = subprocess.check_output([ar, "t", str(source)], text=True).splitlines()
+    kernel_c_builtins = {"strlen", "memcpy", "memmove", "memset", "memcmp", "bcmp"}
+    remove = [
+        member
+        for member, symbols in exports.items()
+        if any(s in kernel_c_builtins for s, _ in symbols)
+    ]
+    members = subprocess.check_output(
+        [ar, "t", str(source)], text=True, env=dict(os.environ, LC_ALL="C")
+    ).splitlines()
     for member in remove:
-        if (not member.startswith("compiler_builtins-") or exports[member] != {("strlen", "W")}
-                or members.count(member) != 1):
-            raise ValueError(f"cannot safely omit strlen member {member}: {sorted(exports[member])}")
+        sym_names = {s for s, _ in exports[member]}
+        sym_kinds = {k for _, k in exports[member]}
+        if (
+            not member.startswith("compiler_builtins-")
+            or not sym_names.issubset(kernel_c_builtins)
+            or not sym_kinds.issubset({"W", "T"})
+            or members.count(member) != 1
+        ):
+            raise ValueError(f"cannot safely omit builtin member {member}: {sorted(exports[member])}")
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         temporary = Path(directory) / "kernel.a"
         shutil.copyfile(source, temporary)

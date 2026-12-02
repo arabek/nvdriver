@@ -5064,6 +5064,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     match memory.backing {
                         Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
                         Backing::Video { .. } => os.unmap_video(memory.gpu, mapping.address),
+                        Backing::Register { .. } => os.unmap_register(memory.gpu, mapping.address),
                         _ => {}
                     }
                 });

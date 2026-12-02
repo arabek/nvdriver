@@ -1418,6 +1418,9 @@ pub const MAPPINGS: usize = 3072;
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     pub mappings: Slab<Mapping, 0, A>,
+    /// Backings currently pinned by in-flight FD export slots (prevents premature release
+    /// when the exporting handle is freed before the peer imports the FD).
+    export_pins: Slab<(u32, Backing), 0, A>,
     scratch: DynVec<Extent, A>,
 }
 
@@ -1427,12 +1430,60 @@ impl<A: RmAlloc> Default for Table<A> {
     }
 }
 
+/// Canonical identity check for whether two memory objects share the same underlying
+/// OS pages, pinned user range, or GPU VRAM extent.
+pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
+    match (a, b) {
+        (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. }) => {
+            pa != 0 && pa == pb
+        }
+        (Backing::UserPages { lock: la, .. }, Backing::UserPages { lock: lb, .. }) => {
+            la != 0 && la == lb
+        }
+        (
+            Backing::Video {
+                offset: oa,
+                bytes: ba,
+                ..
+            },
+            Backing::Video {
+                offset: ob,
+                bytes: bb,
+                ..
+            },
+        ) => gpu_a == gpu_b && ba != 0 && oa == ob && ba == bb,
+        _ => false,
+    }
+}
+
 impl<A: RmAlloc> Table<A> {
     pub const fn new() -> Self {
         Self {
             objects: Slab::new(),
             mappings: Slab::new(),
+            export_pins: Slab::new(),
             scratch: DynVec::new(),
+        }
+    }
+
+    /// Pins a backing referenced by an FD export slot so freeing the source handle does not
+    /// release OS pages / VRAM / user-page locks before a peer imports it.
+    pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        let Some(idx) = self.export_pins.alloc_slot() else {
+            return false;
+        };
+        self.export_pins[idx] = Some((gpu, backing));
+        true
+    }
+
+    /// Releases one export-slot pin for `(gpu, backing)`.
+    pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
+        if let Some(slot) = self
+            .export_pins
+            .iter_mut()
+            .find(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
+        {
+            *slot = None;
         }
     }
     /// Allocates a video-memory extent in O(N log N) using `self.scratch`.
@@ -1512,35 +1563,19 @@ impl<A: RmAlloc> Table<A> {
             })
             .and_then(Option::take)
     }
-    /// Returns `true` if any remaining live memory handle still references the same
-    /// OS system-page token, pinned user range or GPU VRAM region, preventing UAF when
-    /// an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
+    /// Returns `true` if any remaining live memory handle or FD export slot still references
+    /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
+    /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
         self.objects
             .iter()
             .flatten()
-            .any(|obj| match (backing, obj.backing) {
-                (Backing::System { pages: a, .. }, Backing::System { pages: b, .. }) => {
-                    a != 0 && a == b
-                }
-                (Backing::UserPages { lock: a, .. }, Backing::UserPages { lock: b, .. }) => {
-                    // The lock token identifies the shared pin lifetime; aliases copy the pages too.
-                    a != 0 && a == b
-                }
-                (
-                    Backing::Video {
-                        offset: a,
-                        bytes: ab,
-                        ..
-                    },
-                    Backing::Video {
-                        offset: b,
-                        bytes: bb,
-                        ..
-                    },
-                ) => obj.gpu == gpu && a == b && ab == bb,
-                _ => false,
-            })
+            .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
+            || self
+                .export_pins
+                .iter()
+                .flatten()
+                .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
@@ -1568,16 +1603,35 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Total bytes of video memory currently allocated on `gpu`.
+    /// Total bytes of video memory currently allocated on `gpu` (deduplicating duped/imported aliases).
     pub fn video_allocated_bytes(&self, gpu: u32) -> u64 {
-        self.objects
-            .iter()
-            .flatten()
-            .filter_map(|object| match object.backing {
-                Backing::Video { bytes, .. } if object.gpu == gpu => Some(bytes),
-                _ => None,
-            })
-            .fold(0u64, u64::saturating_add)
+        let mut total = 0u64;
+        for (i, slot) in self.objects.iter().enumerate() {
+            let Some(object) = slot else {
+                continue;
+            };
+            let Backing::Video { offset, bytes, .. } = object.backing else {
+                continue;
+            };
+            if object.gpu != gpu || bytes == 0 {
+                continue;
+            }
+            let seen_earlier = self.objects.iter().take(i).flatten().any(|prev| {
+                prev.gpu == gpu
+                    && matches!(
+                        prev.backing,
+                        Backing::Video {
+                            offset: po,
+                            bytes: pb,
+                            ..
+                        } if po == offset && pb == bytes
+                    )
+            });
+            if !seen_earlier {
+                total = total.saturating_add(bytes);
+            }
+        }
+        total
     }
     /// The `index`-th range the allocator of `gpu` has handed out.
     pub fn video_extent(&self, gpu: u32, index: usize) -> Option<Extent> {

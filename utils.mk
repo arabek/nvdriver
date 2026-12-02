@@ -14,6 +14,10 @@ ifeq ($(LLVM),1)
 ifeq ($(origin LD),default)
 LD := $(or $(shell command -v ld.lld 2>/dev/null),ld)
 endif
+ifeq ($(origin AR),default)
+AR := $(or $(shell command -v llvm-ar 2>/dev/null),ar)
+endif
+NM ?= $(or $(shell command -v llvm-nm 2>/dev/null),nm)
 OBJCOPY ?= $(or $(shell command -v llvm-objcopy 2>/dev/null),objcopy)
 else
 OBJCOPY ?= objcopy

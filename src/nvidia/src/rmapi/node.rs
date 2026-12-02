@@ -717,7 +717,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let result = os.add_context(&MappingContext {
                     descriptor,
-                    protection: 3,
+                    protection: memory::map_protection(flags),
                     pages,
                     page_index,
                     address,
@@ -1603,6 +1603,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        if let Some(mem_obj) = mem {
+            if !self.classes.memory.pin_export(mem_obj.gpu, mem_obj.backing) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        if let Some(old_exp) = self.exports.slots[slot_idx].take() {
+            if let Some(old_mem) = old_exp.mem {
+                self.classes
+                    .memory
+                    .unpin_export(old_mem.gpu, old_mem.backing);
+            }
+        }
         self.exports.slots[slot_idx] = Some(ExportedObject {
             fd_owner,
             index,
@@ -1910,6 +1922,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.classes.events.purge_file(owner);
+        // Unpin any exported memory backings held by this closing FD owner; release any
+        // orphaned backing whose source handle was already freed before import.
+        for slot in self.exports.slots.iter_mut() {
+            if slot.is_some_and(|s| s.fd_owner == owner) {
+                if let Some(exp) = slot.take() {
+                    if let Some(mem) = exp.mem {
+                        self.classes.memory.unpin_export(mem.gpu, mem.backing);
+                        if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                            memory::release(&mem, os);
+                        }
+                    }
+                }
+            }
+        }
         self.exports.purge_owner(owner);
         let mut bound = Bound {
             classes: &mut self.classes,

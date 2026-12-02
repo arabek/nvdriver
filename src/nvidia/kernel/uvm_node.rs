@@ -1150,7 +1150,7 @@ impl Backend for KernelUvmBackend {
             }
             if !on_demand {
                 for tree in trees.iter_mut() {
-                    if tree.active {
+                    if tree.active && tree.owner == owner {
                         let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
                         if dma == 0
                             || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
@@ -1169,7 +1169,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..allocated {
                 if !on_demand {
                     for tree in trees.iter() {
-                        if tree.active {
+                        if tree.active && tree.owner == owner {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
                     }
@@ -1182,8 +1182,12 @@ impl Backend for KernelUvmBackend {
             unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
             if !on_demand {
                 for tree in trees.iter() {
-                    if tree.active {
-                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    if tree.active && tree.owner == owner {
+                        if !unsafe {
+                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
+                        } {
+                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                        }
                     }
                 }
             }
@@ -1191,8 +1195,10 @@ impl Backend for KernelUvmBackend {
         }
         if !on_demand {
             for tree in trees.iter() {
-                if tree.active {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if tree.active && tree.owner == owner {
+                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                    }
                 }
             }
         }
@@ -1210,8 +1216,12 @@ impl Backend for KernelUvmBackend {
     }
 
     fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        if let Some(slot) = table.iter_mut().find(|e| e.active && e.base == base) {
+        if let Some(slot) = table
+            .iter_mut()
+            .find(|e| e.active && e.owner == owner && e.base == base)
+        {
             free_managed_range_slot(slot);
         }
         Ok(())
@@ -1322,18 +1332,21 @@ impl ManagedRange {
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 fn free_managed_range_slot(slot: &mut ManagedRange) {
     if !slot.active {
         return;
     }
+    let owner = slot.owner;
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     for i in 0..pages {
         for tree in trees.iter() {
-            if tree.active {
+            if tree.active && tree.owner == owner {
                 tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
             }
         }
@@ -1348,8 +1361,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
         unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
     }
     for tree in trees.iter() {
-        if tree.active {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if tree.active && tree.owner == owner {
+            if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            }
         }
     }
     *slot = ManagedRange::empty();
@@ -1601,6 +1616,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
+        }
+        if TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            let trees = &*ptr::addr_of!(PAGE_TREES);
+            for tree in trees.iter() {
+                if tree.active {
+                    rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys);
+                }
+            }
         }
         let slice = if length == 0 {
             &mut []
