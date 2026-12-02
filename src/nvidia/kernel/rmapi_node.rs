@@ -433,22 +433,27 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
-/// Resolves `byte_off` within a `0x40` video memory object to `(phys_addr, seg_avail)`,
-/// supporting both contiguous and non-contiguous scatter allocations.
+/// Visits every physical sub-range of a `0x40` video memory object overlapping
+/// `[start_off, start_off + length)` in a single O(S) pass over the scatter chain,
+/// passing `(delta_from_start, phys_addr, chunk_len)` to `visit`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_video_phys(
+pub(crate) unsafe fn visit_video_range(
     client: u32,
     handle: u32,
-    byte_off: u64,
-) -> Option<(u64, u64)> {
+    start_off: u64,
+    length: u64,
+    visit: impl FnMut(u64, u64, u64) -> Result<(), nv_rs_abi::NvStatus>,
+) -> Result<(), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return None;
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
         let table = &(&*ptr).classes.memory;
-        let obj = table.find(client, handle)?;
-        table.video_phys_at(&obj, byte_off)
+        let Some(obj) = table.find(client, handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+        };
+        table.visit_video_range(&obj, start_off, length, visit)
     }
 }
 

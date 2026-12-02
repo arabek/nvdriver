@@ -1727,6 +1727,77 @@ impl<A: RmAlloc> Table<A> {
         None
     }
 
+    /// Visits every physical sub-range of `object` overlapping `[start_off, start_off + length)`
+    /// in a single O(S) pass over the scatter chain, passing `(delta_from_start, phys_addr, chunk_len)`.
+    pub fn visit_video_range(
+        &self,
+        object: &Object,
+        start_off: u64,
+        length: u64,
+        mut visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        if length == 0 {
+            return Ok(());
+        }
+        let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = object.backing
+        else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        let req_end = start_off.checked_add(length).ok_or(status::INVALID_BASE)?;
+        if req_end > bytes {
+            return Err(status::INVALID_BASE);
+        }
+        if scatter_id == 0 {
+            let phys = offset.checked_add(start_off).ok_or(status::INVALID_BASE)?;
+            return visit(0, phys, length);
+        }
+        let mut cur_off = start_off;
+        let mut id = scatter_id;
+        let mut guard = self.scatter_segments.len();
+        while id != 0 && cur_off < req_end && guard > 0 {
+            guard -= 1;
+            let Some(seg) = self
+                .scatter_segments
+                .as_slice()
+                .get((id - 1) as usize)
+                .and_then(|s| s.as_ref())
+            else {
+                return Err(status::INVALID_STATE);
+            };
+            let seg_len = seg
+                .extent
+                .last
+                .checked_sub(seg.extent.base)
+                .and_then(|d| d.checked_add(1))
+                .ok_or(status::INVALID_STATE)?;
+            let seg_end = seg
+                .logical_offset
+                .checked_add(seg_len)
+                .ok_or(status::INVALID_STATE)?;
+            if cur_off >= seg.logical_offset && cur_off < seg_end {
+                let within = cur_off - seg.logical_offset;
+                let phys = seg
+                    .extent
+                    .base
+                    .checked_add(within)
+                    .ok_or(status::INVALID_STATE)?;
+                let chunk = (seg_end - cur_off).min(req_end - cur_off);
+                visit(cur_off - start_off, phys, chunk)?;
+                cur_off += chunk;
+            }
+            id = seg.next;
+        }
+        if cur_off != req_end {
+            return Err(status::INVALID_BASE);
+        }
+        Ok(())
+    }
+
     /// Visits every physical extent of a video allocation in logical order.
     pub fn visit_video_extents(
         &self,
@@ -2526,6 +2597,25 @@ mod tests {
             Some((0x00c0_0000, 0x0020_0000))
         );
         assert_eq!(table.video_phys_at(&scatter_obj, 0x00a0_0000), None);
+
+        // Single-pass visit_video_range across both segments (partial sub-range straddling boundary):
+        let mut visited = [(0u64, 0u64, 0u64); 4];
+        let mut count = 0usize;
+        table
+            .visit_video_range(&scatter_obj, 0x0020_0000, 0x0060_0000, |d, p, l| {
+                visited[count] = (d, p, l);
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            &visited[..count],
+            &[
+                (0, 0x0020_0000, 0x0020_0000),
+                (0x0020_0000, 0x0080_0000, 0x0040_0000),
+            ]
+        );
 
         // Heap stats & allocated bytes reflect all 14 MiB used, 2 MiB remaining at [14 MiB, 16 MiB).
         assert_eq!(table.video_allocated_bytes(7), Ok(0x00e0_0000));

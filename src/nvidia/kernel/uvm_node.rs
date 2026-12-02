@@ -755,84 +755,85 @@ impl Backend for KernelUvmBackend {
         };
         if is_video {
             let mut peer_id: Option<u8> = None;
-            let mut cur = 0u64;
             let mut wrote_non_bar1 = false;
-            while cur < length {
-                let Some((seg_phys, seg_avail)) = (unsafe {
-                    rmapi_node::lookup_video_phys(memory.client, memory.object, offset + cur)
-                }) else {
-                    return Ok(status::INVALID_ARGUMENT);
-                };
-                let seg_len = seg_avail.min(length - cur);
-                // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window, system-memory PTEs
-                // (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
-                #[cfg(not(nv_rs_edu_guest))]
-                if is_peer_vram {
-                    if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
-                        tree.gpu_id,
-                        mem_gpu_id,
-                        seg_phys,
-                        seg_len,
-                    ) {
-                        let st = map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
-                        if st != status::OK {
-                            return Ok(st);
-                        }
-                        cur += seg_len;
-                        continue;
-                    }
-                }
-                let pid = if is_peer_vram {
-                    match peer_id {
-                        Some(pid) => pid,
-                        None => {
-                            let Some(pid) = (unsafe {
-                                rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)
-                            }) else {
-                                return Ok(status::INVALID_STATE);
-                            };
-                            peer_id = Some(pid);
-                            pid
-                        }
-                    }
-                } else {
-                    0
-                };
-                wrote_non_bar1 = true;
-                let mut seg_off = 0u64;
-                while seg_off < seg_len {
-                    let va = base + cur + seg_off;
-                    let phys = seg_phys + seg_off;
-                    if (va & (PAGE_2M - 1)) == 0
-                        && (phys & (PAGE_2M - 1)) == 0
-                        && (seg_len - seg_off) >= PAGE_2M
-                    {
-                        let pte = if is_peer_vram {
-                            mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind)
-                        } else {
-                            mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
-                        };
-                        match tree.write_pte_2m(va, pte) {
-                            HugeMapResult::Mapped => {
-                                seg_off += PAGE_2M;
-                                continue;
+            let map_res = unsafe {
+                rmapi_node::visit_video_range(
+                    memory.client,
+                    memory.object,
+                    offset,
+                    length,
+                    |cur, seg_phys, seg_len| {
+                        // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
+                        // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
+                        #[cfg(not(nv_rs_edu_guest))]
+                        if is_peer_vram {
+                            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
+                                tree.gpu_id,
+                                mem_gpu_id,
+                                seg_phys,
+                                seg_len,
+                            ) {
+                                let st = map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
+                                return if st == status::OK { Ok(()) } else { Err(st) };
                             }
-                            HugeMapResult::NoMemory => return Ok(status::NO_MEMORY),
-                            HugeMapResult::HasSubtable => {}
                         }
-                    }
-                    let mapped = if is_peer_vram {
-                        let pte = mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind);
-                        tree.write_pte_4k(va, pte)
-                    } else {
-                        tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
-                    };
-                    if !mapped {
-                        return Ok(status::NO_MEMORY);
-                    }
-                    seg_off += PAGE_4K;
-                }
-                cur += seg_len;
+                        let pid = if is_peer_vram {
+                            match peer_id {
+                                Some(pid) => pid,
+                                None => {
+                                    let Some(pid) =
+                                        rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)
+                                    else {
+                                        return Err(status::INVALID_STATE);
+                                    };
+                                    peer_id = Some(pid);
+                                    pid
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        wrote_non_bar1 = true;
+                        let mut seg_off = 0u64;
+                        while seg_off < seg_len {
+                            let va = base + cur + seg_off;
+                            let phys = seg_phys + seg_off;
+                            if (va & (PAGE_2M - 1)) == 0
+                                && (phys & (PAGE_2M - 1)) == 0
+                                && (seg_len - seg_off) >= PAGE_2M
+                            {
+                                let pte = if is_peer_vram {
+                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind)
+                                } else {
+                                    mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
+                                };
+                                match tree.write_pte_2m(va, pte) {
+                                    HugeMapResult::Mapped => {
+                                        seg_off += PAGE_2M;
+                                        continue;
+                                    }
+                                    HugeMapResult::NoMemory => return Err(status::NO_MEMORY),
+                                    HugeMapResult::HasSubtable => {}
+                                }
+                            }
+                            let mapped = if is_peer_vram {
+                                let pte =
+                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind);
+                                tree.write_pte_4k(va, pte)
+                            } else {
+                                tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
+                            };
+                            if !mapped {
+                                return Err(status::NO_MEMORY);
+                            }
+                            seg_off += PAGE_4K;
+                        }
+                        Ok(())
+                    },
+                )
+            };
+            if let Err(st) = map_res {
+                return Ok(st);
             }
             if wrote_non_bar1 {
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };

@@ -1345,37 +1345,45 @@ impl<A: RmAlloc> Table<A> {
 
     /// The error notifier of a new channel: `hObjectError` or the group's, looked up as
     /// a Memory object. A handle that names no usable memory leaves the channel without
-    /// a notifier (the original only asserts).
-    fn notifier(resolver: &dyn Resolver, client: u32, handle: u32) -> Option<Notifier> {
+    /// a notifier (the original only asserts), except non-contiguous scattered video memory
+    /// which is explicitly rejected so notifications are never silently dropped.
+    fn notifier(
+        resolver: &dyn Resolver,
+        client: u32,
+        handle: u32,
+    ) -> Result<Option<Notifier>, NvStatus> {
         if handle == 0 {
-            return None;
+            return Ok(None);
         }
-        let memory = resolver.memory(client, handle)?;
+        let Some(memory) = resolver.memory(client, handle) else {
+            return Ok(None);
+        };
         match memory.backing {
             Backing::System {
                 pages,
                 kernel_mapped,
                 ..
-            } => Some(Notifier {
+            } => Ok(Some(Notifier {
                 memory: handle,
                 pages,
                 video: None,
                 size: memory.size,
                 kernel_mapped,
-            }),
+            })),
             Backing::Video {
                 offset,
                 scatter_id: 0,
                 ..
-            } => Some(Notifier {
+            } => Ok(Some(Notifier {
                 memory: handle,
                 pages: 0,
                 video: Some(offset),
                 size: memory.size,
                 kernel_mapped: false,
-            }),
+            })),
+            Backing::Video { .. } => Err(status::NOT_SUPPORTED),
             // Virtual memory with a kernel-mapped DMA mapping is not established here.
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -1466,7 +1474,7 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
-        let notifier = Self::notifier(
+        let notifier = match Self::notifier(
             resolver,
             request.client,
             if error != 0 {
@@ -1474,7 +1482,13 @@ impl<A: RmAlloc> Table<A> {
             } else {
                 group.error_notifier
             },
-        );
+        ) {
+            Ok(notifier) => notifier,
+            Err(st) => {
+                cleanup_rm_group(self, engine);
+                return st;
+            }
+        };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
         if members != 0 && group.legacy != (share_handle == 0) {

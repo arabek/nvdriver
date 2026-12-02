@@ -895,27 +895,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     );
                 }
                 Backing::Video { pte_kind, .. } => {
-                    let mut cur = 0u64;
-                    while cur < map_len {
-                        let Some((phys, seg_avail)) =
-                            self.classes.memory.video_phys_at(&mem, mem_offset + cur)
-                        else {
-                            return status::INVALID_BASE;
-                        };
-                        let chunk = seg_avail.min(map_len - cur);
-                        let st = engine.map_default_vram(
-                            gpu,
-                            va.saturating_add(cur),
-                            phys,
-                            chunk,
-                            pte_kind,
-                        );
-                        if st != status::OK {
-                            return st;
-                        }
-                        cur += chunk;
-                    }
-                    return status::OK;
+                    return match self.classes.memory.visit_video_range(
+                        &mem,
+                        mem_offset,
+                        map_len,
+                        |cur, phys, chunk| {
+                            let st = engine.map_default_vram(
+                                gpu,
+                                va.saturating_add(cur),
+                                phys,
+                                chunk,
+                                pte_kind,
+                            );
+                            if st == status::OK {
+                                Ok(())
+                            } else {
+                                Err(st)
+                            }
+                        },
+                    ) {
+                        Ok(()) => status::OK,
+                        Err(st) => st,
+                    };
                 }
                 _ => {}
             }

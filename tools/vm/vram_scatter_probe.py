@@ -91,6 +91,26 @@ def main():
     handle = ctypes.c_void_p()
     check_cublas(cublas.cublasCreate_v2(ctypes.byref(handle)), "cublasCreate_v2")
 
+    # Warm up cuBLAS once before recording the baseline free VRAM so persistent
+    # library workspaces/modules are excluded from the post-cleanup reclaim check.
+    warm_n = 256
+    warm_bytes = warm_n * warm_n * 4
+    warm_buf = ctypes.c_uint64(0)
+    check_cu(cuda.cuMemAlloc_v2(ctypes.byref(warm_buf), 3 * warm_bytes), "cuMemAlloc warmup")
+    warm_alpha = ctypes.c_float(1.0)
+    warm_beta = ctypes.c_float(0.0)
+    check_cublas(
+        cublas.cublasSgemm_v2(
+            handle, 0, 0, warm_n, warm_n, warm_n,
+            ctypes.byref(warm_alpha), warm_buf.value, warm_n,
+            warm_buf.value + warm_bytes, warm_n,
+            ctypes.byref(warm_beta), warm_buf.value + 2 * warm_bytes, warm_n,
+        ),
+        "cublasSgemm_v2 warmup",
+    )
+    check_cu(cuda.cuCtxSynchronize(), "cuCtxSynchronize warmup")
+    check_cu(cuda.cuMemFree_v2(warm_buf.value), "cuMemFree warmup")
+
     free_b = ctypes.c_size_t(0)
     total_b = ctypes.c_size_t(0)
     check_cu(cuda.cuMemGetInfo_v2(ctypes.byref(free_b), ctypes.byref(total_b)), "cuMemGetInfo_v2")
@@ -335,9 +355,25 @@ def main():
     check_cu(cuda.cuMemAddressFree(vmm_va.value, scatter_size), "cuMemAddressFree")
     check_cu(cuda.cuMemRelease(vmm_handle.value), "cuMemRelease")
 
-    # Free blockers, then verify full reclaim with a single ~72% VRAM alloc.
+    # Free blockers, verify free VRAM matches the post-warmup baseline (catching any
+    # leaked scatter fragment), then verify a single ~72% VRAM stress allocation.
     check_cu(cuda.cuMemFree_v2(ptrs[1].value), "cuMemFree B")
     check_cu(cuda.cuMemFree_v2(ptrs[3].value), "cuMemFree D")
+
+    post_free_b = ctypes.c_size_t(0)
+    post_total_b = ctypes.c_size_t(0)
+    check_cu(cuda.cuMemGetInfo_v2(ctypes.byref(post_free_b), ctypes.byref(post_total_b)), "cuMemGetInfo_v2 post")
+    post_free_bytes = post_free_b.value
+    # Allow a small tolerance (8 MiB) for internal page-table/metadata caching, far smaller than any fragment.
+    if post_free_bytes + 8 * 1024 * 1024 < free_bytes:
+        raise RuntimeError(
+            f"VRAM leak after scatter free: baseline_free={free_bytes // (1024 * 1024)}MiB "
+            f"post_free={post_free_bytes // (1024 * 1024)}MiB"
+        )
+    print(
+        f"RECLAIM_BASELINE_OK baseline={free_bytes // (1024 * 1024)}MiB "
+        f"post={post_free_bytes // (1024 * 1024)}MiB"
+    )
 
     reclaim_size = (int(free_bytes * 0.72) // (2 * 1024 * 1024)) * (2 * 1024 * 1024)
     reclaimed = ctypes.c_uint64(0)
