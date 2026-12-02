@@ -231,6 +231,37 @@ impl Ga10xGpu {
         Ok(st)
     }
 
+    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS`, 28 bytes): the RM status.
+    #[inline(never)]
+    pub fn rm_dup_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        let b = self.scratch(28)?;
+        for (o, v) in [
+            (0usize, client),
+            (4, parent),
+            (8, object),
+            (12, src_client),
+            (16, src_object),
+            (20, flags),
+        ] {
+            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+        }
+        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, 28)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        Ok(if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 24).unwrap_or(0x40)
+        })
+    }
+
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
@@ -391,11 +422,19 @@ impl Ga10xGpu {
         }
         ga10x_gsp::note(
             self.pci,
-            b"runlists: GR0, CE2, CE3\0",
+            b"runlists: GR0, CE2, NVDEC0, NVENC0\0",
             u64::from(self.runlist[1]),
             u64::from(self.runlist[0xb]),
-            u64::from(self.runlist[0xc]),
-            0,
+            if self.runlist_valid[0x1d] {
+                u64::from(self.runlist[0x1d])
+            } else {
+                u64::MAX
+            },
+            if self.runlist_valid[0x25] {
+                u64::from(self.runlist[0x25])
+            } else {
+                u64::MAX
+            },
         );
         Ok(())
     }

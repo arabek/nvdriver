@@ -4351,15 +4351,28 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let range =
-            match self
-                .classes
-                .memory
-                .virtual_alloc(object.client, handle, &mut reply, &heap)
-            {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let gsp_reserved = if self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| f.is_gsp_rm())
+        {
+            Some(memory::Extent {
+                base: 0x1_0000_0000,
+                last: 0x1_1fff_ffff,
+            })
+        } else {
+            None
+        };
+        let range = match self.classes.memory.virtual_alloc_reserved(
+            object.client,
+            handle,
+            &mut reply,
+            &heap,
+            gsp_reserved,
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -4932,6 +4945,37 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc8b5
                 | 0xc9b5
                 | 0xcab5
+                // Turing–Blackwell NVDEC / NVENC / NVJPG / OFA media engine classes
+                | 0xb8b0
+                | 0xc4b0
+                | 0xc6b0
+                | 0xc7b0
+                | 0xc9b0
+                | 0xcdb0
+                | 0xceb0
+                | 0xcfb0
+                | 0xd1b0
+                | 0xb4b7
+                | 0xc4b7
+                | 0xc7b7
+                | 0xc9b7
+                | 0xceb7
+                | 0xcfb7
+                | 0xd0b7
+                | 0xd1b7
+                | 0xb8d1
+                | 0xc4d1
+                | 0xc9d1
+                | 0xcdd1
+                | 0xcfd1
+                | 0xb8fa
+                | 0xc6fa
+                | 0xc7fa
+                | 0xc9fa
+                | 0xcdfa
+                | 0xcefa
+                | 0xcffa
+                | 0xd1fa
         ) || (object.class == 0x79
             && self
                 .classes
@@ -5001,9 +5045,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
-            // Turing / Ampere usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
-            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
+            // Usermode doorbell window (`kfifoGetUsermodeMapInfo_GV100` -> `NV_REG_BASE_USERMODE`):
+            // BAR0 offset is a GPU architecture property (0x81_0000 on Volta, 0xbb_0000 =
+            // NV_VIRTUAL_FUNCTION + 0x30000 on Turing–Blackwell GSP-RM GPUs) regardless of
+            // whether the client allocates VOLTA_USERMODE_A (0xc361), TURING_USERMODE_A (0xc461),
+            // AMPERE_USERMODE_A (0xc561), or HOPPER_USERMODE_A (0xc661).
+            memory::CLASS_USERMODE | 0xc461 | 0xc561 | 0xc661 => {
+                let is_gsp = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .is_some_and(|f| f.is_gsp_rm());
+                let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
+                self.register_window(object, base, 0x1_0000, true)
+            }
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
             0xde => {
                 let mut synth = [0u8; memory::PARAMS];
