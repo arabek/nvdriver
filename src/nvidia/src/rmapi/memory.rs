@@ -1531,7 +1531,24 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
     ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved(client, space, block, heap, None)
+    }
+    /// Allocates a virtual-memory extent in O(N log N) while excluding an optional reserved
+    /// range (such as GSP-RM's split-VAS server-managed `[0x1_0000_0000, 0x1_2000_0000)`).
+    pub fn virtual_alloc_reserved(
+        &mut self,
+        client: u32,
+        space: u32,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+    ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
+        if let Some(res) = reserved {
+            if !self.scratch.try_push(res) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
         for object in self.objects.iter().flatten() {
             if let Backing::Virtual {
                 space: owner,
@@ -2163,6 +2180,39 @@ mod tests {
         assert_eq!(
             table.video_heap_stats(7, region),
             Ok((0x1400_0000, 0x1000_0000))
+        );
+    }
+
+    #[test]
+    fn virtual_alloc_reserved_skips_gsp_split_vas_range() {
+        let mut table: Table = Table::new();
+        let heap = Heap {
+            start: 0x0500_0000,
+            limit: (1u64 << 49) - 1,
+            externally_owned: false,
+        };
+        let reserved = Extent {
+            base: 0x1_0000_0000,
+            last: 0x1_1fff_ffff,
+        };
+        let mut block = [0u8; PARAMS];
+        // Request 1 MiB inside [0x1_0000_0000, 0x1_4000_0000]: must be placed
+        // past GSP-RM's split-VAS window [0x1_0000_0000, 0x1_1fff_ffff].
+        put(&mut block, 0, 1); // owner
+        put(&mut block, 8, FLAG_VIRTUAL | FLAG_USE_BEGIN_END);
+        put_quad(&mut block, 48, 0x1_0000_0000); // range_lo
+        put_quad(&mut block, 56, 0x1_4000_0000); // range_hi
+        put_quad(&mut block, 64, 0x0010_0000); // size = 1 MiB
+        put_quad(&mut block, 72, 0x0001_0000); // align = 64 KiB
+        let ext = table
+            .virtual_alloc_reserved(1, 0, &mut block, &heap, Some(reserved))
+            .unwrap()
+            .expect("allocation should succeed past reserved window");
+        assert!(
+            ext.base > reserved.last,
+            "got base {:#x}, expected > {:#x}",
+            ext.base,
+            reserved.last
         );
     }
 
