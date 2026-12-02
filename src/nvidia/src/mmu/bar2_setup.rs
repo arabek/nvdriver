@@ -1,4 +1,4 @@
-//! GV100 KernelBus InitLocked BAR2 bring-up as a register and PRAMIN sequence.
+//! KernelBus InitLocked BAR2 bring-up as a register and PRAMIN sequence.
 //!
 //! This is the kernel half of the original InitLocked body 039592 from the
 //! default PRAMIN window to the end of the BAR2 pattern test: BAR2 GPU address
@@ -7,6 +7,13 @@
 //! the test 039656. `tools/check_gpu_bar2_setup_binary.py` runs those original
 //! instructions; the ignored tests compare every access with it and with the
 //! physical transcript of a Tesla V100.
+//!
+//! The same body runs on GP106 (chip HAL 0x20, Pascal) with one measured
+//! difference: KernelBus+1c0 binds 039578 instead of the GV100 flush-pointer
+//! setup 039577, so there is no bus-flush page in the BAR2 space and every
+//! "flush after a mapping" is the register flush instead of a read of that
+//! page. `FlushPointer` carries that decision explicitly and
+//! `tools/gp106/bar2_setup.py` produced the GP106 oracle the tests replay.
 //!
 //! What the original takes from other subsystems is an input here: the range
 //! limits, the reserved-memory base and the two framebuffer pages come from the
@@ -189,6 +196,7 @@ pub struct Plan {
     table_count: u32,
     table_bytes: u64,
     level_pages: u64,
+    flush_pointer: FlushPointer,
 }
 
 fn directory_bytes(base: u64, limit: u64, shift: u8, entry: u64) -> u64 {
@@ -267,18 +275,54 @@ pub fn level_sizes(
     })
 }
 
+/// Whether the chip's KernelBus binds a bus-flush pointer at `KernelBus+1c0`.
+///
+/// GV100 binds 039577 (`kbusSetupCpuPointerForBusFlush_GV100`): it allocates a
+/// 4 KiB uncached framebuffer page and maps it into the BAR2 space, and every
+/// later flush verifies through that page. GP106 binds 039578, which is
+/// `return 0`: the BAR2 space has no flush page, nothing is mapped below the
+/// page levels and the flushes are the register ones only. Measured by running
+/// both original binders under `tools/gp106/bar2_setup.py`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushPointer {
+    Present,
+    Absent,
+}
+impl FlushPointer {
+    /// The binding measured for a family: Volta is 039577 (run with chip HAL
+    /// 0x23) and Pascal is 039578 (run with chip HAL 0x20, GP106). No other
+    /// family was executed, so none is claimed: a new chip must be measured
+    /// with `tools/gp106/bar2_setup.py` before it is wired here.
+    pub const fn for_architecture(architecture: Architecture) -> Option<Self> {
+        match architecture {
+            Architecture::Volta => Some(Self::Present),
+            Architecture::Pascal => Some(Self::Absent),
+            _ => None,
+        }
+    }
+    pub const fn present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
 impl Plan {
     /// Layout arithmetic of 039455 (VA limit), 039445 (directories), 039447
     /// (tables) and 044075 (placement behind the two instance blocks that
     /// 044065 puts at offsets 0 and 0x1000 of reserved memory).
     pub fn new(inputs: Inputs) -> Result<Self, Error> {
+        Self::build(inputs, FlushPointer::Present)
+    }
+    /// The same layout for a chip whose bus-flush pointer binding is `pointer`.
+    /// Only `FlushPointer::present` decides whether `Inputs::flush_page` is
+    /// used, so the GV100 plan is unchanged by construction.
+    pub fn build(inputs: Inputs, pointer: FlushPointer) -> Result<Self, Error> {
         let i = inputs;
         let page_aligned = |value: u64| value & (PAGE - 1) == 0;
         if i.visible_limit == 0
             || !page_aligned(i.visible_limit + 1)
             || !page_aligned(i.rm_aperture_limit.wrapping_add(1))
             || !page_aligned(i.reserved_base)
-            || !page_aligned(i.flush_page)
+            || (pointer.present() && !page_aligned(i.flush_page))
             || !page_aligned(i.verify_page)
             || i.default_window & 0xffff != 0
         {
@@ -308,6 +352,7 @@ impl Plan {
             table_count: table_count as u32,
             table_bytes,
             level_pages: (directories + tables).div_ceil(PAGE),
+            flush_pointer: pointer,
         };
         let last = plan.table_index(va_limit >> 21).ok_or(Error::Layout)?;
         let used = last.max(
@@ -321,23 +366,35 @@ impl Plan {
             .reserved_base
             .checked_add(reserved_end_offset)
             .ok_or(Error::Address)?;
-        if end > 1 << 37 || i.flush_page >= 1 << 37 || i.verify_page >= 1 << 37 {
+        if end > 1 << 37
+            || (pointer.present() && i.flush_page >= 1 << 37)
+            || i.verify_page >= 1 << 37
+        {
             return Err(Error::Address);
         }
         // Persistent mappings grow down from the page below the last one of the
-        // RM aperture; the test page is the first one from the bottom.
+        // RM aperture; the test page is the first one from the bottom. A chip
+        // without a bus-flush pointer maps only the test page, so it needs one
+        // page fewer below the page levels.
         let top = i.rm_aperture_limit + 1 - PAGE;
-        if plan.level_pages * PAGE + 2 * PAGE > top {
+        let below = if pointer.present() { 2 * PAGE } else { PAGE };
+        if plan.level_pages * PAGE + below > top {
             return Err(Error::Layout);
         }
         let overlaps = |page: u64| page + PAGE > i.reserved_base && page < end;
-        if overlaps(i.flush_page) || overlaps(i.verify_page) || i.flush_page == i.verify_page {
+        if overlaps(i.verify_page)
+            || (pointer.present() && (overlaps(i.flush_page) || i.flush_page == i.verify_page))
+        {
             return Err(Error::Layout);
         }
         Ok(plan)
     }
     pub const fn inputs(&self) -> Inputs {
         self.inputs
+    }
+    /// Whether this plan maps a bus-flush page below the page levels.
+    pub const fn flush_pointer(&self) -> FlushPointer {
+        self.flush_pointer
     }
     pub const fn va_limit(&self) -> u64 {
         self.va_limit
@@ -379,8 +436,18 @@ impl Plan {
     pub const fn page_levels_va(&self) -> u64 {
         self.inputs.rm_aperture_limit + 1 - PAGE - self.level_pages * PAGE
     }
+    /// BAR2 offset reserved for the bus-flush page when `FlushPointer::Present`.
+    /// Callers supporting chips without a flush pointer should use `flush_pointer_va`.
     pub const fn flush_va(&self) -> u64 {
         self.page_levels_va() - PAGE
+    }
+    /// BAR2 offset of the bus-flush page, or `None` when `FlushPointer::Absent`.
+    pub const fn flush_pointer_va(&self) -> Option<u64> {
+        if self.flush_pointer.present() {
+            Some(self.flush_va())
+        } else {
+            None
+        }
     }
     pub const fn verify_va(&self) -> u64 {
         0
@@ -676,20 +743,36 @@ fn map_page_levels<I: Io>(
 /// 039325: bind the instance block (039307), map the page levels into the top
 /// of the RM aperture, then map the flush page below them (039577). From here
 /// on page-table entries are written through BAR2.
+///
+/// A chip that binds no bus-flush pointer at `KernelBus+1c0` (GP106, 039578
+/// `return 0`) stops after the page levels: the flush page, its entry write,
+/// the write-combine flush and the extra invalidate that 039577 implies do not
+/// happen at all. `flush_read` then falls back to the register flush, which is
+/// what the original does on that chip instead of the BAR2 read.
 pub fn commit<I: Io>(io: &mut I, window: &mut pramin::Window, plan: &Plan) -> Result<(), Error> {
     bind(io, plan)?;
     map_page_levels(io, window, plan)?;
-    let entry = plan.level_offset(plan.entry(plan.flush_va())?);
+    let Some(flush_va) = plan.flush_pointer_va() else {
+        return Ok(());
+    };
+    let entry = plan.level_offset(plan.entry(flush_va)?);
     bar2_write64(io, entry, mapped_entry(plan.inputs.flush_page)?)?;
     io.write_combine_flush();
     flush_register(io)?;
     invalidate(io, plan)
 }
 
-/// The flush the original uses once the flush pointer exists (039387): one
-/// read of the flush page through BAR2.
+/// The flush the original uses after a mapping (`KernelBus+390`: GV100 039387,
+/// GP106 039386): one read of the flush page through BAR2 when the chip has a
+/// bus-flush pointer, and the register flush (write 0x70000 = 1, poll) when it
+/// has none. Both were executed: the GV100 traces read 0x3f7000 through BAR2,
+/// the GP106 traces run `tr ts:0 w:70000:1 r:70000:0` at every one of those
+/// three points.
 fn flush_read<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
-    io.bar2_read32(plan.flush_va() as u32)
+    let Some(flush_va) = plan.flush_pointer_va() else {
+        return flush_register(io);
+    };
+    io.bar2_read32(flush_va as u32)
         .map(|_| ())
         .map_err(Error::Register)
 }

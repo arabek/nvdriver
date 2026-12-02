@@ -22,6 +22,13 @@ pub struct ImageInitializer {
     key: Key,
 }
 impl ImageInitializer {
+    pub const fn hal_index(&self) -> u32 {
+        if self.key.architecture == 0x13 {
+            0x20
+        } else {
+            0x23
+        }
+    }
     pub fn write(self, mut store: impl FnMut(usize, [u8; 8])) {
         let base = self.base.get();
         for (index, word) in [
@@ -34,7 +41,7 @@ impl ImageInitializer {
             0,
             0x05ec6f10,
             base + 0x38,
-            0x23,
+            u64::from(self.hal_index()),
             base + 8,
             base + 0x38,
             base,
@@ -54,14 +61,15 @@ impl ImageInitializer {
 }
 impl Architecture {
     pub fn prepare_image(base: NonZeroU64, key: Key) -> Result<ImageInitializer, NvStatus> {
-        if key
-            != (Key {
-                architecture: 0x14,
-                implementation: 0,
-                hidrev: 0,
-                tegra_type: 0,
-            })
-        {
+        if !matches!(
+            (
+                key.architecture,
+                key.implementation,
+                key.hidrev,
+                key.tegra_type
+            ),
+            (0x14, 0, 0, 0) | (0x13, 6, 0, 0)
+        ) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         base.get().checked_add(0x98).ok_or(NvStatus(0x40))?;
