@@ -57,6 +57,8 @@ int ioctl(int fd, unsigned long req, ...) {
     if (dn > 0) {
         dev[dn] = 0;
         nv = strncmp(dev, "/dev/nvidia", 11) == 0;
+        if (!nv && getenv("NV_CAPTURE_DRM") && strncmp(dev, "/dev/dri/", 9) == 0)
+            nv = 1;
     }
     if (!nv) return real_ioctl(fd, req, arg);
 
@@ -68,7 +70,9 @@ int ioctl(int fd, unsigned long req, ...) {
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
     size_t size = (req >> 16) & 0x3fff;
     int is_rm = type == 'F';
-    size_t cap = is_rm ? size : 512;
+    int is_drm = type == 'd';
+    int is_nvkms = type == 'm';
+    size_t cap = (is_rm || is_drm || is_nvkms) ? size : 512;
     if (cap > 1024) cap = 1024;
 
     static __thread unsigned char top_in[1024], top_out[1024], pin[1 << 16], pout[1 << 16];
@@ -83,6 +87,16 @@ int ioctl(int fd, unsigned long req, ...) {
             else if (size >= 48) memcpy(&l, top_in + 32, 4);
             else memcpy(&l, top_in + 24, 4);
             plen = l > sizeof pin ? sizeof pin : l;
+        } else if (is_nvkms && nr == 0 && top_in_n >= 16) {
+            uint32_t l = 0;
+            memcpy(&l, top_in + 4, 4);
+            memcpy(&pptr, top_in + 8, 8);
+            plen = l > sizeof pin ? sizeof pin : l;
+        } else if (is_drm && (nr == 0x41 || nr == 0x49 || nr == 0x4d || nr == 0x54) && top_in_n >= 24) {
+            uint64_t l = 0;
+            memcpy(&pptr, top_in + 8, 8);
+            memcpy(&l, top_in + 16, 8);
+            plen = l > sizeof pin ? sizeof pin : (size_t)l;
         }
     }
     size_t pin_n = plen ? safe_read((void *)(uintptr_t)pptr, pin, plen) : 0;
