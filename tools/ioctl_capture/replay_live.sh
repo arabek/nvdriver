@@ -9,10 +9,26 @@
 # like any CUDA program; it never swaps drivers.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
+UPDATE=
+case "$#" in
+0) ;;
+1)
+    if [ "$1" = "--update" ]; then
+        UPDATE=--update-baseline
+    else
+        echo "usage: $0 [--update]" >&2
+        exit 2
+    fi
+    ;;
+*)
+    echo "usage: $0 [--update]" >&2
+    exit 2
+    ;;
+esac
+GOLDEN=captures/golden/stock-620.73.04.json
+[ -f "$GOLDEN" ] || { echo "missing golden capture: $GOLDEN" >&2; exit 2; }
 [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
 [ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
-UPDATE=
-[ "${1:-}" = "--update" ] && UPDATE=--update-baseline
 mkdir -p captures/ours captures/baseline
 rc=0
 for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python3 tools/ioctl_capture/cuda_basic.py"; do
@@ -20,7 +36,7 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
     cmd=${w#*:}
     # shellcheck disable=SC2086
     CAPTURE_SUDO=sudo sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null || rc=1
-    python3 tools/ioctl_capture/replay_diff.py diff captures/golden/stock-620.73.04.json "$name" \
+    python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
         "captures/ours/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done
 exit $rc
