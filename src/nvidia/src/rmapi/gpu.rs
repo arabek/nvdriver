@@ -3566,6 +3566,8 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
+    /// Byte offset inside the backing `hMemory` for `Kind::ContextDma` (`NV_CONTEXT_DMA_ALLOCATION_PARAMS.offset`).
+    pub ctx_dma_offset: u64,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -3642,6 +3644,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .find(|entry| entry.client == client && entry.handle == handle)
             .copied()
     }
+    /// Resolves a `Kind::ContextDma` handle to its underlying `hMemory` handle and byte offset,
+    /// returning `(handle, 0)` unchanged for all other handles.
+    pub fn resolve_memory_with_offset(&self, client: u32, handle: u32) -> (u32, u64) {
+        match self.find(client, handle) {
+            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => {
+                (entry.instance, entry.ctx_dma_offset)
+            }
+            _ => (handle, 0),
+        }
+    }
+    /// Resolves a `Kind::ContextDma` handle to its underlying `hMemory` handle,
+    /// returning `handle` unchanged for all other handles.
+    pub fn resolve_memory_handle(&self, client: u32, handle: u32) -> u32 {
+        self.resolve_memory_with_offset(client, handle).0
+    }
     pub fn insert_entry(&mut self, entry: Entry) -> Result<(), NvStatus> {
         self.entries
             .insert(entry)
@@ -3688,6 +3705,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::New(space) => space,
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
+    }
+    /// Duplicates a 0x90f1 `SpaceEntry` from `(src_client, src_handle)` into
+    /// `(dst_client, dst_handle)` so `NV_ESC_RM_DUP_OBJECT` preserves VA space metadata.
+    pub fn dup_space(
+        &mut self,
+        src_client: u32,
+        src_handle: u32,
+        dst_client: u32,
+        dst_handle: u32,
+    ) -> bool {
+        let Some(mut entry) = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == src_client && e.handle == src_handle)
+            .copied()
+        else {
+            return true;
+        };
+        entry.client = dst_client;
+        entry.handle = dst_handle;
+        self.spaces.insert(entry).is_some()
     }
     /// The page directory recorded for an address space (`None`: none, or no such space).
     pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
@@ -3920,6 +3959,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: get(params, 48),
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            ctx_dma_offset: 0,
         })
     }
 
@@ -3952,6 +3992,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
     }
 
@@ -4890,6 +4931,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
     }
 }
@@ -4909,6 +4951,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             object.class,
             0xa06c
                 | 0x9067
+                | 0x902d
+                | 0x9072
+                | 0xa140
                 | 0xc46f
                 | 0xc56f
                 | 0xc86f
@@ -4932,7 +4977,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc8b5
                 | 0xc9b5
                 | 0xcab5
-        ) || (object.class == 0x79
+        ) || (matches!(object.class, 0x05 | 0x79)
             && self
                 .classes
                 .find(object.client, object.parent)
@@ -4952,6 +4997,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if st == status::OK && params.len() >= 12 {
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
                         entry.instance = get(params, 8);
+                        if params.len() >= 24 {
+                            entry.ctx_dma_offset =
+                                u64::from(get(params, 16)) | (u64::from(get(params, 20)) << 32);
+                        }
                     }
                 }
                 st
@@ -4985,6 +5034,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_MEMORY_MULTICAST_FABRIC
             | CLASS_SEMAPHORE_SURFACE
             | 0x70
+            | 0xfe
+            | 0x9096
             | 0x90e0
             | 0x90e1
             | 0x90e7
@@ -5001,9 +5052,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
-            // Turing / Ampere usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
-            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
+            // VOLTA_USERMODE_A (0xc361): BAR0+0x81_0000 on Volta, BAR0+0xbb_0000
+            // (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET + NV_VIRTUAL_FUNCTION`) on Turing–Blackwell
+            // per 580.126.09 `gpuGetRegBaseOffset_TU102` (`NV_REG_BASE_USERMODE`).
+            memory::CLASS_USERMODE => {
+                let gsp_rm = self
+                    .classes
+                    .ancestor_device(object.client, object.parent)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .is_some_and(|f| f.is_gsp_rm());
+                let base = if gsp_rm { 0xbb_0000 } else { 0x81_0000 };
+                self.register_window(object, base, 0x1_0000, true)
+            }
+            // Turing / Ampere / Hopper usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
+            0xc461 | 0xc561 | 0xc661 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
             0xde => {
                 let mut synth = [0u8; memory::PARAMS];
@@ -5012,6 +5074,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(&mut synth, 64, 0x4000);
                 self.system_memory(object, &mut synth)
             }
+            // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): BAR0 register aperture handle (16 MiB).
+            0x3f => self.register_window(object, 0, 0x100_0000, false),
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
@@ -6836,6 +6900,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     holder.watchdog = requests;
                 }
                 result
+            }
+            // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (`0x00da_0002`, 40 bytes) &
+            // NV_SEMAPHORE_SURFACE_CTRL_CMD_UNBIND_CHANNEL (`0x00da_0006`, 40 bytes):
+            // validate `hChannel` belongs to this client and `numNotifyIndices <= 8`
+            // (per 580.126.09 `sem_surf.c:semsurfCtrlCmdBindChannel_IMPL` /
+            // `semsurfCtrlCmdUnbindChannel_IMPL`).
+            0x00da_0002 | 0x00da_0006 => {
+                if params.len() < 40 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let h_channel = get(params, 0);
+                let num_indices = get(params, 4);
+                if self.classes.find(object.client, h_channel).is_none() {
+                    return status::INVALID_OBJECT_HANDLE;
+                }
+                if num_indices > 8 {
+                    return status::INVALID_PARAMETER;
+                }
+                status::OK
             }
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))

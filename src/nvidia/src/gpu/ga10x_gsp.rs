@@ -948,6 +948,7 @@ impl RpcReply {
 /// RPC function and event numbers (`rpc_global_enums.h`, 580.178.04).
 pub mod function {
     pub const FREE: u32 = 10;
+    pub const DUP_OBJECT: u32 = 21;
     pub const UNLOADING_GUEST_DRIVER: u32 = 47;
     pub const GET_GSP_STATIC_INFO: u32 = 65;
     pub const GSP_SET_SYSTEM_INFO: u32 = 72;

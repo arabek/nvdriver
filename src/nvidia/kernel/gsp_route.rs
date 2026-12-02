@@ -47,12 +47,14 @@ fn is_gsp_channel_class(class: u32) -> bool {
     matches!(class, 0xc46f | 0xc56f | 0xc86f | 0xc96f | 0xca6f)
 }
 
-/// Multi-generation GSP-RM GR compute / 3D classes (Turing through Blackwell).
+/// Multi-generation GSP-RM GR compute / 3D / 2D / I2M classes (Turing through Blackwell).
 #[inline]
 fn is_gsp_gr_class(class: u32) -> bool {
     matches!(
         class,
-        0xc5c0
+        0x902d
+            | 0xa140
+            | 0xc5c0
             | 0xc6c0
             | 0xc7c0
             | 0xc9c0
@@ -397,6 +399,13 @@ pub(crate) fn pre(
                 0,
             );
         }
+        // NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX (CPU-RM kernel-side)
+        0xc36f_010a if is_gsp_channel_class(m.class) && params.len() >= 4 => {
+            let idx = rd(params, 0);
+            let st = objs::set_work_submit_token_notif_index(g, client, object, idx);
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST: the ChIDs of the listed channels (nvdriver's adapter gives the handle
         // list as nested words and takes the ChIDs back in place); GA10x channels are the kernel side's
         0x0080_170d if m.class == 0x80 && params.len() >= 4 => {
@@ -460,7 +469,7 @@ pub(crate) fn pre(
         // (0x20801228: count, 58 inline { index, data }, route info at +472; 488 bytes)
         0x2080_1201 if params.len() >= 32 => {
             let n = rd(params, 0) as usize;
-            if n > 58 || nested.len() < n * 8 {
+            if n == 0 || n > 58 || nested.len() < n * 8 {
                 wr(top, 28, ST_INVALID_ARGUMENT);
                 return Some(0);
             }
@@ -484,6 +493,235 @@ pub(crate) fn pre(
                 status(r),
                 0,
             );
+            return Some(0);
+        }
+        // NV0080_CTRL_CMD_GR_GET_INFO (0x00801104): embedded user pointer `grInfoList` (16 bytes).
+        // Translate to inline V2 (`0x00801110` on Device, falling back to `0x20801228` on internal Subdevice).
+        0x0080_1104 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n == 0 || n > 58 || nested.len() < n * 8 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(488);
+            wr(v2, 0, n as u32);
+            for i in 0..n {
+                wr(v2, 4 + i * 8, rd(nested, i * 8));
+            }
+            let mut r = g.rm_control(client, object, 0x0080_1110, v2);
+            if r == Ok(ST_NOT_SUPPORTED) {
+                let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+                r = g.rm_control(ic, is, 0x2080_1228, v2);
+            }
+            if r == Ok(0) {
+                for i in 0..n {
+                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                }
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV0080_CTRL_CMD_GR_GET_CAPS (0x00801102): embedded user pointer `capsTbl` (23 bytes).
+        // Translate to inline V2 (`0x00801109` on Device, falling back to `0x20801227` on internal Subdevice).
+        0x0080_1102 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n != 23 || nested.len() < 23 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(48);
+            let mut r = g.rm_control(client, object, 0x0080_1109, v2);
+            if r == Ok(ST_NOT_SUPPORTED) {
+                let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+                r = g.rm_control(ic, is, 0x2080_1227, v2);
+            }
+            if r == Ok(0) {
+                fw::copy(&mut nested[..23], &v2[..23]);
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV0080_CTRL_CMD_FB_GET_CAPS (0x00801301): embedded user pointer `capsTbl` (3 bytes).
+        0x0080_1301 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n != 3 || nested.len() < 3 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(3);
+            let r = g.rm_control(client, object, 0x0080_1307, v2);
+            if r == Ok(0) {
+                fw::copy(&mut nested[..3], &v2[..3]);
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV0080_CTRL_CMD_FIFO_GET_CAPS (0x00801701): embedded user pointer `capsTbl` (2 bytes).
+        0x0080_1701 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n != 2 || nested.len() < 2 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(2);
+            let r = g.rm_control(client, object, 0x0080_1713, v2);
+            if r == Ok(0) {
+                fw::copy(&mut nested[..2], &v2[..2]);
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST (0x00800201): embedded user pointer `classList` (u32[]).
+        // When `classList == 0`, userspace is querying `numClasses` only.
+        0x0080_0201 if params.len() >= 16 => {
+            let ptr_is_null = rd(params, 8) == 0 && rd(params, 12) == 0;
+            let cap = rd(params, 0) as usize;
+            if !ptr_is_null && (cap == 0 || cap > 200 || nested.len() < cap * 4) {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(804);
+            let r = g.rm_control(client, object, 0x0080_0292, v2);
+            if r == Ok(0) {
+                let total = (rd(v2, 0) as usize).min(200);
+                if ptr_is_null {
+                    wr(params, 0, total as u32);
+                } else {
+                    let copy = total.min(cap);
+                    fw::copy(&mut nested[..copy * 4], &v2[4..4 + copy * 4]);
+                    wr(params, 0, copy as u32);
+                }
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_BUS_GET_INFO (0x20801802): embedded user pointer `busInfoList`.
+        0x2080_1802 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n == 0 || n > 52 || nested.len() < n * 8 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(420);
+            wr(v2, 0, n as u32);
+            for i in 0..n {
+                wr(v2, 4 + i * 8, rd(nested, i * 8));
+            }
+            let r = g.rm_control(client, object, 0x2080_1823, v2);
+            if r == Ok(0) {
+                for i in 0..n {
+                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                }
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_FB_GET_INFO (0x20801301): embedded user pointer `fbInfoList`.
+        // Translate to inline V2 (`0x20801303`, 1028 bytes) and patch client-VRAM heap stats.
+        0x2080_1301 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n == 0 || n > 128 || nested.len() < n * 8 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(1028);
+            wr(v2, 0, n as u32);
+            for i in 0..n {
+                wr(v2, 4 + i * 8, rd(nested, i * 8));
+            }
+            let r = g.rm_control(client, object, 0x2080_1303, v2);
+            if r == Ok(0) {
+                if let Err(st) = patch_fb_info_v2_heap(g, node, m.gpu, v2) {
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+                for i in 0..n {
+                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                }
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_GET_INFO (0x20800101): embedded user pointer `gpuInfoList`.
+        // Translate to inline V2 (`0x20800102`, 564 bytes).
+        0x2080_0101 if params.len() >= 16 => {
+            let n = rd(params, 0) as usize;
+            if n == 0 || n > 0x46 || nested.len() < n * 8 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(564);
+            wr(v2, 0, n as u32);
+            for i in 0..n {
+                wr(v2, 4 + i * 8, rd(nested, i * 8));
+            }
+            let r = g.rm_control(client, object, 0x2080_0102, v2);
+            if r == Ok(0) {
+                for i in 0..n {
+                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                }
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_GET_ENGINES (0x20800123): embedded user pointer `engineList` (u32[]).
+        // Translate to inline V2 (`0x20800170`, 340 bytes) + kernel_view().
+        // When `engineList == 0`, userspace is querying `engineCount` only.
+        0x2080_0123 if params.len() >= 16 => {
+            let ptr_is_null = rd(params, 8) == 0 && rd(params, 12) == 0;
+            let cap = rd(params, 0) as usize;
+            if !ptr_is_null && (cap == 0 || cap > 0x54 || nested.len() < cap * 4) {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let v2 = scratch(340);
+            let r = g.rm_control(client, object, 0x2080_0170, v2);
+            if r == Ok(0) {
+                objs::kernel_view(g, 0x2080_0170, v2);
+                let total = (rd(v2, 0) as usize).min(0x54);
+                if ptr_is_null {
+                    wr(params, 0, total as u32);
+                } else {
+                    let copy = total.min(cap);
+                    fw::copy(&mut nested[..copy * 4], &v2[4..4 + copy * 4]);
+                    wr(params, 0, copy as u32);
+                }
+            }
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST (0x20800124): embedded user pointer `classList`.
+        // Never forward raw userspace pointers to GSP-RM; answer via kernel-side fallback.
+        0x2080_0124 => return None,
+        // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 bytes): kernel-side RM control in 580.126.09
+        // (`subdeviceCtrlCmdCeGetCapsV2_VF`). Derive from GSP-RM's `0x20802a0a` (`CE_GET_ALL_CAPS`)
+        // shaped through `objs::kernel_view`.
+        0x2080_2a03 if params.len() >= 6 => {
+            let eng = rd(params, 0);
+            if !(9..19).contains(&eng) {
+                params[4] = 0;
+                params[5] = 0;
+                wr(top, 28, ST_NOT_SUPPORTED);
+                return Some(0);
+            }
+            let idx = (eng - 9) as usize;
+            let v2 = scratch(0x88);
+            let r = g.rm_control(client, object, 0x2080_2a0a, v2);
+            if r == Ok(0) {
+                objs::kernel_view(g, 0x2080_2a0a, v2);
+                let present = u64::from(rd(v2, 0x80)) | u64::from(rd(v2, 0x84)) << 32;
+                if present & (1u64 << idx) != 0 {
+                    params[4] = v2[2 * idx];
+                    params[5] = v2[2 * idx + 1];
+                    wr(top, 28, 0);
+                } else {
+                    params[4] = 0;
+                    params[5] = 0;
+                    wr(top, 28, ST_NOT_SUPPORTED);
+                }
+            } else {
+                wr(top, 28, status(r));
+            }
             return Some(0);
         }
         _ => {}
@@ -618,8 +856,89 @@ pub(crate) fn post(
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
+                    node.drop_failed_alloc(owner, client, object);
                     wr(top, st_off, st);
                 }
+            }
+        }
+        0x34 if top.len() >= 28 => {
+            if rd(top, 24) != 0 {
+                return;
+            }
+            let (dst_client, dst_parent, dst_object, src_client, src_object, flags) = (
+                rd(top, 0),
+                rd(top, 4),
+                rd(top, 8),
+                rd(top, 12),
+                rd(top, 16),
+                rd(top, 20),
+            );
+            let Some(src) = find(src_client, src_object) else {
+                return;
+            };
+            let Some(par) = find(dst_client, dst_parent) else {
+                return;
+            };
+            if src.gpu != par.gpu {
+                return;
+            }
+            let Some(g) = ga10x::get(src.gpu) else {
+                return;
+            };
+            let r = g.rm_dup_object(
+                dst_client, dst_parent, dst_object, src_client, src_object, flags,
+            );
+            trace(
+                b"dup (dst_client, dst_object, src_object, status)\0",
+                dst_client,
+                dst_object,
+                src_object,
+                err(r),
+            );
+            if r != Ok(0) {
+                node.drop_failed_alloc(owner, dst_client, dst_object);
+                wr(top, 24, status(r));
+                return;
+            }
+            let m = Mirror {
+                used: true,
+                gpu: src.gpu,
+                owner,
+                client: dst_client,
+                parent: dst_parent,
+                object: dst_object,
+                class: src.class,
+            };
+            if let Err(st) = record(g, m) {
+                let _ = g.rm_free(dst_client, dst_parent, dst_object);
+                node.drop_failed_alloc(owner, dst_client, dst_object);
+                wr(top, 24, st);
+                return;
+            }
+            if src.class == 0x90f1
+                && objs::vas_dup(g, src_client, src_object, dst_client, dst_object).is_err()
+            {
+                let _ = g.rm_free(dst_client, dst_parent, dst_object);
+                drop_subtree(None, src.gpu, dst_client, dst_object);
+                node.drop_failed_alloc(owner, dst_client, dst_object);
+                wr(top, 24, ST_NO_MEMORY);
+            }
+        }
+        0x57 if top.len() >= 0x40 => {
+            // NV_ESC_RM_MAP_MEMORY_DMA (NVOS46_PARAMETERS, 64 B):
+            // hClient +0, hDevice +4, hDma +8, hMemory +12, offset +16 (u64),
+            // length +24 (u64), flags +32, flags2 +36, kindOverride +40, pad +44,
+            // dmaOffset +48 (0x30, u64), status +56 (0x38).
+            if rd(top, 0x38) == 0 {
+                post_map_dma(node, top);
+            }
+        }
+        0x58 if top.len() >= 0x30 => {
+            // NV_ESC_RM_UNMAP_MEMORY_DMA (NVOS47_PARAMETERS, 48 B):
+            // hClient +0, hDevice +4, hDma +8, hMemory +12, flags +16, pad +20,
+            // dmaOffset +24 (0x18, u64), size +32 (0x20, u64), status +40 (0x28).
+            if rd(top, 0x28) == 0 {
+                post_unmap_dma(node, top);
             }
         }
         0x29 if top.len() >= 16 => {
@@ -648,13 +967,172 @@ pub(crate) fn post(
                 }
             }
         }
+        0x2a => {
+            // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002): arm non-stall engine
+            // interrupts on the channel's GA10x GPU when notifyIndices are bound.
+            if top.len() >= 32
+                && rd(top, 8) == 0x00da_0002
+                && rd(top, 28) == 0
+                && params.len() >= 8
+                && rd(params, 4) > 0
+            {
+                let client = rd(top, 0);
+                let h_channel = rd(params, 0);
+                if let Some(ch) = find(client, h_channel) {
+                    if let Some(g) = ga10x::get(ch.gpu) {
+                        crate::ga10x_events::arm(g);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
 
+/// Programs GPU MMU 4 KiB PTEs into the kernel-managed `FERMI_VASPACE_A` page tables after a
+/// successful `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on a GA10x+ GSP-RM GPU (Vulkan/OpenGL path).
+#[inline(never)]
+fn post_map_dma(node: &Node, top: &[u8]) {
+    let client = rd(top, 0);
+    let h_device = rd(top, 4);
+    let h_dma = rd(top, 8);
+    let h_memory = rd(top, 12);
+    let offset = u64::from(rd(top, 0x10)) | u64::from(rd(top, 0x14)) << 32;
+    let length = u64::from(rd(top, 0x18)) | u64::from(rd(top, 0x1c)) << 32;
+    let dma_offset = u64::from(rd(top, 0x30)) | u64::from(rd(top, 0x34)) << 32;
+    if length == 0 {
+        return;
+    }
+    let Some(dev) = find(client, h_device) else {
+        return;
+    };
+    let Some(g) = ga10x::get(dev.gpu) else {
+        return;
+    };
+    let h_vas = match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
+        _ => 0,
+    };
+    let Some(root) = objs::vas_root(g, client, h_vas) else {
+        return;
+    };
+    let (mem_h, ctx_off) = node.classes.resolve_memory_with_offset(client, h_memory);
+    let Some(mem) = node.classes.memory.find(client, mem_h) else {
+        return;
+    };
+    let total_off = offset.saturating_add(ctx_off);
+    match mem.backing {
+        nv_rs_core::rmapi::memory::Backing::Video {
+            offset: vram_base,
+            bytes,
+            ..
+        } => {
+            let map_len = length.min(bytes.saturating_sub(total_off));
+            trace(
+                b"map_dma VID (va, len, root_pfn, pa_pfn)\0",
+                dma_offset as u32,
+                map_len as u32,
+                (root >> 12) as u32,
+                ((vram_base + total_off) >> 12) as u32,
+            );
+            let mut off = 0u64;
+            while off < map_len {
+                if g.mem
+                    .map4k(root, dma_offset + off, vram_base + total_off + off, false)
+                    .is_err()
+                {
+                    break;
+                }
+                off += 0x1000;
+            }
+        }
+        nv_rs_core::rmapi::memory::Backing::System { pages, .. }
+        | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
+            let map_len = length.min(mem.size.saturating_sub(total_off));
+            let mut first_pa = 0u64;
+            let mut off = 0u64;
+            while off < map_len {
+                let page_idx = (total_off + off) >> 12;
+                let mut pa = 0u64;
+                if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, page_idx, &mut pa) } != 0 {
+                    break;
+                }
+                if off == 0 {
+                    first_pa = pa;
+                }
+                if g.mem.map4k(root, dma_offset + off, pa, true).is_err() {
+                    break;
+                }
+                off += 0x1000;
+            }
+            trace(
+                b"map_dma SYS (va, len, root_pfn, pa_pfn)\0",
+                dma_offset as u32,
+                map_len as u32,
+                (root >> 12) as u32,
+                (first_pa >> 12) as u32,
+            );
+        }
+        _ => return,
+    }
+    let _ = g.mem.tlb_invalidate(0);
+}
+
+/// Clears GPU MMU 4 KiB PTEs from the kernel-managed `FERMI_VASPACE_A` page tables after a
+/// successful `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`) on a GA10x+ GSP-RM GPU.
+#[inline(never)]
+fn post_unmap_dma(node: &Node, top: &[u8]) {
+    let client = rd(top, 0);
+    let h_device = rd(top, 4);
+    let h_dma = rd(top, 8);
+    let h_memory = rd(top, 12);
+    let dma_offset = u64::from(rd(top, 0x18)) | u64::from(rd(top, 0x1c)) << 32;
+    let req_size = u64::from(rd(top, 0x20)) | u64::from(rd(top, 0x24)) << 32;
+    let Some(dev) = find(client, h_device) else {
+        return;
+    };
+    let Some(g) = ga10x::get(dev.gpu) else {
+        return;
+    };
+    let (h_vas, range_len) = match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range }) => {
+            let len = range
+                .map(|r| r.last.saturating_sub(dma_offset).saturating_add(1))
+                .unwrap_or(0);
+            (space, len)
+        }
+        _ => (0, 0),
+    };
+    let Some(root) = objs::vas_root(g, client, h_vas) else {
+        return;
+    };
+    let mem_h = node.classes.resolve_memory_handle(client, h_memory);
+    let mem_len = node
+        .classes
+        .memory
+        .find(client, mem_h)
+        .map_or(0, |m| m.size);
+    let unmap_len = if req_size != 0 {
+        req_size
+    } else if range_len != 0 && mem_len != 0 {
+        range_len.min(mem_len)
+    } else {
+        mem_len
+    };
+    if unmap_len == 0 {
+        return;
+    }
+    let mut off = 0u64;
+    while off < unmap_len {
+        g.mem.unmap4k(root, dma_offset + off);
+        off += 0x1000;
+    }
+    let _ = g.mem.tlb_invalidate(0);
+}
+
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
 fn gsp_only(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0x2081)
+    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x9096)
         || is_gsp_channel_class(class)
         || is_gsp_gr_class(class)
         || is_gsp_copy_class(class)
@@ -765,8 +1243,8 @@ fn post_alloc(
             }
             Some(0)
         }
-        // Channel group, context share, channel, compute/3D and copy objects: GSP-RM's, with the kernel-side parts.
-        c if matches!(c, 0xa06c | 0x9067)
+        // Channel group, context share, channel, compute/3D/2D/I2M, copy and SW display objects: GSP-RM's, with the kernel-side parts.
+        c if matches!(c, 0xa06c | 0x9067 | 0x9072)
             || is_gsp_channel_class(c)
             || is_gsp_gr_class(c)
             || is_gsp_copy_class(c) =>
@@ -816,38 +1294,64 @@ fn post_alloc(
             }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
-        // Events (NV01_EVENT_OS_EVENT) and the debugger (GT200_DEBUGGER) below GSP-RM objects: forwarded as NVIDIA's
-        // kernel side does (an event's OS-event pointer stays kernel-side: data 0). An event GSP-RM refuses keeps
+        // Events (NV01_EVENT / NV01_EVENT_OS_EVENT) and the debugger (GT200_DEBUGGER) below GSP-RM objects:
+        // forwarded as NVIDIA's kernel side does (an event's OS-event pointer stays kernel-side: data 0).
+        // `NV01_EVENT` (0x05) names its concrete event class (typically 0x79) in `params[8..12]`, just as
+        // `rmapiFixupAllocParams` resolves before dispatching to GSP-RM. An event GSP-RM refuses keeps
         // nvdriver's own answer.
-        0x79 | 0x83de => {
+        0x05 | 0x79 | 0x83de => {
+            let is_event = class != 0x83de;
+            let eff_class = if class == 0x05 && params.len() >= 12 {
+                let inner = rd(params, 8);
+                if inner != 0 {
+                    inner
+                } else {
+                    0x79
+                }
+            } else {
+                class
+            };
             let par = find(client, parent)?;
             let g = ga10x::get(par.gpu)?;
             // a non-stall event on the subdevice (GR0, CE..): the GPU's interrupts go on
-            if class == 0x79 && par.class == 0x2080 && rd(params, 12) & 0x0800_0000 != 0 {
+            if is_event && par.class == 0x2080 && rd(params, 12) & 0x0800_0000 != 0 {
                 crate::ga10x_events::arm(g);
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
             fw::copy(p, &params[..len]);
-            if class == 0x79 && len >= 0x18 {
+            if is_event && len >= 0x18 {
+                if rd(p, 4) == 0 {
+                    wr(p, 4, parent);
+                }
                 wr(p, 0x10, 0);
                 wr(p, 0x14, 0);
             }
-            let r = g.rm_alloc(client, parent, object, class, p);
+            let r = g.rm_alloc(client, parent, object, eff_class, p);
             trace(
                 b"alloc event / debugger (client, object, class, status)\0",
                 client,
                 object,
-                class,
+                eff_class,
                 err(r),
             );
             if r != Ok(0) {
-                return Some(if class == 0x79 { 0 } else { status(r) });
+                return Some(if is_event { 0 } else { status(r) });
             }
-            Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
+            Some(
+                record(
+                    g,
+                    Mirror {
+                        class: eff_class,
+                        ..mirror(par.gpu)
+                    },
+                )
+                .err()
+                .unwrap_or(0),
+            )
         }
-        // pure GSP-side objects below a mirrored subdevice: NV2081_BINAPI
-        0x2081 => {
+        // pure GSP-side objects below a mirrored subdevice: NV2081_BINAPI, GF100_ZBC_CLEAR
+        0x2081 | 0x9096 => {
             let sub = find(client, parent)?;
             let g = ga10x::get(sub.gpu)?;
             let p = scratch(params.len().min(256));
@@ -919,11 +1423,9 @@ fn channel(
     p: &mut [u8],
 ) -> Result<u32, i32> {
     let userd_off = u64::from(rd(p, 0x40)) | u64::from(rd(p, 0x44)) << 32;
-    let userd = node
-        .classes
-        .memory
-        .find(client, rd(p, 0x20))
-        .map(|m| m.backing);
+    let userd_h = node.classes.resolve_memory_handle(client, rd(p, 0x20));
+    wr(p, 0x20, userd_h);
+    let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
     let userd_pa = match userd {
         Some(nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. })
             if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) =>
@@ -932,10 +1434,15 @@ fn channel(
         }
         _ => return Ok(ST_INVALID_ARGUMENT),
     };
+    let (err_h, err_off) = node.classes.resolve_memory_with_offset(client, rd(p, 0));
+    wr(p, 0, err_h);
     let (mut err_pa, mut err_token) = (0u64, 0u64);
-    if let Some(m) = node.classes.memory.find(client, rd(p, 0)) {
+    if let Some(m) = node.classes.memory.find(client, err_h) {
         if let nv_rs_core::rmapi::memory::Backing::System { pages, .. } = m.backing {
-            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, 0, &mut err_pa) } == 0 {
+            let page_idx = err_off >> 12;
+            let page_off = err_off & 0xfff;
+            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, page_idx, &mut err_pa) } == 0 {
+                err_pa += page_off;
                 err_token = pages;
             } else {
                 err_pa = 0;
@@ -949,7 +1456,9 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
-    objs::channel_alloc(g, client, parent, object, class, p, userd_pa, err_pa, err_token)
+    objs::channel_alloc(
+        g, client, parent, object, class, p, userd_pa, err_pa, err_token, err_off,
+    )
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {

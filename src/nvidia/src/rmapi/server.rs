@@ -273,6 +273,22 @@ const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
     param_size: 16,
     handler: 0,
 };
+const SYNTH_CMD_2080_1301: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_1301,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
+    handler: 0,
+};
+const SYNTH_CMD_2080_0101: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_0101,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
+    handler: 0,
+};
 
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
@@ -288,6 +304,8 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     match cmd {
         0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
         0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
+        0x2080_1301 => Some(&SYNTH_CMD_2080_1301),
+        0x2080_0101 => Some(&SYNTH_CMD_2080_0101),
         _ => None,
     }
 }
@@ -1230,13 +1248,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
+            client::CMD_SYSTEM_CPU_INFO => client::system_cpu_info(params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
             client::CMD_ID_INFO => client::id_info(system, params),
+            client::CMD_DEVICE_IDS => client::device_ids(system, params),
             client::CMD_ID_INFO_V2 => client::id_info_v2(system, params),
             client::CMD_PROBED_IDS => client::probed_ids(system, params),
             client::CMD_ATTACH_IDS => client::attach_ids(system, params),
             client::CMD_ACTIVE_DEVICE_IDS => client::active_device_ids(system, params),
+            client::CMD_GSYNC_ATTACHED_IDS => client::gsync_attached_ids(params),
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),

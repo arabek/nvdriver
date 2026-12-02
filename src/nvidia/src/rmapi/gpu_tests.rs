@@ -3079,15 +3079,13 @@ fn wave7_all_remaining_rm_escapes_and_unknown_alloc_memory_class() {
     let (rc, top) = escape_call(&mut node, &diag_admin, &diag, &mut Vec::new());
     assert_eq!((rc, word(&top, 4)), (0, status::NOT_SUPPORTED.0));
 
-    // 6. Legacy escapes 0x32, 0x33, 0x37, 0x38, 0x39, 0x54, 0x59 return NOT_SUPPORTED at exact status_offset.
+    // 6. Legacy escapes 0x32, 0x33, 0x37, 0x38, 0x39 return NOT_SUPPORTED at exact status_offset.
     for &(esc, sz, ctl_node, st_off) in &[
         (escape::RM_CONFIG_GET, 0x14usize, false, 0x10usize),
         (escape::RM_CONFIG_SET, 0x18, false, 0x14),
         (escape::RM_CONFIG_GET_EX, 0x20, false, 0x18),
         (escape::RM_CONFIG_SET_EX, 0x20, false, 0x18),
         (escape::RM_I2C_ACCESS, 0x20, false, 0x18),
-        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38, true, 0x30),
-        (escape::RM_BIND_CONTEXT_DMA, 0x10, true, 0x0c),
     ] {
         let mut req = std::vec![0u8; sz];
         req[0..4].copy_from_slice(&client.to_le_bytes());
@@ -3102,6 +3100,295 @@ fn wave7_all_remaining_rm_escapes_and_unknown_alloc_memory_class() {
             (esc, 0, status::NOT_SUPPORTED.0)
         );
     }
+
+    // 7. ContextDma escapes 0x54 (RM_ALLOC_CONTEXT_DMA2) and 0x59 (RM_BIND_CONTEXT_DMA) validate
+    //    their memory / ctx_dma handles and return OBJECT_NOT_FOUND when zero/absent.
+    for &(esc, sz, st_off) in &[
+        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38usize, 0x30usize),
+        (escape::RM_BIND_CONTEXT_DMA, 0x10, 0x0c),
+    ] {
+        let mut req = std::vec![0u8; sz];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        let c = Call {
+            caller: caller(0x7001, false, 1),
+            escape: esc,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(&mut node, &c, &req, &mut Vec::new());
+        assert_eq!(
+            (esc, rc, word(&top, st_off)),
+            (esc, 0, status::OBJECT_NOT_FOUND.0)
+        );
+    }
+}
+
+#[test]
+fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
+    use super::client;
+    use super::memory;
+
+    let alloc_obj = |node: &mut Node,
+                     who: Caller,
+                     h_root: u32,
+                     h_parent: u32,
+                     h_new: u32,
+                     class: u32,
+                     params: &[u8]|
+     -> u32 {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&h_root.to_le_bytes());
+        req[4..8].copy_from_slice(&h_parent.to_le_bytes());
+        req[8..12].copy_from_slice(&h_new.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !params.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut p = params.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut p);
+        assert_eq!(rc, 0);
+        word(&top, 40)
+    };
+
+    let ctrl_call = |node: &mut Node,
+                     who: Caller,
+                     h_client: u32,
+                     h_obj: u32,
+                     cmd: u32,
+                     params: &mut [u8]|
+     -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&h_client.to_le_bytes());
+        req[4..8].copy_from_slice(&h_obj.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        if !params.is_empty() {
+            req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut p = params.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut p);
+        assert_eq!(rc, 0);
+        params.copy_from_slice(&p[..params.len()]);
+        word(&top, 28)
+    };
+
+    let setup = |boot0: u32| -> (Node, u32, u32, u32) {
+        let mut node = Node::new();
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(boot0, 0x25a2_10de, 0x10de_25a2, 0xa1);
+        facts.video = Some(memory::VideoRegion {
+            base: 0x0100_0000,
+            last: 0x0fff_ffff,
+        });
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpus.open(0).unwrap();
+        let c = caller(0x9001, false, 1);
+        let cl = root(&mut node, &c);
+        let dev = 0xbeef_0001u32;
+        assert_eq!(
+            alloc_obj(&mut node, c, cl, cl, dev, CLASS_DEVICE, &[0u8; 56]),
+            status::OK.0
+        );
+        let sub = 0xbeef_0002u32;
+        assert_eq!(
+            alloc_obj(&mut node, c, cl, dev, sub, CLASS_SUBDEVICE, &[0u8; 4]),
+            status::OK.0
+        );
+        (node, cl, dev, sub)
+    };
+
+    // 1. VOLTA_USERMODE_A (0xc361) maps BAR0+0x81_0000 on Volta vs BAR0+0xbb_0000 on Ampere GSP-RM.
+    {
+        let (mut v_node, v_cl, _, v_sub) = setup(0x1400_00a1); // GV100
+        let (mut a_node, a_cl, _, a_sub) = setup(0x1770_00a1); // GA107
+        let c = caller(0x9001, false, 1);
+        assert_eq!(
+            alloc_obj(
+                &mut v_node,
+                c,
+                v_cl,
+                v_sub,
+                0xc361_0001,
+                memory::CLASS_USERMODE,
+                &[]
+            ),
+            status::OK.0
+        );
+        assert_eq!(
+            alloc_obj(
+                &mut a_node,
+                c,
+                a_cl,
+                a_sub,
+                0xc361_0001,
+                memory::CLASS_USERMODE,
+                &[]
+            ),
+            status::OK.0
+        );
+        let v_mem = v_node.classes.memory.find(v_cl, 0xc361_0001).unwrap();
+        let a_mem = a_node.classes.memory.find(a_cl, 0xc361_0001).unwrap();
+        match v_mem.backing {
+            memory::Backing::Register { offset, .. } => assert_eq!(offset, 0x81_0000),
+            other => panic!("expected Register backing on GV100, got {other:?}"),
+        }
+        match a_mem.backing {
+            memory::Backing::Register { offset, .. } => assert_eq!(offset, 0xbb_0000),
+            other => panic!("expected Register backing on GA107, got {other:?}"),
+        }
+    }
+
+    // 2. Root controls 0x102 (CPU_INFO), 0x204 (DEVICE_IDS), 0x301 (GSYNC_ATTACHED_IDS).
+    let (mut node, cl, dev, sub) = setup(0x1770_00a1);
+    let c = caller(0x9001, false, 1);
+    let mut cpu_info = [0u8; 108];
+    assert_eq!(
+        ctrl_call(
+            &mut node,
+            c,
+            cl,
+            cl,
+            client::CMD_SYSTEM_CPU_INFO,
+            &mut cpu_info
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&cpu_info, 0), 3);
+    assert!(word(&cpu_info, 0x18) >= 1);
+
+    let mut dev_ids = [0u8; 4];
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, cl, client::CMD_DEVICE_IDS, &mut dev_ids),
+        status::OK.0
+    );
+    assert_eq!(word(&dev_ids, 0), 1);
+
+    let mut gsync = [0u8; 16];
+    assert_eq!(
+        ctrl_call(
+            &mut node,
+            c,
+            cl,
+            cl,
+            client::CMD_GSYNC_ATTACHED_IDS,
+            &mut gsync
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&gsync, 0), 0xffff_ffff);
+    assert_eq!(word(&gsync, 12), 0xffff_ffff);
+
+    // 3. NV_ESC_RM_VID_HEAP_CONTROL (0x4a): ALLOC_SIZE.
+    let mut heap = [0u8; 0xb8];
+    let mem_h = 0x5000_0001u32;
+    heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    heap[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    heap[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+    heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    heap[0x2c..0x30].copy_from_slice(&mem_h.to_le_bytes()); // hMemory
+    heap[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes()); // FLAG_HANDLE_PROVIDED
+    heap[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes()); // size = 64 KiB
+    let heap_call = Call {
+        caller: c,
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &heap_call, &heap, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x14)), (0, status::OK.0));
+    assert!(node.classes.memory.find(cl, mem_h).is_some());
+
+    // 4. NV_ESC_RM_ALLOC_CONTEXT_DMA2 (0x54) + NV_ESC_RM_BIND_CONTEXT_DMA (0x59).
+    let ctx_h = 0x5000_0002u32;
+    let mut ctx_req = [0u8; 0x38];
+    ctx_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    ctx_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    ctx_req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+    ctx_req[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes()); // NV01_CONTEXT_DMA
+    ctx_req[0x18..0x1c].copy_from_slice(&mem_h.to_le_bytes()); // hMemory (+24)
+    ctx_req[0x20..0x28].copy_from_slice(&0x1000u64.to_le_bytes()); // offset (+32)
+    ctx_req[0x28..0x30].copy_from_slice(&0x0fffu64.to_le_bytes()); // limit (+40)
+    let ctx_call = Call {
+        caller: c,
+        escape: escape::RM_ALLOC_CONTEXT_DMA2,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &ctx_call, &ctx_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x30)), (0, status::OK.0));
+    assert_eq!(
+        node.classes.resolve_memory_with_offset(cl, ctx_h),
+        (mem_h, 0x1000)
+    );
+
+    let mut bind_req = [0u8; 0x10];
+    bind_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    bind_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    bind_req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+    let bind_call = Call {
+        caller: c,
+        escape: escape::RM_BIND_CONTEXT_DMA,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &bind_call, &bind_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x0c)), (0, status::OK.0));
+
+    // 5. NV_SEMAPHORE_SURFACE (0xda) BIND_CHANNEL / UNBIND_CHANNEL + NV_MEMORY_MAPPER (0xfe).
+    let sem_h = 0x5000_0003u32;
+    let mut sem_p = [0u8; 16];
+    sem_p[0..4].copy_from_slice(&mem_h.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            sub,
+            sem_h,
+            CLASS_SEMAPHORE_SURFACE,
+            &sem_p
+        ),
+        status::OK.0
+    );
+    let mut bind_ch = [0u8; 40];
+    bind_ch[0..4].copy_from_slice(&dev.to_le_bytes());
+    bind_ch[4..8].copy_from_slice(&1u32.to_le_bytes());
+    bind_ch[8..12].copy_from_slice(&12u32.to_le_bytes()); // NV2080_NOTIFIERS_GR0
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::OK.0
+    );
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0006, &mut bind_ch),
+        status::OK.0
+    );
+    bind_ch[4..8].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::INVALID_PARAMETER.0
+    );
+    bind_ch[0..4].copy_from_slice(&0xdead_0000u32.to_le_bytes());
+    bind_ch[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::INVALID_OBJECT_HANDLE.0
+    );
+
+    let mapper_h = 0x5000_0004u32;
+    let mut mapper_p = [0u8; 24];
+    mapper_p[0..4].copy_from_slice(&sem_h.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, sub, mapper_h, 0x00fe, &mapper_p),
+        status::OK.0
+    );
 }
 
 #[test]
@@ -3299,6 +3586,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
         .unwrap();
     node.classes
@@ -3313,6 +3601,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
         .unwrap();
     let mut ctrl_gv = [0u8; 32];
