@@ -34,12 +34,43 @@ NV_RS_DRM_DRV_H := $(srctree)/include/drm/drm_drv.h
 ifeq ($(shell grep -q 'const char \*date;' $(NV_RS_DRM_DRV_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_DRIVER_DATE
 endif
+ifeq ($(shell test -f $(srctree)/include/linux/aperture.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_LINUX_APERTURE_H
+endif
+ifeq ($(shell test -f $(srctree)/include/drm/drm_aperture.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_APERTURE_H
+endif
+ifeq ($(shell test -f $(srctree)/include/drm/clients/drm_client_setup.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H
+endif
+ifeq ($(shell test -f $(srctree)/include/drm/drm_client_setup.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CLIENT_SETUP_H
+endif
+ifeq ($(shell test -f $(srctree)/include/drm/drm_fbdev_ttm.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_TTM_H
+endif
+ifeq ($(shell test -f $(srctree)/include/drm/drm_fbdev_generic.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_GENERIC_H
+endif
+NV_RS_DRM_MODE_CFG_H := $(srctree)/include/drm/drm_mode_config.h
+ifeq ($(shell grep -A4 '\*fb_create' $(NV_RS_DRM_MODE_CFG_H) 2>/dev/null | grep -q 'drm_format_info' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
+endif
+NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
+ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_IOSYS_MAP
+endif
+NV_RS_DRM_EDID_H := $(srctree)/include/drm/drm_edid.h
+ifeq ($(shell grep -q 'drm_edid_read_custom' $(NV_RS_DRM_EDID_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_EDID_READ_CUSTOM
+endif
 obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
 ifneq ($(CONFIG_DRM),)
 obj-m += nvidia_rs_drm.o
 endif
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o
+CFLAGS_nvidia-drm/nvidia_rs_drm.o := -I$(src)/nvidia-modeset
 nvidia_rs_peermem-y := nvidia-peermem/nvidia_rs_peermem.o
 nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/ga10x_adapter.o nvidia/dma_adapter.o nvidia/dmabuf_p2p.o nvidia/hwmon_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
 # Record Kbuild command metadata for modpost, as with shipped binary objects.
