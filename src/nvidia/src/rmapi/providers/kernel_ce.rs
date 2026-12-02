@@ -162,7 +162,7 @@ impl CeMapping {
                     .iter_mut()
                     .zip(&values[..pce_count])
                 {
-                    if val >> 20 != 0xbad {
+                    if val != u32::MAX && val >> 20 != 0xbad {
                         *dst = if (val & 0xf) < max_lce {
                             val
                         } else {
@@ -172,7 +172,7 @@ impl CeMapping {
                     }
                 }
                 for (dst, &val) in mapping.grce.iter_mut().zip(&values[PCE_COUNT..]) {
-                    if val >> 20 != 0xbad {
+                    if val != u32::MAX && val >> 20 != 0xbad {
                         *dst = val;
                         any_valid = true;
                     }
@@ -355,6 +355,12 @@ mod tests {
         let gp102 = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &gp102_regs).unwrap();
         assert_eq!((!gp102.stubbed()) & 0x1ff, 0x0f);
         assert!(gp102.grce_shared(0) && gp102.grce_shared(1));
+
+        // Bus-loss (0xffff_ffff) on Pascal must not treat GRCE_SHARED as valid live hardware.
+        let bus_lost = [u32::MAX; PCE_COUNT + GRCE_COUNT];
+        let gp102_fallback =
+            CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &bus_lost).unwrap();
+        assert_eq!((!gp102_fallback.stubbed()) & 0x1ff, 0x0f);
 
         // Volta (GV100) still fails closed on any 0xbad register word.
         assert!(CeMapping::from_registers_for_arch([0x140, 0, 0xa1], &gp102_regs).is_none());
