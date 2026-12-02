@@ -927,6 +927,7 @@ fn video_request<A: RmAlloc>(
         let mut first_base = 0u64;
         let mut head_id = 0u32;
         let mut tail_idx: Option<usize> = None;
+        let mut next_slot_hint = 0usize;
         let mut alloc_err: Option<NvStatus> = None;
         free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
             let (start_min, span) = aligned_free_span(low, high, frame_page)?;
@@ -948,10 +949,11 @@ fn video_request<A: RmAlloc>(
                     return Some(());
                 }
             }
-            let Some(slot_idx) = scatters_ref.alloc_slot() else {
+            let Some(slot_idx) = scatters_ref.alloc_slot_from(next_slot_hint) else {
                 alloc_err = Some(status::INSUFFICIENT_RESOURCES);
                 return Some(());
             };
+            next_slot_hint = slot_idx + 1;
             let Some(slot_id) = u32::try_from(slot_idx + 1).ok() else {
                 alloc_err = Some(status::INSUFFICIENT_RESOURCES);
                 return Some(());
@@ -997,7 +999,13 @@ fn video_request<A: RmAlloc>(
         }
         if fixed {
             // The part of a fixed offset below the alignment comes off the size.
-            params.size -= params.offset % params.alignment;
+            let align_pad = params.offset % params.alignment;
+            let adjusted = params
+                .size
+                .checked_sub(align_pad)
+                .filter(|&sz| sz != 0)
+                .ok_or(status::INVALID_ARGUMENT)?;
+            params.size = adjusted;
         }
         // SMMU_ON_GPU ENABLE (attr2 9:8) is refused at the very end.
         if params.attr2 >> 8 & 3 == 2 {
@@ -2726,6 +2734,21 @@ mod tests {
         let mut fail_blk = make_video_block(0x0060_0000, 3, FLAG_LAZY, 0);
         assert_eq!(
             table.video_alloc(3, &mut fail_blk, &region),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(table.scatter_segment_count(), 0);
+
+        // Fixed NONCONTIGUOUS request whose alignment adjustment (offset % alignment) >= size
+        // must return INVALID_ARGUMENT without underflowing `params.size` or leaking scatter slots.
+        let mut fixed_underflow = make_video_block(0x1000, 1, FLAG_FIXED | FLAG_ALIGNMENT_FORCE, 0);
+        // Set PAGE_SIZE = 4 KiB (attr bits 24:23 = 1 -> 1 << 23), alignment = 64 KiB, offset = 8 KiB.
+        let attr_with_4k =
+            u32::from_le_bytes(fixed_underflow[8..12].try_into().unwrap()) | (1 << 23);
+        fixed_underflow[8..12].copy_from_slice(&attr_with_4k.to_le_bytes());
+        fixed_underflow[0x30..0x38].copy_from_slice(&0x1_0000u64.to_le_bytes()); // alignment = 64 KiB
+        fixed_underflow[0x38..0x40].copy_from_slice(&0x2000u64.to_le_bytes()); // offset = 8 KiB
+        assert_eq!(
+            table.video_alloc(3, &mut fixed_underflow, &region),
             Err(status::INVALID_ARGUMENT)
         );
         assert_eq!(table.scatter_segment_count(), 0);

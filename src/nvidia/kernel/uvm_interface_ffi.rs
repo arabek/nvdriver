@@ -1454,17 +1454,39 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         u64::from(obj_kind)
                     };
                     if is_video {
+                        if let Some(alloc_page_size) =
+                            crate::rmapi_node::lookup_video_page_size(user_client, user_obj)
+                        {
+                            if alloc_page_size != 0 && page_size > alloc_page_size {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                        }
+                        let map_bytes = to_write * page_size;
+                        // Preflight every segment before writing any PTE so a rejected
+                        // segment never leaves partially written entries in `pte_buf`.
                         if let Err(st) = crate::rmapi_node::visit_video_range(
                             user_client,
                             user_obj,
                             offset,
-                            to_write * page_size,
+                            map_bytes,
                             |seg_delta, seg_phys, seg_len| {
                                 if !seg_delta.is_multiple_of(page_size)
                                     || !seg_len.is_multiple_of(page_size)
+                                    || !seg_phys.is_multiple_of(page_size)
                                 {
                                     return Err(NvStatus::INVALID_ARGUMENT);
                                 }
+                                Ok(())
+                            },
+                        ) {
+                            return st.0;
+                        }
+                        if let Err(st) = crate::rmapi_node::visit_video_range(
+                            user_client,
+                            user_obj,
+                            offset,
+                            map_bytes,
+                            |seg_delta, seg_phys, seg_len| {
                                 let start_idx = seg_delta / page_size;
                                 let count = seg_len / page_size;
                                 for j in 0..count {
@@ -1551,17 +1573,39 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                     crate::rmapi_node::lookup_memory(user_client, user_obj)
                 {
                     if is_video {
+                        if let Some(alloc_page_size) =
+                            crate::rmapi_node::lookup_video_page_size(user_client, user_obj)
+                        {
+                            if alloc_page_size != 0 && page_size > alloc_page_size {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                        }
+                        let map_bytes = to_write * page_size;
+                        // Preflight every segment before writing any physical address so a
+                        // rejected segment never leaves partial output in `phys_buf`.
                         if let Err(st) = crate::rmapi_node::visit_video_range(
                             user_client,
                             user_obj,
                             offset,
-                            to_write * page_size,
+                            map_bytes,
                             |seg_delta, seg_phys, seg_len| {
                                 if !seg_delta.is_multiple_of(page_size)
                                     || !seg_len.is_multiple_of(page_size)
+                                    || !seg_phys.is_multiple_of(page_size)
                                 {
                                     return Err(NvStatus::INVALID_ARGUMENT);
                                 }
+                                Ok(())
+                            },
+                        ) {
+                            return st.0;
+                        }
+                        if let Err(st) = crate::rmapi_node::visit_video_range(
+                            user_client,
+                            user_obj,
+                            offset,
+                            map_bytes,
+                            |seg_delta, seg_phys, seg_len| {
                                 let start_idx = seg_delta / page_size;
                                 let count = seg_len / page_size;
                                 for j in 0..count {

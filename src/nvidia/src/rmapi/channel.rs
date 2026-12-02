@@ -599,6 +599,10 @@ pub trait Engine {
     ) -> NvStatus {
         status::OK
     }
+
+    /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
+    /// (used to roll back partial scatter DMA mappings when a later segment fails).
+    fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into

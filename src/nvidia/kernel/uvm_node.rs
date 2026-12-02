@@ -414,7 +414,13 @@ fn map_peer_bar1(
                     cur += PAGE_2M;
                     continue;
                 }
-                HugeMapResult::NoMemory => return status::NO_MEMORY,
+                HugeMapResult::NoMemory => {
+                    if cur > 0 {
+                        tree.unmap_range(base, cur);
+                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    }
+                    return status::NO_MEMORY;
+                }
                 HugeMapResult::HasSubtable => {}
             }
         }
@@ -426,6 +432,10 @@ fn map_peer_bar1(
             false,
             mmu_v2::PTE_KIND_PITCH,
         ) {
+            if cur > 0 {
+                tree.unmap_range(base, cur);
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            }
             return status::NO_MEMORY;
         }
         cur += PAGE_4K;
@@ -754,8 +764,59 @@ impl Backend for KernelUvmBackend {
             u64::from(obj_pte_kind)
         };
         if is_video {
+            if (base & (PAGE_4K - 1)) != 0
+                || (offset & (PAGE_4K - 1)) != 0
+                || (length & (PAGE_4K - 1)) != 0
+            {
+                return Ok(status::INVALID_ARGUMENT);
+            }
             let mut peer_id: Option<u8> = None;
+            // Preflight all segments before writing any PTE: reject unaligned segments and
+            // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
+            // leave an earlier BAR1/P2P prefix mapped on this GPU.
+            let preflight = unsafe {
+                rmapi_node::visit_video_range(
+                    memory.client,
+                    memory.object,
+                    offset,
+                    length,
+                    |cur, seg_phys, seg_len| {
+                        if (cur & (PAGE_4K - 1)) != 0
+                            || (seg_phys & (PAGE_4K - 1)) != 0
+                            || (seg_len & (PAGE_4K - 1)) != 0
+                        {
+                            return Err(status::INVALID_ARGUMENT);
+                        }
+                        if is_peer_vram {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if crate::gsp_route::ga10x_peer_bar1(
+                                tree.gpu_id,
+                                mem_gpu_id,
+                                seg_phys,
+                                seg_len,
+                            )
+                            .is_some()
+                            {
+                                return Ok(());
+                            }
+                            if peer_id.is_none() {
+                                let Some(pid) =
+                                    rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)
+                                else {
+                                    return Err(status::INVALID_STATE);
+                                };
+                                peer_id = Some(pid);
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+            };
+            if let Err(st) = preflight {
+                return Ok(st);
+            }
             let mut wrote_non_bar1 = false;
+            let mut mapped_bytes = 0u64;
             let map_res = unsafe {
                 rmapi_node::visit_video_range(
                     memory.client,
@@ -774,22 +835,16 @@ impl Backend for KernelUvmBackend {
                                 seg_len,
                             ) {
                                 let st = map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
-                                return if st == status::OK { Ok(()) } else { Err(st) };
+                                return if st == status::OK {
+                                    mapped_bytes = mapped_bytes.saturating_add(seg_len);
+                                    Ok(())
+                                } else {
+                                    Err(st)
+                                };
                             }
                         }
                         let pid = if is_peer_vram {
-                            match peer_id {
-                                Some(pid) => pid,
-                                None => {
-                                    let Some(pid) =
-                                        rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)
-                                    else {
-                                        return Err(status::INVALID_STATE);
-                                    };
-                                    peer_id = Some(pid);
-                                    pid
-                                }
-                            }
+                            peer_id.ok_or(status::INVALID_STATE)?
                         } else {
                             0
                         };
@@ -810,6 +865,7 @@ impl Backend for KernelUvmBackend {
                                 match tree.write_pte_2m(va, pte) {
                                     HugeMapResult::Mapped => {
                                         seg_off += PAGE_2M;
+                                        mapped_bytes = mapped_bytes.saturating_add(PAGE_2M);
                                         continue;
                                     }
                                     HugeMapResult::NoMemory => return Err(status::NO_MEMORY),
@@ -827,12 +883,17 @@ impl Backend for KernelUvmBackend {
                                 return Err(status::NO_MEMORY);
                             }
                             seg_off += PAGE_4K;
+                            mapped_bytes = mapped_bytes.saturating_add(PAGE_4K);
                         }
                         Ok(())
                     },
                 )
             };
             if let Err(st) = map_res {
+                if mapped_bytes > 0 {
+                    tree.unmap_range(base, mapped_bytes);
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                }
                 return Ok(st);
             }
             if wrote_non_bar1 {

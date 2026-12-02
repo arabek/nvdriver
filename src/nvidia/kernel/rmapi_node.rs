@@ -410,6 +410,22 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
     }
 }
 
+/// Returns the allocation page size (in bytes) of a `0x40` video memory object.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<u64> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let obj = (&*ptr).classes.memory.find(client, handle)?;
+        match obj.backing {
+            nv_rs_core::rmapi::memory::Backing::Video { page, .. } => Some(page),
+            _ => None,
+        }
+    }
+}
+
 /// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
 /// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
 #[cfg(not(nv_rs_edu_guest))]

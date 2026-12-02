@@ -895,6 +895,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     );
                 }
                 Backing::Video { pte_kind, .. } => {
+                    if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || (map_len & 0xfff) != 0 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    if let Err(st) = self.classes.memory.visit_video_range(
+                        &mem,
+                        mem_offset,
+                        map_len,
+                        |cur, phys, chunk| {
+                            if (cur & 0xfff) != 0 || (phys & 0xfff) != 0 || (chunk & 0xfff) != 0 {
+                                Err(status::INVALID_ARGUMENT)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    ) {
+                        return st;
+                    }
+                    let mut mapped_bytes = 0u64;
                     return match self.classes.memory.visit_video_range(
                         &mem,
                         mem_offset,
@@ -908,6 +926,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 pte_kind,
                             );
                             if st == status::OK {
+                                mapped_bytes = mapped_bytes.saturating_add(chunk);
                                 Ok(())
                             } else {
                                 Err(st)
@@ -915,7 +934,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         },
                     ) {
                         Ok(()) => status::OK,
-                        Err(st) => st,
+                        Err(st) => {
+                            if mapped_bytes > 0 {
+                                engine.unmap_default_vram(gpu, va, mapped_bytes);
+                            }
+                            st
+                        }
                     };
                 }
                 _ => {}

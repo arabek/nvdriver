@@ -160,8 +160,10 @@ def main():
     check_cu(cuda.cuMemAlloc_v2(ctypes.byref(big), scatter_size), "cuMemAlloc scatter")
     print(f"SCATTER_ALLOC_OK va=0x{big.value:x} size={scatter_size // (1024 * 1024)}MiB")
 
-    # Verify H2D + D2H across start, pre-boundary, straddling boundary (chunk - 32 KiB .. +32 KiB),
-    # post-boundary, and end of the scattered allocation.
+    # Verify H2D + D2H across start, around nominal `chunk` split (chunk - 32 KiB .. +32 KiB),
+    # and end of the scattered allocation. (Without querying RM physical segment diagnostics,
+    # the exact physical join offset depends on initial free-space layout, so we report
+    # end-to-end transfer & compute integrity across the fragmented allocation.)
     probe_bytes = 64 * 1024
     probe_u32 = probe_bytes // 4
     offsets = [
@@ -180,18 +182,18 @@ def main():
         if rx.raw != tx.raw:
             raise RuntimeError(f"scatter H2D/D2H mismatch at offset 0x{off:x}")
 
-    # Verify D2D copy directly across the physical segment boundary.
+    # Verify D2D copy spanning the nominal `chunk` offset inside the scattered allocation.
     src_off = chunk - 2 * 1024 * 1024
     dst_off = chunk + 2 * 1024 * 1024
     d2d_bytes = 4 * 1024 * 1024
     d2d_tx = ctypes.create_string_buffer(d2d_bytes)
     fill_pattern(d2d_tx, 0xD2D0BEEF, d2d_bytes // 4)
     check_cu(cuda.cuMemcpyHtoD_v2(big.value + src_off, d2d_tx, d2d_bytes), "H2D D2D src")
-    check_cu(cuda.cuMemcpyDtoD_v2(big.value + dst_off, big.value + src_off, d2d_bytes), "D2D cross-boundary")
+    check_cu(cuda.cuMemcpyDtoD_v2(big.value + dst_off, big.value + src_off, d2d_bytes), "D2D scatter")
     d2d_rx = ctypes.create_string_buffer(d2d_bytes)
     check_cu(cuda.cuMemcpyDtoH_v2(d2d_rx, big.value + dst_off, d2d_bytes), "D2H D2D dst")
     if d2d_rx.raw != d2d_tx.raw:
-        raise RuntimeError("scatter D2D cross-boundary mismatch")
+        raise RuntimeError("scatter D2D mismatch")
     print("SCATTER_MEMCPY_OK")
 
     # Run real cuBLAS SGEMM whose matrices straddle the physical segment boundary at `chunk`!
@@ -355,8 +357,9 @@ def main():
     check_cu(cuda.cuMemAddressFree(vmm_va.value, scatter_size), "cuMemAddressFree")
     check_cu(cuda.cuMemRelease(vmm_handle.value), "cuMemRelease")
 
-    # Free blockers, verify free VRAM matches the post-warmup baseline (catching any
-    # leaked scatter fragment), then verify a single ~72% VRAM stress allocation.
+    # Free blockers, verify free VRAM stays within the 8 MiB post-warmup reclamation
+    # tolerance (detects net VRAM deficits > 8 MiB; does not assert zero leaked 2 MiB
+    # sub-fragments without RM allocation accounting), then run a ~72% VRAM stress alloc.
     check_cu(cuda.cuMemFree_v2(ptrs[1].value), "cuMemFree B")
     check_cu(cuda.cuMemFree_v2(ptrs[3].value), "cuMemFree D")
 
@@ -364,14 +367,15 @@ def main():
     post_total_b = ctypes.c_size_t(0)
     check_cu(cuda.cuMemGetInfo_v2(ctypes.byref(post_free_b), ctypes.byref(post_total_b)), "cuMemGetInfo_v2 post")
     post_free_bytes = post_free_b.value
-    # Allow a small tolerance (8 MiB) for internal page-table/metadata caching, far smaller than any fragment.
-    if post_free_bytes + 8 * 1024 * 1024 < free_bytes:
+    # Allow 8 MiB tolerance for internal page-table/metadata caching (detects net deficits > 8 MiB).
+    reclaim_tol_bytes = 8 * 1024 * 1024
+    if post_free_bytes + reclaim_tol_bytes < free_bytes:
         raise RuntimeError(
-            f"VRAM leak after scatter free: baseline_free={free_bytes // (1024 * 1024)}MiB "
+            f"VRAM reclamation deficit > 8MiB after scatter free: baseline_free={free_bytes // (1024 * 1024)}MiB "
             f"post_free={post_free_bytes // (1024 * 1024)}MiB"
         )
     print(
-        f"RECLAIM_BASELINE_OK baseline={free_bytes // (1024 * 1024)}MiB "
+        f"RECLAIM_WITHIN_TOLERANCE_OK tol=8MiB baseline={free_bytes // (1024 * 1024)}MiB "
         f"post={post_free_bytes // (1024 * 1024)}MiB"
     )
 
