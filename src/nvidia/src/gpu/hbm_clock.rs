@@ -1335,7 +1335,7 @@ impl MultiGenHbmSession {
                 Self {
                     profile,
                     state: HbmSessionState::Ready,
-                    baseline: Some(base),
+                    baseline: None,
                     active_ndiv: current.ndiv(),
                     current_khz: current.khz(),
                     backoff_enabled: target_ndiv != 0,
@@ -1356,25 +1356,22 @@ impl MultiGenHbmSession {
                 st,
             ),
             HbmUnlockStatus::FailedRolledBack => {
-                let (state, active, khz, needs_restore) = match survey_hbm_for_profile(io, profile)
-                {
-                    Some(cur) => (
-                        HbmSessionState::RolledBack,
-                        cur.ndiv(),
-                        cur.khz(),
-                        cur != base,
-                    ),
-                    None => (HbmSessionState::ClockUnknown, base.ndiv(), 0, true),
+                // `FailedRolledBack` means either the setter's pre-write survey failed (no write
+                // attempted) or rollback to the pre-write coefficient verified. In neither case
+                // did `begin()` leave a pending restore obligation.
+                let (state, active, khz) = match survey_hbm_for_profile(io, profile) {
+                    Some(cur) => (HbmSessionState::RolledBack, cur.ndiv(), cur.khz()),
+                    None => (HbmSessionState::ClockUnknown, base.ndiv(), 0),
                 };
                 (
                     Self {
                         profile,
                         state,
-                        baseline: Some(base),
+                        baseline: None,
                         active_ndiv: active,
                         current_khz: khz,
                         backoff_enabled: false,
-                        needs_restore,
+                        needs_restore: false,
                     },
                     st,
                 )
@@ -1403,7 +1400,8 @@ impl MultiGenHbmSession {
         if !self.backoff_enabled || self.state != HbmSessionState::Ready {
             return None;
         }
-        let next = self.profile.next_lower_ndiv(self.active_ndiv)?;
+        let live = survey_hbm_for_profile(io, self.profile)?;
+        let next = self.profile.next_lower_ndiv(live.ndiv())?;
         let st = set_hbm_ndiv_for_profile(io, self.profile, next, &mut delay_us);
         match st {
             HbmUnlockStatus::Unlocked { from, to, .. } => {
@@ -1419,21 +1417,21 @@ impl MultiGenHbmSession {
                 self.current_khz = current.khz();
             }
             HbmUnlockStatus::FailedRolledBack => match survey_hbm_for_profile(io, self.profile) {
-                Some(cur) if cur.ndiv() == self.active_ndiv => {
+                Some(cur) if cur.ndiv() == live.ndiv() => {
                     self.state = HbmSessionState::RolledBack;
                     self.active_ndiv = cur.ndiv();
                     self.current_khz = cur.khz();
                 }
                 Some(cur) => {
+                    // Do not create a new restore obligation when no unrolled-back write occurred,
+                    // while preserving any obligation from an earlier tune.
                     self.state = HbmSessionState::ClockUnknown;
                     self.active_ndiv = cur.ndiv();
                     self.current_khz = 0;
-                    self.needs_restore = true;
                 }
                 None => {
                     self.state = HbmSessionState::ClockUnknown;
                     self.current_khz = 0;
-                    self.needs_restore = true;
                 }
             },
             HbmUnlockStatus::FailedUnverified { from } => {
@@ -2138,5 +2136,94 @@ mod tests {
         let mut tracker_c = HbmWriteTracker::new(snap("81:00.0=81,82:00.0=80", 78, 1, 3, 0x83));
         assert!(!tracker_c.observe(snap("81:00.0=82,82:00.0=80", 78, 1, 4, 0x83)));
         assert!(tracker_c.observe(snap("81:00.0=82,82:00.0=80", 78, 2, 4, 0x83)));
+    }
+
+    #[test]
+    fn multigen_session_already_at_target_saves_first_backoff_baseline() {
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, 62, 0);
+        let coeff_62 = HbmCoeff(mock.coeff[0]);
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st, HbmUnlockStatus::AlreadyAtOrAbove { current: coeff_62 });
+        assert_eq!(sess.baseline, None);
+        assert!(!sess.needs_restore);
+        assert_eq!(mock.writes, 0);
+
+        // First backoff replaces 62 -> 58 and saves 62 as the restore baseline.
+        let step = sess.step_down_on_instability(&mut mock, |_| {}).unwrap();
+        assert!(
+            matches!(step, HbmUnlockStatus::Unlocked { from, to, .. } if from == coeff_62 && to.ndiv() == 58)
+        );
+        assert_eq!(sess.baseline, Some(coeff_62));
+        assert!(sess.needs_restore);
+
+        // Teardown restores 62.
+        assert!(sess.restore(&mut mock, |_| {}));
+        assert_eq!(sess.active_ndiv, 62);
+        assert_eq!(HbmCoeff(mock.coeff[0]).ndiv(), 62);
+    }
+
+    #[test]
+    fn multigen_session_survey_failure_without_write_never_schedules_restore() {
+        // Custom RegisterIo that succeeds on the first survey in begin() (4 sites),
+        // then fails every subsequent CFG read before any write is attempted.
+        struct FailAfterFirstSurvey {
+            inner: MockMultiGenHbm,
+            cfg_reads: usize,
+            fail_after: usize,
+        }
+        impl RegisterIo for FailAfterFirstSurvey {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self
+                    .inner
+                    .profile
+                    .sites
+                    .iter()
+                    .any(|&s| self.inner.profile.site_cfg(s) == offset)
+                {
+                    self.cfg_reads += 1;
+                    if self.cfg_reads > self.fail_after {
+                        return Ok(u32::MAX);
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = FailAfterFirstSurvey {
+            inner: MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0),
+            cfg_reads: 0,
+            fail_after: 4, // exactly 1 full GP100 survey (4 sites)
+        };
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut io, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(io.inner.writes, 0);
+        assert!(!sess.needs_restore);
+        assert_eq!(sess.baseline, None);
+
+        // Even once reads recover, restore() must not write the PLL.
+        io.fail_after = usize::MAX;
+        assert!(!sess.restore(&mut io, |_| {}));
+        assert_eq!(io.inner.writes, 0);
+    }
+
+    #[test]
+    fn multigen_session_step_down_reads_live_ndiv_and_never_raises_clock() {
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+        assert_eq!(sess.active_ndiv, 62);
+
+        // Simulate hardware externally dropping to NDIV 55 while cached active_ndiv is still 62.
+        let lowered = HbmCoeff(mock.coeff[0]).with_ndiv(55).0;
+        mock.coeff.fill(lowered);
+        // Step down must read live 55 and target 53 (NOT raise to 58 from cached 62).
+        let step = sess.step_down_on_instability(&mut mock, |_| {}).unwrap();
+        assert!(
+            matches!(step, HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 55 && to.ndiv() == 53)
+        );
+        assert_eq!(sess.active_ndiv, 53);
     }
 }

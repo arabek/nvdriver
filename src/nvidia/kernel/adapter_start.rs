@@ -1748,26 +1748,27 @@ fn run_legacy_acr_hs_falcon(
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
-    let mut load_imem = |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
-        if src_off + len > img_len {
-            return Err(-22);
-        }
-        let sec_bit = if sec { 1u32 << 28 } else { 0 };
-        guard.write(
-            falcon_base + 0x180,
-            (dst_off as u32 & 0xffff) | (1 << 24) | sec_bit,
-        )?;
-        let mut off = 0usize;
-        while off < len {
-            if (dst_off + off) % 256 == 0 {
-                guard.write(falcon_base + 0x188, ((dst_off + off) >> 8) as u32)?;
+    let mut load_imem =
+        |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
+            if src_off + len > img_len {
+                return Err(-22);
             }
-            let w = rd32(&scratch.image, src_off + off);
-            guard.write(falcon_base + 0x184, w)?;
-            off += 4;
-        }
-        Ok(())
-    };
+            let sec_bit = if sec { 1u32 << 28 } else { 0 };
+            guard.write(
+                falcon_base + 0x180,
+                (dst_off as u32 & 0xffff) | (1 << 24) | sec_bit,
+            )?;
+            let mut off = 0usize;
+            while off < len {
+                if (dst_off + off) % 256 == 0 {
+                    guard.write(falcon_base + 0x188, ((dst_off + off) >> 8) as u32)?;
+                }
+                let w = rd32(&scratch.image, src_off + off);
+                guard.write(falcon_base + 0x184, w)?;
+                off += 4;
+            }
+            Ok(())
+        };
 
     load_imem(os_code_off, os_code_off, os_code_sz, false)?;
     load_imem(app_code_off, app_code_off, app_code_sz, true)?;
@@ -1877,14 +1878,11 @@ fn boot_maxwell_pascal_pre_gsp(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let raw_vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
-        guard.read(reg).ok()
-    })
-    .unwrap_or(16 * 1024 * 1024 * 1024);
-    let vram_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
-        raw_vram_bytes,
-        unsafe { nv_rs_vram_limit_mb() },
-    );
+    let raw_vram_bytes =
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+            .unwrap_or(16 * 1024 * 1024 * 1024);
+    let vram_bytes =
+        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, unsafe { nv_rs_vram_limit_mb() });
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let req_gen = unsafe { nv_rs_force_pcie_gen() };
     if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
@@ -1898,11 +1896,30 @@ fn boot_maxwell_pascal_pre_gsp(
         }
     }
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
-    let gp100_hbm_baseline = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-        apply_opt_in_gp100_hbm(pci, &mut guard)
-    } else {
-        None
-    };
+    // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
+    // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        if let Some(pending) = lease.gp100_hbm_baseline() {
+            if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
+                lease.clear_gp100_hbm_baseline();
+            } else {
+                return Err(-5);
+            }
+        }
+        match apply_opt_in_gp100_hbm(pci, &mut guard) {
+            Gp100HbmTuneOutcome::Unchanged => {}
+            Gp100HbmTuneOutcome::Tuned { baseline } => {
+                lease.record_gp100_hbm_baseline(baseline);
+            }
+            Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
+                lease.record_gp100_hbm_baseline(baseline);
+                if restore_gp100_hbm_baseline(pci, &mut guard, baseline) {
+                    lease.clear_gp100_hbm_baseline();
+                }
+                return Err(-5);
+            }
+        }
+    }
 
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
@@ -1977,8 +1994,10 @@ fn boot_maxwell_pascal_pre_gsp(
     let main_ctx_size = match init_res {
         Ok(sz) => sz,
         Err(err) => {
-            if let Some(base) = gp100_hbm_baseline {
-                let _ = restore_gp100_hbm_baseline(pci, &mut guard, base);
+            if let Some(base) = lease.gp100_hbm_baseline() {
+                if restore_gp100_hbm_baseline(pci, &mut guard, base) {
+                    lease.clear_gp100_hbm_baseline();
+                }
             }
             return Err(err);
         }
@@ -2015,8 +2034,10 @@ fn boot_maxwell_pascal_pre_gsp(
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
-                        if let Some(base) = gp100_hbm_baseline {
-                            if !restore_gp100_hbm_baseline(pci, &mut g, base) {
+                        if let Some(base) = lease.gp100_hbm_baseline() {
+                            if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                                lease.clear_gp100_hbm_baseline();
+                            } else {
                                 hbm_restore_err = Some(-5);
                             }
                         }
@@ -2028,7 +2049,7 @@ fn boot_maxwell_pascal_pre_gsp(
                         }
                     }
                     Err(err) => {
-                        if gp100_hbm_baseline.is_some() {
+                        if lease.gp100_hbm_baseline().is_some() {
                             nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
                             hbm_restore_err = Some(err);
                         }
@@ -2044,10 +2065,12 @@ fn boot_maxwell_pascal_pre_gsp(
     }
 
     let mut hbm_restore_err: Option<i32> = None;
-    if let Some(base) = gp100_hbm_baseline {
+    if let Some(base) = lease.gp100_hbm_baseline() {
         match unsafe { lease.lock_register_io() } {
             Ok(mut g) => {
-                if !restore_gp100_hbm_baseline(pci, &mut g, base) {
+                if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                    lease.clear_gp100_hbm_baseline();
+                } else {
                     hbm_restore_err = Some(-5);
                 }
             }
@@ -2065,6 +2088,16 @@ fn boot_maxwell_pascal_pre_gsp(
     } else {
         Err(-95)
     }
+}
+
+enum Gp100HbmTuneOutcome {
+    Unchanged,
+    Tuned {
+        baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
+    },
+    FailedUnverified {
+        baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
+    },
 }
 
 #[inline(never)]
@@ -2091,10 +2124,10 @@ fn restore_gp100_hbm_baseline(
 fn apply_opt_in_gp100_hbm(
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
-) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
+) -> Gp100HbmTuneOutcome {
     use nv_rs_core::gpu::hbm_clock::{
-        HbmArch, HbmUnlockStatus, PROFILE_GP100, effective_hbm_ndiv_for_bdf,
-        set_hbm_ndiv_for_profile,
+        effective_hbm_ndiv_for_bdf, set_hbm_ndiv_for_profile, HbmArch, HbmUnlockStatus,
+        PROFILE_GP100,
     };
     let global_ndiv = unsafe { nv_rs_p100_hbm_ndiv() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
@@ -2115,7 +2148,7 @@ fn apply_opt_in_gp100_hbm(
         global_ndiv as u8
     };
     if target == 0 {
-        return None;
+        return Gp100HbmTuneOutcome::Unchanged;
     }
     match set_hbm_ndiv_for_profile(guard, &PROFILE_GP100, target, |us| unsafe {
         nv_rs_os_busy_us(us);
@@ -2131,13 +2164,13 @@ fn apply_opt_in_gp100_hbm(
                     lock_us,
                 );
             }
-            Some(from)
+            Gp100HbmTuneOutcome::Tuned { baseline: from }
         }
         HbmUnlockStatus::FailedUnverified { from } => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, from.0) };
-            Some(from)
+            Gp100HbmTuneOutcome::FailedUnverified { baseline: from }
         }
-        _ => None,
+        _ => Gp100HbmTuneOutcome::Unchanged,
     }
 }
 

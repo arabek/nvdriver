@@ -158,19 +158,23 @@ MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overri
 size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap)
 {
     size_t n;
+    size_t i;
     if (!out || !cap)
         return 0;
     kernel_param_lock(THIS_MODULE);
     n = strnlen(p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map));
     if (n > cap)
         n = cap;
-    memcpy(out, p100_hbm_ndiv_map, n);
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)p100_hbm_ndiv_map[i]);
+        barrier();
+    }
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
 static unsigned int ga100_hbm_ndiv = 0;
 module_param(ga100_hbm_ndiv, uint, 0644);
-MODULE_PARM_DESC(ga100_hbm_ndiv, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=stock 1728MHz; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
+MODULE_PARM_DESC(ga100_hbm_ndiv, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=leave the device clock unchanged; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
 u32 nv_rs_ga100_hbm_ndiv(void) { return READ_ONCE(ga100_hbm_ndiv); }
 static char ga100_hbm_ndiv_map[256] = "";
 module_param_string(ga100_hbm_ndiv_map, ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map), 0644);
@@ -178,13 +182,17 @@ MODULE_PARM_DESC(ga100_hbm_ndiv_map, "Optional per-PCI-BDF GA100 HBM2e NDIV over
 size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap)
 {
     size_t n;
+    size_t i;
     if (!out || !cap)
         return 0;
     kernel_param_lock(THIS_MODULE);
     n = strnlen(ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map));
     if (n > cap)
         n = cap;
-    memcpy(out, ga100_hbm_ndiv_map, n);
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)ga100_hbm_ndiv_map[i]);
+        barrier();
+    }
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
@@ -886,6 +894,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+    nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);

@@ -45,6 +45,7 @@ struct Slot {
     state: AtomicU32,
     gpu_id: AtomicU32,
     gpu: AtomicPtr<Ga10xGpu>,
+    pending_hbm_baseline: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -52,6 +53,7 @@ const EMPTY: Slot = Slot {
     state: AtomicU32::new(FREE),
     gpu_id: AtomicU32::new(0),
     gpu: AtomicPtr::new(ptr::null_mut()),
+    pending_hbm_baseline: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 
@@ -477,8 +479,8 @@ impl Ga10xGpu {
             return Err(ENODEV);
         }
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
-        self.mem.turing = self.boot_id().arch_family()
-            == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+        self.mem.turing =
+            self.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory to, kernel-side from, to\0",
@@ -697,11 +699,12 @@ impl Ga10xGpu {
     }
 
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
-    /// Returns `true` when GSP-RM and its falcons were confirmed stopped and all DMA memory was
-    /// released; returns `false` when DMA memory had to be retained and the slot must stay
-    /// `QUARANTINED` so no second GSP-RM instance can boot on this GPU.
+    /// Returns `(clean_teardown, pending_hbm_baseline)`: `clean_teardown` is `true` only when
+    /// GSP-RM and its falcons were confirmed stopped, all DMA memory was released, and no GA100
+    /// HBM baseline restore remains pending; otherwise the slot must stay `QUARANTINED` so no
+    /// second GSP-RM instance can boot on top of unconfirmed falcons or a tuned clock.
     #[inline(never)]
-    fn teardown(&mut self) -> bool {
+    fn teardown(&mut self) -> (bool, u32) {
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
@@ -709,16 +712,17 @@ impl Ga10xGpu {
             self.mem.free(pa, sz);
         }
         self.mem.fini();
-        let mut confirmed_stopped = true;
+        let mut clean_teardown = true;
+        let mut pending_hbm_baseline = 0u32;
         if !self.gsp.is_null() {
             let gsp = unsafe { &mut *self.gsp };
-            gsp.fini();
-            if gsp.dma_closed() {
+            let fini = gsp.fini();
+            if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
             } else {
-                confirmed_stopped = false;
+                clean_teardown = false;
                 ga10x_gsp::error(
                     self.pci,
                     b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
@@ -728,11 +732,23 @@ impl Ga10xGpu {
                     0,
                 );
             }
+            if fini.pending_hbm_baseline != 0 {
+                clean_teardown = false;
+                pending_hbm_baseline = fini.pending_hbm_baseline;
+                ga10x_gsp::error(
+                    self.pci,
+                    b"GA100 HBM baseline restore failed: retaining baseline and quarantining slot\0",
+                    u64::from(fini.pending_hbm_baseline),
+                    0,
+                    0,
+                    0,
+                );
+            }
             self.gsp = ptr::null_mut();
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
-        confirmed_stopped
+        (clean_teardown, pending_hbm_baseline)
     }
 }
 
@@ -783,8 +799,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     // Refuse to boot a second GSP-RM instance if an earlier instance on this GPU was not
     // confirmed stopped (its slot stays QUARANTINED with retained DMA buffers).
     if SLOTS.iter().any(|o| {
-        o.state.load(Ordering::Acquire) == QUARANTINED
-            && o.gpu_id.load(Ordering::Acquire) == gpu_id
+        o.state.load(Ordering::Acquire) == QUARANTINED && o.gpu_id.load(Ordering::Acquire) == gpu_id
     }) {
         ga10x_gsp::error(
             pci,
@@ -818,15 +833,15 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         slot.state.store(FREE, Ordering::Release);
         return Err(EBUSY);
     }
-    let r = (|| -> Result<*mut Ga10xGpu, (i32, bool)> {
+    let r = (|| -> Result<*mut Ga10xGpu, (i32, bool, u32)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
-        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false))?;
+        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
-            return Err((ENOMEM, false));
+            return Err((ENOMEM, false, 0));
         }
         g.gsp = ga10x_gsp::boot(pci)
             .inspect_err(|_| ga10x_gsp::free(g.scratch))?
@@ -840,20 +855,25 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 0,
                 0,
             );
-            let confirmed_stopped = g.teardown();
-            return Err((e, !confirmed_stopped));
+            let (clean_teardown, pending_hbm) = g.teardown();
+            return Err((e, !clean_teardown, pending_hbm));
         }
         Ok(h.into_raw())
     })();
     match r {
         Ok(p) => {
+            slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
             slot.gpu.store(p, Ordering::Relaxed);
             slot.state.store(ACTIVE, Ordering::Release);
             Ok(())
         }
-        Err((e, quarantine)) => {
-            slot.state
-                .store(if quarantine { QUARANTINED } else { FREE }, Ordering::Release);
+        Err((e, quarantine, pending_hbm)) => {
+            slot.pending_hbm_baseline
+                .store(pending_hbm, Ordering::Relaxed);
+            slot.state.store(
+                if quarantine { QUARANTINED } else { FREE },
+                Ordering::Release,
+            );
             Err(e)
         }
     }
@@ -926,13 +946,15 @@ pub(crate) fn end(gpu_id: u32) {
             continue;
         }
         let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-        let mut confirmed_stopped = true;
+        let mut clean_teardown = true;
+        let mut pending_hbm = 0u32;
         if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-            confirmed_stopped = h.get().teardown();
+            (clean_teardown, pending_hbm) = h.get().teardown();
             drop(h);
         }
+        s.pending_hbm_baseline.store(pending_hbm, Ordering::Relaxed);
         s.state.store(
-            if confirmed_stopped { FREE } else { QUARANTINED },
+            if clean_teardown { FREE } else { QUARANTINED },
             Ordering::Release,
         );
     }

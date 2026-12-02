@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_module_put();
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar0_info(
         pci: *mut c_void,
         mapped: *mut u64,
@@ -70,6 +71,9 @@ pub struct KernelGpu {
     // Only the actual operation mutex grants mutable access while leases live.
     // The opaque CPU graph contains no GpuLease back to its own containing GPU.
     software: UnsafeCell<Option<SoftwareOwner>>,
+    // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
+    // shutdown restore or unverified tune cannot drop the factory baseline across opens.
+    gp100_hbm_baseline: AtomicU32,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -411,6 +415,41 @@ impl GpuLease {
             return Err(-19);
         }
         unsafe { Ok((*self.raw.as_ptr()).boot) }
+    }
+    /// Returns any retained GP100 HBMPLL baseline still awaiting verified restore.
+    pub(crate) fn gp100_hbm_baseline(&self) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
+        let raw = unsafe {
+            (*self.raw.as_ptr())
+                .gp100_hbm_baseline
+                .load(Ordering::Acquire)
+        };
+        if raw == 0 {
+            None
+        } else {
+            Some(nv_rs_core::gpu::hbm_clock::HbmCoeff(raw))
+        }
+    }
+    /// Records the stock GP100 HBMPLL baseline if no unrestored baseline is already retained.
+    pub(crate) fn record_gp100_hbm_baseline(&self, coeff: nv_rs_core::gpu::hbm_clock::HbmCoeff) {
+        if coeff.0 == 0 {
+            return;
+        }
+        unsafe {
+            let _ = (*self.raw.as_ptr()).gp100_hbm_baseline.compare_exchange(
+                0,
+                coeff.0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+    /// Clears the retained GP100 HBMPLL baseline once hardware restore has been verified.
+    pub(crate) fn clear_gp100_hbm_baseline(&self) {
+        unsafe {
+            (*self.raw.as_ptr())
+                .gp100_hbm_baseline
+                .store(0, Ordering::Release);
+        }
     }
     /// # Safety
     /// storage is pinned until its installed cleanup callback destroys it.
@@ -775,6 +814,7 @@ impl KernelGpu {
                 implementation,
                 pci_identity: None,
                 software: UnsafeCell::new(None),
+                gp100_hbm_baseline: AtomicU32::new(0),
             })
         }
     }
@@ -825,6 +865,36 @@ impl KernelGpu {
     }
     pub const fn architecture(&self) -> (u32, u32) {
         (self.architecture, self.implementation)
+    }
+    /// Writes `self` field-by-field into uninitialized `storage` so LLVM never
+    /// synthesizes a bulk `memcpy` call (forbidden by the kernel module gate).
+    unsafe fn write_into(self, storage: *mut Self) {
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*storage).lifetime), self.lifetime);
+            ptr::write(ptr::addr_of_mut!((*storage).pm), self.pm);
+            ptr::write(ptr::addr_of_mut!((*storage).cleanup), self.cleanup);
+            ptr::write(ptr::addr_of_mut!((*storage).pci), self.pci);
+            ptr::write(ptr::addr_of_mut!((*storage).dma), self.dma);
+            ptr::write(ptr::addr_of_mut!((*storage).boot), self.boot);
+            ptr::write(ptr::addr_of_mut!((*storage).device), self.device);
+            ptr::write(
+                ptr::addr_of_mut!((*storage).architecture),
+                self.architecture,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).implementation),
+                self.implementation,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).pci_identity),
+                self.pci_identity,
+            );
+            ptr::write(ptr::addr_of_mut!((*storage).software), self.software);
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
+                self.gp100_hbm_baseline,
+            );
+        }
     }
 }
 
@@ -892,7 +962,7 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare(
         }
         match KernelGpu::prepare(pci, ptr::read(info)) {
             Ok(gpu) => {
-                ptr::write(storage, gpu);
+                gpu.write_into(storage);
                 0
             }
             Err(error) => error,
@@ -935,7 +1005,7 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
                     retry,
                     operation,
                 });
-                ptr::write(storage, gpu);
+                gpu.write_into(storage);
                 0
             }
             Err(error) => error,
@@ -1029,6 +1099,51 @@ pub unsafe extern "C" fn nv_rs_gpu_release_driver(storage: *mut KernelGpu) {
 pub unsafe extern "C" fn nv_rs_gpu_retry_cleanup(storage: *mut KernelGpu) {
     unsafe {
         release(storage);
+    }
+}
+
+struct DirectPciRegIo(*mut c_void);
+
+impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        let mut value = 0u32;
+        if unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut value) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(value)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        if unsafe { nv_rs_pci_write32(self.0, u64::from(offset), value) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(())
+    }
+}
+
+/// Retries restoring any retained GP100 HBMPLL stock baseline during device teardown
+/// while the PCI operation mutex is held and BAR0 is still mapped.
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelGpu) {
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        let baseline = (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).load(Ordering::Acquire);
+        if baseline == 0 {
+            return;
+        }
+        let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+        if nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+            &mut io,
+            &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
+            nv_rs_core::gpu::hbm_clock::HbmCoeff(baseline),
+            |us| nv_rs_os_busy_us(us),
+        ) {
+            (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).store(0, Ordering::Release);
+        }
     }
 }
 
