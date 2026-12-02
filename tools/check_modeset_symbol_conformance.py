@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION_MK = ROOT / "version.mk"
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
 NVIDIA_RS_KO = ROOT / "kernel-open/nvidia_rs.ko"
 NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
@@ -92,12 +94,25 @@ def has_modversions_section(ko_path: Path) -> bool:
     return False
 
 
+def read_reference_driver_version(path: Path = VERSION_MK) -> str:
+    if not path.exists():
+        return ""
+    for line in path.read_text().splitlines():
+        if line.startswith("REFERENCE_DRIVER_VERSION"):
+            _, _, value = line.partition(":=")
+            if not value:
+                _, _, value = line.partition("=")
+            return value.strip()
+    return ""
+
+
 def parse_modversions(path: Path) -> dict[str, str] | None:
     """Return symbol -> CRC mapping from __versions, or None if CONFIG_MODVERSIONS is off."""
     out: dict[str, str] = {}
+    modprobe_bin = find_tool("modprobe")
     with uncompressed_ko(path) as ko:
         proc = subprocess.run(
-            [find_tool("modprobe"), "--dump-modversions", str(ko)],
+            [modprobe_bin, "--dump-modversions", str(ko)],
             capture_output=True,
             text=True,
         )
@@ -142,6 +157,9 @@ def evaluate_conformance(
     bridge_modvers: dict[str, str] | None,
     nv_rs_symvers: dict[str, str],
     rust_def: set[str],
+    reference_driver_version: str = "",
+    stock_nvidia_version: str = "",
+    skipped_exact_gate: bool = False,
 ) -> dict:
     required_from_nvidia = sorted((stock_ms_und | stock_drm_und) & stock_nv_def)
     drm_from_modeset = sorted(stock_drm_und & stock_ms_def)
@@ -211,10 +229,12 @@ def evaluate_conformance(
 
     nv_rs_direct_collisions = sorted(s for s in nv_rs_symvers if s in required_from_nvidia)
 
-    checks = {
+    exact_checks = {
         "stock_required_nvidia_symbol_count_nonzero": len(required_from_nvidia) > 0,
         "all_stock_modeset_drm_nvidia_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_modeset_drm_modversions_crcs_match": (not modversions_mismatch) and len(crc_mismatches) == 0,
+    }
+    internal_checks = {
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == 8
             and len(missing_rust_defs) == 0
@@ -223,11 +243,15 @@ def evaluate_conformance(
         "bridge_to_nvidia_rs_modversions_crcs_match": (not modversions_mismatch) and len(bridge_to_nv_rs_crc_mismatches) == 0,
         "no_direct_nvidia_get_rm_ops_collision_in_nvidia_rs": len(nv_rs_direct_collisions) == 0,
     }
-    passed = all(checks.values())
+    checks = {**exact_checks, **internal_checks}
+    passed = all(internal_checks.values()) if skipped_exact_gate else all(checks.values())
 
     return {
         "passed": passed,
         "modversions_enabled": modversions_enabled,
+        "reference_driver_version": reference_driver_version,
+        "stock_nvidia_version": stock_nvidia_version,
+        "skipped_exact_gate": skipped_exact_gate,
         "stock_modeset_ko": stock_modeset_ko,
         "stock_drm_ko": stock_drm_ko,
         "stock_nvidia_ko": stock_nv_ko,
@@ -261,10 +285,19 @@ def main() -> int:
             print(f"ERROR: missing build artifact: {p}", file=sys.stderr)
             return 2
 
-    modinfo = find_tool("modinfo")
-    stock_modeset_ko = Path(run(modinfo, "-n", "nvidia-modeset").strip())
-    stock_drm_ko = Path(run(modinfo, "-n", "nvidia-drm").strip())
-    stock_nv_ko = Path(run(modinfo, "-n", "nvidia").strip())
+    modinfo_bin = find_tool("modinfo")
+    stock_modeset_ko = Path(run(modinfo_bin, "-n", "nvidia-modeset").strip())
+    stock_drm_ko = Path(run(modinfo_bin, "-n", "nvidia-drm").strip())
+    stock_nv_ko = Path(run(modinfo_bin, "-n", "nvidia").strip())
+    reference_version = read_reference_driver_version()
+    stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
+    strict_conformance = os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
+    skipped_exact_gate = bool(
+        not strict_conformance
+        and reference_version
+        and stock_nvidia_version
+        and stock_nvidia_version != reference_version
+    )
 
     stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
     stock_ms_def, stock_ms_und = parse_elf_symbols(stock_modeset_ko)
@@ -311,13 +344,26 @@ def main() -> int:
         bridge_modvers=bridge_modvers,
         nv_rs_symvers=nv_rs_symvers,
         rust_def=rust_def,
+        reference_driver_version=reference_version,
+        stock_nvidia_version=stock_nvidia_version,
+        skipped_exact_gate=skipped_exact_gate,
     )
     passed = report["passed"]
+    if skipped_exact_gate:
+        print(
+            f"NOTE: stock nvidia.ko is {stock_nvidia_version} (reference is {reference_version}); "
+            f"skipping exact stock symbol/CRC gate (measured {report['exact_crc_match_count']}/{report['required_symbol_count']} CRC matches); "
+            "internal bridge <-> nvidia_rs.ko wiring checks still enforced.",
+            file=sys.stderr,
+        )
     REPORT_OUT.parent.mkdir(parents=True, exist_ok=True)
     REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": passed,
         "modversions_enabled": report["modversions_enabled"],
+        "reference_driver_version": reference_version,
+        "stock_nvidia_version": stock_nvidia_version,
+        "skipped_exact_gate": skipped_exact_gate,
         "required_symbols": report["required_symbol_count"],
         "exact_crc_matches": report["exact_crc_match_count"],
         "rust_ffi_backing": report["rust_ffi_backing_count"],
