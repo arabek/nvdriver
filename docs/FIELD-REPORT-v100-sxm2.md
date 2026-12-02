@@ -231,6 +231,29 @@ strata --pack <pack> --tokens-file <4k-ids> --native <shard1.gguf> --ple-gguf <s
        --prefill 2048 --spec 4 --max-context 262144 --kv k8v4 --max-new 128 --stats
 ```
 
+## Operational recovery notes
+
+Two failure modes cost real time on this host and are worth writing down.
+
+**A stale BAR reservation blocks every subsequent bind.** After a module unload/reload cycle the
+device can end up with `BAR 0` reserved by a driver instance that no longer exists. Symptoms:
+`echo <bdf> > /sys/bus/pci/drivers/nvidia_rs/bind` fails with `I/O error`, dmesg shows
+`BAR 0: can't reserve [mem ...]` and `probe with driver nvidia_rs failed with error -16`, and
+reading `/sys/bus/pci/devices/<bdf>/resource0` returns `EIO` even with no driver bound and the
+device in `D0`. Rebinding does not clear it; `rmmod nvidia_rs` plus a fresh `modprobe` does,
+because the unload releases the reservation.
+
+**A device handed to `vfio-pci` needs its BARs enabled and must be awake.** A freshly bound device
+comes up with `Region 0 ... [disabled]` in `D3hot`; QEMU then reports `Failed to mmap BAR 0:
+Device or resource busy` and every `vfio_region_read` fails, so the guest never probes the GPU.
+`echo 1 > enable` plus `echo on > power/control` after the bind fixes that. Separately, `rmmod`
+while the device is still bound leaks the BAR for the next guest — unbind first.
+
+**Telemetry that does work:** `utilization.gpu` tracks load correctly on this build (94% under a
+sustained `llama-bench` run, 0% idle). An earlier draft of this report claimed it was stuck at 0%;
+that was sampled while the engine was still loading the model. `power.draw` stays `N/A` and the
+process table stays empty — both real gaps, covered above.
+
 ## Related issues
 
 #58 (default OC), #63 (second process `0x65`), #76 (PCIe instability at 82/78, live-write
