@@ -81,6 +81,12 @@ class TestLsfOracles(unittest.TestCase):
             }
             with self.assertRaises(SystemExit):
                 helper.retain_json(p, drifted, check=True)
+            # JSON type changes (e.g. false vs 0) must be treated as drift.
+            p2 = Path(td) / "types.json"
+            p2.write_text('{"physical_gpu_access": false}\n')
+            helper.retain_json(p2, {"physical_gpu_access": False}, check=True)
+            with self.assertRaises(SystemExit):
+                helper.retain_json(p2, {"physical_gpu_access": 0}, check=True)
 
     def test_stdlib_relocator_works_live_against_580_rm_object(self):
         helper = _load("_lsf_oracle_elf_live", "tools/_lsf_oracle_elf.py")

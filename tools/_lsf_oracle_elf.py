@@ -90,12 +90,19 @@ def _normalize_report_paths(obj):
     return obj
 
 
+def _canonical_json(obj) -> str:
+    return json.dumps(_normalize_report_paths(obj), sort_keys=True, separators=(",", ":"))
+
+
 def retain_json(path: Path, report: dict, check: bool) -> None:
     if check:
         if not path.is_file():
             raise SystemExit(f"original LSF evidence drift (missing): {path}")
-        existing = json.loads(path.read_text())
-        if _normalize_report_paths(existing) != _normalize_report_paths(report):
+        try:
+            existing = json.loads(path.read_text())
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"original LSF evidence drift (invalid JSON): {path}: {exc}") from exc
+        if _canonical_json(existing) != _canonical_json(report):
             raise SystemExit(f"original LSF evidence drift: {path}")
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
