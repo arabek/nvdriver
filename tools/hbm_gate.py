@@ -19,10 +19,15 @@ CMP 100-100), GV100 (Tesla V100 / CMP 100-210), and GA100 (A100 / CMP 170HX):
    (via PyTorch) and optional supplemental `--workload "<cmd>"`, or explicit
    `--workload-only --workload "<cmd>"` mode when PyTorch is unavailable.
 6. Polls ECC SEC/DED counters, memory clock, and temperatures before, during,
-   and after sweeps; any missing telemetry, HBM temperature sensor dropout,
-   non-monotonic volatile ECC counter, byte mismatch, digest drift, ECC
-   increment, mid-soak clock drop, or over-temperature fails closed and
-   restores the baseline NDIV under a per-parameter interprocess lock.
+   and after sweeps; any missing required telemetry, HBM temperature sensor
+   dropout (on cards that initially report HBM temperature), non-monotonic
+   volatile ECC counter, byte mismatch, digest drift, ECC increment, mid-soak
+   clock drop, or over-temperature fails closed and restores the baseline NDIV
+   under a per-parameter interprocess lock. On GPUs whose telemetry never
+   exposes a dedicated HBM memory temperature sensor (`peak_mem_temp_c: null`),
+   thermal gating enforces the GPU temperature ceiling only (distinguished from
+   a previously reporting HBM sensor that stops reporting mid-soak, which fails
+   closed with `FAIL_TELEMETRY_UNAVAILABLE`).
 
 Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 """
@@ -312,6 +317,37 @@ def verify_live_reference_clocks(
     return True, ""
 
 
+def _parse_effective_cuda_visible_devices(env_val: str) -> List[str]:
+    """Parses `CUDA_VISIBLE_DEVICES` following CUDA's truncation-at-first-invalid-token rule.
+
+    Per the CUDA programming guide, entries are parsed left-to-right and enumeration stops
+    at the first invalid/negative token (e.g. `0,-1,1` exposes only `["0"]`, while `2,1`
+    exposes `["2", "1"]`).
+    """
+    visible: List[str] = []
+    seen = set()
+    for raw in env_val.split(","):
+        tok = raw.strip()
+        if not tok:
+            break
+        if tok.startswith(("GPU-", "MIG-")):
+            if tok not in seen:
+                visible.append(tok)
+                seen.add(tok)
+            continue
+        try:
+            idx = int(tok, 10)
+        except ValueError:
+            break
+        if idx < 0:
+            break
+        norm = str(idx)
+        if norm not in seen:
+            visible.append(norm)
+            seen.add(norm)
+    return visible
+
+
 def resolve_nvidia_smi_id(
     gpu_index: int,
     *,
@@ -322,22 +358,25 @@ def resolve_nvidia_smi_id(
     """Resolves a CUDA device index to an unambiguous `nvidia-smi --id=` identifier."""
     if gpu_index < 0:
         raise ValueError(f"gpu_index must be non-negative, got {gpu_index}")
+    env_val = os.environ.get("CUDA_VISIBLE_DEVICES") if cuda_visible_devices is None else cuda_visible_devices
+    if env_val is not None:
+        visible = _parse_effective_cuda_visible_devices(env_val)
+        if gpu_index >= len(visible):
+            raise ValueError(
+                f"CUDA GPU index {gpu_index} out of range for effective CUDA_VISIBLE_DEVICES={env_val!r} "
+                f"(visible={visible})"
+            )
+        if cuda_pci_bus_id:
+            return cuda_pci_bus_id.strip()
+        if cuda_device_uuid:
+            raw = str(cuda_device_uuid).strip()
+            return raw if raw.startswith("GPU-") else f"GPU-{raw}"
+        return visible[gpu_index]
     if cuda_pci_bus_id:
         return cuda_pci_bus_id.strip()
     if cuda_device_uuid:
         raw = str(cuda_device_uuid).strip()
         return raw if raw.startswith("GPU-") else f"GPU-{raw}"
-    env_val = os.environ.get("CUDA_VISIBLE_DEVICES") if cuda_visible_devices is None else cuda_visible_devices
-    if env_val is not None:
-        stripped = env_val.strip()
-        if not stripped:
-            raise ValueError("CUDA_VISIBLE_DEVICES is empty; no visible GPU for requested index")
-        tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
-        if gpu_index >= len(tokens):
-            raise ValueError(
-                f"CUDA GPU index {gpu_index} out of range for CUDA_VISIBLE_DEVICES={env_val!r}"
-            )
-        return tokens[gpu_index]
     return str(gpu_index)
 
 
@@ -377,6 +416,7 @@ def evaluate_gate(
     extra_notes: Sequence[str] = (),
     checks_run: Sequence[str] = (),
     workload_gpu_verified: Optional[bool] = None,
+    require_workload_gpu_verified: bool = False,
 ) -> SweepOutcome:
     """Pure, deterministic fail-closed qualification gate evaluator."""
     all_samples = [ecc_before, *extra_samples, ecc_after]
@@ -480,6 +520,9 @@ def evaluate_gate(
     elif workload_rc != 0:
         notes.append(f"workload exited non-zero ({workload_rc})")
         verdict = "FAIL_WORKLOAD"
+    elif require_workload_gpu_verified and workload_gpu_verified is not True:
+        notes.append("required GPU compute activity was not verified for workload-only rung")
+        verdict = "FAIL_WORKLOAD_UNVERIFIED"
     else:
         verdict = "PASS"
 
@@ -516,21 +559,25 @@ def evaluate_gate(
 def select_highest_clean_rung(
     ladder: Sequence[int],
     probe_fn: Callable[[int], SweepOutcome],
+    *,
+    history: Optional[List[SweepOutcome]] = None,
 ) -> Tuple[Optional[int], List[SweepOutcome]]:
     """Walks a descending NDIV ladder and returns `(highest_passing_ndiv, history)`.
 
+    When `history` is provided by the caller, each completed outcome is appended before
+    probing the next rung so partial progress is preserved if a subsequent probe raises.
     Aborts immediately if `FAIL_THERMAL` or any recorded over-temperature (`thermal_exceeded`)
     occurs so an overheated card is not stressed further.
     """
-    history: List[SweepOutcome] = []
+    out_history: List[SweepOutcome] = history if history is not None else []
     for ndiv in sorted(set(ladder), reverse=True):
         outcome = probe_fn(ndiv)
-        history.append(outcome)
+        out_history.append(outcome)
         if outcome.verdict == "PASS":
-            return ndiv, history
+            return ndiv, out_history
         if outcome.verdict == "FAIL_THERMAL" or outcome.thermal_exceeded:
-            return None, history
-    return None, history
+            return None, out_history
+    return None, out_history
 
 
 def _parse_optional_int(val: str) -> Optional[int]:
@@ -752,6 +799,13 @@ def validate_cli_args(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+def default_lock_path(param_path: Path, *, lock_dir: Optional[Path] = None) -> Path:
+    """Computes the interprocess lock path for `param_path` independent of `TMPDIR`."""
+    base_dir = lock_dir if lock_dir is not None else DEFAULT_LOCK_DIR
+    digest = hashlib.sha256(str(param_path.resolve(strict=False)).encode("utf-8")).hexdigest()[:16]
+    return base_dir / f"nvdriver-hbm-gate-{digest}.lock"
+
+
 @contextlib.contextmanager
 def sysfs_param_lock(
     param_path: Path,
@@ -765,9 +819,7 @@ def sysfs_param_lock(
     if no_sysfs:
         yield None
         return
-    base_dir = lock_dir if lock_dir is not None else DEFAULT_LOCK_DIR
-    digest = hashlib.sha256(str(param_path.resolve(strict=False)).encode("utf-8")).hexdigest()[:16]
-    lock_path = base_dir / f"nvdriver-hbm-gate-{digest}.lock"
+    lock_path = default_lock_path(param_path, lock_dir=lock_dir)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -779,29 +831,45 @@ def sysfs_param_lock(
         os.close(fd)
 
 
+def parse_pmon_active_compute_pids(pmon_stdout: str) -> List[int]:
+    """Parses `nvidia-smi pmon -c 1 -s u` output and returns PIDs with active SM/memory utilization.
+
+    A process that merely holds an idle CUDA context reports `sm=0`/`mem=0` (or `-`) and is
+    NOT treated as actively exercising compute on the GPU.
+    """
+    pids: List[int] = []
+    for raw in pmon_stdout.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        # Format: gpu pid type sm mem enc dec jpg ofa command
+        if len(parts) < 5:
+            continue
+        pid = _parse_optional_int(parts[1])
+        proc_type = parts[2].upper()
+        sm_util = _parse_optional_int(parts[3])
+        mem_util = _parse_optional_int(parts[4])
+        if pid is None or pid <= 0 or "C" not in proc_type:
+            continue
+        if (sm_util is not None and sm_util > 0) or (mem_util is not None and mem_util > 0):
+            pids.append(pid)
+    return pids
+
+
 def query_gpu_compute_pids_nvidia_smi(gpu_id: Union[int, str]) -> List[int]:
-    """Returns active compute-app PIDs attached to `gpu_id` via `nvidia-smi`."""
+    """Returns PIDs with non-zero SM/memory compute utilization on `gpu_id` via `nvidia-smi pmon`."""
     smi = shutil.which("nvidia-smi")
     if not smi:
         return []
-    cmd = [
-        smi,
-        f"--id={gpu_id}",
-        "--query-compute-apps=pid",
-        "--format=csv,noheader,nounits",
-    ]
+    cmd = [smi, "pmon", "-c", "1", "-s", "u", "-i", str(gpu_id)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
         return []
-    pids: List[int] = []
-    for line in proc.stdout.splitlines():
-        parsed = _parse_optional_int(line)
-        if parsed is not None and parsed > 0:
-            pids.append(parsed)
-    return pids
+    return parse_pmon_active_compute_pids(proc.stdout)
 
 
 def _pid_in_process_group(pid: int, pgid: int) -> bool:
@@ -809,6 +877,40 @@ def _pid_in_process_group(pid: int, pgid: int) -> bool:
         return os.getpgid(pid) == pgid
     except OSError:
         return False
+
+
+def _process_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _reap_process_group(proc: subprocess.Popen, pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+    grace_end = time.monotonic() + 2.0
+    while _process_group_alive(pgid) and time.monotonic() < grace_end:
+        time.sleep(0.05)
+    if _process_group_alive(pgid) or proc.poll() is None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.wait()
+        kill_end = time.monotonic() + 2.0
+        while _process_group_alive(pgid) and time.monotonic() < kill_end:
+            time.sleep(0.05)
 
 
 def run_workload_command(
@@ -822,8 +924,10 @@ def run_workload_command(
     """Runs an external workload in its own process group with a strict timeout.
 
     Redirects workload stdout to `sys.stderr` (or `stdout_stream`) so stdout stays pure JSON.
+    Waits for both the leader and all same-group descendants to finish before returning so
+    final telemetry/restoration never races background GPU workers.
     Returns `(returncode, gpu_exercised)` where `gpu_exercised` is True only if a PID in the
-    workload's process group was observed running compute work on `smi_id`.
+    workload's process group was observed with active compute utilization on `smi_id`.
     """
     env = dict(os.environ)
     if smi_id is not None:
@@ -852,29 +956,20 @@ def run_workload_command(
                 return True
         return False
 
+    leader_rc: Optional[int] = None
     try:
         while True:
             if not gpu_verified and pid_query is not None:
                 if _poll_gpu_usage():
                     gpu_verified = True
-            rc = proc.poll()
-            if rc is not None:
-                return rc, gpu_verified
+            if leader_rc is None:
+                leader_rc = proc.poll()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                try:
-                    os.killpg(pgid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.wait()
+                _reap_process_group(proc, pgid)
                 return 124, gpu_verified
+            if leader_rc is not None and not _process_group_alive(pgid):
+                return leader_rc, gpu_verified
             time.sleep(min(0.1, remaining))
     except BaseException:
         try:
@@ -1096,6 +1191,7 @@ def run_rung_probe(
         extra_notes=extra_notes,
         checks_run=checks_run,
         workload_gpu_verified=workload_gpu_verified,
+        require_workload_gpu_verified=workload_only,
     )
 
 
@@ -1596,7 +1692,7 @@ def run_self_check() -> int:
         run_workload_fn=lambda cmd: (wo_runs.append(cmd), (0, False))[1],
     )
     _check(
-        wo_out.verdict == "PASS"
+        wo_out.verdict == "FAIL_WORKLOAD_UNVERIFIED"
         and wo_runs == ["custom-bench"]
         and wo_out.checks_run == ["workload_only"]
         and wo_out.workload_gpu_verified is False,
@@ -1687,23 +1783,98 @@ def run_self_check() -> int:
     rc_to, _ = run_workload_command("sleep 30", timeout_s=0.15, stdout_stream=subprocess.DEVNULL)
     _check(rc_to == 124, f"expected timeout rc 124, got {rc_to}")
 
-    # 21. sysfs_param_lock default path is independent of TMPDIR.
+    # 21. default_lock_path is independent of TMPDIR without acquiring the live /tmp lock.
     orig_tmpdir = os.environ.get("TMPDIR")
     try:
         os.environ["TMPDIR"] = "/nonexistent-tmpdir-a"
-        with sysfs_param_lock(Path("/sys/module/nvidia_rs/parameters/v100_hbm_ndiv"), no_sysfs=False) as lp_a:
-            _check(lp_a is not None and lp_a.parent == DEFAULT_LOCK_DIR, "live lock must ignore TMPDIR")
+        lp_a = default_lock_path(Path("/sys/module/nvidia_rs/parameters/v100_hbm_ndiv"))
+        os.environ["TMPDIR"] = "/nonexistent-tmpdir-b"
+        lp_b = default_lock_path(Path("/sys/module/nvidia_rs/parameters/v100_hbm_ndiv"))
+        _check(lp_a == lp_b and lp_a.parent == DEFAULT_LOCK_DIR, "live lock path must ignore TMPDIR")
     finally:
         if orig_tmpdir is None:
             os.environ.pop("TMPDIR", None)
         else:
             os.environ["TMPDIR"] = orig_tmpdir
 
+    # 22. CUDA_VISIBLE_DEVICES stops at first negative/invalid token (e.g. 0,-1,1 -> only 0).
+    _check(resolve_nvidia_smi_id(0, cuda_visible_devices="0,-1,1") == "0", "0,-1,1 index 0 must resolve to 0")
+    _check(resolve_nvidia_smi_id(1, cuda_visible_devices="2,1") == "1", "reordered 2,1 index 1 must resolve to 1")
+    oob_rejected = False
+    try:
+        resolve_nvidia_smi_id(1, cuda_visible_devices="0,-1,1")
+    except ValueError:
+        oob_rejected = True
+    _check(oob_rejected, "0,-1,1 index 1 must be rejected")
+
+    # 23. pmon parser ignores idle CUDA contexts (sm=0, mem=0) and accepts active compute PIDs.
+    pmon_sample = (
+        "# gpu        pid  type    sm   mem   enc   dec   jpg   ofa   command\n"
+        "# Idx          #   C/G     %     %     %     %     %     %   name\n"
+        "    0      11111     C     0     0     -     -     -     -   idle_ctx\n"
+        "    0      22222     C     -     -     -     -     -     -   idle_dash\n"
+        "    0      33333     C    42     8     -     -     -     -   active_gemm\n"
+    )
+    _check(parse_pmon_active_compute_pids(pmon_sample) == [33333], "pmon parser must require active utilization")
+
+    # 24. Unverified workload-only rung returns FAIL_WORKLOAD_UNVERIFIED so ladder keeps descending.
+    unverified_rung = evaluate_gate(
+        arch="gv100",
+        ndiv=78,
+        sweeps=1,
+        max_temp_c=85,
+        ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=45, mem_temp_c=50, mem_clock_mhz=1053.0),
+        ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=46, mem_temp_c=51, mem_clock_mhz=1053.0),
+        byte_mismatches=0,
+        workload_rc=0,
+        clock_verified=True,
+        workload_gpu_verified=False,
+        require_workload_gpu_verified=True,
+    )
+    _check(unverified_rung.verdict == "FAIL_WORKLOAD_UNVERIFIED", f"expected FAIL_WORKLOAD_UNVERIFIED, got {unverified_rung.verdict}")
+
+    # 25. Workload runner enforces deadline even when PID poll blocks past deadline, and waits/reaps descendants.
+    def _slow_poll() -> List[int]:
+        time.sleep(0.12)
+        return []
+
+    rc_late, _ = run_workload_command(
+        "true",
+        timeout_s=0.05,
+        check_gpu_pids_fn=_slow_poll,
+        stdout_stream=subprocess.DEVNULL,
+    )
+    _check(rc_late == 124, f"late exit past deadline must return 124, got {rc_late}")
+
+    rc_bg, _ = run_workload_command(
+        "sleep 10 &",
+        timeout_s=0.15,
+        stdout_stream=subprocess.DEVNULL,
+    )
+    _check(rc_bg == 124, f"lingering background descendant must time out with 124, got {rc_bg}")
+
+    # 26. select_highest_clean_rung preserves completed rungs in caller-owned history if a later rung raises.
+    partial_hist: List[SweepOutcome] = []
+    raised = False
+    try:
+        def _fail_second(ndiv: int) -> SweepOutcome:
+            if ndiv == 70:
+                return SweepOutcome(
+                    ndiv=70, mhz=945.0, verdict="FAIL_CLOCK_UNAPPLIED", sweeps_completed=0,
+                    mismatched_bytes=0, sec_delta=0, ded_delta=0, peak_gpu_temp_c=45,
+                    peak_mem_temp_c=48, measured_mem_clock_mhz=877.0,
+                )
+            raise RuntimeError("boom on rung 67")
+        select_highest_clean_rung([70, 67], _fail_second, history=partial_hist)
+    except RuntimeError:
+        raised = True
+    _check(raised and len(partial_hist) == 1 and partial_hist[0].ndiv == 70, "partial history lost on probe exception")
+
     print(
         json.dumps(
             {
                 "self_check": "PASS",
-                "checks": 30,
+                "checks": 38,
                 "highest_clean_gv100_mock": best,
                 "sample_outcome": asdict(ok),
             },
@@ -1845,7 +2016,7 @@ def main(argv: Sequence[str]) -> int:
                 best = None
                 history = [live_outcome]
             else:
-                best, history = select_highest_clean_rung(rungs, _probe)
+                best, _ = select_highest_clean_rung(rungs, _probe, history=history)
         except Exception as exc:
             probe_error = f"{type(exc).__name__}: {exc}"
             print(f"ERROR: probe failed: {probe_error}", file=sys.stderr)

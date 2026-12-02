@@ -2758,8 +2758,24 @@ pub(crate) struct FiniStatus {
     pub pending_hbm_baseline: u32,
 }
 
+/// Retries restoring a pending GA100 HBMPLL stock baseline coefficient directly over BAR0
+/// and returns `true` only after silicon canary check, PLL lock, and readback verification.
+#[inline(never)]
+pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) -> bool {
+    if pci.is_null() || baseline == 0 {
+        return false;
+    }
+    let mut io = PciRegIo(pci);
+    nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+        &mut io,
+        &nv_rs_core::gpu::hbm_clock::PROFILE_GA100,
+        nv_rs_core::gpu::hbm_clock::HbmCoeff(baseline),
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    )
+}
+
 /// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
-/// hardware allows); returns `Err((errno, quarantine, pending_hbm_baseline))` so the caller can
+/// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
 /// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
 /// remains unrestored.
 pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
@@ -2816,12 +2832,12 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let fini = g.fini();
-        let quarantine = !fini.dma_closed || fini.pending_hbm_baseline != 0;
-        if !fini.dma_closed {
+        let dma_leaked = !fini.dma_closed;
+        if dma_leaked {
             // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
             let _ = h.into_raw();
         }
-        return Err((e, quarantine, fini.pending_hbm_baseline));
+        return Err((e, dma_leaked, fini.pending_hbm_baseline));
     }
     Ok(h)
 }

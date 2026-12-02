@@ -1909,17 +1909,23 @@ fn boot_maxwell_pascal_pre_gsp(
                 return Err(-5);
             }
         }
-        match apply_opt_in_gp100_hbm(pci, &mut guard) {
-            Gp100HbmTuneOutcome::Unchanged => {}
-            Gp100HbmTuneOutcome::Tuned { baseline } => {
-                lease.record_gp100_hbm_baseline(baseline);
-            }
-            Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
-                lease.record_gp100_hbm_baseline(baseline);
-                if restore_gp100_hbm_baseline(pci, &mut guard, baseline) {
-                    lease.clear_gp100_hbm_baseline();
+        if !lease.reserve_gp100_hbm_slot() {
+            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
+        } else {
+            match apply_opt_in_gp100_hbm(pci, &mut guard) {
+                Gp100HbmTuneOutcome::Unchanged => {
+                    lease.release_unused_gp100_hbm_slot();
                 }
-                return Err(-5);
+                Gp100HbmTuneOutcome::Tuned { baseline } => {
+                    lease.record_gp100_hbm_baseline(baseline);
+                }
+                Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
+                    lease.record_gp100_hbm_baseline(baseline);
+                    if restore_gp100_hbm_baseline(pci, &mut guard, baseline) {
+                        lease.clear_gp100_hbm_baseline();
+                    }
+                    return Err(-5);
+                }
             }
         }
     }

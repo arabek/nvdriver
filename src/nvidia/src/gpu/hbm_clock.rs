@@ -1242,10 +1242,14 @@ fn program_coeff_for_profile(
     None
 }
 
-/// Programs a GP100 / GV100 / GA100 HBM PLL to `target_ndiv` (clamped to the profile's
-/// safe range), verifying PLM (on GA100), all-site PLL lock, and readback, with automatic
-/// rollback to `from` on failure.
+/// Programs a GP100 / GV100 / GA100 HBM PLL to an exact `target_ndiv` (clamped to the
+/// profile's safe range), verifying PLM (on GA100), all-site PLL lock, and readback, with
+/// automatic rollback to `from` on failure.
 ///
+/// Unlike [`unlock_gv100_hbm`], which is strictly raise-only, this exact-target setter
+/// writes in either direction (raising or lowering) whenever `from.ndiv() != target` and
+/// returns [`HbmUnlockStatus::Unlocked`] on verified lock; it returns
+/// [`HbmUnlockStatus::AlreadyAtOrAbove`] only when `from.ndiv() == target` (no-op).
 /// Returns [`HbmUnlockStatus::Skipped`] when `target_ndiv == 0`, silicon does not match
 /// `profile`, or GA100 PLM is closed (`WRITE_L0 == 0`).
 pub fn set_hbm_ndiv_for_profile(
@@ -1441,7 +1445,11 @@ impl MultiGenHbmSession {
             return None;
         }
         let live = survey_hbm_for_profile(io, self.profile)?;
-        let next = self.profile.next_lower_ndiv(live.ndiv())?;
+        let Some(next) = self.profile.next_lower_ndiv(live.ndiv()) else {
+            self.active_ndiv = live.ndiv();
+            self.current_khz = self.profile.coeff_khz(live);
+            return None;
+        };
         let st = set_hbm_ndiv_for_profile(io, self.profile, next, &mut delay_us);
         match st {
             HbmUnlockStatus::Unlocked { from, to, .. } => {
@@ -1505,6 +1513,7 @@ impl MultiGenHbmSession {
         }
         self.active_ndiv = base.ndiv();
         self.current_khz = self.profile.coeff_khz(base);
+        self.baseline = None;
         self.needs_restore = false;
         true
     }
@@ -2289,5 +2298,39 @@ mod tests {
         let st_bad = set_hbm_ndiv_for_profile(&mut bad, &PROFILE_GP100, 62, |_| {});
         assert_eq!(st_bad, HbmUnlockStatus::Skipped);
         assert_eq!(bad.writes, 0);
+    }
+
+    #[test]
+    fn multigen_session_refreshes_clock_at_lowest_rung_and_clears_baseline_on_restore() {
+        // 1. Live drop to lowest rung (53) refreshes active_ndiv/current_khz without writing PLL.
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        let (mut sess, _) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(sess.active_ndiv, 62);
+        let writes_before = mock.writes;
+        let at_floor = HbmCoeff(mock.coeff[0]).with_ndiv(53).0;
+        mock.coeff.fill(at_floor);
+        assert!(sess.step_down_on_instability(&mut mock, |_| {}).is_none());
+        assert_eq!(mock.writes, writes_before);
+        assert_eq!(sess.active_ndiv, 53);
+        assert_eq!(sess.current_khz, 715_500);
+
+        // 2. Successful restore clears baseline so a later backoff captures the new live clock (66).
+        let mut mock2 = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, 62, 0);
+        let (mut sess2, _) = MultiGenHbmSession::begin(&mut mock2, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(sess2.baseline, None);
+        assert!(sess2.step_down_on_instability(&mut mock2, |_| {}).is_some());
+        assert_eq!(sess2.active_ndiv, 58);
+        assert_eq!(sess2.baseline.map(|c| c.ndiv()), Some(62));
+        assert!(sess2.restore(&mut mock2, |_| {}));
+        assert_eq!(sess2.baseline, None);
+        assert!(!sess2.needs_restore);
+        // External shift to NDIV 66 -> next backoff records 66 as baseline, not stale 62.
+        let shifted = HbmCoeff(mock2.coeff[0]).with_ndiv(66).0;
+        mock2.coeff.fill(shifted);
+        assert!(sess2.step_down_on_instability(&mut mock2, |_| {}).is_some());
+        assert_eq!(sess2.active_ndiv, 62);
+        assert_eq!(sess2.baseline.map(|c| c.ndiv()), Some(66));
+        assert!(sess2.restore(&mut mock2, |_| {}));
+        assert_eq!(HbmCoeff(mock2.coeff[0]).ndiv(), 66);
     }
 }
