@@ -351,7 +351,7 @@ if [ "$BIND_DEV_NODES" = "1" ]; then
     # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
     # the verify step after the host configuration above has already been written.
     echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
-    echo "      On a host that keeps stock nvidia for another GPU, rerun with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
+    echo "      On a host that keeps stock nvidia for another GPU, run ./uninstall.sh (or remove /etc/modprobe.d/nvdriver.conf and disable nvdriver-devnodes.service) before rerunning with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
   else
     sudo bash tools/bind_dev_nodes.sh --bind
   fi
