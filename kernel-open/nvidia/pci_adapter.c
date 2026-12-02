@@ -29,11 +29,11 @@ MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the la
 
 static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 {
-#ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
-    return video_is_primary_device(&pdev->dev);
-#else
-    return vga_default_device() == pdev;
+#if defined(NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE) && IS_ENABLED(CONFIG_VIDEO)
+    if (video_is_primary_device(&pdev->dev))
+        return true;
 #endif
+    return vga_default_device() == pdev;
 }
 #endif
 struct nv_rs_pci {
