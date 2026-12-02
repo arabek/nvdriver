@@ -1937,15 +1937,16 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
 /// Releases all dynamically allocated UVM kernel slabs on module unload.
 ///
 /// # Safety
-/// Caller holds `nv_rs_uvm_lock` after deregistering `/dev/nvidia-rs-uvm` and stopping fault polling.
+/// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock` after
+/// deregistering `/dev/nvidia-rs-uvm` and stopping fault polling.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, true);
         }
-        drain_deferred_tlb_and_frees(false);
+        drain_deferred_tlb_and_frees(true);
         ranges.clear_and_free();
 
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
