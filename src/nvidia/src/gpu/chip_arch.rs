@@ -94,7 +94,7 @@ impl ArchFamily {
             0x11 => Some(Self::Maxwell1),
             0x12 => Some(Self::Maxwell2),
             0x13 => Some(Self::Pascal),
-            0x14 => Some(Self::Volta),
+            0x14 | 0x15 => Some(Self::Volta),
             0x16 => Some(Self::Turing),
             0x17 => Some(Self::Ampere),
             0x18 => Some(Self::Hopper),
@@ -308,10 +308,12 @@ pub struct TegraSocProfile {
     pub channel_class: u16,
     pub copy_engine_class: u16,
     pub usermode_class: u16,
-    /// GSP-RM capability from `_nv031458rm(boot42, soc_display=true, vgpu_host=false)`.
+    /// Whether the iGPU supports GSP-RM (`false` on pre-GSP Volta `T194`/`GV11B`,
+    /// `arch=0x15`, which lacks GSP hardware; for Turing+ SoCs matches
+    /// `_nv031458rm(boot42, soc_display=true, vgpu_host=false)`).
     pub gsp_supported: bool,
-    /// GSP-RM default enablement from `_nv031458rm` (always `false` when `soc_display=true`
-    /// and explicitly disabled for GB20B `arch=0x1b, impl=0xb`).
+    /// Whether GSP-RM is enabled by default (always `false` on pre-GSP Volta `T194` and
+    /// on Turing+ Tegra SoCs with `soc_display=true`, including `GB20B` `arch=0x1b, impl=0xb`).
     pub gsp_default: bool,
 }
 
@@ -323,7 +325,7 @@ pub const TEGRA_SOC_PROFILES: [TegraSocProfile; 3] = [
         soc_key: 0x194,
         hidrev_chip_id: 0x19,
         gpu_family: ArchFamily::Volta,
-        boot42_arch: 0x14,
+        boot42_arch: 0x15,
         boot42_impl: 0xb,
         mmu_format: MmuFormat::Ver2,
         integrated_sysmem_only: true,
@@ -334,7 +336,7 @@ pub const TEGRA_SOC_PROFILES: [TegraSocProfile; 3] = [
         channel_class: 0xc36f,
         copy_engine_class: 0xc3b5,
         usermode_class: 0xc361,
-        gsp_supported: true,
+        gsp_supported: false,
         gsp_default: false,
     },
     TegraSocProfile {
@@ -482,6 +484,38 @@ mod tests {
     }
 
     #[test]
+    fn gv11b_boot_decode_and_profile_match_xavier_hardware() {
+        let id = BootId::decode(0x15b0_00a2, 0x15b0_00a2);
+        assert_eq!(id.architecture, 0x150);
+        assert_eq!(id.implementation, 0xb);
+        assert_eq!(id.chip_id, 0x15b);
+        assert_eq!(id.major_rev, 0x0);
+        assert_eq!(id.minor_rev, 0x0);
+        assert_eq!(id.minor_ext_rev, 0x0);
+        assert_eq!(id.boot0_arch, 0x150);
+        assert_eq!(id.boot0_impl, 0xb);
+        assert_eq!(id.boot0_major, 0xa);
+        assert_eq!(id.boot0_minor, 0x2);
+        assert_eq!(id.boot42_arch(), 0x15);
+        assert_eq!(id.arch_family(), Some(ArchFamily::Volta));
+
+        let prof = profile_for(0x15, 0xb).expect("GV11B (0x15, 0xb) must resolve to Volta profile");
+        assert_eq!(prof.family, ArchFamily::Volta);
+        assert_eq!(prof.boot42_arch, 0x15);
+        assert_eq!(prof.boot42_impl, 0xb);
+        assert_eq!(prof.mmu_format, MmuFormat::Ver2);
+        assert_eq!(prof.compute_class, 0xc3c0);
+        assert_eq!(prof.three_d_class, 0xc397);
+        assert_eq!(prof.channel_class, 0xc36f);
+        assert_eq!(prof.copy_engine_class, 0xc3b5);
+        assert_eq!(prof.usermode_class, Some(0xc361));
+        assert_eq!(prof.gsp_firmware, None);
+        assert!(!prof.gsp_supported);
+        assert!(!prof.gsp_default);
+        assert_eq!(id.profile(), Some(prof));
+    }
+
+    #[test]
     fn tegra_soc_descriptors_match_580_classes_and_gsp_policy() {
         for prof in &TEGRA_SOC_PROFILES {
             assert_eq!(method_class_kind(prof.compute_class), 3);
@@ -491,15 +525,26 @@ mod tests {
             assert!(prof.integrated_sysmem_only);
             assert!(prof.has_soc_display);
             assert!(prof.supports_railgating);
-            let boot42 = (u32::from(prof.boot42_arch) << 24) | (u32::from(prof.boot42_impl) << 20);
-            let cap = hardware::firmware_capability(boot42, prof.has_soc_display, false);
-            assert_eq!(prof.gsp_supported, cap.supported);
-            assert_eq!(prof.gsp_default, cap.default_enabled);
+            if prof.soc_id == TegraSocId::T194 {
+                // T194 (GV11B, arch=0x15) is pre-GSP Volta: never supports GSP-RM.
+                assert!(!prof.gsp_supported);
+                assert!(!prof.gsp_default);
+            } else {
+                let boot42 =
+                    (u32::from(prof.boot42_arch) << 24) | (u32::from(prof.boot42_impl) << 20);
+                let cap = hardware::firmware_capability(boot42, prof.has_soc_display, false);
+                assert_eq!(prof.gsp_supported, cap.supported);
+                assert_eq!(prof.gsp_default, cap.default_enabled);
+            }
         }
         // T194 (Xavier)
         let t194 = tegra_soc_profile_for_boot0(0x0000_1940).unwrap();
         assert_eq!(t194.soc_id, TegraSocId::T194);
+        assert_eq!(t194.boot42_arch, 0x15);
+        assert_eq!(t194.boot42_impl, 0xb);
         assert_eq!(t194.mmu_format, MmuFormat::Ver2);
+        assert!(!t194.gsp_supported);
+        assert!(!t194.gsp_default);
         // T234 (Orin) direct and 0x23a -> 0x234 alias from hardware::soc_key
         let t234 = tegra_soc_profile_for_boot0(0x0000_2340).unwrap();
         assert_eq!(t234.soc_id, TegraSocId::T234);
