@@ -69,6 +69,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
 }
@@ -246,6 +247,14 @@ impl OsMemory for KernelOs {
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }
+    fn page_dma(&mut self, gpu: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
+        let mut dma = 0u64;
+        // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
+            0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -391,7 +400,19 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     dev_ptr: *mut c_void,
     dm_ptr: *mut c_void,
 ) -> bool {
+    if alloc_ptr.is_null() || dev_ptr.is_null() || dm_ptr.is_null() {
+        return false;
+    }
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    if DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) != 0
+    {
+        return false;
+    }
     if DmaMapLedger::insert(
         slots.as_mut_slice(),
         alloc_ptr as usize,

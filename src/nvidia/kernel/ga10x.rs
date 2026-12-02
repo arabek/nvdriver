@@ -37,6 +37,9 @@ const FREE: u32 = 0;
 const BOOTING: u32 = 1;
 const ACTIVE: u32 = 2;
 const ENDING: u32 = 3;
+/// GSP-RM could not be confirmed stopped on teardown (its DMA buffers were retained).
+/// The slot stays reserved for `gpu_id` so no second GSP-RM instance can boot on top of it.
+const QUARANTINED: u32 = 4;
 
 struct Slot {
     state: AtomicU32,
@@ -85,6 +88,14 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// Cached static hwmon discovery metadata (valid all-zero; probed lazily with backoff).
+    hwmon_disc: nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery,
+    hwmon_therm_ch: u8,
+    hwmon_pwr_mask: u32,
+    hwmon_pwr_policy_hint: u8,
+    hwmon_pwr_policy_idx: u8,
+    hwmon_temp_max_mc: i32,
+    hwmon_temp_crit_mc: i32,
     /// Power monitor channel mask (`0x2080_a612` `+0x008`) and TGP policy index (`0x2080_a618` `+0x028`).
     pub pwr_channel_mask: u32,
     pub pwr_tgp_policy_idx: u8,
@@ -92,6 +103,13 @@ pub(crate) struct Ga10xGpu {
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
     pub hwmon_temp_max_c: u32,
     pub hwmon_temp_crit_c: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubdevCtrlErr {
+    Transport,
+    RmTransient,
+    RmPermanent,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
@@ -206,16 +224,18 @@ impl Ga10xGpu {
         Ok(st)
     }
 
-    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
-    /// an error the caller keeps its own answer).
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
+    /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
+    /// carried at least `h + params.len()` bytes (so `params` contains firmware output rather than
+    /// the unchanged request buffer).
     #[inline(never)]
-    pub fn rm_control(
+    pub fn rm_control_with_copyback(
         &mut self,
         client: u32,
         object: u32,
         cmd: u32,
         params: &mut [u8],
-    ) -> Result<u32, i32> {
+    ) -> Result<(u32, bool), i32> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len)?;
@@ -229,13 +249,61 @@ impl Ga10xGpu {
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res
-        } else {
+        } else if n >= h {
             fw::rd32(b, 12).unwrap_or(0x40)
+        } else {
+            0x40
         };
-        if st == 0 && len > 0 && n >= h + len {
+        let copied_back = st == 0 && len > 0 && n >= h + len;
+        if copied_back {
             fw::copy(params, &b[h..h + len]);
         }
-        Ok(st)
+        Ok((st, copied_back))
+    }
+
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
+    /// an error the caller keeps its own answer).
+    #[inline(never)]
+    pub fn rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        self.rm_control_with_copyback(client, object, cmd, params)
+            .map(|(st, _)| st)
+    }
+
+    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS`, 28 bytes): the RM status.
+    #[inline(never)]
+    pub fn rm_dup_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        let b = self.scratch(28)?;
+        for (o, v) in [
+            (0usize, client),
+            (4, parent),
+            (8, object),
+            (12, src_client),
+            (16, src_object),
+            (20, flags),
+        ] {
+            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+        }
+        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, 28)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        Ok(if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 24).unwrap_or(0x40)
+        })
     }
 
     /// `FREE` (`rpc_free_v03_00`): the RM status.
@@ -272,6 +340,404 @@ impl Ga10xGpu {
                 Err(EREMOTEIO)
             }
         }
+    }
+
+    /// Executes an internal GSP-RM subdevice control directly in `self.scratch` (zero stack
+    /// array, zero heap allocation). Distinguishes transport failures (e.g. GSP RPC timeout)
+    /// from permanent RM unsupported statuses vs transient RM failures.
+    #[inline(never)]
+    fn scratch_subdev_control_status(
+        &mut self,
+        cmd: u32,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<&[u8], SubdevCtrlErr> {
+        let h = RM_CONTROL_HEADER_BYTES;
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        let b = self
+            .scratch(h + len)
+            .map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 0, client).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 4, subdev).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 8, cmd).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 16, len as u32).map_err(|_| SubdevCtrlErr::Transport)?;
+        fill(&mut b[h..h + len]);
+        let (res, n) = self
+            .rpc_scratch(function::GSP_RM_CONTROL, h + len)
+            .map_err(|_| SubdevCtrlErr::Transport)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        let st = if res != 0 {
+            res
+        } else if n >= h + len {
+            fw::rd32(b, 12).unwrap_or(0x40)
+        } else {
+            0x40
+        };
+        if st == 0 && n >= h + len {
+            Ok(&b[h..h + len])
+        } else if nv_rs_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status(st) {
+            Err(SubdevCtrlErr::RmPermanent)
+        } else {
+            Err(SubdevCtrlErr::RmTransient)
+        }
+    }
+
+    /// Probes any still-pending static thermal/power channel indices and thermal limits from
+    /// GSP-RM, preserving previously discovered values, caching permanent unsupported results
+    /// separately, backing off on transient failures, and stopping immediately on a GSP
+    /// transport failure (`returns false`) so a hung RPC does not serialize further timeouts.
+    #[inline(never)]
+    fn probe_hwmon_static(&mut self) -> bool {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let mut progress = false;
+
+        if self.hwmon_disc.therm_ch_state == ht::PROBE_PENDING {
+            match self.scratch_subdev_control_status(
+                ht::CMD_THERMAL_CHANNEL_GET_INFO,
+                ht::LEN_THERMAL_CHANNEL_GET_INFO,
+                |_| {},
+            ) {
+                Ok(rsp) => {
+                    if let Some(ch) = ht::parse_thermal_channel_info(rsp) {
+                        self.hwmon_therm_ch = ch;
+                        self.hwmon_disc.therm_ch_state = ht::PROBE_READY;
+                    } else {
+                        self.hwmon_disc.therm_ch_state = ht::PROBE_UNSUPPORTED;
+                    }
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmPermanent) => {
+                    self.hwmon_disc.therm_ch_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
+            }
+        }
+        if self.hwmon_disc.temp_max_state == ht::PROBE_PENDING {
+            match self.scratch_subdev_control_status(
+                ht::CMD_THERMAL_EVENT_TEMP,
+                ht::LEN_THERMAL_EVENT_TEMP,
+                |buf| {
+                    let _ = ht::encode_thermal_event_temp_req(buf, ht::THERMAL_EVENT_SLOWDOWN);
+                },
+            ) {
+                Ok(rsp) => {
+                    if let Some(mc) = ht::decode_thermal_event_temp(rsp) {
+                        self.hwmon_temp_max_mc = mc;
+                        self.hwmon_disc.temp_max_state = ht::PROBE_READY;
+                    } else {
+                        self.hwmon_disc.temp_max_state = ht::PROBE_UNSUPPORTED;
+                    }
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmPermanent) => {
+                    self.hwmon_disc.temp_max_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
+            }
+        }
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING {
+            match self.scratch_subdev_control_status(
+                ht::CMD_THERMAL_EVENT_TEMP,
+                ht::LEN_THERMAL_EVENT_TEMP,
+                |buf| {
+                    let _ = ht::encode_thermal_event_temp_req(buf, ht::THERMAL_EVENT_SHUTDOWN);
+                },
+            ) {
+                Ok(rsp) => {
+                    if let Some(mc) = ht::decode_thermal_event_temp(rsp) {
+                        self.hwmon_temp_crit_mc = mc;
+                        self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
+                    } else {
+                        self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+                    }
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmPermanent) => {
+                    self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
+            }
+        }
+        if self.hwmon_disc.pwr_mon_state == ht::PROBE_PENDING {
+            match self.scratch_subdev_control_status(
+                ht::CMD_PMGR_PWR_MONITOR_GET_INFO,
+                ht::LEN_PMGR_PWR_MONITOR_GET_INFO,
+                |_| {},
+            ) {
+                Ok(rsp) => {
+                    if let Some(mask) = ht::parse_pwr_monitor_info(rsp) {
+                        self.hwmon_pwr_mask = mask;
+                        self.hwmon_disc.pwr_mon_state = ht::PROBE_READY;
+                    } else {
+                        self.hwmon_disc.pwr_mon_state = ht::PROBE_UNSUPPORTED;
+                    }
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmPermanent) => {
+                    self.hwmon_disc.pwr_mon_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
+            }
+        }
+        if self.hwmon_disc.pwr_pol_info_state == ht::PROBE_PENDING {
+            match self.scratch_subdev_control_status(
+                ht::CMD_PMGR_PWR_POLICY_GET_INFO,
+                ht::LEN_PMGR_PWR_POLICY_GET_INFO,
+                |_| {},
+            ) {
+                Ok(rsp) => {
+                    if let Some(idx) = ht::parse_pwr_policy_info(rsp) {
+                        self.hwmon_pwr_policy_hint = idx;
+                        self.hwmon_disc.pwr_pol_info_state = ht::PROBE_READY;
+                    } else {
+                        self.hwmon_disc.pwr_pol_info_state = ht::PROBE_UNSUPPORTED;
+                    }
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmPermanent) => {
+                    self.hwmon_disc.pwr_pol_info_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
+            }
+        }
+        if self.hwmon_disc.pwr_pol_info_state != ht::PROBE_PENDING
+            && self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_PENDING
+        {
+            // Verify which semantic policy index (table hint, boot-discovered TGP, RTP=1, TGP=0, MXP=2)
+            // answers `0x2080_a61f`.
+            let candidates = [
+                if self.hwmon_disc.pwr_pol_info_state == ht::PROBE_READY {
+                    self.hwmon_pwr_policy_hint
+                } else {
+                    0xff
+                },
+                if self.pwr_tgp_valid {
+                    self.pwr_tgp_policy_idx
+                } else {
+                    0xff
+                },
+                0x01,
+                0x00,
+                0x02,
+            ];
+            let mut chosen = None;
+            let mut saw_transient = false;
+            for cand in candidates {
+                if cand >= 32 {
+                    continue;
+                }
+                match self.scratch_subdev_control_status(
+                    ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                    ht::LEN_PMGR_PWR_POLICY_LIMIT_GET,
+                    |buf| {
+                        let _ = ht::encode_pwr_policy_limit_req(buf, cand);
+                    },
+                ) {
+                    Ok(rsp) => {
+                        if ht::decode_pwr_policy_limit(rsp).is_some() {
+                            chosen = Some(cand);
+                            break;
+                        }
+                    }
+                    Err(SubdevCtrlErr::RmTransient) => {
+                        saw_transient = true;
+                    }
+                    Err(SubdevCtrlErr::RmPermanent) => {}
+                    Err(SubdevCtrlErr::Transport) => {
+                        self.hwmon_disc.finish_probe(progress);
+                        return false;
+                    }
+                }
+            }
+            if let Some(idx) = chosen {
+                self.hwmon_pwr_policy_idx = idx;
+                self.hwmon_disc.pwr_pol_limit_state = ht::PROBE_READY;
+                progress = true;
+            } else if !saw_transient {
+                self.hwmon_disc.pwr_pol_limit_state = ht::PROBE_UNSUPPORTED;
+                progress = true;
+            }
+        }
+        self.hwmon_disc.finish_probe(progress);
+        true
+    }
+
+    /// Records the primary GPU thermal channel index discovered from `0x2080_853a`.
+    pub(crate) fn record_hwmon_therm_ch(&mut self, ch: u8) {
+        if ch < 32 {
+            self.hwmon_therm_ch = ch;
+            self.hwmon_disc.therm_ch_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+        }
+    }
+
+    /// Returns the discovered primary GPU thermal channel index, if known.
+    pub(crate) fn primary_hwmon_therm_ch(&self) -> Option<u8> {
+        (self.hwmon_disc.therm_ch_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
+            .then_some(self.hwmon_therm_ch)
+    }
+
+    /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
+    /// Stops the batch immediately if any RPC hits a GSP transport timeout so already-decoded
+    /// fields are still published without serializing further 10-second timeouts under the RM lock.
+    #[inline(never)]
+    pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let transport_ok = if self.hwmon_disc.should_probe() {
+            self.probe_hwmon_static()
+        } else {
+            true
+        };
+        let mut s = ht::HwmonSample::default();
+        if self.hwmon_disc.temp_max_state == ht::PROBE_READY && self.hwmon_temp_max_mc > 0 {
+            s.temp_max_mc = self.hwmon_temp_max_mc;
+            s.valid_mask |= ht::VALID_TEMP_MAX;
+        }
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0 {
+            s.temp_crit_mc = self.hwmon_temp_crit_mc;
+            s.valid_mask |= ht::VALID_TEMP_CRIT;
+        }
+        if !transport_ok {
+            return s;
+        }
+        if self.hwmon_disc.therm_ch_state == ht::PROBE_READY {
+            let ch = self.hwmon_therm_ch;
+            match self.scratch_subdev_control_status(
+                ht::CMD_THERMAL_CHANNEL_GET_STATUS,
+                ht::LEN_THERMAL_CHANNEL_GET_STATUS,
+                |buf| {
+                    let _ = ht::encode_thermal_channel_status_req(buf, ch);
+                },
+            ) {
+                Ok(rsp) => {
+                    if let Some(mc) = ht::decode_thermal_channel_status(rsp, Some(ch)) {
+                        s.temp_mc = mc;
+                        s.valid_mask |= ht::VALID_TEMP;
+                    }
+                }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
+            }
+        }
+        if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY && self.hwmon_pwr_mask != 0 {
+            let mask = self.hwmon_pwr_mask;
+            match self.scratch_subdev_control_status(
+                ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                ht::LEN_PMGR_PWR_MONITOR_GET_STATUS,
+                |buf| {
+                    let _ = ht::encode_pwr_monitor_status_req(buf, mask);
+                },
+            ) {
+                Ok(rsp) => {
+                    if let Some(uw) = ht::decode_pwr_monitor_status(rsp) {
+                        s.power_uw = uw;
+                        s.valid_mask |= ht::VALID_POWER;
+                    }
+                }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
+            }
+        }
+        if self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
+            let idx = self.hwmon_pwr_policy_idx;
+            match self.scratch_subdev_control_status(
+                ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                ht::LEN_PMGR_PWR_POLICY_LIMIT_GET,
+                |buf| {
+                    let _ = ht::encode_pwr_policy_limit_req(buf, idx);
+                },
+            ) {
+                Ok(rsp) => {
+                    if let Some(uw) = ht::decode_pwr_policy_limit(rsp) {
+                        s.power_cap_uw = uw;
+                        s.valid_mask |= ht::VALID_POWER_CAP;
+                    }
+                }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
+            }
+        }
+        match self.scratch_subdev_control_status(
+            ht::CMD_CLK_GET_INFO_V2,
+            ht::LEN_CLK_GET_INFO_V2,
+            |buf| {
+                let _ = ht::encode_clk_get_info_v2_req(buf);
+            },
+        ) {
+            Ok(rsp) => {
+                let (gpc, mem) = ht::decode_clk_get_info_v2(rsp);
+                if let Some(m) = gpc {
+                    s.gpc_mhz = m;
+                    s.valid_mask |= ht::VALID_GPC_CLK;
+                }
+                if let Some(m) = mem {
+                    s.mem_mhz = m;
+                    s.valid_mask |= ht::VALID_MEM_CLK;
+                }
+            }
+            Err(SubdevCtrlErr::Transport) => return s,
+            Err(_) => {}
+        }
+        match self.scratch_subdev_control_status(
+            ht::CMD_PERF_GET_UTILIZATION_V2,
+            ht::LEN_PERF_GET_UTILIZATION_V2,
+            |buf| {
+                let _ = ht::encode_perf_util_v2_req(buf);
+            },
+        ) {
+            Ok(rsp) => {
+                let (gpu, mem) = ht::decode_perf_util_v2(rsp);
+                if let Some(p) = gpu {
+                    s.gpu_util_pct = p;
+                    s.valid_mask |= ht::VALID_GPU_UTIL;
+                }
+                if let Some(p) = mem {
+                    s.mem_util_pct = p;
+                    s.valid_mask |= ht::VALID_MEM_UTIL;
+                }
+            }
+            Err(SubdevCtrlErr::Transport) => return s,
+            Err(_) => {}
+        }
+        match self.scratch_subdev_control_status(
+            ht::CMD_PERF_GET_CURRENT_PSTATE,
+            ht::LEN_PERF_GET_CURRENT_PSTATE,
+            |_| {},
+        ) {
+            Ok(rsp) => {
+                if let Some(ps) = ht::decode_current_pstate(rsp) {
+                    s.pstate = ps;
+                    s.valid_mask |= ht::VALID_PSTATE;
+                }
+            }
+            Err(SubdevCtrlErr::Transport) => return s,
+            Err(_) => {}
+        }
+        s
     }
 
     // ---- facts from GSP-RM at boot ----
@@ -398,13 +864,42 @@ impl Ga10xGpu {
         }
         ga10x_gsp::note(
             self.pci,
-            b"runlists: GR0, CE2, CE3\0",
+            b"runlists: GR0, CE2, NVDEC0, NVENC0\0",
             u64::from(self.runlist[1]),
             u64::from(self.runlist[0xb]),
-            u64::from(self.runlist[0xc]),
-            0,
+            if self.runlist_valid[0x1d] {
+                u64::from(self.runlist[0x1d])
+            } else {
+                u64::MAX
+            },
+            if self.runlist_valid[0x25] {
+                u64::from(self.runlist[0x25])
+            } else {
+                u64::MAX
+            },
         );
         Ok(())
+    }
+    /// Turing: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's internal
+    /// subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
+    /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
+    /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
+    #[inline(never)]
+    fn ce_class_db(&mut self) {
+        let mut p = [0u8; 4];
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let r = self.rm_control(c, s, 0x2080_2a06, &mut p);
+        if r == Ok(0) {
+            self.mem.ce_stubbed = u32::from_le_bytes(p);
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"tu: CE class DB (stubbed CE mask, status, error), engineCaps[0]\0",
+            u64::from(self.mem.ce_stubbed),
+            u64::from(r.unwrap_or(u32::MAX)),
+            r.err().unwrap_or(0) as u64,
+            u64::from(self.mem.info.engine_caps[0]),
+        );
     }
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
@@ -414,6 +909,8 @@ impl Ga10xGpu {
             return Err(ENODEV);
         }
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
+        self.mem.turing = self.boot_id().arch_family()
+            == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory to, kernel-side from, to\0",
@@ -427,6 +924,28 @@ impl Ga10xGpu {
         self.gr_buffer_info()?;
         self.device_info()?;
         self.init_telemetry();
+        if self.mem.turing {
+            self.ce_class_db();
+            let valid = self
+                .runlist_valid
+                .iter()
+                .enumerate()
+                .fold(0u64, |m, (i, &v)| m | u64::from(v) << i);
+            // a copy engine without a runlist has no work-submit token: not offered to clients
+            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist(
+                self.mem.ce_stubbed,
+                &self.mem.info.engine_caps,
+                valid,
+            );
+            ga10x_gsp::note(
+                self.pci,
+                b"tu: runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
+                u64::from(self.runlist[9]),
+                u64::from(self.runlist[0xa]),
+                u64::from(self.runlist[0xd]),
+                u64::from(self.mem.ce_stubbed),
+            );
+        }
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
@@ -610,8 +1129,11 @@ impl Ga10xGpu {
     }
 
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
+    /// Returns `true` when GSP-RM and its falcons were confirmed stopped and all DMA memory was
+    /// released; returns `false` when DMA memory had to be retained and the slot must stay
+    /// `QUARANTINED` so no second GSP-RM instance can boot on this GPU.
     #[inline(never)]
-    fn teardown(&mut self) {
+    fn teardown(&mut self) -> bool {
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
@@ -619,6 +1141,7 @@ impl Ga10xGpu {
             self.mem.free(pa, sz);
         }
         self.mem.fini();
+        let mut confirmed_stopped = true;
         if !self.gsp.is_null() {
             let gsp = unsafe { &mut *self.gsp };
             gsp.fini();
@@ -627,9 +1150,10 @@ impl Ga10xGpu {
                 self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
             } else {
+                confirmed_stopped = false;
                 ga10x_gsp::error(
                     self.pci,
-                    b"GSP-RM not confirmed stopped: its system memory is kept\0",
+                    b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
                     0,
                     0,
                     0,
@@ -640,6 +1164,7 @@ impl Ga10xGpu {
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
+        confirmed_stopped
     }
 }
 
@@ -670,6 +1195,23 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     }
 }
 
+/// Polls live hwmon telemetry for an active GA10x+ GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn hwmon_poll(
+    gpu_id: u32,
+    out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> i32 {
+    if out.is_null() {
+        return EINVAL;
+    }
+    let Some(g) = get(gpu_id) else {
+        return -19; // -ENODEV
+    };
+    let sample = g.poll_hwmon();
+    unsafe { core::ptr::write(out, sample) };
+    0
+}
+
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
 pub(crate) fn gsp_enabled() -> bool {
     unsafe { nv_rs_ga10x_gsp_enabled() }
@@ -687,6 +1229,22 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
 }
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+    // Refuse to boot a second GSP-RM instance if an earlier instance on this GPU was not
+    // confirmed stopped (its slot stays QUARANTINED with retained DMA buffers).
+    if SLOTS.iter().any(|o| {
+        o.state.load(Ordering::Acquire) == QUARANTINED
+            && o.gpu_id.load(Ordering::Acquire) == gpu_id
+    }) {
+        ga10x_gsp::error(
+            pci,
+            b"GSP-RM slot quarantined after unconfirmed stop: refusing new boot (gpu_id)\0",
+            u64::from(gpu_id),
+            0,
+            0,
+            0,
+        );
+        return Err(EBUSY);
+    }
     // reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
     let slot = SLOTS
         .iter()
@@ -697,7 +1255,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         })
         .ok_or(-28)?;
     // first opens are serialized per GPU; if two ever race anyway, at least one sees the other here and backs off
-    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads)
+    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads).
+    // Also catches a concurrent transition to QUARANTINED (state != FREE).
     slot.gpu_id.store(gpu_id, Ordering::SeqCst);
     let twin = SLOTS.iter().any(|o| {
         !ptr::eq(o, slot)
@@ -708,15 +1267,15 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         slot.state.store(FREE, Ordering::Release);
         return Err(EBUSY);
     }
-    let r = (|| -> Result<*mut Ga10xGpu, i32> {
+    let r = (|| -> Result<*mut Ga10xGpu, (i32, bool)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
-        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or(ENOMEM)?;
+        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false))?;
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
-            return Err(ENOMEM);
+            return Err((ENOMEM, false));
         }
         g.gsp = ga10x_gsp::boot(pci)
             .inspect_err(|_| ga10x_gsp::free(g.scratch))?
@@ -730,8 +1289,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 0,
                 0,
             );
-            g.teardown();
-            return Err(e);
+            let confirmed_stopped = g.teardown();
+            return Err((e, !confirmed_stopped));
         }
         Ok(h.into_raw())
     })();
@@ -741,8 +1300,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             slot.state.store(ACTIVE, Ordering::Release);
             Ok(())
         }
-        Err(e) => {
-            slot.state.store(FREE, Ordering::Release);
+        Err((e, quarantine)) => {
+            slot.state
+                .store(if quarantine { QUARANTINED } else { FREE }, Ordering::Release);
             Err(e)
         }
     }
@@ -761,22 +1321,10 @@ fn publish_facts(gpu_id: u32) {
     unsafe { nv_rs_rmapi_node_unlock() };
 }
 
-/// On-demand rate-limited telemetry refresh invoked by `hwmon_adapter.c` on sysfs reads so
-/// pure `lm-sensors` / `btop` / `node_exporter` users get live readings without NVML polling.
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_hwmon_poll(gpu_id: u32) {
-    if !is_ga10x(gpu_id) {
-        return;
-    }
-    unsafe { nv_rs_rmapi_node_lock() };
-    if let Some(g) = get(gpu_id) {
-        g.poll_telemetry_locked(false);
-    }
-    unsafe { nv_rs_rmapi_node_unlock() };
-}
-
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
-/// runtime thread parks like nvdriver's GV100 one; GSP-RM stays up until the GPU is removed.
+/// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
+/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
+/// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
 #[inline(never)]
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
@@ -790,6 +1338,13 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
         }
+        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+        // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
+        // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
+        unsafe { nv_rs_rmapi_node_lock() };
+        end(gpu_id);
+        crate::gsp_route::forget_gpu(gpu_id);
+        unsafe { nv_rs_rmapi_node_unlock() };
     }
     Ok(())
 }
@@ -806,11 +1361,15 @@ pub(crate) fn end(gpu_id: u32) {
             continue;
         }
         let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+        let mut confirmed_stopped = true;
         if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-            h.get().teardown();
+            confirmed_stopped = h.get().teardown();
             drop(h);
         }
-        s.state.store(FREE, Ordering::Release);
+        s.state.store(
+            if confirmed_stopped { FREE } else { QUARANTINED },
+            Ordering::Release,
+        );
     }
 }
 

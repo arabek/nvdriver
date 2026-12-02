@@ -14,6 +14,7 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
+#include <linux/atomic.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
 #include <linux/vgaarb.h>
@@ -22,10 +23,12 @@
 #endif
 #endif
 #include "pci_adapter.h"
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 static bool enable_resizable_bar = true;
+#ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
 MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
+#endif
 
 static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 {
@@ -55,6 +58,9 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    atomic_t pm_resuming;
+#endif
 };
 static void nv_rs_pci_release(struct kref *ref)
 {
@@ -98,9 +104,24 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     return 0;
 }
 #ifndef NV_RS_PCI_HOST_FIXTURE
+void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p)
+{
+    if (p)
+        atomic_inc(&p->pm_resuming);
+}
+
+void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p)
+{
+    if (p)
+        atomic_dec(&p->pm_resuming);
+}
+
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
- * may sleep, so it runs outside the BAR-access mutex. */
+ * may sleep, so it runs outside the BAR-access mutex. When called from the
+ * runtime kthread spawned synchronously inside a PM/RTD3 resume callback
+ * (`pm_resuming > 0`), take a non-blocking refcount so `pm_runtime_resume_and_get`
+ * cannot deadlock waiting for the in-progress `RPM_RESUMING` callback. */
 int nv_rs_pci_power_get(struct nv_rs_pci *p)
 {
     struct device *dev;
@@ -109,7 +130,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p))
         return -ENODEV;
     dev = &p->pdev->dev;
-    if (pm_runtime_enabled(dev)) {
+    if (pm_runtime_enabled(dev) && atomic_read(&p->pm_resuming) == 0) {
         error = pm_runtime_resume_and_get(dev);
         if (error)
             return error;
@@ -164,7 +185,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
         !pci_resource_start(pdev, 0) || pci_resource_len(pdev, 0) < 0xa04)
         return -ENXIO;
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
     /* Unlock Resizable BAR1 automatically (enabled by default, no GeForce/product-tier gate).
      * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
      * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary

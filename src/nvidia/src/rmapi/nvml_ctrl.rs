@@ -136,40 +136,40 @@ pub fn bios_info_v1(params: &[u8], nested: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080013f `_nv057831rm` (`NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO`, 136 bytes),
-/// populated from live SPI/PROM InfoROM `OBD` when available, with GV100-SXM2-32GB fallback.
+/// populated from live SPI/PROM InfoROM `OBD` when available; returns `NOT_SUPPORTED`
+/// when no live OBD object is present instead of fabricating a board serial number.
 #[inline(never)]
 pub fn gpu_oem_board_info_from_inforom(
     inforom: Option<&crate::gpu::inforom_spi::LiveInfoRom>,
     params: &mut [u8],
 ) -> NvStatus {
-    let st = gpu_oem_board_info(params);
-    if st != status::OK {
-        return st;
+    if params.len() < 136 {
+        return status::INVALID_PARAM_STRUCT;
     }
-    if let Some(ir) = inforom {
-        if let Some(obd) = ir.obd {
-            put(params, 0x00, obd.build_date);
-            if obd.marketing_name[0] != 0 {
-                let mut i = 0usize;
-                while i < 24 {
-                    params[0x04 + i] = obd.marketing_name[i];
-                    i += 1;
-                }
-            }
-            if obd.serial_number[0] != 0 {
-                let mut i = 0usize;
-                while i < 16 {
-                    params[0x1c + i] = obd.serial_number[i];
-                    i += 1;
-                }
-            }
-            if obd.part_number[0] != 0 {
-                let mut i = 0usize;
-                while i < 20 {
-                    params[0x44 + i] = obd.part_number[i];
-                    i += 1;
-                }
-            }
+    zero_slice(params);
+    let Some(obd) = inforom.and_then(|ir| ir.obd) else {
+        return status::NOT_SUPPORTED;
+    };
+    put(params, 0x00, obd.build_date);
+    if obd.marketing_name[0] != 0 {
+        let mut i = 0usize;
+        while i < 24 {
+            params[0x04 + i] = core::hint::black_box(obd.marketing_name[i]);
+            i += 1;
+        }
+    }
+    if obd.serial_number[0] != 0 {
+        let mut i = 0usize;
+        while i < 16 {
+            params[0x1c + i] = core::hint::black_box(obd.serial_number[i]);
+            i += 1;
+        }
+    }
+    if obd.part_number[0] != 0 {
+        let mut i = 0usize;
+        while i < 20 {
+            params[0x44 + i] = core::hint::black_box(obd.part_number[i]);
+            i += 1;
         }
     }
     status::OK
@@ -270,13 +270,30 @@ pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvSt
     status::OK
 }
 
-/// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes).
+/// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes = 36 × 40-byte
+/// `NV2080_CTRL_ECC_COUNTS` entries).
+///
+/// Unit index mapping verified directly from `libnvidia-ml.so.580.178.04` (`0xd8420` jump table
+/// at `0x1be6c0` and `0xd87a0` parser):
+/// - unit 0 (`0x000`): `LRF` (`NVML_MEMORY_LOCATION_REGISTER_FILE`)
+/// - unit 1 (`0x028`): `CBU` (`NVML_MEMORY_LOCATION_CBU`)
+/// - unit 3 (`0x078`): `L1TAG` (`NVML_MEMORY_LOCATION_L1_CACHE`)
+/// - unit 4 (`0x0a0`): `SHM` (`NVML_MEMORY_LOCATION_L1_CACHE`)
+/// - unit 8 (`0x140`): `LTC` (`NVML_MEMORY_LOCATION_L2_CACHE`)
+/// - unit 9 (`0x168`): `DRAM` (`NVML_MEMORY_LOCATION_DEVICE_MEMORY`)
+///
+/// Each 40-byte `NV2080_CTRL_ECC_COUNTS` record layout (`0xd87ef`, `0xd8843`):
+/// - `+0x00`: `flags` (`u32`, bit 0 = `VALID`, bit 1 = `UNIQUE_VALID`)
+/// - `+0x08`: `correctedTotalCounts` (`u64`)
+/// - `+0x10`: `correctedUniqueCounts` (`u64`)
+/// - `+0x18`: `uncorrectedTotalCounts` (`u64`)
+/// - `+0x20`: `uncorrectedUniqueCounts` (`u64`)
 #[inline(never)]
 pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
     ecc_aggregate_error_counts_with_dram(ecc_enabled, 0, 0, params)
 }
 
-/// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE aggregate counts.
+/// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE counts at `NV2080_ECC_UNITS_DRAM` (unit 9, `0x168`).
 #[inline(never)]
 pub fn ecc_aggregate_error_counts_with_dram(
     ecc_enabled: bool,
@@ -290,22 +307,21 @@ pub fn ecc_aggregate_error_counts_with_dram(
     zero_slice(params);
     if ecc_enabled {
         const WORDS: [(usize, u32); 6] = [
-            (0x000, 0x3), // DRAM: SBE+DBE valid
-            (0x028, 0x3), // L2: SBE+DBE valid
-            (0x078, 0x3), // L1: SBE+DBE valid
-            (0x0a0, 0x3), // RF: SBE+DBE valid
-            (0x140, 0x1), // CBU: DBE valid
-            (0x168, 0x1),
+            (0x000, 0x3), // unit 0: LRF (Register File): VALID | UNIQUE_VALID
+            (0x028, 0x3), // unit 1: CBU: VALID | UNIQUE_VALID
+            (0x078, 0x3), // unit 3: L1TAG: VALID | UNIQUE_VALID
+            (0x0a0, 0x3), // unit 4: SHM: VALID | UNIQUE_VALID
+            (0x140, 0x1), // unit 8: LTC (L2): VALID
+            (0x168, 0x1), // unit 9: DRAM (Device Memory): VALID
         ];
         apply_words(params, &WORDS);
-        put(params, 0x008, dram_sbe as u32);
-        put(params, 0x00c, (dram_sbe >> 32) as u32);
-        put(params, 0x010, dram_dbe as u32);
-        put(params, 0x014, (dram_dbe >> 32) as u32);
-        put(params, 0x018, dram_sbe as u32);
-        put(params, 0x01c, (dram_sbe >> 32) as u32);
-        put(params, 0x020, dram_dbe as u32);
-        put(params, 0x024, (dram_dbe >> 32) as u32);
+        // Unit 9 (DRAM) starts at 9 * 0x28 = 0x168:
+        //   +0x08 (0x170) = correctedTotalCounts (SBE)
+        //   +0x18 (0x180) = uncorrectedTotalCounts (DBE)
+        put(params, 0x170, dram_sbe as u32);
+        put(params, 0x174, (dram_sbe >> 32) as u32);
+        put(params, 0x180, dram_dbe as u32);
+        put(params, 0x184, (dram_dbe >> 32) as u32);
     }
     status::OK
 }
@@ -317,6 +333,17 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 }
 
 /// 0x2080b402 with live per-partition BAR0 FBPA DRAM SBE/DBE counts.
+///
+/// Verified against `libnvidia-ml.so.580.178.04` (`0xd8e1e..0xd8ea7`):
+/// - `+0x00`: `unit` (`9` = `NV2080_ECC_UNITS_DRAM`)
+/// - `+0x04`: `location` (FBPA partition index `0..16`)
+/// - `+0x08`: `sublocation` (subpartition index `0..2`; `per_fbpa_*` already sums both
+///   subpartitions, so report it on `sublocation == 0` to prevent 2x double-counting)
+/// - `+0x10`: `eccCounts.flags` (`0x1` for DRAM/LTC, `0x3` for SRAM units)
+/// - `+0x18`: `eccCounts.correctedTotalCounts` (`u64`, SBE)
+/// - `+0x20`: `eccCounts.correctedUniqueCounts` (`u64`)
+/// - `+0x28`: `eccCounts.uncorrectedTotalCounts` (`u64`, DBE)
+/// - `+0x30`: `eccCounts.uncorrectedUniqueCounts` (`u64`)
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
@@ -335,23 +362,23 @@ pub fn ecc_detailed_error_counts_with_dram(
     put(params, 4, loc);
     put(params, 8, subloc);
     if ecc_enabled {
-        put(params, 0x10, 0x3);
-        if unit == 0 && (loc as usize) < per_fbpa_sbe.len() {
+        let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
+        put(params, 0x10, flags);
+        if unit == 9 && subloc == 0 && (loc as usize) < per_fbpa_sbe.len() {
             let sbe = u32::from(per_fbpa_sbe[loc as usize]);
             let dbe = u32::from(per_fbpa_dbe[loc as usize]);
             put(params, 0x18, sbe);
-            put(params, 0x20, dbe);
-            put(params, 0x28, sbe);
-            put(params, 0x30, dbe);
+            put(params, 0x28, dbe);
         }
     }
     status::OK
 }
 
 /// 0xc3e10101 `_nv029277rm` (`NVC3E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1552 = 0x610 bytes).
-/// Exact 580.178.04 layout: zeroes all 1552 bytes, sets header `sliceCount=4`,
-/// `subPartitionCount=2`, `partitionCount=16`, and populates DRAM entries at
-/// `(5 + partition * 6 + subpartition) * 16` (`{ u64 corrected, u64 uncorrected }`).
+/// Exact 580.178.04 layout verified from `libnvidia-ml.so.580.178.04` (`0xd833f..0xd83cf`):
+/// zeroes all 1552 bytes, sets header `sliceCount=4`, `subPartitionCount=2`,
+/// `partitionCount=16`, and populates DRAM entries at
+/// `(5 + partition * 6 + subpartition) * 16` (`{ u64 uncorrected_dbe, u64 corrected_sbe }`).
 #[inline(never)]
 pub fn fb_ecc_get_errors_with_dram(
     ecc_enabled: bool,
@@ -372,8 +399,9 @@ pub fn fb_ecc_get_errors_with_dram(
         while part < 16 {
             let off = (5 + part * 6) * 16;
             if off + 16 <= params.len() {
-                put(params, off, u32::from(per_fbpa_sbe[part]));
-                put(params, off + 8, u32::from(per_fbpa_dbe[part]));
+                // +0x00 = uncorrected (DBE), +0x08 = corrected (SBE).
+                put(params, off, u32::from(per_fbpa_dbe[part]));
+                put(params, off + 8, u32::from(per_fbpa_sbe[part]));
             }
             part += 1;
         }
@@ -422,16 +450,24 @@ pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStat
                 ok_count = ok_count.saturating_add(1);
             }
             0x101 | 0x301 if arg == 1 => {
-                put(params, base, 0);
-                put(params, base + 4, 1);
-                put(params, base + 16, temp_c);
-                ok_count = ok_count.saturating_add(1);
+                if temp_celsius > 0 {
+                    put(params, base, 0);
+                    put(params, base + 4, 1);
+                    put(params, base + 16, temp_c);
+                    ok_count = ok_count.saturating_add(1);
+                } else {
+                    put(params, base, status::NOT_SUPPORTED.0);
+                }
             }
             0x1500 if arg == 0 => {
-                put(params, base, 0);
-                put(params, base + 4, 1);
-                put(params, base + 16, temp_c);
-                ok_count = ok_count.saturating_add(1);
+                if temp_celsius > 0 {
+                    put(params, base, 0);
+                    put(params, base + 4, 1);
+                    put(params, base + 16, temp_c);
+                    ok_count = ok_count.saturating_add(1);
+                } else {
+                    put(params, base, status::NOT_SUPPORTED.0);
+                }
             }
             _ => {}
         }
@@ -652,6 +688,9 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
 pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
     if params.len() < 1832 {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if temp_celsius <= 0 {
+        return status::NOT_SUPPORTED;
     }
     let req_mask = get(params, 4);
     zero_slice(params);
@@ -1508,6 +1547,59 @@ mod tests {
             u32::from_le_bytes([nested[12], nested[13], nested[14], nested[15]]),
             0x01
         );
+    }
+
+    #[test]
+    fn gpu_oem_board_info_from_inforom_populates_live_obd_and_rejects_absent() {
+        let mut params = [0xa5u8; 136];
+        // Short buffer returns INVALID_PARAM_STRUCT.
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(None, &mut params[..135]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // No InfoROM / no OBD returns NOT_SUPPORTED and zeroes params.
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(None, &mut params),
+            status::NOT_SUPPORTED
+        );
+        assert!(params.iter().all(|&b| b == 0));
+
+        let mut ir = crate::gpu::inforom_spi::LiveInfoRom::empty();
+        ir.valid = true;
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(Some(&ir), &mut params),
+            status::NOT_SUPPORTED
+        );
+
+        let mut obd = crate::gpu::vbios_devinit::InfoRomObd {
+            header: crate::gpu::vbios_devinit::InfoRomObjectHeader {
+                object_type: *b"OBD",
+                version: 1,
+                subversion: 1,
+                size: 128,
+                checksum: 0,
+            },
+            build_date: 0x2018_0615,
+            marketing_name: [0; 24],
+            serial_number: [0; 16],
+            part_number: [0; 20],
+        };
+        obd.marketing_name[..10].copy_from_slice(b"Tesla V100");
+        obd.serial_number[..13].copy_from_slice(b"0322718017841");
+        obd.part_number[..15].copy_from_slice(b"699-2G503-0201-");
+        ir.obd = Some(obd);
+
+        assert_eq!(
+            gpu_oem_board_info_from_inforom(Some(&ir), &mut params),
+            status::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes([params[0], params[1], params[2], params[3]]),
+            0x2018_0615
+        );
+        assert_eq!(&params[0x04..0x0e], b"Tesla V100");
+        assert_eq!(&params[0x1c..0x29], b"0322718017841");
+        assert_eq!(&params[0x44..0x53], b"699-2G503-0201-");
     }
 
     #[test]
