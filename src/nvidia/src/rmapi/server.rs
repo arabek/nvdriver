@@ -1230,7 +1230,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &mut O,
         writes: &mut UserWrites,
     ) -> NvStatus {
+        self.control_with_version(
+            caller,
+            request,
+            params,
+            system,
+            objects,
+            writes,
+            client::global_version_store(),
+            None,
+        )
+    }
+
+    /// [`Self::control`] with an explicit [`client::VersionStore`] and optional per-file
+    /// negotiated driver version string for `0x101` and `0x13e`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn control_with_version<O: Objects, S: SystemView>(
+        &mut self,
+        caller: &Caller,
+        request: &Control,
+        params: &mut [u8],
+        system: &S,
+        objects: &mut O,
+        writes: &mut UserWrites,
+        version_store: &client::VersionStore,
+        negotiated_version: Option<&[u8]>,
+    ) -> NvStatus {
         writes.count = 0;
+        writes.driver_version_len = 0;
         let expected = match self.control_plan(caller, request) {
             ControlPlan::Done(status) => return status,
             ControlPlan::Copy(size) => size,
@@ -1244,7 +1271,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !self.client_exists(request.client) {
                 return status::INVALID_CLIENT;
             }
-            return client::build_version(params, writes);
+            return client::build_version_with_version(
+                params,
+                writes,
+                version_store,
+                negotiated_version,
+            );
         }
         let Some(object) = self.object(request.client, request.object) else {
             return status::OBJECT_NOT_FOUND;
@@ -1289,7 +1321,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return objects.control(&object, method, params);
         }
         match request.cmd {
-            client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
+            client::CMD_BUILD_VERSION_V2 => {
+                client::build_version_v2_with_version(params, version_store, negotiated_version)
+            }
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
             client::CMD_ID_INFO => client::id_info(system, params),

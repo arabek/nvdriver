@@ -10,7 +10,6 @@
 #[path = "rmapi_memory.rs"]
 mod memory_os;
 
-use crate::protocol;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
 use core::{mem, ptr, slice};
@@ -33,6 +32,49 @@ const EINVAL: i32 = -22;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
+
+/// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
+pub(crate) struct VersionLockGuard;
+
+impl VersionLockGuard {
+    #[inline(always)]
+    pub(crate) fn acquire() -> Self {
+        #[cfg(not(test))]
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_version_lock();
+            }
+            nv_rs_version_lock();
+        }
+        Self
+    }
+}
+
+impl Drop for VersionLockGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_version_unlock();
+            }
+            nv_rs_version_unlock();
+        }
+    }
+}
+
+#[inline(always)]
+fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
+    if escape != 0x2a || top.len() < 12 {
+        return false;
+    }
+    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    matches!(
+        cmd,
+        nv_rs_core::rmapi::client::CMD_BUILD_VERSION
+            | nv_rs_core::rmapi::client::CMD_BUILD_VERSION_V2
+    )
+}
 
 mod kernel_alloc {
     use core::ffi::c_void;
@@ -1820,6 +1862,8 @@ pub struct RmapiWrite {
     pub address: u64,
     pub data: *const u8,
     pub length: usize,
+    pub inline_data: [u8; 64],
+    pub use_inline: bool,
 }
 
 fn valid(node: *mut Node) -> bool {
@@ -2164,6 +2208,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             _ => &mut [],
         };
         let mut pending = UserWrites::default();
+        let _ver_guard = if is_build_version_escape(escape, top) {
+            Some(VersionLockGuard::acquire())
+        } else {
+            None
+        };
         #[cfg(not(nv_rs_edu_guest))]
         let _ = (&mut *node).execute_full(
             &mut KernelOs,
@@ -2184,10 +2233,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             nested,
             &mut pending,
         );
-        for write in &pending.writes[..pending.count] {
+        for (index, write) in pending.writes[..pending.count].iter().enumerate() {
+            let text = pending.text(index);
             let dst = write.address as *mut u8;
-            let src = write.text.as_ptr();
-            let len = write.text.len();
+            let src = text.as_ptr();
+            let len = text.len();
             if !dst.is_null() && len != 0 && (dst as usize) != (src as usize) {
                 let mut i = 0;
                 while i < len {
@@ -2210,6 +2260,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
 pub unsafe extern "C" fn nv_rs_rmapi_execute(
     node: *mut Node,
     owner: u64,
+    file_owner: u64,
     admin: bool,
     control_node: bool,
     gpu_access: u32,
@@ -2255,7 +2306,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         if escape == ESC_CHECK_VERSION_STR {
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
-                protocol::version_check(top)
+                let _ver_guard = VersionLockGuard::acquire();
+                (&mut *node).check_version_str(file_owner, top)
             } else {
                 EINVAL
             };
@@ -2331,11 +2383,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             control_node,
         };
         let mut pending = UserWrites::default();
+        let _ver_guard = if is_build_version_escape(escape, top) {
+            Some(VersionLockGuard::acquire())
+        } else {
+            None
+        };
         #[cfg(not(nv_rs_edu_guest))]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_with_file_owner(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             &call,
+            file_owner,
             top,
             block(params, params_length),
             block(nested, nested_length),
@@ -2390,35 +2448,36 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
         }
         #[cfg(nv_rs_edu_guest)]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_with_file_owner(
             &mut KernelOs,
             &mut nv_rs_core::rmapi::channel::NoEngine,
             &call,
+            file_owner,
             top,
             block(params, params_length),
             block(nested, nested_length),
             &mut pending,
         );
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
-            let (data, length) = if write.text.as_ptr()
-                == nv_rs_core::rmapi::client::DRIVER_VERSION_Z.as_ptr()
-                && DRIVER_VERSION_Z_LEN != 0
-            {
-                (
-                    ptr::addr_of!(DRIVER_VERSION_Z_BUF).cast::<u8>(),
-                    DRIVER_VERSION_Z_LEN + 1,
-                )
-            } else {
-                (write.text.as_ptr(), write.text.len())
+            let mut out_write = RmapiWrite {
+                address: write.address,
+                data: write.text.as_ptr(),
+                length: write.text.len(),
+                inline_data: [0; 64],
+                use_inline: false,
             };
-            ptr::write(
-                writes.add(index),
-                RmapiWrite {
-                    address: write.address,
-                    data,
-                    length,
-                },
-            );
+            if write.is_driver_version && pending.driver_version_len != 0 {
+                let len = pending.driver_version_len.min(63);
+                let mut i = 0usize;
+                while i <= len {
+                    out_write.inline_data[i] = core::hint::black_box(pending.driver_version[i]);
+                    i += 1;
+                }
+                out_write.data = ptr::null();
+                out_write.length = len + 1;
+                out_write.use_inline = true;
+            }
+            ptr::write(writes.add(index), out_write);
         }
         ptr::write(write_count, pending.count as u32);
         value
@@ -2606,33 +2665,88 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
-static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
-static mut DRIVER_VERSION_Z_LEN: usize = 0;
+fn auto_default_version_for_abi() -> &'static [u8] {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        match crate::gsp_bringup::gsp_abi() {
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        b"580.178.04"
+    }
+}
 
-/// Sets an optional runtime override for the reported NVIDIA driver version string
-/// (default `580.178.04`, e.g. `driver_version=580.196.07` on newer 580.x userspace).
+/// Configures strict stock `NV_ESC_CHECK_VERSION_STR` matching (`strict_version_check`
+/// module param; default `false`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_set_strict_version_check(strict: bool) {
+    let _ver_guard = VersionLockGuard::acquire();
+    nv_rs_core::rmapi::client::set_strict_version_check(strict);
+}
+
+/// Copies the active global/auto driver version string (NUL-terminated) into `out` and
+/// returns its byte length excluding NUL (`0` if `out` is null or `out_len == 0`).
+///
+/// # Safety
+/// `out` must be writable for `out_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: usize) -> usize {
+    unsafe {
+        if out.is_null() || out_len == 0 {
+            return 0;
+        }
+        let mut buf = [0u8; 64];
+        let len = {
+            let _ver_guard = VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::copy_driver_version(&mut buf)
+        };
+        let copy_len = len.min(out_len - 1);
+        let mut i = 0usize;
+        while i < copy_len {
+            ptr::write_volatile(out.add(i), buf[i]);
+            i += 1;
+        }
+        ptr::write_volatile(out.add(copy_len), 0);
+        copy_len
+    }
+}
+
+/// Sets an optional runtime override for the reported NVIDIA driver version string.
+/// Empty or `"auto"` enables auto-selection from `gsp_abi` (`620.73.04` / `580.178.04`)
+/// and adopts valid versions negotiated by userspace clients.
 ///
 /// # Safety
 /// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
     unsafe {
-        if ptr.is_null() || len == 0 {
-            nv_rs_core::rmapi::client::set_driver_version_override(&[]);
-            DRIVER_VERSION_Z_LEN = 0;
-            return;
+        let raw = if ptr.is_null() || len == 0 {
+            &[][..]
+        } else {
+            let s = slice::from_raw_parts(ptr, len.min(63));
+            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+            &s[..end]
+        };
+        let is_auto = raw.is_empty()
+            || (raw.len() == 4
+                && raw[0] == b'a'
+                && raw[1] == b'u'
+                && raw[2] == b't'
+                && raw[3] == b'o');
+        let _ver_guard = VersionLockGuard::acquire();
+        if is_auto {
+            let default_ver = auto_default_version_for_abi();
+            nv_rs_core::rmapi::client::set_auto_driver_version(true);
+            nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
+            nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
+        } else {
+            nv_rs_core::rmapi::client::set_auto_driver_version(false);
+            nv_rs_core::rmapi::client::set_configured_driver_version(raw);
+            nv_rs_core::rmapi::client::set_driver_version_override(raw);
         }
-        let bytes = slice::from_raw_parts(ptr, len.min(63));
-        nv_rs_core::rmapi::client::set_driver_version_override(bytes);
-        let mut buf = [0u8; 64];
-        let out_len = nv_rs_core::rmapi::client::copy_driver_version(&mut buf);
-        let dst = ptr::addr_of_mut!(DRIVER_VERSION_Z_BUF).cast::<u8>();
-        let mut i = 0usize;
-        while i <= out_len {
-            ptr::write_volatile(dst.add(i), buf[i]);
-            i += 1;
-        }
-        DRIVER_VERSION_Z_LEN = out_len;
     }
 }
 

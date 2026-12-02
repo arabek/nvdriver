@@ -46,7 +46,7 @@ struct nv_rs_rmapi_gpu {
     u8 revision;
     u32 boot0;
 };
-struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; };
+struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 extern size_t nv_rs_rmapi_state_size(void);
 extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
@@ -58,7 +58,7 @@ extern int nv_rs_rmapi_prepare(void *node, u64 owner, bool admin, bool control_n
                                u64 *address, size_t *length, int *result);
 extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
-extern int nv_rs_rmapi_execute(void *node, u64 owner, bool admin, bool control_node,
+extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
                                struct nv_rs_rmapi_write *writes, u32 *write_count);
@@ -70,6 +70,8 @@ extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *va
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
+extern void nv_rs_rmapi_set_strict_version_check(bool strict);
+extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
@@ -103,6 +105,19 @@ void nv_rs_rmapi_node_unlock(void);
 void nv_rs_rmapi_node_unlock(void)
 {
     mutex_unlock(&nv_rs_rmapi_lock);
+}
+/* Leaf mutex serializing GLOBAL_VERSION_STORE reads/writes so preemptible and PREEMPT_RT
+ * kernels cannot livelock a same-CPU reader against a preempted writer. Zero inner locks. */
+static DEFINE_MUTEX(nv_rs_version_lock_mtx);
+void nv_rs_version_lock(void);
+void nv_rs_version_lock(void)
+{
+    mutex_lock(&nv_rs_version_lock_mtx);
+}
+void nv_rs_version_unlock(void);
+void nv_rs_version_unlock(void)
+{
+    mutex_unlock(&nv_rs_version_lock_mtx);
 }
 static void *nv_rs_rmapi_state;
 #define NV_RS_RMAPI_MAX_GPUS 32
@@ -316,10 +331,25 @@ module_param(gsp_abi, uint, 0444);
 MODULE_PARM_DESC(gsp_abi,
                  "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04); independent of driver_version");
 
+#ifdef NV_RS_PCI_TEST_EDU
 static char *driver_version = "580.178.04";
+static bool strict_version_check = true;
 module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
-                 "Reported NVIDIA userspace driver version string for NVML/libcuda matching (default 580.178.04, independent of gsp_abi; set e.g. 620.73.04 on 620 userspace hosts)");
+                 "Reported NVIDIA userspace driver version string (NV_RS_PCI_TEST_EDU default \"580.178.04\"; set \"auto\" to derive from gsp_abi and adopt valid client versions when strict_version_check=0)");
+module_param(strict_version_check, bool, 0444);
+MODULE_PARM_DESC(strict_version_check,
+                 "Enforce strict stock NV_ESC_CHECK_VERSION_STR matching against driver_version (NV_RS_PCI_TEST_EDU default 1=strict stock, 0=permissive auto-negotiation)");
+#else
+static char *driver_version = "auto";
+static bool strict_version_check;
+module_param(driver_version, charp, 0444);
+MODULE_PARM_DESC(driver_version,
+                 "Reported NVIDIA userspace driver version string (default \"auto\": derives 620.73.04/580.178.04 from gsp_abi, and adopts valid client versions when strict_version_check=0; or set an explicit string)");
+module_param(strict_version_check, bool, 0444);
+MODULE_PARM_DESC(strict_version_check,
+                 "Enforce strict stock NV_ESC_CHECK_VERSION_STR matching against driver_version (0=permissive auto-negotiation default, 1=strict stock)");
+#endif
 
 extern bool nv_rs_sysmem_pool_push(void *page);
 extern void *nv_rs_sysmem_pool_pop(void);
@@ -416,9 +446,20 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 
 static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 {
-    const char *ver = (driver_version && *driver_version) ? driver_version : "580.178.04";
+    char ver[64];
+    size_t len = 0;
+
     (void)v;
-    seq_printf(m, "NVRM version: nvdriver (clean-room Rust) %s (GSP-RM 620.70.06)\n", ver);
+    memset(ver, 0, sizeof(ver));
+    if (nv_rs_rmapi_state) {
+        mutex_lock(&nv_rs_rmapi_lock);
+        len = nv_rs_rmapi_get_driver_version(ver, sizeof(ver));
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    if (len == 0 || ver[0] == '\0')
+        strscpy(ver, (gsp_abi == 580) ? "580.178.04" : "620.73.04", sizeof(ver));
+    seq_printf(m, "NVRM version: nvdriver (clean-room Rust) %s (GSP-RM %s)\n",
+               ver, (gsp_abi == 580) ? "580.178.04" : "620.70.06");
     return 0;
 }
 
@@ -1632,7 +1673,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_rmapi_write writes[3];
     void __user *user;
     u8 *top, *params = NULL, *nested = NULL;
-    u64 address = 0, owner = context->owner, nested_in = 0, nested_out = 0;
+    u64 address = 0, owner = context->owner, file_owner = context->owner;
+    u64 nested_in = 0, nested_out = 0;
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
@@ -1754,7 +1796,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
     }
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, admin, control_node,
+    result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count);
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -1775,7 +1817,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
     }
     for (index = 0; index < write_count; index++) {
-        if (copy_to_user(u64_to_user_ptr(writes[index].address), writes[index].data,
+        const void *src = writes[index].use_inline ? writes[index].inline_data : writes[index].data;
+        if (copy_to_user(u64_to_user_ptr(writes[index].address), src,
                          writes[index].length)) {
             nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
             break;
@@ -2358,8 +2401,9 @@ int nv_rs_rmapi_node_init(void)
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
-        if (driver_version && *driver_version)
-            nv_rs_rmapi_set_driver_version(driver_version, strlen(driver_version));
+        nv_rs_rmapi_set_strict_version_check(strict_version_check);
+        nv_rs_rmapi_set_driver_version(driver_version ? driver_version : "",
+                                       driver_version ? strlen(driver_version) : 0);
     }
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);
