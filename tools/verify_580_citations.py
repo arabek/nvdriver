@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Verify `_nv<N>rm` 580.178.04 symbol citations against `nv-kernel.o_binary`.
+
+Zero-Ghidra verifier complementing Issue #60:
+1. Scans Rust sources for every `_nv\\d{6}rm` citation.
+2. Verifies every cited symbol exists in the 580.178.04 `nv-kernel.o_binary`
+   defined symbol table (`nm --defined-only`) and validates the binary SHA-256.
+3. Optionally disassembles targeted symbols (`--inspect`) via `objdump -dr`,
+   extracting instruction counts, direct `_nv*rm` callees, and BAR0 MMIO
+   register immediates (including Ghidra-logger-safe parsing helpers).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CANONICAL_580_SHA256 = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+SYM_RE = re.compile(r"\b(_nv\d{6}rm)\b")
+GHIDRA_MARKER_RE = re.compile(r"====\s+(_nv\d{6}rm)\s+@\s+([0-9a-fA-F]+)")
+CALL_RE = re.compile(r"R_X86_64_PC32\s+(_nv\d{6}rm)")
+INSN_RE = re.compile(r"^\s+[0-9a-f]+:\s")
+MMIO_IMM_RE = re.compile(r"\$(0x(?:1[01][0-9a-f]{4}|1fa[0-9a-f]{3}|9[08a][0-9a-f]{4}|8[0-9a-f]{5}|c[0-9a-f]{5}))")
+
+DEFAULT_BINARY_CANDIDATES = (
+    "/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary",
+    "/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary",
+)
+
+
+def find_binary(explicit: str | None) -> Path | None:
+    if explicit:
+        p = Path(explicit)
+        return p if p.is_file() else None
+    env_bin = os.environ.get("NV_RS_580_BINARY")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return p
+    analysis_root = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if analysis_root:
+        p = Path(analysis_root) / "extracted/kernel/nvidia/nv-kernel.o_binary"
+        if p.is_file():
+            return p
+    for cand in DEFAULT_BINARY_CANDIDATES:
+        p = Path(cand)
+        if p.is_file():
+            return p
+    return None
+
+
+def collect_citations(paths: list[Path], root: Path = ROOT) -> dict[str, list[str]]:
+    cited: dict[str, list[str]] = {}
+    files: list[Path] = []
+    for p in paths:
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir():
+            files.extend(sorted(p.rglob("*.rs")))
+    for f in files:
+        try:
+            rel = str(f.relative_to(root))
+        except ValueError:
+            rel = str(f)
+        for lineno, line in enumerate(f.read_text(errors="ignore").splitlines(), 1):
+            for sym in SYM_RE.findall(line):
+                cited.setdefault(sym, []).append(f"{rel}:{lineno}")
+    return cited
+
+
+def parse_ghidra_markers(log_text: str) -> list[tuple[str, str]]:
+    """Extract (symbol, address) markers even when headless Ghidra prefixes lines with logger text."""
+    return GHIDRA_MARKER_RE.findall(log_text)
+
+
+def load_defined_symbols(binary: Path) -> set[str]:
+    out = subprocess.check_output(
+        ["nm", "--defined-only", str(binary)],
+        text=True,
+        env=dict(os.environ, LC_ALL="C"),
+    )
+    return set(SYM_RE.findall(out))
+
+
+def inspect_symbol(binary: Path, sym: str) -> dict[str, object]:
+    out = subprocess.check_output(
+        ["objdump", "-dr", f"--disassemble={sym}", str(binary)],
+        text=True,
+        env=dict(os.environ, LC_ALL="C"),
+    )
+    insns = [ln for ln in out.splitlines() if INSN_RE.match(ln)]
+    callees = sorted(set(CALL_RE.findall(out)))
+    mmio = sorted(set(MMIO_IMM_RE.findall(out)))
+    return {
+        "symbol": sym,
+        "instructions": len(insns),
+        "callees": callees,
+        "mmio_immediates": mmio,
+    }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_self_check() -> int:
+    # 1. Verify Ghidra logger-prefixed markers parse identically to bare markers (Issue #60).
+    sample_log = (
+        "INFO  DecompileByName.java> ==== _nv041361rm @ 06887400 (GhidraScript)\n"
+        "==== _nv041332rm @ 00717920\n"
+    )
+    markers = parse_ghidra_markers(sample_log)
+    assert markers == [("_nv041361rm", "06887400"), ("_nv041332rm", "00717920")], markers
+
+    # 2. Verify citation collector scans gsp_boot.rs + gsp_transport.rs without error.
+    gsp_files = [
+        ROOT / "src/nvidia/src/gpu/gsp_boot.rs",
+        ROOT / "src/nvidia/src/gpu/gsp_transport.rs",
+    ]
+    cited = collect_citations(gsp_files)
+    assert "_nv041332rm" in cited and "_nv041222rm" in cited and "_nv041429rm" in cited, (
+        f"unexpected GSP citation set: {sorted(cited)[:10]}"
+    )
+    print(f"verify_580_citations self-check PASS ({len(cited)} distinct GSP symbols collected)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Verify 580.178.04 _nv<N>rm symbol citations.")
+    ap.add_argument("--self-check", action="store_true", help="Run offline parser/collector self-check.")
+    ap.add_argument("--binary", help="Path to 580.178.04 nv-kernel.o_binary.")
+    ap.add_argument(
+        "--paths",
+        nargs="*",
+        default=[str(ROOT / "src")],
+        help="Files or directories to scan for _nv<N>rm citations (default: src/).",
+    )
+    ap.add_argument(
+        "--inspect",
+        nargs="*",
+        default=[],
+        help="Optional symbol names to disassemble and summarize via objdump -dr.",
+    )
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    args = ap.parse_args(argv)
+
+    if args.self_check:
+        return run_self_check()
+
+    binary = find_binary(args.binary)
+    if binary is None:
+        print(
+            "SKIP: 580.178.04 nv-kernel.o_binary not found "
+            "(pass --binary or set NV_RS_580_BINARY / NV_RS_ANALYSIS_ROOT)",
+            file=sys.stderr,
+        )
+        return 2
+
+    digest = sha256_file(binary)
+    defined = load_defined_symbols(binary)
+    scan_paths = [Path(p) for p in args.paths]
+    cited = collect_citations(scan_paths)
+    missing = {sym: locs for sym, locs in sorted(cited.items()) if sym not in defined}
+    inspected = [inspect_symbol(binary, sym) for sym in args.inspect]
+
+    report = {
+        "passed": len(missing) == 0,
+        "binary": str(binary),
+        "binary_sha256": digest,
+        "canonical_580_sha256_match": digest == CANONICAL_580_SHA256,
+        "defined_symbols": len(defined),
+        "cited_distinct": len(cited),
+        "missing_count": len(missing),
+        "missing": missing,
+        "inspected": inspected,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"580.178.04 citation check: {len(cited) - len(missing)}/{len(cited)} cited symbols "
+            f"defined in {binary} (sha256_match={report['canonical_580_sha256_match']}, "
+            f"missing={len(missing)})"
+        )
+        for sym, locs in missing.items():
+            print(f"  MISSING {sym}: {', '.join(locs[:5])}")
+        for info in inspected:
+            print(
+                f"  INSPECT {info['symbol']}: {info['instructions']} insns, "
+                f"mmio={info['mmio_immediates']}, callees={info['callees'][:8]}"
+            )
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
