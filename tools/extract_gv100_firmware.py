@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import tempfile
 import zlib
@@ -99,12 +100,26 @@ LEGACY_FAMILY_BUNDLES = {
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_stat = None
+    try:
+        existing_stat = os.stat(path)
+    except FileNotFoundError:
+        pass
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        if existing_stat is not None:
+            mode = stat.S_IMODE(existing_stat.st_mode)
+            try:
+                os.chown(tmp, existing_stat.st_uid, existing_stat.st_gid)
+            except PermissionError:
+                pass
+        else:
+            mode = 0o644
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:

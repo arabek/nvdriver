@@ -2,12 +2,15 @@
 """Offline tests for dev_mode.sh, dev_health.sh, dev_reload.sh, and extract_gv100_firmware.py."""
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -43,6 +46,28 @@ class TestDevLoopScripts(unittest.TestCase):
 
 
 class TestExtractGv100Firmware(unittest.TestCase):
+    def test_atomic_write_sets_readable_mode_and_preserves_existing_metadata(self):
+        spec = importlib.util.spec_from_file_location(
+            "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "manifest.json"
+            mod._atomic_write_bytes(p, b"first\n")
+            self.assertEqual(p.read_bytes(), b"first\n")
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644)
+
+            p.chmod(0o640)
+            st_before = p.stat()
+            with mock.patch.object(mod.os, "chown", wraps=mod.os.chown) as chown_mock:
+                mod._atomic_write_bytes(p, b"second\n")
+            self.assertEqual(p.read_bytes(), b"second\n")
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o640)
+            chown_mock.assert_called_once()
+            self.assertEqual(chown_mock.call_args.args[1:], (st_before.st_uid, st_before.st_gid))
+
     def test_missing_rm_object_gives_clean_error(self):
         proc = subprocess.run(
             [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
