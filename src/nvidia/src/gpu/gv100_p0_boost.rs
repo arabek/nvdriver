@@ -449,10 +449,10 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 
 /// Restores GV100 NAFLL clocks FIRST, then derived LDIVs, then boot core voltage.
 ///
-/// If reading one NAFLL domain hits a bus error, falls back to the domain's
-/// expected boosted NDIV so all readable domains still ramp down and transient
-/// read errors can recover during the ramp; core VID voltage is lowered only
-/// once every NAFLL domain is confirmed restored to `saved.orig_ndiv`.
+/// If reading one NAFLL domain hits a transient bus error, defers ramping that domain until
+/// a healthy register read supplies its real current NDIV (never assuming a stale boosted
+/// NDIV that could raise clocks above an idle-governed voltage); core VID voltage is lowered
+/// only once every NAFLL domain is confirmed restored to `saved.orig_ndiv`.
 #[inline(never)]
 pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
@@ -462,22 +462,14 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
         return;
     }
-    let fallback_boosted = [
-        P0_XBAR_NDIV,
-        P0_NVD_NDIV,
-        P0_SYS_NDIV,
-        saved.cur_gpc_ndiv,
-    ];
     let mut cur = [0u16; 4];
-    let mut needs_verify = [false; 4];
+    let mut cur_known = [false; 4];
     let mut i = 0usize;
     while i < 4 {
         let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        if is_bus_error(req) {
-            needs_verify[i] = true;
-            cur[i] = fallback_boosted[i].max(saved.orig_ndiv[i]);
-        } else {
+        if !is_bus_error(req) {
             cur[i] = ((req >> 4) & 0x1ff) as u16;
+            cur_known[i] = true;
         }
         i += 1;
     }
@@ -490,7 +482,21 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         let mut any_moved = false;
         let mut idx = 0usize;
         while idx < 4 {
-            if !failed[idx] && cur[idx] != saved.orig_ndiv[idx] {
+            if failed[idx] {
+                idx += 1;
+                continue;
+            }
+            if !cur_known[idx] {
+                let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
+                if is_bus_error(req) {
+                    failed[idx] = true;
+                    idx += 1;
+                    continue;
+                }
+                cur[idx] = ((req >> 4) & 0x1ff) as u16;
+                cur_known[idx] = true;
+            }
+            if cur[idx] != saved.orig_ndiv[idx] {
                 let next = if cur[idx] < saved.orig_ndiv[idx] {
                     cur[idx]
                         .saturating_add(RAMP_STEP_NDIV)
@@ -504,7 +510,6 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                     failed[idx] = true;
                 } else {
                     cur[idx] = next;
-                    needs_verify[idx] = false;
                     any_moved = true;
                 }
             }
@@ -514,16 +519,6 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             break;
         }
         delay_us(RAMP_DELAY_US);
-    }
-    let mut idx = 0usize;
-    while idx < 4 {
-        if !failed[idx]
-            && needs_verify[idx]
-            && !write_nafll_ndiv(regs, NAFLLS[idx], saved.orig_ndiv[idx])
-        {
-            failed[idx] = true;
-        }
-        idx += 1;
     }
 
     if !is_bus_error(saved.ldiv0) {
@@ -863,5 +858,56 @@ mod tests {
         assert_eq!(rd(&mut gpu8, LDIV_0), 0x8710_0001);
         assert_eq!(rd(&mut gpu8, VID0_PWM_0), 0x0000_0360);
         assert_eq!(rd(&mut gpu8, VID0_PWM_1), 0x0000_0000);
+
+        // If idle governor already lowered hardware GPC to 74 while saved.cur_gpc_ndiv is still 190,
+        // a single transient GPC read error during teardown must re-read 74 and NEVER raise GPC!
+        struct IdleGovTransientRead {
+            inner: MockGv100,
+            fail_once: bool,
+            max_gpc_written: u16,
+        }
+        impl RegisterIo for IdleGovTransientRead {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ && self.fail_once {
+                    self.fail_once = false;
+                    return Ok(0xbad0_0001);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ {
+                    let ndiv = ((value >> 4) & 0x1ff) as u16;
+                    if ndiv > self.max_gpc_written {
+                        self.max_gpc_written = ndiv;
+                    }
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut gpu9 = IdleGovTransientRead {
+            inner: MockGv100::new(BOOT0_GV100),
+            fail_once: false,
+            max_gpc_written: 0,
+        };
+        let P0BoostStatus::Boosted { saved: saved9, .. } =
+            boost_gv100_p0(&mut gpu9, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        // Simulate idle governor having lowered live GPC to boot NDIV 74 at low duty 62.
+        gpu9.inner
+            .regs
+            .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | NAFLL_SW_OVERRIDE_NDIV);
+        gpu9.inner.regs.insert(VID0_PWM_1, 62);
+        gpu9.max_gpc_written = 0;
+        gpu9.fail_once = true;
+        restore_gv100_p0(&mut gpu9, saved9, |_| {});
+        assert!(gpu9.max_gpc_written <= 74);
+        assert_eq!(
+            (rd(&mut gpu9, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+        assert_eq!(rd(&mut gpu9, VID0_PWM_0), 0x0000_0360);
+        assert_eq!(rd(&mut gpu9, VID0_PWM_1), 0x0000_0000);
     }
 }

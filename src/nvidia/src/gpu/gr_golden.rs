@@ -180,8 +180,11 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     }
 
     // Slot +0x1240(1) (_nv031731rm): force FECS/GPCCS/BE clocks on + readback.
+    // FE is halted from here until FE_CTXSW_USER_STATE = 0x10; every error exit
+    // must issue a best-effort FE unhalt so context switching is not left stopped.
     let fecs_clk = io.read32(FECS_FORCE_CLK);
     if is_pri_error(fecs_clk) {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
         return TIMEOUT;
     }
     io.write32(FECS_FORCE_CLK, fecs_clk | 0x10);
@@ -190,6 +193,7 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     if is_pri_error(gpccs_clk) {
         io.write32(FECS_FORCE_CLK, fecs_clk & !0x10);
         let _ = io.read32(FECS_FORCE_CLK);
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
         return TIMEOUT;
     }
     io.write32(GPCCS_FORCE_CLK, gpccs_clk | 0x10);
@@ -200,6 +204,7 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
         let _ = io.read32(GPCCS_FORCE_CLK);
         io.write32(FECS_FORCE_CLK, fecs_clk & !0x10);
         let _ = io.read32(FECS_FORCE_CLK);
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
         return TIMEOUT;
     }
     io.write32(BE_FORCE_CLK, be_clk | 0x10);
@@ -230,6 +235,7 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
         let _ = io.read32(reg);
     }
     if !cleanup_ok {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
         return TIMEOUT;
     }
 
@@ -1013,6 +1019,14 @@ mod tests {
         let mut fc_err = ForceClkPriErr { writes: Vec::new() };
         assert_eq!(ctxsw_reset(&mut fc_err), TIMEOUT);
         assert!(!fc_err.writes.iter().any(|&(r, _)| r == FECS_FORCE_CLK));
+        assert_eq!(
+            fc_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == FE_CTXSW_USER_STATE),
+            Some(&(FE_CTXSW_USER_STATE, 0x10))
+        );
 
         // Final FE_CTXSW_USER_STATE reset poll returning 0xbad0_0000 must return TIMEOUT, not OK.
         struct FinalPollPriErr {
