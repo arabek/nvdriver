@@ -420,7 +420,9 @@ def run_self_check() -> int:
         assert ok_param.read_text().strip() == "65"
         assert restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=False) is not None
         assert restore_sysfs_ndiv(td_path, 65, no_sysfs=False) is not None
+        assert restore_sysfs_ndiv(ok_param, None, no_sysfs=False) is not None
         assert restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=True) is None
+        assert restore_sysfs_ndiv(ok_param, None, no_sysfs=True) is None
 
     print(
         json.dumps(
@@ -459,8 +461,10 @@ def restore_sysfs_ndiv(
     no_sysfs: bool,
 ) -> Optional[str]:
     """Restores the original NDIV sysfs parameter; returns an error string on failure."""
-    if no_sysfs or baseline_ndiv is None:
+    if no_sysfs:
         return None
+    if baseline_ndiv is None:
+        return f"cannot restore {param_path}: initial baseline NDIV was unavailable"
     if not param_path.exists():
         return (
             f"sysfs parameter {param_path} is no longer present while restoring "
@@ -492,6 +496,13 @@ def main(argv: Sequence[str]) -> int:
 
     param_path = SYSFS_PARAM_BY_ARCH[args.arch]
     baseline_ndiv = read_sysfs_ndiv(param_path) if not args.no_sysfs else None
+    if not args.no_sysfs and baseline_ndiv is None:
+        print(
+            f"ERROR: failed to read baseline NDIV from {param_path}; "
+            "pass --no-sysfs to qualify the current live clock without modifying sysfs",
+            file=sys.stderr,
+        )
+        return 2
 
     def _restore() -> Optional[str]:
         return restore_sysfs_ndiv(param_path, baseline_ndiv, no_sysfs=args.no_sysfs)
