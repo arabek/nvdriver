@@ -527,6 +527,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
     owner->runtime_gr_reset_rc = 0;
+    owner->runtime_hshub_req = false;
+    owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
@@ -624,14 +626,20 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
+    if (!pci)
+        return;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {
+    if (!pci)
+        return;
     dev_info(nv_rs_pci_device(pci), "inventory %06x %08x\n", offset, value);
 }
 void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 records, u32 bytes)
 {
+    if (!pci)
+        return;
     if (error)
         dev_info(nv_rs_pci_device(pci), "inventory firmware container unavailable: %d\n", error);
     else
@@ -673,7 +681,7 @@ bool nv_rs_gpu_module_get(void) { return try_module_get(THIS_MODULE); }
 void nv_rs_gpu_module_put(void) { module_put(THIS_MODULE); }
 unsigned int nv_rs_gpu_owner_pending(void) { return atomic_read(&pending_owners); }
 unsigned int nv_rs_gpu_owner_retries(void) { return atomic_read(&cleanup_retries); }
-unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *owner) { return atomic_read(&owner->operation_waiters); }
+unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *owner) { return owner ? atomic_read(&owner->operation_waiters) : 0; }
 static void wait_operation(struct nv_rs_gpu_owner *owner)
 {
     atomic_inc(&owner->operation_waiters);
@@ -776,7 +784,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     *result = owner;
     return 0;
 }
-void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner->gpu; }
+void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner ? owner->gpu : NULL; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 {
     if (!owner || !owner->pci)
@@ -787,7 +795,11 @@ struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
-    struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    struct nv_rs_gpu_owner *owner;
+
+    if (!device)
+        return -ENODEV;
+    owner = container_of(device, struct nv_rs_gpu_owner, open_device);
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
@@ -821,9 +833,12 @@ static const struct file_operations gpu_open_operations = {
 
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
 {
-    struct device *device = nv_rs_pci_device(owner->pci);
+    struct device *device;
     int error;
 
+    if (!owner || !owner->pci)
+        return -EINVAL;
+    device = nv_rs_pci_device(owner->pci);
     if (!device)
         return -ENODEV;
     if (!owner->registered || owner->open_device.name)
@@ -836,13 +851,19 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     owner->open_device.mode = 0600;
     owner->open_device.fops = &gpu_open_operations;
     error = misc_register(&owner->open_device);
-    if (!error)
+    if (!error) {
         owner->open_registered = true;
+    } else {
+        kfree(owner->open_device.name);
+        owner->open_device.name = NULL;
+    }
     return error;
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
+    if (!owner)
+        return;
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
