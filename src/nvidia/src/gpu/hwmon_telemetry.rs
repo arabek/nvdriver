@@ -413,12 +413,13 @@ pub const PROBE_UNSUPPORTED: u8 = 2;
 const MAX_PROBE_BACKOFF: u8 = 32;
 
 /// Returns `true` for RM status codes indicating a control command or sub-object is permanently
-/// unsupported on this GPU/VBIOS (as opposed to a transient RPC/transport/busy failure).
+/// unsupported on this GPU/VBIOS (as opposed to a transient RPC/transport/OOM/busy failure).
+/// Values verified against NVIDIA 580.178.04 `common/inc/nvstatuscodes.h`.
 pub const fn is_permanent_unsupported_rm_status(status: u32) -> bool {
     matches!(
         status,
-        0x26 // NV_ERR_INVALID_COMMAND
-        | 0x51 // NV_ERR_NOT_COMPATIBLE
+        0x24 // NV_ERR_INVALID_COMMAND
+        | 0x54 // NV_ERR_NOT_COMPATIBLE
         | 0x56 // NV_ERR_NOT_SUPPORTED
         | 0x57 // NV_ERR_OBJECT_NOT_FOUND
     )
@@ -650,7 +651,11 @@ mod tests {
         d.finish_probe(true);
         assert!(!d.has_pending());
         assert!(!d.should_probe());
-        assert!(is_permanent_unsupported_rm_status(0x56));
-        assert!(!is_permanent_unsupported_rm_status(0x40));
+        assert!(is_permanent_unsupported_rm_status(0x24)); // NV_ERR_INVALID_COMMAND
+        assert!(is_permanent_unsupported_rm_status(0x54)); // NV_ERR_NOT_COMPATIBLE
+        assert!(is_permanent_unsupported_rm_status(0x56)); // NV_ERR_NOT_SUPPORTED
+        assert!(is_permanent_unsupported_rm_status(0x57)); // NV_ERR_OBJECT_NOT_FOUND
+        assert!(!is_permanent_unsupported_rm_status(0x51)); // NV_ERR_NO_MEMORY (transient)
+        assert!(!is_permanent_unsupported_rm_status(0x40)); // NV_ERR_GENERIC (transient)
     }
 }
