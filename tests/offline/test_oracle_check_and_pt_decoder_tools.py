@@ -1,0 +1,83 @@
+"""Offline tests for PT bounded decoder, UVM 620 export check, MMU/compat oracles, and alarm vectors."""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load(rel_path: str, module_name: str):
+    path = ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestOracleCheckAndPtDecoderTools(unittest.TestCase):
+    def test_decode_original_pt_bounded_rejects_non_positive_limits(self):
+        mod = _load("tools/decode_original_pt_bounded.py", "decode_original_pt_bounded")
+        parser = mod.build_parser()
+        for bad in ("0", "-5"):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--input", "a", "--kallsyms", "b", "--output", "c", "--max-lines", bad])
+            self.assertEqual(ctx.exception.code, 2)
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--input", "a", "--kallsyms", "b", "--output", "c", "--max-errors", bad])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_check_uvm_620_exports_rejects_empty_needed_set(self):
+        mod = _load("tools/check_uvm_620_exports.py", "check_uvm_620_exports")
+        with tempfile.TemporaryDirectory() as td:
+            stock = Path(td) / "stock.ko"
+            bridge = Path(td) / "bridge.ko"
+            stock.write_bytes(b"")
+            bridge.write_bytes(b"")
+            with mock.patch.object(mod.subprocess, "check_output", return_value="00000000 T unrelated\n"):
+                with self.assertRaises(SystemExit) as ctx:
+                    mod.main([str(stock), str(bridge)])
+                self.assertIn("no undefined nvUvmInterface* symbols", str(ctx.exception))
+
+    def test_check_compat_layout_resolves_env_overrides(self):
+        mod = _load("tools/check_compat_layout.py", "check_compat_layout")
+        with tempfile.TemporaryDirectory() as td:
+            ksrc = Path(td) / "kernel"
+            ogpu = Path(td) / "open-gpu"
+            (ksrc / "common/inc").mkdir(parents=True)
+            (ogpu / "src/common/sdk/nvidia/inc").mkdir(parents=True)
+            (ksrc / "common/inc/nv-ioctl.h").write_text("")
+            (ksrc / "common/inc/nvtypes.h").write_text("")
+            (ogpu / "src/common/sdk/nvidia/inc/nvos.h").write_text("")
+            with mock.patch.dict(
+                os.environ,
+                {"NV_RS_KERNEL_SRC": str(ksrc), "OPEN_GPU_ROOT": str(ogpu)},
+                clear=False,
+            ):
+                incs = mod.resolve_include_dirs()
+            self.assertEqual(incs, [ksrc / "common/inc", ogpu / "src/common/sdk/nvidia/inc"])
+
+    def test_check_mmu_oracle_rejects_corrupt_provenance_even_under_O(self):
+        mod = _load("tools/check_mmu_oracle.py", "check_mmu_oracle")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "sample.c").write_text("hello")
+            (d / "provenance.json").write_text('[{"copy": "sample.c", "sha256": "00"}]')
+            with self.assertRaises(SystemExit) as ctx:
+                mod.verify_provenance(d)
+            self.assertIn("provenance SHA-256 mismatch", str(ctx.exception))
+
+    def test_timer_alarm_vectors_and_live_init_import_cleanly(self):
+        vectors = _load("tools/timer-alarm-vectors.py", "timer_alarm_vectors")
+        live_init = _load("tools/check_original_live_init.py", "check_original_live_init")
+        self.assertTrue(callable(vectors.main))
+        self.assertTrue(callable(live_init.main))
+
+
+if __name__ == "__main__":
+    unittest.main()
