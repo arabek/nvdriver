@@ -31,13 +31,12 @@ summaries from the original-instruction checks are under
 
 ## Validation results
 
-The GP106 core change is based on `96fd91b` and was tested with upstream
-`1a395c7`, Fedora's Linux `7.3.4-300.fc45.x86_64`, Rust `1.100.0` and
-Unicorn `2.1.2`.
+The GP106 core change was validated on Fedora's Linux `7.3.4-300.fc45.x86_64`,
+Rust `1.100.0` and Unicorn `2.1.2`.
 
 | Validation | Result |
 | --- | --- |
-| Rust workspace | 1,025 passed |
+| Rust workspace | 1,030 passed |
 | GP106 offline groups [E] | 18/18 groups, 68 Rust tests passed, including all 26 opt-in comparisons added by the core change |
 | GP106 placement and BAR2 [E] | 1,296 and 113 original-instruction cases, respectively |
 | Shared GV100 placement oracle [E] | 11,427 original-instruction cases compared successfully |

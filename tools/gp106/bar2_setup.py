@@ -43,7 +43,12 @@ BUS_BYTES, GPU_BYTES = 0xB400, 0x1000
 
 def load_harness():
     """Definitions of the frozen GV100 harness, with the binary path injected."""
-    default = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    local = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
+    default = (
+        local
+        if local.is_file()
+        else Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+    )
     binary = Path(os.environ.get("NV_RS_ORIGINAL_BINARY", os.environ.get("NV_RS_ORIGINAL", default)))
     if not binary.is_absolute():
         binary = (ROOT / binary).resolve()
