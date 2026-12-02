@@ -3172,7 +3172,7 @@ def check_gsp_queue_bar0_unicorn_oracle() -> dict:
 
 
 def check_gsp_wpr_meta_gh100_unicorn_oracle() -> dict:
-    """Execute real 580.178.04 _nv041391rm (kgspInitWprMeta_GH100) in Unicorn and verify
+    """Execute real 580.178.04 _nv041391rm (kgspPopulateWprMeta_GH100) in Unicorn and verify
     the full 256-byte GspFwWprMeta handoff structure matches gsp_boot.rs bit-for-bit."""
     emu = Emulator()
     emu.install("_nv047869rm", lambda _args: 0)
@@ -3258,7 +3258,7 @@ def check_gsp_wpr_meta_gh100_unicorn_oracle() -> dict:
 
 
 def check_gsp_wpr_meta_tu102_unicorn_oracle() -> dict:
-    """Execute real 580.178.04 _nv041392rm (kgspInitWprMeta_TU102) in Unicorn and verify
+    """Execute real 580.178.04 _nv041392rm (kgspPopulateWprMeta_TU102) in Unicorn and verify
     all 256 bytes of top-down Turing/Ampere/Ada GspFwWprMeta match gsp_boot.rs bit-for-bit."""
     emu = Emulator()
     emu.install("_nv047869rm", lambda _args: 0)
