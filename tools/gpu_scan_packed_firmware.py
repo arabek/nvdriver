@@ -10,7 +10,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_SHA256 = '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
-DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
+DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 
 
 def find_rm_object() -> Path:

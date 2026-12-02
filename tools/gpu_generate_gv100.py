@@ -10,7 +10,7 @@ import struct
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_SHA256 = '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
-DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
+DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 
 
 def find_rm_object() -> Path:
@@ -104,10 +104,16 @@ def main(argv=None) -> None:
 
     names = {}
     gen_dir = find_generated_headers_dir()
-    if gen_dir is not None:
-        for source in sorted(gen_dir.glob('*.h')):
-            for name, value in re.findall(r'#define __nvoc_class_id_(\w+) (0x[0-9a-fA-F]+)', source.read_text(errors='replace')):
-                names[int(value, 16)] = name
+    if gen_dir is None:
+        raise SystemExit(
+            'Cannot find 580.178.04 open-gpu-kernel-modules generated headers; '
+            'set NV_RS_OPEN_GPU_SRC or NV_RS_ANALYSIS_ROOT'
+        )
+    for source in sorted(gen_dir.glob('*.h')):
+        for name, value in re.findall(r'#define __nvoc_class_id_(\w+) (0x[0-9a-fA-F]+)', source.read_text(errors='replace')):
+            names[int(value, 16)] = name
+    if not names:
+        raise SystemExit(f'{gen_dir}: no __nvoc_class_id_* definitions found in generated headers')
 
     sections, by_name = parse_elf64(raw)
     sectionidx = by_name['.rodata']

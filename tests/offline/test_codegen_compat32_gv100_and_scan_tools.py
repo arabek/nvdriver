@@ -33,6 +33,20 @@ class CodegenCompat32Gv100AndScanToolsTest(unittest.TestCase):
         ):
             mod = _load(Path(rel).stem, rel)
             self.assertTrue(callable(mod.main))
+            self.assertNotIn("/home/geodd", (ROOT / rel).read_text(encoding="utf-8"), rel)
+
+    def test_gv100_requires_generated_headers_instead_of_emitting_placeholders(self):
+        mod = _load("gpu_generate_gv100", "tools/gpu_generate_gv100.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "nv-kernel.o_binary"
+            fake.write_bytes(b"fake")
+            with (
+                mock.patch.dict(os.environ, {"NV_RS_RM_OBJECT": str(fake)}, clear=True),
+                mock.patch.object(mod, "EXPECTED_SHA256", mod.hashlib.sha256(b"fake").hexdigest()),
+                mock.patch.object(mod, "find_generated_headers_dir", return_value=None),
+            ):
+                with self.assertRaisesRegex(SystemExit, "generated headers"):
+                    mod.main(["--check"])
 
     def test_check_native_codegen_missing_object_fails_cleanly(self):
         mod = _load("check_native_codegen", "tools/check_native_codegen.py")
