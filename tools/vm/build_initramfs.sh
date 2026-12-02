@@ -6,35 +6,56 @@ FS="$OUT/root"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 
 BUSYBOX_BIN=${BUSYBOX:-$(command -v busybox 2>/dev/null || echo /usr/bin/busybox)}
-if [ ! -x "$BUSYBOX_BIN" ]; then
-    echo "error: busybox executable not found at $BUSYBOX_BIN (set BUSYBOX=...)" >&2
+if [ ! -f "$BUSYBOX_BIN" ] || [ ! -r "$BUSYBOX_BIN" ]; then
+    echo "error: busybox not found at $BUSYBOX_BIN (set BUSYBOX=...)" >&2
     exit 1
 fi
 
 # Copy the dynamic loader and shared libraries needed by a dynamically linked
 # binary (e.g. distro busybox on Arch/CachyOS/Fedora without busybox-static).
-# No-op for statically linked executables.
+# No-op for statically linked / non-dynamic executables; fails closed on ldd
+# errors or missing shared libraries before publishing the archive.
 stage_elf_deps() {
     bin=$1
     root=$2
     command -v ldd >/dev/null 2>&1 || return 0
-    ldd_out=$(ldd "$bin" 2>/dev/null || true)
+    ldd_rc=0
+    ldd_out=$(ldd "$bin" 2>&1) || ldd_rc=$?
     case "$ldd_out" in
-        ""|*"not a dynamic executable"*|*"statically linked"*) return 0 ;;
+        *"not found"*)
+            echo "error: missing shared library for $bin:" >&2
+            printf '%s\n' "$ldd_out" >&2
+            return 1
+            ;;
+        *"not a dynamic executable"*|*"statically linked"*)
+            return 0
+            ;;
     esac
-    printf '%s\n' "$ldd_out" | awk '{
+    if [ "$ldd_rc" -ne 0 ]; then
+        echo "error: ldd failed for $bin (exit $ldd_rc):" >&2
+        printf '%s\n' "$ldd_out" >&2
+        return 1
+    fi
+    libs=$(printf '%s\n' "$ldd_out" | awk '{
         for (i = 1; i <= NF; i++) {
             if (substr($i, 1, 1) == "/") print $i;
         }
-    }' | sort -u | while IFS= read -r lib; do
-        [ -r "$lib" ] || continue
+    }' | sort -u)
+    printf '%s\n' "$libs" | while IFS= read -r lib; do
+        [ -n "$lib" ] || continue
+        if [ ! -r "$lib" ]; then
+            echo "error: unreadable shared library $lib required by $bin" >&2
+            exit 1
+        fi
         rel=${lib#/}
         mkdir -p "$root/$(dirname "$rel")"
         if [ -L "$lib" ]; then
             real=$(readlink -f "$lib")
-            if [ -r "$real" ]; then
-                cp -L "$real" "$root/$rel"
+            if [ -z "$real" ] || [ ! -r "$real" ]; then
+                echo "error: broken symlink $lib required by $bin" >&2
+                exit 1
             fi
+            cp -L "$real" "$root/$rel"
         else
             cp "$lib" "$root/$rel"
         fi
