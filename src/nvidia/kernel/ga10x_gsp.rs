@@ -2100,20 +2100,31 @@ impl Ga10xGsp {
             return;
         }
         let mut io = PciRegIo(self.pci);
-        if let HbmUnlockStatus::Unlocked { from, to, lock_us } =
-            set_hbm_ndiv_for_profile(&mut io, &PROFILE_GA100, target, busy_us)
-        {
-            self.ga100_hbm_baseline = from.0;
-            unsafe {
-                nv_rs_hbm_clock_arch_log(
-                    HbmArch::Ga100.log_id(),
-                    from.khz(),
-                    to.khz(),
-                    u32::from(from.ndiv()),
-                    u32::from(to.ndiv()),
-                    lock_us,
+        match set_hbm_ndiv_for_profile(&mut io, &PROFILE_GA100, target, busy_us) {
+            HbmUnlockStatus::Unlocked { from, to, lock_us } => {
+                self.ga100_hbm_baseline = from.0;
+                unsafe {
+                    nv_rs_hbm_clock_arch_log(
+                        HbmArch::Ga100.log_id(),
+                        from.khz(),
+                        to.khz(),
+                        u32::from(from.ndiv()),
+                        u32::from(to.ndiv()),
+                        lock_us,
+                    );
+                }
+            }
+            HbmUnlockStatus::FailedUnverified { from } => {
+                self.ga100_hbm_baseline = from.0;
+                self.error(
+                    b"load: GA100 HBM rollback unverified; retaining baseline\0",
+                    u64::from(from.0),
+                    u64::from(target),
+                    0,
+                    0,
                 );
             }
+            _ => {}
         }
     }
     #[inline(never)]
@@ -2147,13 +2158,22 @@ impl Ga10xGsp {
         }
         if self.ga100_hbm_baseline != 0 {
             let mut io = PciRegIo(self.pci);
-            let _ = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+            if nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
                 &mut io,
                 &nv_rs_core::gpu::hbm_clock::PROFILE_GA100,
                 nv_rs_core::gpu::hbm_clock::HbmCoeff(self.ga100_hbm_baseline),
                 busy_us,
-            );
-            self.ga100_hbm_baseline = 0;
+            ) {
+                self.ga100_hbm_baseline = 0;
+            } else {
+                self.error(
+                    b"unload: GA100 HBM baseline restore failed (retaining baseline)\0",
+                    u64::from(self.ga100_hbm_baseline),
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
         if self.running {
             let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0

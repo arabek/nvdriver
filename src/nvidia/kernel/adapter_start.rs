@@ -1624,6 +1624,8 @@ const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
+const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
+const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -1901,70 +1903,86 @@ fn boot_maxwell_pascal_pre_gsp(
     } else {
         None
     };
-    let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
-    let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
 
-    // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
-    //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
-    //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
-    match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
-        Ok(plan) => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
-            let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
-            let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-            if let Ok(loaded) = &legacy_fw {
-                if let Ok(pack) = loaded.pack() {
-                    if let Ok(mb0) =
-                        run_legacy_acr_hs_falcon(&mut guard, &pack, profile.id, plan.falcon_base)
-                    {
-                        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+    let init_res: Result<u64, i32> = (|| {
+        let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
+        let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+
+        // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
+        //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
+        //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
+        match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
+            Ok(plan) => {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
+                let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
+                let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+                if let Ok(loaded) = &legacy_fw {
+                    if let Ok(pack) = loaded.pack() {
+                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                            &mut guard,
+                            &pack,
+                            profile.id,
+                            plan.falcon_base,
+                        ) {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                        }
                     }
                 }
             }
+            Err(_) => {
+                // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
+            }
         }
-        Err(_) => {
-            // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
-        }
-    }
 
-    // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
-    if profile.pmu_pri_reset {
-        let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
-        if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
-            let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
+        // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
+        if profile.pmu_pri_reset {
+            let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
+            if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
+                let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
+            }
         }
-    }
 
-    // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
-    if profile.id.is_pascal() {
-        if let Ok(op) =
-            mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
+        // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
+        if profile.id.is_pascal() {
+            if let Ok(op) =
+                mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
+            {
+                let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
+            }
+        }
+
+        // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        let fecs_ops =
+            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
+        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+        let main_ctx_size = if fecs_size >= 0x1000
+            && fecs_size != u32::MAX
+            && (fecs_size & 0xffff_0000) != 0xbadf_0000
         {
-            let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
+            // Trigger golden GR context save via FECS when FECS responded with a valid image size.
+            let save_ops =
+                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
+            let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
+            u64::from(fecs_size)
+        } else {
+            0x18_0000
+        };
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-    }
-
-    // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-    let fecs_ops =
-        pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-    let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-    let main_ctx_size = if fecs_size >= 0x1000
-        && fecs_size != u32::MAX
-        && (fecs_size & 0xffff_0000) != 0xbadf_0000
-    {
-        // Trigger golden GR context save via FECS when FECS responded with a valid image size.
-        let save_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
-        let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
-        u64::from(fecs_size)
-    } else {
-        0x18_0000
+        Ok(main_ctx_size)
+    })();
+    let main_ctx_size = match init_res {
+        Ok(sz) => sz,
+        Err(err) => {
+            if let Some(base) = gp100_hbm_baseline {
+                let _ = restore_gp100_hbm_baseline(pci, &mut guard, base);
+            }
+            return Err(err);
+        }
     };
-    unsafe {
-        nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
-        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
-    }
 
     drop(guard);
 
@@ -1993,45 +2011,78 @@ fn boot_maxwell_pascal_pre_gsp(
                     _ => break,
                 }
             }
+            let mut hbm_restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
-                if let Ok(mut g) = lease.lock_register_io() {
-                    if let Some(base) = gp100_hbm_baseline {
-                        let _ = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
-                            &mut g,
-                            &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
-                            base,
-                            |us| nv_rs_os_busy_us(us),
-                        );
+                match lease.lock_register_io() {
+                    Ok(mut g) => {
+                        if let Some(base) = gp100_hbm_baseline {
+                            if !restore_gp100_hbm_baseline(pci, &mut g, base) {
+                                hbm_restore_err = Some(-5);
+                            }
+                        }
+                        if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
+                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                            false,
+                        ) {
+                            let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                        }
                     }
-                    if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
-                        mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                        false,
-                    ) {
-                        let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                    Err(err) => {
+                        if gp100_hbm_baseline.is_some() {
+                            nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
+                            hbm_restore_err = Some(err);
+                        }
                     }
                 }
             }
             crate::rmapi_node::deactivate_runtime(pci);
+            return match hbm_restore_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
-        return Ok(());
     }
 
+    let mut hbm_restore_err: Option<i32> = None;
     if let Some(base) = gp100_hbm_baseline {
-        if let Ok(mut g) = unsafe { lease.lock_register_io() } {
-            let _ = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
-                &mut g,
-                &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
-                base,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            );
+        match unsafe { lease.lock_register_io() } {
+            Ok(mut g) => {
+                if !restore_gp100_hbm_baseline(pci, &mut g, base) {
+                    hbm_restore_err = Some(-5);
+                }
+            }
+            Err(err) => {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+                hbm_restore_err = Some(err);
+            }
         }
     }
 
-    if runtime {
+    if let Some(err) = hbm_restore_err {
+        Err(err)
+    } else if runtime {
         Ok(())
     } else {
         Err(-95)
     }
+}
+
+#[inline(never)]
+fn restore_gp100_hbm_baseline(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    base: nv_rs_core::gpu::hbm_clock::HbmCoeff,
+) -> bool {
+    let ok = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+        guard,
+        &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
+        base,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    if !ok {
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, base.0) };
+    }
+    ok
 }
 
 /// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
@@ -2080,6 +2131,10 @@ fn apply_opt_in_gp100_hbm(
                     lock_us,
                 );
             }
+            Some(from)
+        }
+        HbmUnlockStatus::FailedUnverified { from } => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, from.0) };
             Some(from)
         }
         _ => None,

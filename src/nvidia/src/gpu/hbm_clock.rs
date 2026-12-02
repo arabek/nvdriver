@@ -132,8 +132,11 @@ pub enum HbmUnlockStatus {
         to: HbmCoeff,
         lock_us: u32,
     },
-    /// Survey/lock/readback failed; card was left untouched or rolled back to `from`.
+    /// Survey/lock/readback failed; card was left untouched or verified rolled back to `from`.
     FailedRolledBack,
+    /// Lock/readback failed and rollback to `from` could not be verified.
+    /// Callers must treat the live clock as unknown and retain `from` for teardown restore.
+    FailedUnverified { from: HbmCoeff },
 }
 
 fn safe_read(io: &mut impl RegisterIo, off: u32) -> Option<u32> {
@@ -246,8 +249,11 @@ pub fn unlock_gv100_hbm(
     match program_coeff(io, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            let _ = program_coeff(io, from, &mut delay_us);
-            HbmUnlockStatus::FailedRolledBack
+            if program_coeff(io, from, &mut delay_us).is_some() {
+                HbmUnlockStatus::FailedRolledBack
+            } else {
+                HbmUnlockStatus::FailedUnverified { from }
+            }
         }
     }
 }
@@ -289,8 +295,11 @@ pub fn set_gv100_hbm_ndiv(
     match program_coeff(io, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            let _ = program_coeff(io, from, &mut delay_us);
-            HbmUnlockStatus::FailedRolledBack
+            if program_coeff(io, from, &mut delay_us).is_some() {
+                HbmUnlockStatus::FailedRolledBack
+            } else {
+                HbmUnlockStatus::FailedUnverified { from }
+            }
         }
     }
 }
@@ -557,6 +566,15 @@ impl HbmSession {
                     st,
                 )
             }
+            HbmUnlockStatus::FailedUnverified { from } => (
+                Self {
+                    state: HbmSessionState::ClockUnknown,
+                    baseline: Some(from),
+                    current_khz: 0,
+                    backoff,
+                },
+                st,
+            ),
         }
     }
 
@@ -597,6 +615,13 @@ impl HbmSession {
                     self.current_khz = 0;
                 }
             },
+            HbmUnlockStatus::FailedUnverified { from } => {
+                if self.baseline.is_none() {
+                    self.baseline = Some(from);
+                }
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+            }
             HbmUnlockStatus::Skipped => {}
         }
         st
@@ -1161,8 +1186,11 @@ pub fn set_hbm_ndiv_for_profile(
     match program_coeff_for_profile(io, profile, to, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            let _ = program_coeff_for_profile(io, profile, from, &mut delay_us);
-            HbmUnlockStatus::FailedRolledBack
+            if program_coeff_for_profile(io, profile, from, &mut delay_us).is_some() {
+                HbmUnlockStatus::FailedRolledBack
+            } else {
+                HbmUnlockStatus::FailedUnverified { from }
+            }
         }
     }
 }
@@ -1207,6 +1235,8 @@ pub struct MultiGenHbmSession {
     pub baseline: Option<HbmCoeff>,
     pub active_ndiv: u8,
     pub current_khz: u32,
+    pub backoff_enabled: bool,
+    pub needs_restore: bool,
 }
 
 impl MultiGenHbmSession {
@@ -1225,6 +1255,8 @@ impl MultiGenHbmSession {
                     baseline: None,
                     active_ndiv: profile.stock_ndiv,
                     current_khz: 0,
+                    backoff_enabled: false,
+                    needs_restore: false,
                 },
                 HbmUnlockStatus::FailedRolledBack,
             );
@@ -1238,6 +1270,8 @@ impl MultiGenHbmSession {
                     baseline: Some(from),
                     active_ndiv: to.ndiv(),
                     current_khz: to.khz(),
+                    backoff_enabled: true,
+                    needs_restore: true,
                 },
                 st,
             ),
@@ -1248,6 +1282,8 @@ impl MultiGenHbmSession {
                     baseline: Some(base),
                     active_ndiv: current.ndiv(),
                     current_khz: current.khz(),
+                    backoff_enabled: target_ndiv != 0,
+                    needs_restore: false,
                 },
                 st,
             ),
@@ -1255,16 +1291,24 @@ impl MultiGenHbmSession {
                 Self {
                     profile,
                     state: HbmSessionState::Ready,
-                    baseline: Some(base),
+                    baseline: None,
                     active_ndiv: base.ndiv(),
                     current_khz: base.khz(),
+                    backoff_enabled: false,
+                    needs_restore: false,
                 },
                 st,
             ),
             HbmUnlockStatus::FailedRolledBack => {
-                let (state, active, khz) = match survey_hbm_for_profile(io, profile) {
-                    Some(cur) => (HbmSessionState::RolledBack, cur.ndiv(), cur.khz()),
-                    None => (HbmSessionState::ClockUnknown, base.ndiv(), 0),
+                let (state, active, khz, needs_restore) = match survey_hbm_for_profile(io, profile)
+                {
+                    Some(cur) => (
+                        HbmSessionState::RolledBack,
+                        cur.ndiv(),
+                        cur.khz(),
+                        cur != base,
+                    ),
+                    None => (HbmSessionState::ClockUnknown, base.ndiv(), 0, true),
                 };
                 (
                     Self {
@@ -1273,10 +1317,24 @@ impl MultiGenHbmSession {
                         baseline: Some(base),
                         active_ndiv: active,
                         current_khz: khz,
+                        backoff_enabled: false,
+                        needs_restore,
                     },
                     st,
                 )
             }
+            HbmUnlockStatus::FailedUnverified { from } => (
+                Self {
+                    profile,
+                    state: HbmSessionState::ClockUnknown,
+                    baseline: Some(from),
+                    active_ndiv: from.ndiv(),
+                    current_khz: 0,
+                    backoff_enabled: false,
+                    needs_restore: true,
+                },
+                st,
+            ),
         }
     }
 
@@ -1284,24 +1342,65 @@ impl MultiGenHbmSession {
     pub fn step_down_on_instability(
         &mut self,
         io: &mut impl RegisterIo,
-        delay_us: impl FnMut(u32),
+        mut delay_us: impl FnMut(u32),
     ) -> Option<HbmUnlockStatus> {
-        if self.state != HbmSessionState::Ready {
+        if !self.backoff_enabled || self.state != HbmSessionState::Ready {
             return None;
         }
         let next = self.profile.next_lower_ndiv(self.active_ndiv)?;
-        let st = set_hbm_ndiv_for_profile(io, self.profile, next, delay_us);
-        if let HbmUnlockStatus::Unlocked { to, .. }
-        | HbmUnlockStatus::AlreadyAtOrAbove { current: to } = st
-        {
-            self.active_ndiv = to.ndiv();
-            self.current_khz = to.khz();
+        let st = set_hbm_ndiv_for_profile(io, self.profile, next, &mut delay_us);
+        match st {
+            HbmUnlockStatus::Unlocked { from, to, .. } => {
+                if self.baseline.is_none() {
+                    self.baseline = Some(from);
+                }
+                self.needs_restore = true;
+                self.active_ndiv = to.ndiv();
+                self.current_khz = to.khz();
+            }
+            HbmUnlockStatus::AlreadyAtOrAbove { current } => {
+                self.active_ndiv = current.ndiv();
+                self.current_khz = current.khz();
+            }
+            HbmUnlockStatus::FailedRolledBack => match survey_hbm_for_profile(io, self.profile) {
+                Some(cur) if cur.ndiv() == self.active_ndiv => {
+                    self.state = HbmSessionState::RolledBack;
+                    self.active_ndiv = cur.ndiv();
+                    self.current_khz = cur.khz();
+                }
+                Some(cur) => {
+                    self.state = HbmSessionState::ClockUnknown;
+                    self.active_ndiv = cur.ndiv();
+                    self.current_khz = 0;
+                    self.needs_restore = true;
+                }
+                None => {
+                    self.state = HbmSessionState::ClockUnknown;
+                    self.current_khz = 0;
+                    self.needs_restore = true;
+                }
+            },
+            HbmUnlockStatus::FailedUnverified { from } => {
+                if self.baseline.is_none() {
+                    self.baseline = Some(from);
+                }
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+                self.needs_restore = true;
+            }
+            HbmUnlockStatus::Skipped => {
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+            }
         }
         Some(st)
     }
 
     /// Restores the factory baseline HBMPLL coefficient on teardown.
     pub fn restore(&mut self, io: &mut impl RegisterIo, mut delay_us: impl FnMut(u32)) -> bool {
+        if !self.needs_restore {
+            return false;
+        }
         let Some(base) = self.baseline else {
             return false;
         };
@@ -1312,6 +1411,7 @@ impl MultiGenHbmSession {
         }
         self.active_ndiv = base.ndiv();
         self.current_khz = base.khz();
+        self.needs_restore = false;
         true
     }
 }
@@ -1556,6 +1656,7 @@ mod tests {
         writes: usize,
         last_write_reg: u32,
         inject_all_ones_cfg_after_write: bool,
+        inject_all_ones_cfg_on_write: Option<usize>,
     }
 
     impl MockMultiGenHbm {
@@ -1572,6 +1673,7 @@ mod tests {
                 writes: 0,
                 last_write_reg: 0,
                 inject_all_ones_cfg_after_write: false,
+                inject_all_ones_cfg_on_write: None,
             }
         }
     }
@@ -1589,7 +1691,9 @@ mod tests {
             }
             for &site in self.profile.sites {
                 if offset == self.profile.site_cfg(site) {
-                    if self.inject_all_ones_cfg_after_write && self.writes > 0 {
+                    if (self.inject_all_ones_cfg_after_write && self.writes > 0)
+                        || self.inject_all_ones_cfg_on_write == Some(self.writes)
+                    {
                         return Ok(u32::MAX);
                     }
                     return Ok(self.cfg[site as usize]);
@@ -1689,13 +1793,85 @@ mod tests {
     }
 
     #[test]
-    fn ga100_all_ones_false_lock_triggers_rollback() {
-        let mut mock =
+    fn ga100_all_ones_false_lock_distinguishes_verified_and_unverified_rollback() {
+        // 1. Transient all-ones on write 1 only -> rollback write 2 verifies -> FailedRolledBack.
+        let mut verified =
             MockMultiGenHbm::new(0x1700_00a1, &PROFILE_GA100, GA100_STOCK_NDIV, 0xffff_ffdf);
+        verified.inject_all_ones_cfg_on_write = Some(1);
+        let st_ok = set_hbm_ndiv_for_profile(&mut verified, &PROFILE_GA100, 72, |_| {});
+        assert_eq!(st_ok, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(HbmCoeff(verified.coeff[0]).ndiv(), GA100_STOCK_NDIV);
+
+        // 2. Persistent all-ones across rollback -> FailedUnverified { from }.
+        let mut unverified =
+            MockMultiGenHbm::new(0x1700_00a1, &PROFILE_GA100, GA100_STOCK_NDIV, 0xffff_ffdf);
+        let stock_coeff = HbmCoeff(unverified.coeff[0]);
+        unverified.inject_all_ones_cfg_after_write = true;
+        let st_unv = set_hbm_ndiv_for_profile(&mut unverified, &PROFILE_GA100, 72, |_| {});
+        assert_eq!(
+            st_unv,
+            HbmUnlockStatus::FailedUnverified { from: stock_coeff }
+        );
+        // Rollback still attempted writing the stock NDIV back after the failed lock attempt.
+        assert_eq!(HbmCoeff(unverified.coeff[0]).ndiv(), GA100_STOCK_NDIV);
+    }
+
+    #[test]
+    fn multigen_session_disabled_or_skipped_never_writes_pll() {
+        // Disabled (`target_ndiv == 0`) on a V100S already above stock NDIV (82 > 65):
+        // must survey without enabling backoff or restore writes.
+        let mut v100s = MockMultiGenHbm::new(0x1400_00a1, &PROFILE_GV100, 82, 0);
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut v100s, &PROFILE_GV100, 0, |_| {});
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert!(!sess.backoff_enabled);
+        assert!(!sess.needs_restore);
+        assert_eq!(sess.baseline, None);
+        assert!(sess.step_down_on_instability(&mut v100s, |_| {}).is_none());
+        assert!(!sess.restore(&mut v100s, |_| {}));
+        assert_eq!(v100s.writes, 0);
+
+        // Closed GA100 PLM (`Skipped`) likewise performs zero writes on backoff/restore.
+        let mut closed = MockMultiGenHbm::new(0x1700_00a1, &PROFILE_GA100, 70, 0xffff_ffcf);
+        let (mut ga_sess, ga_st) =
+            MultiGenHbmSession::begin(&mut closed, &PROFILE_GA100, 76, |_| {});
+        assert_eq!(ga_st, HbmUnlockStatus::Skipped);
+        assert!(!ga_sess.backoff_enabled);
+        assert!(ga_sess
+            .step_down_on_instability(&mut closed, |_| {})
+            .is_none());
+        assert!(!ga_sess.restore(&mut closed, |_| {}));
+        assert_eq!(closed.writes, 0);
+    }
+
+    #[test]
+    fn multigen_session_uncertain_backoff_invalidates_state_but_keeps_baseline() {
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        let stock = HbmCoeff(mock.coeff[0]);
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+        assert_eq!(sess.baseline, Some(stock));
+
+        // Inject persistent bus error once the step-down write occurs so neither
+        // the step-down nor its rollback can verify.
+        mock.writes = 0;
         mock.inject_all_ones_cfg_after_write = true;
-        let st = set_hbm_ndiv_for_profile(&mut mock, &PROFILE_GA100, 72, |_| {});
-        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
-        // Rollback wrote the stock NDIV back after the failed lock attempt.
-        assert_eq!(HbmCoeff(mock.coeff[0]).ndiv(), GA100_STOCK_NDIV);
+        let step = sess.step_down_on_instability(&mut mock, |_| {}).unwrap();
+        assert!(matches!(step, HbmUnlockStatus::FailedUnverified { .. }));
+        assert_eq!(sess.state, HbmSessionState::ClockUnknown);
+        assert_eq!(sess.current_khz, 0);
+        assert_eq!(sess.baseline, Some(stock));
+        assert!(sess.needs_restore);
+
+        // Further automatic backoff is inhibited while ClockUnknown.
+        let writes_before = mock.writes;
+        assert!(sess.step_down_on_instability(&mut mock, |_| {}).is_none());
+        assert_eq!(mock.writes, writes_before);
+
+        // Once hardware recovers, teardown restore still recovers the saved factory baseline.
+        mock.inject_all_ones_cfg_after_write = false;
+        assert!(sess.restore(&mut mock, |_| {}));
+        assert_eq!(sess.active_ndiv, GP100_STOCK_NDIV);
+        assert_eq!(sess.current_khz, stock.khz());
+        assert!(!sess.needs_restore);
     }
 }

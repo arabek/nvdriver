@@ -4,16 +4,22 @@
 Implements the hot-correctness qualification methodology for GP100 (Tesla P100 /
 CMP 100-100), GV100 (Tesla V100 / CMP 100-210), and GA100 (A100 / CMP 170HX):
 
-1. Captures baseline sysfs NDIV, volatile ECC SEC/DED counters, and GPU/HBM temperatures.
-2. Runs a mandatory negative-control canary (injects a 1-bit flip in the verification
-   comparator and requires detection before trusting any pass verdict).
-3. Executes deterministic multi-pattern VRAM write/readback sweeps (`0x00`, `0xFF`,
-   `0xAA55AA55`, `0x55AA55AA`, address-XOR) across heat-soak passes.
-4. Optionally runs a deterministic FP16/FP32 GEMM digest check (via PyTorch or CuPy)
-   and/or a user-supplied `--workload "<cmd>"`.
-5. Polls ECC SEC/DED counters and temperatures before and after every sweep; any
-   byte mismatch, digest drift, ECC increment, or over-temperature aborts immediately
-   and restores the baseline NDIV via sysfs.
+1. Captures baseline sysfs NDIV, volatile ECC SEC/DED counters, GPU/HBM
+   temperatures, and live hardware memory clock via `nvidia-smi`.
+2. Runs a mandatory negative-control canary (injects a 1-bit flip in the
+   verification comparator and requires detection before trusting any pass).
+3. Verifies that any sysfs NDIV write actually changed the measured hardware
+   memory clock (failing closed with `FAIL_CLOCK_UNAPPLIED` for load-time-only
+   or rejected parameters).
+4. Enforces thermal ceilings before GPU work starts, between every sweep, and
+   across the descending NDIV ladder (stopping immediately on `FAIL_THERMAL`).
+5. Executes deterministic full-buffer multi-pattern VRAM write/readback sweeps
+   (`0x00`, `0xFF`, `0xAA55AA55`, `0x55AA55AA`, address-XOR) across the entire
+   allocated `--chunk-mb` region, plus separate FP16 and FP32 GEMM digest checks
+   (via PyTorch) and/or a user-supplied `--workload "<cmd>"`.
+6. Polls ECC SEC/DED counters and temperatures before, during, and after sweeps;
+   any missing telemetry, byte mismatch, digest drift, ECC increment, unapplied
+   clock, or over-temperature fails closed and restores the baseline NDIV.
 
 Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 """
@@ -29,10 +35,11 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 SYSFS_PARAM_BY_ARCH = {
     "gp100": Path("/sys/module/nvidia_rs/parameters/p100_hbm_ndiv"),
@@ -53,29 +60,52 @@ STEP_MHZ_BY_ARCH = {
 }
 
 PATTERN_NAMES = ("zero", "ones", "aa55", "55aa", "addr_xor")
+DEFAULT_VERIFY_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB chunks across full allocation
+CLOCK_TOLERANCE_MHZ = 15.0
 
 
 @dataclass
 class EccSample:
-    sec_total: int = 0
-    ded_total: int = 0
-    gpu_temp_c: int = 0
-    mem_temp_c: int = 0
+    sec_total: Optional[int] = None
+    ded_total: Optional[int] = None
+    gpu_temp_c: Optional[int] = None
+    mem_temp_c: Optional[int] = None
+    mem_clock_mhz: Optional[float] = None
+    available: bool = False
+    error: str = ""
+
+    def __post_init__(self) -> None:
+        if (
+            not self.available
+            and not self.error
+            and self.sec_total is not None
+            and self.ded_total is not None
+            and self.gpu_temp_c is not None
+        ):
+            self.available = True
 
 
 @dataclass
 class SweepOutcome:
-    ndiv: int
-    mhz: float
-    verdict: str  # PASS | FAIL_NEGATIVE_CONTROL | FAIL_BYTE_COMPARE | FAIL_ECC_DELTA | FAIL_DIGEST | FAIL_THERMAL | FAIL_WORKLOAD
+    ndiv: Optional[int]
+    mhz: Optional[float]
+    verdict: str  # PASS | FAIL_NEGATIVE_CONTROL | FAIL_TELEMETRY_UNAVAILABLE | FAIL_CLOCK_UNAPPLIED | FAIL_BYTE_COMPARE | FAIL_ECC_DELTA | FAIL_DIGEST | FAIL_THERMAL | FAIL_WORKLOAD
     sweeps_completed: int
     mismatched_bytes: int = 0
     sec_delta: int = 0
     ded_delta: int = 0
-    peak_gpu_temp_c: int = 0
-    peak_mem_temp_c: int = 0
+    peak_gpu_temp_c: Optional[int] = None
+    peak_mem_temp_c: Optional[int] = None
+    measured_mem_clock_mhz: Optional[float] = None
     gemm_digest: str = ""
+    fp16_digest: str = ""
+    fp32_digest: str = ""
     notes: List[str] = field(default_factory=list)
+
+
+def _check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
 
 
 def generate_pattern_bytes(pattern: str, num_words: int, seed_offset: int = 0) -> bytes:
@@ -91,7 +121,10 @@ def generate_pattern_bytes(pattern: str, num_words: int, seed_offset: int = 0) -
     if pattern == "55aa":
         return struct.pack("<I", 0x55AA55AA) * num_words
     if pattern == "addr_xor":
-        words = [(((seed_offset + i) * 0x9E3779B1) ^ (i << 3) ^ 0xA5A55A5A) & 0xFFFFFFFF for i in range(num_words)]
+        words = [
+            (((seed_offset + i) * 0x9E3779B1) ^ (i << 3) ^ 0xA5A55A5A) & 0xFFFFFFFF
+            for i in range(num_words)
+        ]
         return struct.pack(f"<{num_words}I", *words)
     raise ValueError(f"unknown pattern: {pattern}")
 
@@ -129,47 +162,231 @@ def run_negative_control(sample_words: int = 256) -> bool:
     return mismatches == 1 and first == mid
 
 
+def iter_chunk_spans(total_bytes: int, chunk_bytes: int = DEFAULT_VERIFY_CHUNK_BYTES) -> List[Tuple[int, int]]:
+    """Splits `total_bytes` (aligned to 4-byte words) into `(byte_offset, byte_len)` spans."""
+    if total_bytes <= 0:
+        raise ValueError("total_bytes must be positive")
+    if chunk_bytes <= 0 or (chunk_bytes % 4) != 0:
+        raise ValueError("chunk_bytes must be a positive multiple of 4")
+    aligned = total_bytes - (total_bytes % 4)
+    if aligned == 0:
+        raise ValueError("total_bytes must be at least 4 bytes")
+    spans: List[Tuple[int, int]] = []
+    off = 0
+    while off < aligned:
+        size = min(chunk_bytes, aligned - off)
+        spans.append((off, size))
+        off += size
+    return spans
+
+
+def verify_full_buffer_chunks(
+    pattern: str,
+    total_bytes: int,
+    sweep_idx: int,
+    write_chunk: Callable[[int, bytes], None],
+    read_chunk: Callable[[int, int], bytes],
+    *,
+    chunk_bytes: int = DEFAULT_VERIFY_CHUNK_BYTES,
+    sync_fn: Optional[Callable[[], None]] = None,
+) -> int:
+    """Writes every chunk across the entire `total_bytes` allocation, syncs, then verifies every chunk."""
+    spans = iter_chunk_spans(total_bytes, chunk_bytes=chunk_bytes)
+    for byte_off, byte_len in spans:
+        word_off = byte_off // 4
+        chunk_words = byte_len // 4
+        seed = sweep_idx * 1_000_003 + word_off
+        write_chunk(byte_off, generate_pattern_bytes(pattern, chunk_words, seed_offset=seed))
+    if sync_fn is not None:
+        sync_fn()
+    mismatches = 0
+    for byte_off, byte_len in spans:
+        word_off = byte_off // 4
+        chunk_words = byte_len // 4
+        seed = sweep_idx * 1_000_003 + word_off
+        expected = generate_pattern_bytes(pattern, chunk_words, seed_offset=seed)
+        observed = read_chunk(byte_off, byte_len)
+        mm, _ = compare_buffers(expected, observed)
+        mismatches += mm
+        if mismatches > 0:
+            return mismatches
+    return mismatches
+
+
+def exceeds_thermal_ceiling(sample: EccSample, max_temp_c: int) -> bool:
+    """Returns True if any available temperature reading exceeds `max_temp_c`."""
+    if sample.gpu_temp_c is not None and sample.gpu_temp_c > max_temp_c:
+        return True
+    if sample.mem_temp_c is not None and sample.mem_temp_c > max_temp_c:
+        return True
+    return False
+
+
+def expected_mhz_for_ndiv(arch: str, ndiv: int) -> float:
+    return round(ndiv * STEP_MHZ_BY_ARCH.get(arch, 13.5), 1)
+
+
+def clock_matches_expected(
+    arch: str,
+    ndiv: int,
+    measured_mhz: Optional[float],
+    *,
+    tolerance_mhz: float = CLOCK_TOLERANCE_MHZ,
+) -> Tuple[bool, str]:
+    """Verifies that measured hardware memory clock matches the requested NDIV within tolerance."""
+    expected = expected_mhz_for_ndiv(arch, ndiv)
+    if measured_mhz is None:
+        return (
+            False,
+            f"hardware memory clock readback unavailable; cannot verify NDIV {ndiv} ({expected:.1f} MHz) applied",
+        )
+    if abs(measured_mhz - expected) > tolerance_mhz:
+        return (
+            False,
+            f"measured memory clock {measured_mhz:.1f} MHz does not match requested NDIV {ndiv} "
+            f"({expected:.1f} +/- {tolerance_mhz:.1f} MHz); parameter may be load-time-only or rejected",
+        )
+    return True, ""
+
+
+def resolve_nvidia_smi_id(
+    gpu_index: int,
+    *,
+    cuda_visible_devices: Optional[str] = None,
+    cuda_device_uuid: Optional[str] = None,
+    cuda_pci_bus_id: Optional[str] = None,
+) -> str:
+    """Resolves a CUDA device index to an unambiguous `nvidia-smi --id=` identifier."""
+    if gpu_index < 0:
+        raise ValueError(f"gpu_index must be non-negative, got {gpu_index}")
+    if cuda_pci_bus_id:
+        return cuda_pci_bus_id.strip()
+    if cuda_device_uuid:
+        raw = str(cuda_device_uuid).strip()
+        return raw if raw.startswith("GPU-") else f"GPU-{raw}"
+    env_val = os.environ.get("CUDA_VISIBLE_DEVICES") if cuda_visible_devices is None else cuda_visible_devices
+    if env_val is not None:
+        stripped = env_val.strip()
+        if not stripped:
+            raise ValueError("CUDA_VISIBLE_DEVICES is empty; no visible GPU for requested index")
+        tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
+        if gpu_index >= len(tokens):
+            raise ValueError(
+                f"CUDA GPU index {gpu_index} out of range for CUDA_VISIBLE_DEVICES={env_val!r}"
+            )
+        return tokens[gpu_index]
+    return str(gpu_index)
+
+
+def resolve_live_nvidia_smi_id(gpu_index: int) -> str:
+    """Resolves physical GPU identity for `nvidia-smi --id=`, preferring PyTorch CUDA UUID when available."""
+    cuda_uuid: Optional[str] = None
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available() and 0 <= gpu_index < torch.cuda.device_count():
+            props = torch.cuda.get_device_properties(gpu_index)
+            raw_uuid = getattr(props, "uuid", None)
+            if raw_uuid is not None:
+                cuda_uuid = str(raw_uuid)
+    except Exception:
+        cuda_uuid = None
+    return resolve_nvidia_smi_id(gpu_index, cuda_device_uuid=cuda_uuid)
+
+
 def evaluate_gate(
     *,
     arch: str,
-    ndiv: int,
+    ndiv: Optional[int],
     sweeps: int,
     max_temp_c: int,
     ecc_before: EccSample,
     ecc_after: EccSample,
     byte_mismatches: int,
-    digests: Sequence[str],
+    digests: Sequence[str] = (),
+    fp16_digests: Sequence[str] = (),
+    fp32_digests: Sequence[str] = (),
     workload_rc: int = 0,
     negative_control_ok: bool = True,
+    clock_verified: Optional[bool] = None,
+    clock_note: str = "",
+    extra_samples: Sequence[EccSample] = (),
+    extra_notes: Sequence[str] = (),
 ) -> SweepOutcome:
     """Pure, deterministic fail-closed qualification gate evaluator."""
-    mhz = round(ndiv * STEP_MHZ_BY_ARCH.get(arch, 13.5), 1)
-    sec_delta = max(0, ecc_after.sec_total - ecc_before.sec_total)
-    ded_delta = max(0, ecc_after.ded_total - ecc_before.ded_total)
-    peak_gpu = max(ecc_before.gpu_temp_c, ecc_after.gpu_temp_c)
-    peak_mem = max(ecc_before.mem_temp_c, ecc_after.mem_temp_c)
-    notes: List[str] = []
+    all_samples = [ecc_before, *extra_samples, ecc_after]
+    measured_mhz = next((s.mem_clock_mhz for s in reversed(all_samples) if s.mem_clock_mhz is not None), None)
+    mhz: Optional[float] = expected_mhz_for_ndiv(arch, ndiv) if ndiv is not None else measured_mhz
+
+    gpu_temps = [s.gpu_temp_c for s in all_samples if s.gpu_temp_c is not None]
+    mem_temps = [s.mem_temp_c for s in all_samples if s.mem_temp_c is not None]
+    peak_gpu: Optional[int] = max(gpu_temps) if gpu_temps else None
+    peak_mem: Optional[int] = max(mem_temps) if mem_temps else None
+
+    telemetry_ok = all(
+        s.available and s.sec_total is not None and s.ded_total is not None and s.gpu_temp_c is not None
+        for s in all_samples
+    )
+
+    sec_delta = 0
+    ded_delta = 0
+    if telemetry_ok:
+        assert ecc_before.sec_total is not None and ecc_after.sec_total is not None
+        assert ecc_before.ded_total is not None and ecc_after.ded_total is not None
+        sec_delta = max(0, ecc_after.sec_total - ecc_before.sec_total)
+        ded_delta = max(0, ecc_after.ded_total - ecc_before.ded_total)
+        for sample in extra_samples:
+            assert sample.sec_total is not None and sample.ded_total is not None
+            sec_delta = max(sec_delta, max(0, sample.sec_total - ecc_before.sec_total))
+            ded_delta = max(ded_delta, max(0, sample.ded_total - ecc_before.ded_total))
+
+    notes: List[str] = list(extra_notes)
+    fp16_drifted = len(set(fp16_digests)) > 1
+    fp32_drifted = len(set(fp32_digests)) > 1
+    legacy_drifted = len(set(digests)) > 1
 
     if not negative_control_ok:
         notes.append("negative-control 1-bit flip canary failed to trigger")
         verdict = "FAIL_NEGATIVE_CONTROL"
+    elif not telemetry_ok:
+        errs = [s.error for s in all_samples if s.error]
+        detail = "; ".join(dict.fromkeys(errs)) if errs else "required ECC/temperature telemetry unavailable"
+        notes.append(f"fail-closed: {detail}")
+        verdict = "FAIL_TELEMETRY_UNAVAILABLE"
+    elif clock_verified is False:
+        notes.append(clock_note or "requested HBM clock did not apply on hardware")
+        verdict = "FAIL_CLOCK_UNAPPLIED"
+    elif (peak_gpu is not None and peak_gpu > max_temp_c) or (peak_mem is not None and peak_mem > max_temp_c):
+        notes.append(f"temperature exceeded ceiling {max_temp_c}C (gpu={peak_gpu}C, mem={peak_mem}C)")
+        verdict = "FAIL_THERMAL"
     elif byte_mismatches > 0:
         notes.append(f"detected {byte_mismatches} mismatched VRAM byte(s)")
         verdict = "FAIL_BYTE_COMPARE"
     elif sec_delta > 0 or ded_delta > 0:
         notes.append(f"ECC incremented during soak (SEC +{sec_delta}, DED +{ded_delta})")
         verdict = "FAIL_ECC_DELTA"
-    elif len(set(digests)) > 1:
-        notes.append(f"GEMM digest drifted across sweeps: {list(digests)}")
+    elif fp16_drifted or fp32_drifted or legacy_drifted:
+        if fp16_drifted:
+            notes.append(f"FP16 GEMM digest drifted across sweeps: {list(fp16_digests)}")
+        if fp32_drifted:
+            notes.append(f"FP32 GEMM digest drifted across sweeps: {list(fp32_digests)}")
+        if legacy_drifted:
+            notes.append(f"GEMM digest drifted across sweeps: {list(digests)}")
         verdict = "FAIL_DIGEST"
-    elif peak_gpu > max_temp_c or peak_mem > max_temp_c:
-        notes.append(f"temperature exceeded ceiling {max_temp_c}C (gpu={peak_gpu}C, mem={peak_mem}C)")
-        verdict = "FAIL_THERMAL"
     elif workload_rc != 0:
         notes.append(f"workload exited non-zero ({workload_rc})")
         verdict = "FAIL_WORKLOAD"
     else:
         verdict = "PASS"
+
+    fp16_first = fp16_digests[0] if fp16_digests else ""
+    fp32_first = fp32_digests[0] if fp32_digests else ""
+    if digests:
+        combined_digest = digests[0]
+    elif fp16_first or fp32_first:
+        combined_digest = f"fp16:{fp16_first}|fp32:{fp32_first}"
+    else:
+        combined_digest = ""
 
     return SweepOutcome(
         ndiv=ndiv,
@@ -181,7 +398,10 @@ def evaluate_gate(
         ded_delta=ded_delta,
         peak_gpu_temp_c=peak_gpu,
         peak_mem_temp_c=peak_mem,
-        gemm_digest=digests[0] if digests else "",
+        measured_mem_clock_mhz=measured_mhz,
+        gemm_digest=combined_digest,
+        fp16_digest=fp16_first,
+        fp32_digest=fp32_first,
         notes=notes,
     )
 
@@ -190,44 +410,91 @@ def select_highest_clean_rung(
     ladder: Sequence[int],
     probe_fn: Callable[[int], SweepOutcome],
 ) -> Tuple[Optional[int], List[SweepOutcome]]:
-    """Walks a descending NDIV ladder and returns `(highest_passing_ndiv, history)`."""
+    """Walks a descending NDIV ladder and returns `(highest_passing_ndiv, history)`.
+
+    Aborts immediately if `FAIL_THERMAL` occurs so an overheated card is not stressed further.
+    """
     history: List[SweepOutcome] = []
     for ndiv in sorted(set(ladder), reverse=True):
         outcome = probe_fn(ndiv)
         history.append(outcome)
         if outcome.verdict == "PASS":
             return ndiv, history
+        if outcome.verdict == "FAIL_THERMAL":
+            return None, history
     return None, history
 
 
-def query_ecc_and_temp_nvidia_smi(gpu_index: int) -> EccSample:
-    """Queries volatile ECC counters and GPU temperature via `nvidia-smi`."""
+def _parse_optional_int(val: str) -> Optional[int]:
+    try:
+        return int(val.strip())
+    except ValueError:
+        return None
+
+
+def _parse_optional_float(val: str) -> Optional[float]:
+    try:
+        return float(val.strip())
+    except ValueError:
+        return None
+
+
+def parse_nvidia_smi_csv(line: str) -> EccSample:
+    """Parses one CSV row of `sec,ded,gpu_temp,mem_temp,mem_clock_mhz` fail-closed."""
+    parts = [p.strip() for p in line.strip().split(",")]
+    if len(parts) < 3:
+        return EccSample(available=False, error=f"unexpected nvidia-smi CSV output: {line!r}")
+    sec = _parse_optional_int(parts[0])
+    ded = _parse_optional_int(parts[1])
+    gpu_temp = _parse_optional_int(parts[2])
+    mem_temp = _parse_optional_int(parts[3]) if len(parts) > 3 else None
+    mem_clk = _parse_optional_float(parts[4]) if len(parts) > 4 else None
+    missing: List[str] = []
+    if sec is None:
+        missing.append("ecc.corrected")
+    if ded is None:
+        missing.append("ecc.uncorrected")
+    if gpu_temp is None:
+        missing.append("temperature.gpu")
+    if missing:
+        return EccSample(
+            sec_total=sec,
+            ded_total=ded,
+            gpu_temp_c=gpu_temp,
+            mem_temp_c=mem_temp,
+            mem_clock_mhz=mem_clk,
+            available=False,
+            error=f"nvidia-smi missing required telemetry field(s): {', '.join(missing)}",
+        )
+    return EccSample(
+        sec_total=sec,
+        ded_total=ded,
+        gpu_temp_c=gpu_temp,
+        mem_temp_c=mem_temp,
+        mem_clock_mhz=mem_clk,
+        available=True,
+    )
+
+
+def query_ecc_and_temp_nvidia_smi(gpu_id: Union[int, str]) -> EccSample:
+    """Queries volatile ECC counters, temperatures, and memory clock via `nvidia-smi` (fail-closed)."""
     smi = shutil.which("nvidia-smi")
     if not smi:
-        return EccSample()
+        return EccSample(available=False, error="nvidia-smi not found in PATH")
     cmd = [
         smi,
-        f"--id={gpu_index}",
-        "--query-gpu=ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,temperature.gpu,temperature.memory",
+        f"--id={gpu_id}",
+        "--query-gpu=ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,temperature.gpu,temperature.memory,clocks.current.memory",
         "--format=csv,noheader,nounits",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return EccSample(available=False, error=f"nvidia-smi execution failed: {exc}")
     if proc.returncode != 0 or not proc.stdout.strip():
-        return EccSample()
-    parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
-
-    def _parse_int(val: str) -> int:
-        try:
-            return int(val)
-        except ValueError:
-            return 0
-
-    return EccSample(
-        sec_total=_parse_int(parts[0]) if len(parts) > 0 else 0,
-        ded_total=_parse_int(parts[1]) if len(parts) > 1 else 0,
-        gpu_temp_c=_parse_int(parts[2]) if len(parts) > 2 else 0,
-        mem_temp_c=_parse_int(parts[3]) if len(parts) > 3 else 0,
-    )
+        stderr = proc.stderr.strip() or f"exit status {proc.returncode}"
+        return EccSample(available=False, error=f"nvidia-smi query failed for --id={gpu_id}: {stderr}")
+    return parse_nvidia_smi_csv(proc.stdout.strip().splitlines()[0])
 
 
 def read_sysfs_ndiv(param_path: Path) -> Optional[int]:
@@ -241,8 +508,21 @@ def write_sysfs_ndiv(param_path: Path, ndiv: int) -> None:
     param_path.write_text(f"{ndiv}\n")
 
 
-def run_cuda_vram_and_gemm_sweep(gpu_index: int, chunk_mb: int, sweeps: int) -> Tuple[int, List[str]]:
-    """Runs deterministic VRAM pattern sweeps + FP16/FP32 GEMM digest via PyTorch if installed."""
+def run_cuda_vram_and_gemm_sweep(
+    gpu_index: int,
+    chunk_mb: int,
+    sweeps: int,
+    *,
+    per_sweep_telemetry_fn: Optional[Callable[[int], Tuple[EccSample, bool]]] = None,
+) -> Tuple[int, List[str], List[str], int, List[EccSample]]:
+    """Runs full-buffer VRAM pattern sweeps + separate FP16 and FP32 GEMM digest checks via PyTorch.
+
+    Returns `(mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples)`.
+    """
+    if sweeps <= 0:
+        raise ValueError("sweeps must be positive")
+    if chunk_mb <= 0:
+        raise ValueError("chunk_mb must be positive")
     try:
         import torch  # type: ignore
     except ImportError as exc:
@@ -254,181 +534,370 @@ def run_cuda_vram_and_gemm_sweep(gpu_index: int, chunk_mb: int, sweeps: int) -> 
         raise RuntimeError("torch.cuda.is_available() is False")
 
     device = torch.device(f"cuda:{gpu_index}")
+    total_bytes = chunk_mb * 1024 * 1024
     total_mismatches = 0
-    digests: List[str] = []
-    num_words = max(1024, (chunk_mb * 1024 * 1024) // 4)
+    fp16_digests: List[str] = []
+    fp32_digests: List[str] = []
+    mid_samples: List[EccSample] = []
+    sweeps_completed = 0
+
     gen = torch.Generator(device="cpu").manual_seed(0x58017804)
-    a_cpu = torch.randn((1024, 1024), generator=gen, dtype=torch.float16)
-    b_cpu = torch.randn((1024, 1024), generator=gen, dtype=torch.float16)
+    a_cpu_fp16 = torch.randn((1024, 1024), generator=gen, dtype=torch.float16)
+    b_cpu_fp16 = torch.randn((1024, 1024), generator=gen, dtype=torch.float16)
+    a_cpu_fp32 = a_cpu_fp16.float()
+    b_cpu_fp32 = b_cpu_fp16.float()
 
     for sweep_idx in range(sweeps):
         for pat in PATTERN_NAMES:
-            host_bytes = generate_pattern_bytes(pat, min(num_words, 262_144), seed_offset=sweep_idx * 31)
-            host_tensor = torch.frombuffer(bytearray(host_bytes), dtype=torch.uint8)
-            reps = max(1, (chunk_mb * 1024 * 1024) // len(host_bytes))
-            dev_buf = host_tensor.to(device).repeat(reps)
-            torch.cuda.synchronize(device)
-            readback = dev_buf[: len(host_bytes)].to("cpu").numpy().tobytes()
-            mm, _ = compare_buffers(host_bytes, readback)
+            dev_buf = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+            try:
+                def _write_chunk(byte_off: int, data: bytes) -> None:
+                    host_t = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+                    dev_buf[byte_off : byte_off + len(data)].copy_(host_t, non_blocking=False)
+
+                def _read_chunk(byte_off: int, byte_len: int) -> bytes:
+                    return dev_buf[byte_off : byte_off + byte_len].to("cpu").numpy().tobytes()
+
+                mm = verify_full_buffer_chunks(
+                    pat,
+                    total_bytes,
+                    sweep_idx,
+                    _write_chunk,
+                    _read_chunk,
+                    chunk_bytes=DEFAULT_VERIFY_CHUNK_BYTES,
+                    sync_fn=lambda: torch.cuda.synchronize(device),
+                )
+            finally:
+                del dev_buf
             total_mismatches += mm
-            del dev_buf
             if total_mismatches > 0:
-                return total_mismatches, digests
+                return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples
 
-        a_dev = a_cpu.to(device)
-        b_dev = b_cpu.to(device)
-        c_dev = torch.matmul(a_dev.float(), b_dev.float())
+        # Run genuine FP16 GEMM and FP32 GEMM independently and track both digest streams.
+        a_dev_fp16 = a_cpu_fp16.to(device)
+        b_dev_fp16 = b_cpu_fp16.to(device)
+        c_dev_fp16 = torch.matmul(a_dev_fp16, b_dev_fp16)
         torch.cuda.synchronize(device)
-        digest = hashlib.sha256(c_dev.to("cpu").numpy().tobytes()).hexdigest()
-        digests.append(digest)
-        del a_dev, b_dev, c_dev
+        fp16_digests.append(hashlib.sha256(c_dev_fp16.to("cpu").numpy().tobytes()).hexdigest())
+        del a_dev_fp16, b_dev_fp16, c_dev_fp16
 
-    return total_mismatches, digests
+        a_dev_fp32 = a_cpu_fp32.to(device)
+        b_dev_fp32 = b_cpu_fp32.to(device)
+        c_dev_fp32 = torch.matmul(a_dev_fp32, b_dev_fp32)
+        torch.cuda.synchronize(device)
+        fp32_digests.append(hashlib.sha256(c_dev_fp32.to("cpu").numpy().tobytes()).hexdigest())
+        del a_dev_fp32, b_dev_fp32, c_dev_fp32
+
+        sweeps_completed += 1
+        if per_sweep_telemetry_fn is not None:
+            sample, should_abort = per_sweep_telemetry_fn(sweep_idx)
+            mid_samples.append(sample)
+            if should_abort:
+                return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples
+
+    return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples
+
+
+def validate_cli_args(args: argparse.Namespace) -> Optional[str]:
+    if args.sweeps <= 0:
+        return f"--sweeps must be a positive integer (got {args.sweeps})"
+    if args.chunk_mb <= 0:
+        return f"--chunk-mb must be a positive integer (got {args.chunk_mb})"
+    if args.gpu < 0:
+        return f"--gpu must be non-negative (got {args.gpu})"
+    if args.max_temp_c <= 0:
+        return f"--max-temp-c must be a positive integer (got {args.max_temp_c})"
+    return None
 
 
 def run_self_check() -> int:
-    """Offline unit test suite (zero GPU or sysfs access)."""
+    """Offline unit test suite (zero GPU or sysfs access; enforced even under `python3 -O`)."""
     # 1. Pattern generation & negative control must catch a 1-bit flip.
-    assert run_negative_control(512), "negative control must detect 1-bit flip"
+    _check(run_negative_control(512), "negative control must detect 1-bit flip")
     for pat in PATTERN_NAMES:
         buf = generate_pattern_bytes(pat, 64, seed_offset=7)
-        assert len(buf) == 256
-        assert compare_buffers(buf, buf) == (0, None)
+        _check(len(buf) == 256, "pattern byte length mismatch")
+        _check(compare_buffers(buf, buf) == (0, None), "identical buffer comparison failed")
 
-    # 2. Clean pass verdict.
+    # 2. Full-buffer chunked verifier detects a 1-bit flip well past the first chunk.
+    backing = bytearray(1024)
+    _check(
+        verify_full_buffer_chunks(
+            "addr_xor",
+            1024,
+            sweep_idx=2,
+            write_chunk=lambda off, b: backing.__setitem__(slice(off, off + len(b)), b),
+            read_chunk=lambda off, n: bytes(backing[off : off + n]),
+            chunk_bytes=256,
+        )
+        == 0,
+        "clean full-buffer chunked verification should pass",
+    )
+
+    def _corrupt_last_chunk() -> None:
+        backing[-1] ^= 0x80
+
+    _check(
+        verify_full_buffer_chunks(
+            "addr_xor",
+            1024,
+            sweep_idx=2,
+            write_chunk=lambda off, b: backing.__setitem__(slice(off, off + len(b)), b),
+            read_chunk=lambda off, n: bytes(backing[off : off + n]),
+            chunk_bytes=256,
+            sync_fn=_corrupt_last_chunk,
+        )
+        == 1,
+        "full-buffer chunked verification must detect corruption in final chunk",
+    )
+
+    # 3. Clean pass verdict with both FP16 and FP32 digests and valid telemetry.
+    good_before = EccSample(sec_total=0, ded_total=0, gpu_temp_c=45, mem_temp_c=52, mem_clock_mhz=1890.0)
+    good_after = EccSample(sec_total=0, ded_total=0, gpu_temp_c=68, mem_temp_c=74, mem_clock_mhz=1890.0)
     ok = evaluate_gate(
         arch="ga100",
         ndiv=70,
         sweeps=3,
         max_temp_c=85,
-        ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=45, mem_temp_c=52),
-        ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=68, mem_temp_c=74),
+        ecc_before=good_before,
+        ecc_after=good_after,
         byte_mismatches=0,
-        digests=["abc123", "abc123", "abc123"],
+        fp16_digests=["f16a", "f16a", "f16a"],
+        fp32_digests=["f32b", "f32b", "f32b"],
         workload_rc=0,
         negative_control_ok=True,
+        clock_verified=True,
     )
-    assert ok.verdict == "PASS" and ok.mhz == 1890.0
+    _check(ok.verdict == "PASS" and ok.mhz == 1890.0, f"expected PASS @ 1890.0, got {ok}")
 
-    # 3. Fail-closed checks: negative control, byte mismatch, ECC delta, digest drift, thermal, workload.
-    assert (
+    # 4. Fail-closed checks: negative control, unavailable telemetry, unapplied clock,
+    #    byte mismatch, ECC delta, FP16/FP32 digest drift, thermal, workload.
+    base_ok = EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=1107.0)
+    _check(
         evaluate_gate(
             arch="gv100",
             ndiv=82,
             sweeps=1,
             max_temp_c=85,
-            ecc_before=EccSample(),
-            ecc_after=EccSample(),
+            ecc_before=base_ok,
+            ecc_after=base_ok,
             byte_mismatches=0,
-            digests=["a"],
+            fp16_digests=["a"],
+            fp32_digests=["b"],
             negative_control_ok=False,
         ).verdict
-        == "FAIL_NEGATIVE_CONTROL"
+        == "FAIL_NEGATIVE_CONTROL",
+        "negative control failure must fail closed",
     )
-    assert (
+    _check(
+        evaluate_gate(
+            arch="gv100",
+            ndiv=82,
+            sweeps=1,
+            max_temp_c=85,
+            ecc_before=EccSample(available=False, error="nvidia-smi not found"),
+            ecc_after=base_ok,
+            byte_mismatches=0,
+            fp16_digests=["a"],
+            fp32_digests=["b"],
+        ).verdict
+        == "FAIL_TELEMETRY_UNAVAILABLE",
+        "unavailable telemetry must fail closed instead of defaulting to zero",
+    )
+    _check(
+        not parse_nvidia_smi_csv("[N/A], 0, 55, [N/A], 877").available,
+        "N/A ECC counters must mark sample unavailable",
+    )
+    _check(
+        parse_nvidia_smi_csv("0, 0, 55, [N/A], 877").available,
+        "valid ECC + gpu temp with missing mem temp should remain available",
+    )
+    clk_ok, clk_msg = clock_matches_expected("gp100", 62, 715.0)
+    _check(not clk_ok and "715.0" in clk_msg, "unchanged clock must fail verification")
+    _check(clock_matches_expected("gp100", 62, 837.0)[0], "matching clock must verify")
+    _check(
+        evaluate_gate(
+            arch="gp100",
+            ndiv=62,
+            sweeps=0,
+            max_temp_c=85,
+            ecc_before=base_ok,
+            ecc_after=base_ok,
+            byte_mismatches=0,
+            clock_verified=False,
+            clock_note=clk_msg,
+        ).verdict
+        == "FAIL_CLOCK_UNAPPLIED",
+        "unapplied clock must return FAIL_CLOCK_UNAPPLIED",
+    )
+    _check(
         evaluate_gate(
             arch="gp100",
             ndiv=62,
             sweeps=1,
             max_temp_c=85,
-            ecc_before=EccSample(),
-            ecc_after=EccSample(),
+            ecc_before=base_ok,
+            ecc_after=base_ok,
             byte_mismatches=1,
-            digests=["a"],
+            fp16_digests=["a"],
+            fp32_digests=["b"],
         ).verdict
-        == "FAIL_BYTE_COMPARE"
+        == "FAIL_BYTE_COMPARE",
+        "byte mismatch must fail",
     )
-    assert (
+    _check(
         evaluate_gate(
             arch="gv100",
             ndiv=80,
             sweeps=2,
             max_temp_c=85,
-            ecc_before=EccSample(sec_total=4),
-            ecc_after=EccSample(sec_total=5),
+            ecc_before=EccSample(sec_total=4, ded_total=0, gpu_temp_c=50),
+            ecc_after=EccSample(sec_total=5, ded_total=0, gpu_temp_c=60),
             byte_mismatches=0,
-            digests=["a", "a"],
+            fp16_digests=["a", "a"],
+            fp32_digests=["b", "b"],
         ).verdict
-        == "FAIL_ECC_DELTA"
+        == "FAIL_ECC_DELTA",
+        "ECC increment must fail",
     )
-    assert (
+    _check(
         evaluate_gate(
             arch="ga100",
             ndiv=74,
             sweeps=2,
             max_temp_c=85,
-            ecc_before=EccSample(),
-            ecc_after=EccSample(),
+            ecc_before=base_ok,
+            ecc_after=base_ok,
             byte_mismatches=0,
-            digests=["deadbeef", "cafebabe"],
+            fp16_digests=["deadbeef", "cafebabe"],
+            fp32_digests=["same", "same"],
         ).verdict
-        == "FAIL_DIGEST"
+        == "FAIL_DIGEST",
+        "FP16 GEMM digest drift must fail independently of FP32",
     )
-    assert (
+    _check(
+        evaluate_gate(
+            arch="ga100",
+            ndiv=74,
+            sweeps=2,
+            max_temp_c=85,
+            ecc_before=base_ok,
+            ecc_after=base_ok,
+            byte_mismatches=0,
+            fp16_digests=["same", "same"],
+            fp32_digests=["1111", "2222"],
+        ).verdict
+        == "FAIL_DIGEST",
+        "FP32 GEMM digest drift must fail independently of FP16",
+    )
+    _check(
         evaluate_gate(
             arch="ga100",
             ndiv=70,
             sweeps=1,
             max_temp_c=80,
-            ecc_before=EccSample(mem_temp_c=70),
-            ecc_after=EccSample(mem_temp_c=83),
+            ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=60, mem_temp_c=70),
+            ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=72, mem_temp_c=83),
             byte_mismatches=0,
-            digests=["a"],
+            fp16_digests=["a"],
+            fp32_digests=["b"],
         ).verdict
-        == "FAIL_THERMAL"
+        == "FAIL_THERMAL",
+        "thermal ceiling breach must fail",
     )
-    assert (
+    _check(
         evaluate_gate(
             arch="gv100",
             ndiv=78,
             sweeps=1,
             max_temp_c=85,
-            ecc_before=EccSample(),
-            ecc_after=EccSample(),
+            ecc_before=base_ok,
+            ecc_after=base_ok,
             byte_mismatches=0,
-            digests=["a"],
+            fp16_digests=["a"],
+            fp32_digests=["b"],
             workload_rc=2,
         ).verdict
-        == "FAIL_WORKLOAD"
+        == "FAIL_WORKLOAD",
+        "nonzero workload must fail",
     )
 
-    # 4. Descending ladder selects highest clean rung (stops on first PASS).
+    # 5. CUDA_VISIBLE_DEVICES / UUID resolution for nvidia-smi --id=.
+    _check(resolve_nvidia_smi_id(0, cuda_visible_devices="3,5") == "3", "CUDA_VISIBLE_DEVICES mapping failed")
+    _check(resolve_nvidia_smi_id(1, cuda_visible_devices="GPU-abc,GPU-def") == "GPU-def", "UUID mapping failed")
+    _check(resolve_nvidia_smi_id(0, cuda_device_uuid="1234-5678") == "GPU-1234-5678", "PyTorch UUID prefix failed")
+    _check(resolve_nvidia_smi_id(0, cuda_pci_bus_id="0000:81:00.0") == "0000:81:00.0", "PCI bus ID mapping failed")
+
+    # 6. CLI argument validation rejects nonpositive sweeps/chunk-mb.
+    _check(validate_cli_args(parse_args(["--sweeps", "0"])) is not None, "--sweeps 0 must be rejected")
+    _check(validate_cli_args(parse_args(["--sweeps", "-2"])) is not None, "--sweeps -2 must be rejected")
+    _check(validate_cli_args(parse_args(["--chunk-mb", "0"])) is not None, "--chunk-mb 0 must be rejected")
+    _check(validate_cli_args(parse_args(["--sweeps", "2", "--chunk-mb", "64"])) is None, "valid args must pass")
+
+    # 7. Descending ladder selects highest clean rung and aborts immediately on FAIL_THERMAL.
     def fake_probe(ndiv: int) -> SweepOutcome:
         return evaluate_gate(
             arch="gv100",
             ndiv=ndiv,
             sweeps=2,
             max_temp_c=85,
-            ecc_before=EccSample(sec_total=0),
-            ecc_after=EccSample(sec_total=1 if ndiv > 74 else 0),
+            ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=55),
+            ecc_after=EccSample(sec_total=1 if ndiv > 74 else 0, ded_total=0, gpu_temp_c=65),
             byte_mismatches=0,
-            digests=["ok", "ok"],
+            fp16_digests=["ok", "ok"],
+            fp32_digests=["ok", "ok"],
         )
 
     best, hist = select_highest_clean_rung(DEFAULT_LADDERS["gv100"], fake_probe)
-    assert best == 74, f"expected 74, got {best}"
-    assert [h.ndiv for h in hist] == [82, 78, 74]
+    _check(best == 74, f"expected 74, got {best}")
+    _check([h.ndiv for h in hist] == [82, 78, 74], f"unexpected ladder history: {hist}")
 
-    # 5. Restoration reports missing parameter path and write OSError instead of swallowing them.
-    import tempfile
+    def hot_probe(ndiv: int) -> SweepOutcome:
+        return evaluate_gate(
+            arch="gv100",
+            ndiv=ndiv,
+            sweeps=0,
+            max_temp_c=80,
+            ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=88),
+            ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=88),
+            byte_mismatches=0,
+        )
 
+    hot_best, hot_hist = select_highest_clean_rung(DEFAULT_LADDERS["gv100"], hot_probe)
+    _check(hot_best is None and len(hot_hist) == 1 and hot_hist[0].verdict == "FAIL_THERMAL", "ladder must stop immediately on FAIL_THERMAL")
+
+    # 8. --no-sysfs outcome omits unverified NDIV and reports measured MHz.
+    no_sysfs_ok = evaluate_gate(
+        arch="gv100",
+        ndiv=None,
+        sweeps=1,
+        max_temp_c=85,
+        ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=45, mem_clock_mhz=877.0),
+        ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=52, mem_clock_mhz=877.0),
+        byte_mismatches=0,
+        fp16_digests=["a"],
+        fp32_digests=["b"],
+    )
+    _check(no_sysfs_ok.verdict == "PASS" and no_sysfs_ok.ndiv is None and no_sysfs_ok.mhz == 877.0, "--no-sysfs must use measured clock and omit NDIV")
+
+    # 9. Restoration reports missing parameter path and write OSError instead of swallowing them.
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         ok_param = td_path / "ndiv"
         ok_param.write_text("78\n")
-        assert restore_sysfs_ndiv(ok_param, 65, no_sysfs=False) is None
-        assert ok_param.read_text().strip() == "65"
-        assert restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=False) is not None
-        assert restore_sysfs_ndiv(td_path, 65, no_sysfs=False) is not None
-        assert restore_sysfs_ndiv(ok_param, None, no_sysfs=False) is not None
-        assert restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=True) is None
-        assert restore_sysfs_ndiv(ok_param, None, no_sysfs=True) is None
+        _check(restore_sysfs_ndiv(ok_param, 65, no_sysfs=False) is None, "restore should succeed")
+        _check(ok_param.read_text().strip() == "65", "restore value mismatch")
+        _check(restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=False) is not None, "missing param should error")
+        _check(restore_sysfs_ndiv(td_path, 65, no_sysfs=False) is not None, "directory write should error")
+        _check(restore_sysfs_ndiv(ok_param, None, no_sysfs=False) is not None, "missing baseline should error")
+        _check(restore_sysfs_ndiv(td_path / "missing", 65, no_sysfs=True) is None, "--no-sysfs restore should no-op")
+        _check(restore_sysfs_ndiv(ok_param, None, no_sysfs=True) is None, "--no-sysfs restore should no-op")
 
     print(
         json.dumps(
             {
                 "self_check": "PASS",
-                "checks": 9,
+                "checks": 16,
                 "highest_clean_gv100_mock": best,
                 "sample_outcome": asdict(ok),
             },
@@ -482,8 +951,19 @@ def main(argv: Sequence[str]) -> int:
     if args.self_check:
         return run_self_check()
 
+    arg_err = validate_cli_args(args)
+    if arg_err is not None:
+        print(f"ERROR: {arg_err}", file=sys.stderr)
+        return 2
+
     if not run_negative_control():
         print("ERROR: negative-control 1-bit flip canary failed!", file=sys.stderr)
+        return 2
+
+    try:
+        smi_id = resolve_live_nvidia_smi_id(args.gpu)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     rungs: List[int]
@@ -516,43 +996,131 @@ def main(argv: Sequence[str]) -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
-    def _probe(ndiv: int) -> SweepOutcome:
-        if not args.no_sysfs:
+    def _probe(ndiv: Optional[int]) -> SweepOutcome:
+        clock_verified: Optional[bool] = None
+        clock_note = ""
+        extra_notes: List[str] = []
+
+        if not args.no_sysfs and ndiv is not None:
             write_sysfs_ndiv(param_path, ndiv)
             time.sleep(0.25)
-        ecc_before = query_ecc_and_temp_nvidia_smi(args.gpu)
-        mismatches, digests = run_cuda_vram_and_gemm_sweep(args.gpu, args.chunk_mb, args.sweeps)
+        else:
+            extra_notes.append("--no-sysfs mode qualified current live clock; NDIV recommendation omitted")
+
+        ecc_before = query_ecc_and_temp_nvidia_smi(smi_id)
+        if not ecc_before.available:
+            return evaluate_gate(
+                arch=args.arch,
+                ndiv=None if args.no_sysfs else ndiv,
+                sweeps=0,
+                max_temp_c=args.max_temp_c,
+                ecc_before=ecc_before,
+                ecc_after=ecc_before,
+                byte_mismatches=0,
+                negative_control_ok=True,
+                extra_notes=extra_notes,
+            )
+
+        if not args.no_sysfs and ndiv is not None:
+            clock_verified, clock_note = clock_matches_expected(
+                args.arch, ndiv, ecc_before.mem_clock_mhz
+            )
+            if not clock_verified:
+                return evaluate_gate(
+                    arch=args.arch,
+                    ndiv=ndiv,
+                    sweeps=0,
+                    max_temp_c=args.max_temp_c,
+                    ecc_before=ecc_before,
+                    ecc_after=ecc_before,
+                    byte_mismatches=0,
+                    negative_control_ok=True,
+                    clock_verified=False,
+                    clock_note=clock_note,
+                    extra_notes=extra_notes,
+                )
+
+        if exceeds_thermal_ceiling(ecc_before, args.max_temp_c):
+            return evaluate_gate(
+                arch=args.arch,
+                ndiv=None if args.no_sysfs else ndiv,
+                sweeps=0,
+                max_temp_c=args.max_temp_c,
+                ecc_before=ecc_before,
+                ecc_after=ecc_before,
+                byte_mismatches=0,
+                negative_control_ok=True,
+                clock_verified=clock_verified,
+                extra_notes=extra_notes,
+            )
+
+        def _mid_sweep_check(_sweep_idx: int) -> Tuple[EccSample, bool]:
+            sample = query_ecc_and_temp_nvidia_smi(smi_id)
+            if not sample.available or exceeds_thermal_ceiling(sample, args.max_temp_c):
+                return sample, True
+            assert ecc_before.sec_total is not None and ecc_before.ded_total is not None
+            assert sample.sec_total is not None and sample.ded_total is not None
+            if sample.sec_total > ecc_before.sec_total or sample.ded_total > ecc_before.ded_total:
+                return sample, True
+            return sample, False
+
+        mismatches, fp16_digests, fp32_digests, sweeps_done, mid_samples = run_cuda_vram_and_gemm_sweep(
+            args.gpu,
+            args.chunk_mb,
+            args.sweeps,
+            per_sweep_telemetry_fn=_mid_sweep_check,
+        )
+        aborted_early = sweeps_done < args.sweeps or any(
+            (not s.available) or exceeds_thermal_ceiling(s, args.max_temp_c) for s in mid_samples
+        )
         workload_rc = 0
-        if args.workload and mismatches == 0:
+        if args.workload and mismatches == 0 and not aborted_early:
             workload_rc = subprocess.run(args.workload, shell=True).returncode
-        ecc_after = query_ecc_and_temp_nvidia_smi(args.gpu)
+        ecc_after = query_ecc_and_temp_nvidia_smi(smi_id)
+        if not args.no_sysfs and ndiv is not None and ecc_after.available and clock_verified:
+            clock_verified, clock_note = clock_matches_expected(
+                args.arch, ndiv, ecc_after.mem_clock_mhz
+            )
         return evaluate_gate(
             arch=args.arch,
-            ndiv=ndiv,
-            sweeps=args.sweeps,
+            ndiv=None if args.no_sysfs else ndiv,
+            sweeps=sweeps_done,
             max_temp_c=args.max_temp_c,
             ecc_before=ecc_before,
             ecc_after=ecc_after,
             byte_mismatches=mismatches,
-            digests=digests,
+            fp16_digests=fp16_digests,
+            fp32_digests=fp32_digests,
             workload_rc=workload_rc,
             negative_control_ok=True,
+            clock_verified=clock_verified,
+            clock_note=clock_note,
+            extra_samples=mid_samples,
+            extra_notes=extra_notes,
         )
 
     restore_error: Optional[str] = None
     try:
-        best, history = select_highest_clean_rung(rungs, _probe)
+        if args.no_sysfs:
+            live_outcome = _probe(None)
+            best = None
+            history = [live_outcome]
+        else:
+            best, history = select_highest_clean_rung(rungs, _probe)
     finally:
         restore_error = _restore()
         if restore_error is not None:
             print(f"ERROR: {restore_error}", file=sys.stderr)
 
-    recommended = None if restore_error is not None else best
+    recommended = None if (restore_error is not None or args.no_sysfs) else best
+    live_qualified = bool(args.no_sysfs and history and history[0].verdict == "PASS")
     report = {
         "arch": args.arch,
         "gpu": args.gpu,
+        "nvidia_smi_id": smi_id,
         "baseline_ndiv": baseline_ndiv,
         "recommended_ndiv": recommended,
+        "live_clock_qualified": live_qualified if args.no_sysfs else None,
         "restore_ok": restore_error is None,
         "restore_error": restore_error,
         "history": [asdict(h) for h in history],
@@ -561,6 +1129,8 @@ def main(argv: Sequence[str]) -> int:
     if args.json_out:
         args.json_out.write_text(text + "\n")
     print(text)
+    if args.no_sysfs:
+        return 0 if live_qualified else 1
     return 0 if (recommended is not None and restore_error is None) else 1
 
 

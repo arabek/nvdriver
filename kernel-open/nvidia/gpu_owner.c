@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
@@ -84,10 +85,12 @@ size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap)
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, v100_hbm_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
@@ -109,10 +112,12 @@ size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap)
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, p100_hbm_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 static unsigned int ga100_hbm_ndiv = 0;
@@ -127,10 +132,12 @@ size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap)
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, ga100_hbm_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
@@ -154,10 +161,12 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, v100_p0_gpc_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 static unsigned int v100_p0_volt_uv = 0;
