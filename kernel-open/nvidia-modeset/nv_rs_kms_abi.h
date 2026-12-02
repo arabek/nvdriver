@@ -150,11 +150,14 @@ struct nv_rs_kms_memory {
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
+	u32 connector_type;   /* enum nv_rs_kms_connector_type */
+	u32 sor_index;
 	u8  enable;
 	u8  tearing;
 	u8  pad[2];
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
+	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
 	u32 fb_width;
 	u32 fb_height;
 	u32 fb_pitch;
@@ -205,6 +208,8 @@ struct nv_rs_kms_ops {
 						  u64 handle_id, u64 size);
 	int (*export_memory)(struct nv_rs_kms_device *dev,
 			     struct nv_rs_kms_memory *mem, u64 *out_handle_id);
+	int (*export_memory_fd)(struct nv_rs_kms_device *dev,
+				struct nv_rs_kms_memory *mem, u32 fd);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
 
@@ -216,6 +221,9 @@ struct nv_rs_kms_ops {
 			 u32 *comp_crc, u32 *rg_crc, u32 *out_crc);
 
 	struct nv_rs_kms_semsurf *(*semsurf_create)(struct nv_rs_kms_device *dev,
+						    u64 size);
+	struct nv_rs_kms_semsurf *(*semsurf_import)(struct nv_rs_kms_device *dev,
+						    u32 rm_client, u32 rm_object,
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);

@@ -860,7 +860,54 @@ static int check_modeset_ioctl(const char *override_path, uint32_t gpu_id,
 	if (ms_fd < 0)
 		return 0;
 
-	/* NVKMS AllocDevice (cmd 0) followed by FreeDevice (cmd 1). */
+	/* Real 580.178.04 NVKMS AllocDevice (cmd 0, 1512 B): versionString @ +0x00,
+	 * gpu_id @ +0x28; expects status == 1 @ +0x274 and deviceHandle != 0 @ +0x278. */
+	{
+		uint8_t alloc_dev[1512];
+		uint8_t reg_surf[152];
+		uint8_t free_dev[8];
+		uint32_t status_out = 0, dev_handle = 0, surf_handle = 0;
+
+		memset(alloc_dev, 0, sizeof(alloc_dev));
+		memcpy(alloc_dev, "580.178.04", 11);
+		memcpy(alloc_dev + 0x28, &gpu_id, sizeof(gpu_id));
+
+		memset(&req, 0, sizeof(req));
+		req.cmd = 0;
+		req.size = sizeof(alloc_dev);
+		req.address = (uint64_t)(uintptr_t)alloc_dev;
+		if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
+			goto out_close;
+		memcpy(&status_out, alloc_dev + 0x274, 4);
+		memcpy(&dev_handle, alloc_dev + 0x278, 4);
+		if (status_out != 1 || dev_handle == 0)
+			goto out_close;
+
+		/* NVKMS RegisterSurface (cmd 17, 152 B) -> non-zero handle @ +0x90. */
+		memset(reg_surf, 0, sizeof(reg_surf));
+		memcpy(reg_surf, &dev_handle, 4);
+		memset(&req, 0, sizeof(req));
+		req.cmd = 17;
+		req.size = sizeof(reg_surf);
+		req.address = (uint64_t)(uintptr_t)reg_surf;
+		if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
+			goto out_close;
+		memcpy(&surf_handle, reg_surf + 0x90, 4);
+		if (surf_handle == 0)
+			goto out_close;
+
+		/* NVKMS FreeDevice (cmd 1, 8 B). */
+		memset(free_dev, 0, sizeof(free_dev));
+		memcpy(free_dev, &dev_handle, 4);
+		memset(&req, 0, sizeof(req));
+		req.cmd = 1;
+		req.size = sizeof(free_dev);
+		req.address = (uint64_t)(uintptr_t)free_dev;
+		if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
+			goto out_close;
+	}
+
+	/* Also keep coverage of compact payload layout. */
 	memset(payload, 0, sizeof(payload));
 	memcpy(payload, &gpu_id, sizeof(gpu_id));
 

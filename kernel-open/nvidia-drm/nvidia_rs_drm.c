@@ -49,6 +49,7 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_mode_config.h>
@@ -1120,6 +1121,20 @@ static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *dat
 		ret = -EINVAL;
 		goto out;
 	}
+	if (p->nvkms_params_ptr && p->nvkms_params_size == sizeof(u32)) {
+		u32 export_fd = 0;
+
+		if (copy_from_user(&export_fd,
+				   (void __user *)(uintptr_t)p->nvkms_params_ptr,
+				   sizeof(export_fd))) {
+			ret = -EFAULT;
+			goto out;
+		}
+		if (nv_kms.export_memory_fd)
+			ret = nv_kms.export_memory_fd(nv_dev->kms_dev,
+						      nv_gem->kms_mem, export_fd);
+		goto out;
+	}
 	ret = nv_kms.export_memory(nv_dev->kms_dev, nv_gem->kms_mem, &export_id);
 	if (ret == 0 && p->nvkms_params_ptr && p->nvkms_params_size >= sizeof(export_id)) {
 		if (copy_to_user((void __user *)(uintptr_t)p->nvkms_params_ptr,
@@ -1284,7 +1299,22 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 
 	if (!modeset || !nv_dev->kms_dev)
 		return -EOPNOTSUPP;
-	ss = nv_kms.semsurf_create(nv_dev->kms_dev, PAGE_SIZE);
+	if (p->nvkms_params_ptr && p->nvkms_params_size == 16U && nv_kms.semsurf_import) {
+		struct {
+			u32 rm_client;
+			u32 rm_object;
+			u64 size;
+		} imp;
+
+		if (copy_from_user(&imp, (void __user *)(uintptr_t)p->nvkms_params_ptr,
+				   sizeof(imp)))
+			return -EFAULT;
+		ss = nv_kms.semsurf_import(nv_dev->kms_dev, imp.rm_client,
+					   imp.rm_object,
+					   imp.size ? imp.size : PAGE_SIZE);
+	} else {
+		ss = nv_kms.semsurf_create(nv_dev->kms_dev, PAGE_SIZE);
+	}
 	if (!ss)
 		return -ENOMEM;
 
@@ -1737,7 +1767,26 @@ static void nv_rs_plane_atomic_update(struct drm_plane *plane,
 	(void)state;
 }
 
+static bool nv_rs_plane_format_mod_supported(struct drm_plane *plane,
+					     u32 format, u64 modifier)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+	size_t i;
+
+	(void)format;
+	if (modifier == DRM_FORMAT_MOD_LINEAR)
+		return true;
+	for (i = 0; i < ARRAY_SIZE(nv_dev->modifiers); i++) {
+		if (nv_dev->modifiers[i] == DRM_FORMAT_MOD_INVALID)
+			break;
+		if (nv_dev->modifiers[i] == modifier)
+			return true;
+	}
+	return false;
+}
+
 static const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs = {
+	.prepare_fb    = drm_gem_plane_helper_prepare_fb,
 	.atomic_check  = nv_rs_plane_atomic_check,
 	.atomic_update = nv_rs_plane_atomic_update,
 };
@@ -1749,6 +1798,7 @@ static const struct drm_plane_funcs nv_rs_plane_funcs = {
 	.reset                  = drm_atomic_helper_plane_reset,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_plane_destroy_state,
+	.format_mod_supported   = nv_rs_plane_format_mod_supported,
 };
 
 /* ---- CRTCs ---- */
@@ -1803,10 +1853,26 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
+		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+		u32 ci;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
+		commit.tearing = crtc_state->async_flip ? 1 : 0;
+
+		/* Resolve active connector's dpy_id, signal type, and SOR index. */
+		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
+
+			if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
+				commit.dpy_id = nv_conn->info.dpy_id;
+				commit.connector_type = nv_conn->info.type;
+				commit.sor_index = nv_conn->info.sor_index;
+				break;
+			}
+		}
+
 		commit.mode.pixel_clock_khz = crtc_state->adjusted_mode.clock;
 		commit.mode.hdisplay = crtc_state->adjusted_mode.hdisplay;
 		commit.mode.hsync_start = crtc_state->adjusted_mode.hsync_start;
@@ -1816,6 +1882,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		commit.mode.vsync_start = crtc_state->adjusted_mode.vsync_start;
 		commit.mode.vsync_end = crtc_state->adjusted_mode.vsync_end;
 		commit.mode.vtotal = crtc_state->adjusted_mode.vtotal;
+		commit.mode.flags = crtc_state->adjusted_mode.flags;
 		if (ps && ps->fb) {
 			struct nv_rs_drm_fb *nv_fb = to_nv_fb(ps->fb);
 
@@ -1825,8 +1892,25 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_format = ps->fb->format ? ps->fb->format->format : 0;
 			commit.fb_modifier = ps->fb->modifier;
 			commit.fb_offset = ps->fb->offsets[0];
-			if (nv_fb->nv_gem && nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS)
-				commit.primary_mem = nv_fb->nv_gem->kms_mem;
+			if (nv_fb->nv_gem) {
+				if (nv_fb->nv_gem->kms_mem)
+					commit.primary_mem = nv_fb->nv_gem->kms_mem;
+				else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+					 nv_fb->nv_gem->import_sgt &&
+					 nv_fb->nv_gem->import_sgt->sgl)
+					commit.primary_dma_addr =
+						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+			}
+		}
+		if (cs && cs->fb && cs->visible) {
+			struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
+
+			commit.cursor_x = cs->crtc_x;
+			commit.cursor_y = cs->crtc_y;
+			commit.cursor_w = cs->crtc_w;
+			commit.cursor_h = cs->crtc_h;
+			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
+				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		nv_kms.commit_head(nv_dev->kms_dev, &commit);
 	}
@@ -1924,8 +2008,28 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						   bool force)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
 
-	(void)force;
+	if (force && nv_dev->kms_dev) {
+		struct nv_rs_kms_connector_info *conns;
+		u32 count = 0, i;
+
+		conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
+		if (conns) {
+			if (nv_kms.query_connectors(nv_dev->kms_dev, conns,
+						    NV_RS_KMS_MAX_CONNECTORS, &count) == 0) {
+				for (i = 0; i < count; i++) {
+					if (conns[i].dpy_id == nv_conn->info.dpy_id) {
+						nv_conn->info.connected = conns[i].connected;
+						nv_conn->info.sor_index = conns[i].sor_index;
+						nv_conn->info.type = conns[i].type;
+						break;
+					}
+				}
+			}
+			kfree(conns);
+		}
+	}
 	return nv_conn->info.connected ? connector_status_connected
 				       : connector_status_disconnected;
 }
