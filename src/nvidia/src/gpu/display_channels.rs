@@ -117,8 +117,14 @@ impl DispChannelClass {
     }
 
     /// True if this channel class uses a DMA pushbuffer (`is_dma != 0` in `_nv025217rm`).
+    /// Matches `nvRMAllocateWindowChannels+0xc6..0x114` which allocates both `Window`
+    /// and `WindowImm` via `RmAllocEvoChannel` 40-byte DMA; only `CursorImm` (and legacy
+    /// EVO `OverlayImm`) are PIO.
     pub const fn is_dma(self) -> bool {
-        matches!(self, Self::Core | Self::Base | Self::Overlay | Self::Window)
+        matches!(
+            self,
+            Self::Core | Self::Base | Self::Overlay | Self::Window | Self::WindowImm
+        )
     }
 }
 
@@ -2211,12 +2217,14 @@ mod tests {
                 DispChannelClass::from_rm_class(c),
                 Ok(DispChannelClass::WindowImm)
             );
+            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
         }
         for c in [0xc37e, 0xc57e, 0xc67e, 0xc97e, 0xca7e, 0xcb7e, 0xcc7e] {
             assert_eq!(
                 DispChannelClass::from_rm_class(c),
                 Ok(DispChannelClass::Window)
             );
+            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
         }
         assert_eq!(
             DispChannelClass::from_rm_class(0xc77f),
