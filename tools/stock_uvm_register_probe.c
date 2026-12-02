@@ -148,7 +148,7 @@ static int parse_gid_uuid(const uint8_t *data, size_t data_len, uint8_t out_uuid
             out_uuid[out_i++] = (uint8_t)((hi << 4) | lo);
             pos += 2;
         }
-        return (out_i == 16) ? 0 : -1;
+        return (out_i == 16 && (pos == data_len || data[pos] == '\0')) ? 0 : -1;
     }
     if (data_len < 16)
         return -1;
