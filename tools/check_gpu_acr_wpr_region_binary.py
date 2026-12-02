@@ -4,7 +4,7 @@
 Executed original code: _nv016745rm and the region-count function _nv016916rm
 it calls at OBJACR+148, both reached through the pointers the original OBJACR
 binder _nv005947rm stores with chip HAL 0x20 or 0x23 and RM HAL 2.
-The default remains GV100 (0x23); --chip-hal 0x20 selects GP106.
+The default is GV100 (0x23). Use --chip-hal 0x20 for GP106 and its own output paths.
 
 Fixture-supplied services: register read _nv053907rm and write _nv053912rm,
 the check _nv031156rm and the diagnostic _nv047869rm. No hardware is involved.
@@ -28,9 +28,17 @@ ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--chip-hal", type=lambda value: int(value, 0),
                     choices=(0x20, 0x23), default=0x23)
-parser.add_argument("--output-dir", type=Path, default=ROOT / "target/gpu-stage")
-parser.add_argument("--report", type=Path, default=ROOT / "reports/gpu-acr-wpr-region-original.json")
+parser.add_argument("--output-dir", type=Path)
+parser.add_argument("--report", type=Path)
 args = parser.parse_args()
+if args.chip_hal == 0x20:
+    default_output_dir = ROOT / "target/gp106-memory"
+    default_report = ROOT / "target/gp106-reports/gp106-acr-wpr-region-original.json"
+else:
+    default_output_dir = ROOT / "target/gpu-stage"
+    default_report = ROOT / "reports/gpu-acr-wpr-region-original.json"
+args.output_dir = args.output_dir or default_output_dir
+args.report = args.report or default_report
 LOCAL_ORIGINAL = ROOT / "target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary"
 ORIGINAL = Path(os.environ.get("NV_RS_ORIGINAL", LOCAL_ORIGINAL if LOCAL_ORIGINAL.is_file()
                                else "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary"))
