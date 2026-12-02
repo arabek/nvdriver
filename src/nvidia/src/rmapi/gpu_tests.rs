@@ -3329,4 +3329,62 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         node.escape_target_gpu_id(0x2a, &ctrl_gb, &[]),
         Some(gb203_id)
     );
+    // Root / non-GPU object with gpu_id == 0 must resolve to None (never Some(0)).
+    node.classes
+        .insert_entry(Entry {
+            client: 0xc1d0_0001,
+            handle: 0x3001,
+            parent: 0xc1d0_0001,
+            kind: Kind::ConfidentialCompute,
+            gpu_id: 0,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+        })
+        .unwrap();
+    let mut ctrl_root = [0u8; 32];
+    ctrl_root[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    ctrl_root[4..8].copy_from_slice(&0x3001u32.to_le_bytes());
+    assert_eq!(node.escape_target_gpu_id(0x2a, &ctrl_root, &[]), None);
+
+    // NV_ESC_RM_ALLOC (0x2b) for NV01_DEVICE_0 (0x80) resolves per instance.
+    let mut g0 = v100(0);
+    g0.card.gpu_id = gv100_id;
+    let mut g1 = v100(1);
+    g1.card.gpu_id = gb203_id;
+    g1.card.pci_info.bus = 1;
+    node.gpus.add(g0).unwrap();
+    node.gpus.add(g1).unwrap();
+    let mut alloc_dev = [0u8; 16];
+    alloc_dev[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    alloc_dev[4..8].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    alloc_dev[8..12].copy_from_slice(&0x4001u32.to_le_bytes());
+    alloc_dev[12..16].copy_from_slice(&0x80u32.to_le_bytes());
+    assert_eq!(
+        node.escape_target_gpu_id(0x2b, &alloc_dev, &0u32.to_le_bytes()),
+        Some(gv100_id)
+    );
+    assert_eq!(
+        node.escape_target_gpu_id(0x2b, &alloc_dev, &1u32.to_le_bytes()),
+        Some(gb203_id)
+    );
+
+    // NV_ESC_RM_FREE (0x29) and NV_ESC_RM_MAP_MEMORY_DMA (0x57) route strictly per GPU.
+    let mut free_gb = [0u8; 12];
+    free_gb[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    free_gb[4..8].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    free_gb[8..12].copy_from_slice(&0x2001u32.to_le_bytes());
+    assert_eq!(
+        node.escape_target_gpu_id(0x29, &free_gb, &[]),
+        Some(gb203_id)
+    );
+    let mut map_gv = [0u8; 12];
+    map_gv[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    map_gv[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    assert_eq!(
+        node.escape_target_gpu_id(0x57, &map_gv, &[]),
+        Some(gv100_id)
+    );
 }

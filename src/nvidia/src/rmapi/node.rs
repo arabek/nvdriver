@@ -314,6 +314,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let client = word(top, 0);
+        let known_gpu = |gid: u32| (gid != 0).then_some(gid);
         match escape {
             // NV_ESC_RM_ALLOC (0x2b): [0]=hRoot, [4]=hParent, [8]=hObjectNew, [12]=hClass.
             0x2b if top.len() >= 16 => {
@@ -326,7 +327,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         .gpu_id_of_instance(instance)
                         .or_else(|| self.gpus.gpu_id_of_minor(instance));
                 }
-                self.classes.find(client, parent).map(|e| e.gpu_id)
+                self.classes
+                    .find(client, parent)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_FREE (0x29): [0]=hRoot, [4]=hParent, [8]=hObjectOld.
             0x29 => {
@@ -335,12 +338,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .find(client, obj)
                     .or_else(|| self.classes.find(client, parent))
-                    .map(|e| e.gpu_id)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_CONTROL (0x2a): [0]=hClient, [4]=hObject.
             0x2a => {
                 let obj = word(top, 4);
-                self.classes.find(client, obj).map(|e| e.gpu_id)
+                self.classes
+                    .find(client, obj)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_DUP_OBJECT (0x34): [0]=hClient, [4]=hParent, [12]=hClientSrc, [16]=hObjectSrc.
             0x34 if top.len() >= 20 => {
@@ -350,12 +355,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .find(client, parent)
                     .or_else(|| self.classes.find(src_client, src_obj))
-                    .map(|e| e.gpu_id)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_MAP_MEMORY_DMA (0x57): [0]=hClient, [4]=hDevice.
             0x57 => {
                 let dev = word(top, 4);
-                self.classes.find(client, dev).map(|e| e.gpu_id)
+                self.classes
+                    .find(client, dev)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             _ => None,
         }
