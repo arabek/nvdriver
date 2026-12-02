@@ -160,6 +160,39 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ---
 
+## Field Reports
+
+Independent installs on real hardware: environment, measurements, and the rough edges hit
+along the way. Host identifiers redacted.
+
+### V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](docs/FIELD-REPORT-v100-sxm2.md)
+
+Single card, bare metal, a 251B-class MoE (`IQ3_S`, 84 GiB, ~45 GiB of experts streamed) at
+256k context, `--kv k8v4`, 4k-token prompt, warm cache, two to three runs per arm:
+
+| Arm | decode tok/s | prefill tok/s |
+|---|---|---|
+| stock `580.178.04`, experts resident | 44.42 | 798.5 |
+| `nvidia_rs`, resident, HBM 1107 | 43.72 / 41.98 | 815.3 / 818.4 |
+| stock, paging | 23.74 / 22.68 | 133.3 / 264.7 |
+| `nvidia_rs`, paging | 21.93 / 22.67 / 22.50 | 266.6 / 274.0 / 275.2 |
+
+**The workload's memory strategy dominates the driver.** Paging versus resident is worth
+~1.9x decode and ~3x prefill; the driver stays inside the noise band in both strategies, and
+the only lever with a consistent sign is the HBM unlock (~5%, resident arm).
+
+**Clock behaviour.** Under load stock holds **1530 MHz at 100% utilisation** and `nvidia_rs`
+holds **1290 MHz** — the driver is 19% lower and still lands within noise, so SM clock is not
+the binding constraint here. 1290 is a ceiling, not a choice: above `v100_p0_gpc_ndiv=172` the
+divider needs `v100_p0_volt_uv`, and every `RM_PMU_UNIT_VOLT` RPC answers
+`NV_ERR_NOT_SUPPORTED` because the PMU task stack (`VFE -> THERM -> VOLT -> ...`) is never
+executed. `PMGR_LOAD` on the same path returns `0x0`, so the transport is fine and this is a
+missing-prerequisite problem, not a payload one.
+
+The report also covers the two installer gaps this install exposed (both since fixed upstream),
+the flaky first start after boot, `power.draw` reading `N/A`, the empty process table, and
+`utilization.gpu` always reporting `0%`.
+
 ## Documentation & Deep Dives
 
 - **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)** — Full 43-GPU architecture matrix, verified workload & digest parity table, and complete NVIDIA artificial-restrictions unlock reference.

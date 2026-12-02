@@ -232,7 +232,7 @@ def ensure_vfio_bound(bdf: str) -> None:
     sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "") -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -349,6 +349,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 {insmod_9p_lines}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
+{mount_block}
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
@@ -406,6 +407,20 @@ def main() -> int:
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
+    ap.add_argument(
+        "--home-mount",
+        metavar="PATH",
+        help="also share PATH read-only into the guest as 9p tag 'hosthome' at the same path "
+        "(for large model/pack trees); off by default",
+    )
+    ap.add_argument(
+        "--extra-blk",
+        metavar="DEV[:MOUNTPOINT]",
+        action="append",
+        default=[],
+        help="attach a raw block device read-only as virtio-blk and mount it in the guest "
+        "(9p is single-threaded and far too slow for multi-GiB model loads); repeatable",
+    )
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument(
         "--cmd",
@@ -427,12 +442,25 @@ def main() -> int:
     log_out = ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"
 
+    mount_lines = []
+    extra_args = []
+    if args.home_mount:
+        home = os.path.abspath(args.home_mount)
+        extra_args += ["-virtfs", f"local,path={home},mount_tag=hosthome,security_model=none,readonly=on"]
+        mount_lines += [f"mkdir -p {home}", f"mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome {home}"]
+    for spec in args.extra_blk:
+        dev, _, mp = spec.partition(":")
+        mp = mp or "/mnt/extra"
+        extra_args += ["-drive", f"file={dev},format=raw,if=virtio,readonly=on,cache=writeback"]
+        mount_lines += [f"mkdir -p {mp}", f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + len([1 for _ in extra_args if _.startswith('file=')]) - 1)} {mp}"]
+    mount_block = "\n".join(mount_lines)
+
     for bdf in bdfs:
         ensure_vfio_bound(bdf)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path)
+    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block)
 
     hole64_gb = max(64, 64 * len(bdfs))
-    ram_mb = max(4096, 2048 * len(bdfs))
+    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
@@ -470,6 +498,7 @@ def main() -> int:
     qemu_cmd += [
         "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
+        *extra_args,
         "-kernel", str(VMLINUZ),
         "-initrd", str(initramfs_path),
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
