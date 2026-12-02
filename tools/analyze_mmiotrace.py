@@ -50,9 +50,18 @@ def block(offset):
 def bars(pci, *, resource_file=None):
     ranges = []
     path = resource_file if resource_file is not None else Path("/sys/bus/pci/devices") / pci / "resource"
-    lines = path.read_text().splitlines()
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as error:
+        raise SystemExit(f"cannot read PCI resource map {path}: {error}")
     for index, line in enumerate(lines[:6]):
-        start, end, _flags = (int(field, 16) for field in line.split())
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            start, end, _flags = (int(field, 16) for field in parts[:3])
+        except ValueError:
+            continue
         if end > start:
             ranges.append((index, start, end))
     return ranges
@@ -61,7 +70,11 @@ def bars(pci, *, resource_file=None):
 def parse(path, ranges):
     """Yield (phase, kind, bar, offset, width, value) for accesses to the function."""
     phase = "before-first-marker"
-    with open(path, errors="replace") as stream:
+    try:
+        stream = open(path, errors="replace")
+    except OSError as error:
+        raise SystemExit(f"cannot open trace {path}: {error}")
+    with stream:
         for line in stream:
             fields = line.split()
             if not fields:
@@ -70,11 +83,15 @@ def parse(path, ranges):
                 phase = " ".join(fields[2:])
                 yield phase, "MARK", None, None, None, None
             elif fields[0] in ("R", "W") and len(fields) >= 6:
-                address = int(fields[4], 16)
+                try:
+                    width = int(fields[1])
+                    address = int(fields[4], 16)
+                    value = int(fields[5], 16)
+                except ValueError:
+                    continue
                 for index, start, end in ranges:
                     if start <= address <= end:
-                        yield (phase, fields[0], index, address - start, int(fields[1]),
-                               int(fields[5], 16))
+                        yield (phase, fields[0], index, address - start, width, value)
                         break
 
 
@@ -110,11 +127,13 @@ def find(path, pci, pattern, *, resource_file=None):
     """Positions where consecutive BAR0 accesses match tokens like r:200 or w:200:fffffffe."""
     wanted = []
     for token in pattern.split():
-        match = re.fullmatch(r"([rw]):([0-9a-f]+)(?::([0-9a-f]+))?", token)
+        match = re.fullmatch(r"([rw]):([0-9a-f]+)(?::([0-9a-f]+))?", token, re.IGNORECASE)
         if not match:
             raise SystemExit(f"bad token {token}")
         wanted.append((match[1].upper(), int(match[2], 16),
                        None if match[3] is None else int(match[3], 16)))
+    if not wanted:
+        raise SystemExit("empty --find pattern")
     window, hits, position = [], [], 0
     for phase, kind, bar, offset, _width, value in parse(path, bars(pci, resource_file=resource_file)):
         if kind == "MARK" or bar != 0:
@@ -131,7 +150,7 @@ def find(path, pci, pattern, *, resource_file=None):
     return hits
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("trace", type=Path)
@@ -141,8 +160,10 @@ if __name__ == "__main__":
     parser.add_argument("--first-writes", type=int, default=16)
     parser.add_argument("--find")
     parser.add_argument("--out", type=Path)
-    arguments = parser.parse_args()
-    if arguments.find:
+    arguments = parser.parse_args(argv)
+    if arguments.first_writes < 0:
+        parser.error("--first-writes must be non-negative")
+    if arguments.find is not None:
         result = {"pattern": arguments.find, "hits": find(
             arguments.trace, arguments.pci, arguments.find, resource_file=arguments.resource_file,
         )}
@@ -151,5 +172,11 @@ if __name__ == "__main__":
                            resource_file=arguments.resource_file)
     text = json.dumps(result, indent=1) + "\n"
     if arguments.out:
+        arguments.out.parent.mkdir(parents=True, exist_ok=True)
         arguments.out.write_text(text)
     print(text, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
