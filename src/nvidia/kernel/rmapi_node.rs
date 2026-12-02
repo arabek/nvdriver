@@ -1245,14 +1245,7 @@ pub(crate) unsafe fn update_live_ecc(
             return;
         }
         if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
-            f.live_ecc_dram_sbe = snap.total_sbe;
-            f.live_ecc_dram_dbe = snap.total_dbe;
-            let mut i = 0usize;
-            while i < 16 {
-                f.live_ecc_per_fbpa_sbe[i] = snap.per_fbpa_sbe[i];
-                f.live_ecc_per_fbpa_dbe[i] = snap.per_fbpa_dbe[i];
-                i += 1;
-            }
+            f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
         }
     }
 }
