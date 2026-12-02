@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
     AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord,
-    GpuSlotLedger, SysmemPagePool, UvmCpuDmaLedger, UvmCpuDmaRecord,
+    GpuSlotLedger, SysmemPagePool, UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
@@ -682,7 +682,8 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_release_storage() {
     SYSMEM_POOL_LEN.store(0, Ordering::Release);
 }
 
-static mut UVM_CPU_DMA_SLOTS: KernelVec<Option<UvmCpuDmaRecord>> = KernelVec::new();
+static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();
+static mut UVM_CPU_DMA_SLOTS: KernelVec<UvmCpuDmaSlot> = KernelVec::new();
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_find(
@@ -690,8 +691,9 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_find(
     gpu_id: u32,
     dma_out: *mut u64,
 ) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
-    match UvmCpuDmaLedger::find(slots.as_slice(), cpu_ptr as usize, gpu_id) {
+    match ledger.find(slots.as_slice(), cpu_ptr as usize, gpu_id) {
         Some(dma) => {
             if !dma_out.is_null() {
                 unsafe { *dma_out = dma };
@@ -702,7 +704,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_find(
     }
 }
 
-/// Inserts a UVM CPU-to-DMA mapping record.
+/// Inserts a UVM CPU-to-DMA mapping record in O(1) average time.
 /// Returns:
 /// - `0`: inserted
 /// - `1`: `(cpu_ptr, gpu_id)` already mapped (`*existing_dma_out` populated)
@@ -727,8 +729,9 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_insert(
         dev: dev as usize,
         dma,
     };
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
-    match UvmCpuDmaLedger::insert(slots.as_mut_slice(), rec) {
+    match ledger.insert_reusing(slots.as_mut_slice(), rec) {
         Ok(()) => 0,
         Err(Some(existing)) => {
             if !existing_dma_out.is_null() {
@@ -737,7 +740,13 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_insert(
             1
         }
         Err(None) => {
-            if slots.push(Some(rec)).is_some() {
+            if slots.len() >= (u32::MAX as usize) {
+                return -12;
+            }
+            let Some(idx) = slots.push(UvmCpuDmaSlot::new_pending(rec)) else {
+                return -12;
+            };
+            if ledger.link_appended(slots.as_mut_slice(), idx) {
                 0
             } else {
                 -12
@@ -751,8 +760,9 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_cpu(
     cpu_ptr: *mut c_void,
     out: *mut UvmCpuDmaRecord,
 ) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
-    match UvmCpuDmaLedger::pop_for_cpu(slots.as_mut_slice(), cpu_ptr as usize) {
+    match ledger.pop_for_cpu(slots.as_mut_slice(), cpu_ptr as usize) {
         Some(rec) => {
             if !out.is_null() {
                 unsafe { *out = rec };
@@ -768,8 +778,9 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_dev(
     dev: *mut c_void,
     out: *mut UvmCpuDmaRecord,
 ) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
-    match UvmCpuDmaLedger::pop_for_dev(slots.as_mut_slice(), dev as usize) {
+    match ledger.pop_for_dev(slots.as_mut_slice(), dev as usize) {
         Some(rec) => {
             if !out.is_null() {
                 unsafe { *out = rec };
@@ -782,8 +793,9 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_dev(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_pop_any(out: *mut UvmCpuDmaRecord) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
-    match UvmCpuDmaLedger::pop_any(slots.as_mut_slice()) {
+    match ledger.pop_any(slots.as_mut_slice()) {
         Some(rec) => {
             if !out.is_null() {
                 unsafe { *out = rec };
@@ -796,6 +808,8 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_any(out: *mut UvmCpuDmaRecord) -> boo
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_release_storage() {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    ledger.reset();
     slots.clear_and_free();
 }
