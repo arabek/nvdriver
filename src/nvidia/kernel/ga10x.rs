@@ -167,6 +167,21 @@ impl Ga10xGpu {
         Ok(st)
     }
 
+    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
+    /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    #[inline(never)]
+    pub fn rm_alloc_memory_contiguous(
+        &mut self,
+        hdr: &nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader,
+        phys_addr: u64,
+    ) -> Result<u32, i32> {
+        let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
+        let b = self.scratch(len)?;
+        hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
+        let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
+        Ok(res)
+    }
+
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {

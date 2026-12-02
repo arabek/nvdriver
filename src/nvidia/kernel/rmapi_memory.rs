@@ -376,8 +376,12 @@ pub unsafe extern "C" fn nv_rs_dma_reg_find(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
-    DmaMapLedger::find(slots.as_slice(), alloc_ptr as usize, gpu_id, dev_ptr as usize)
-        as *mut c_void
+    DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) as *mut c_void
 }
 
 #[unsafe(no_mangle)]

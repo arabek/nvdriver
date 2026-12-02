@@ -41,6 +41,9 @@ const RMCTRL_PRIVILEGED: u32 = 0x4;
 const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
 const RMCTRL_INTERNAL: u32 = 0x80;
 
+/// Synthetic owner token used by kernel-mode RMAPI callers (`nvidia_rs_modeset.ko`).
+pub(crate) const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
+
 /// Multi-generation GSP-RM channel (GPFIFO) classes (Turing through Blackwell).
 #[inline]
 fn is_gsp_channel_class(class: u32) -> bool {
@@ -73,6 +76,25 @@ fn is_gsp_gr_class(class: u32) -> bool {
 #[inline]
 fn is_gsp_copy_class(class: u32) -> bool {
     matches!(class, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5)
+}
+
+/// Desktop 2D / inline-to-memory graphics channel subchannel classes.
+#[inline]
+fn is_gsp_2d_i2m_class(class: u32) -> bool {
+    matches!(class, 0x902d | 0xa040 | 0xa140)
+}
+
+/// Display RM classes (DispCommon `0x0073`, NvDisplay `*70`, DispSfUser `*71`,
+/// DispCapabilities `*73`, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel).
+#[inline]
+fn is_gsp_display_class(class: u32) -> bool {
+    nv_rs_core::gpu::display::DisplayProfile::is_display_rm_class(class)
+}
+
+/// Desktop explicit-sync semaphore surface (`0x00da`) & memory export (`0x00e0`).
+#[inline]
+fn is_gsp_sync_export_class(class: u32) -> bool {
+    matches!(class, 0x00da | 0x00e0)
 }
 
 fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
@@ -283,7 +305,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
 #[inline(never)]
-fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
+fn validate(cmd: u32, params_len: usize, kernel_caller: bool) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
@@ -291,6 +313,9 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
         && nv_rs_core::rmapi::server::r620_resized_control(cmd) != Some(params_len as u32)
     {
         return Err(ST_INVALID_ARGUMENT);
+    }
+    if kernel_caller {
+        return Ok(());
     }
     if m.flags & RMCTRL_INTERNAL != 0 {
         return Err(ST_NOT_SUPPORTED);
@@ -353,7 +378,8 @@ pub(crate) fn pre(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
-    if let Err(st) = validate(cmd, params.len()) {
+    let kernel_caller = owner == KERNEL_MODESET_OWNER;
+    if let Err(st) = validate(cmd, params.len(), kernel_caller) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -654,6 +680,9 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_channel_class(class)
         || is_gsp_gr_class(class)
         || is_gsp_copy_class(class)
+        || is_gsp_2d_i2m_class(class)
+        || is_gsp_display_class(class)
+        || is_gsp_sync_export_class(class)
 }
 
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
@@ -761,11 +790,12 @@ fn post_alloc(
             }
             Some(0)
         }
-        // Channel group, context share, channel, compute/3D and copy objects: GSP-RM's, with the kernel-side parts.
+        // Channel group, context share, channel, compute/3D/2D/I2M and copy objects: GSP-RM's, with the kernel-side parts.
         c if matches!(c, 0xa06c | 0x9067)
             || is_gsp_channel_class(c)
             || is_gsp_gr_class(c)
-            || is_gsp_copy_class(c) =>
+            || is_gsp_copy_class(c)
+            || is_gsp_2d_i2m_class(c) =>
         {
             let Some(par) = find(client, parent) else {
                 // a GSP-RM placeholder without a GSP-RM parent: refuse it rather than leave a handle with no object
@@ -842,17 +872,29 @@ fn post_alloc(
             }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
-        // pure GSP-side objects below a mirrored subdevice: NV2081_BINAPI
-        0x2081 => {
-            let sub = find(client, parent)?;
-            let g = ga10x::get(sub.gpu)?;
-            let p = scratch(params.len().min(256));
-            fw::copy(p, params);
+        // pure GSP-side objects below a mirrored device / subdevice / display:
+        // NV2081_BINAPI, Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
+        // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
+        // SemaphoreSurface (0x00da), MemoryExport (0x00e0).
+        c if c == 0x2081 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
+            let par = find(client, parent)?;
+            let g = ga10x::get(par.gpu)?;
+            let len = params.len().min(1024);
+            let p = scratch(len);
+            fw::copy(p, &params[..len]);
             let r = g.rm_alloc(client, parent, object, class, p);
+            trace(
+                b"alloc display/sync/binapi (client, object, class, status)\0",
+                client,
+                object,
+                class,
+                err(r),
+            );
             if r != Ok(0) {
                 return Some(status(r));
             }
-            Some(record(g, mirror(sub.gpu)).err().unwrap_or(0))
+            fw::copy(&mut params[..len], p);
+            Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
         c if gsp_only(c) => None,
         _ => None,
@@ -1262,4 +1304,189 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
         return None;
     }
     unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+}
+
+// ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----
+
+/// Registers a kernel-side VRAM or DMA-coherent display buffer handle with GSP-RM on `gpu_id`.
+///
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`
+/// order). Returns `0` (`NV_OK`) on success, or `0x56` (`NV_ERR_NOT_SUPPORTED`) when `gpu_id`
+/// does not have an active GSP-RM session.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modeset_gsp_register_mem(
+    gpu_id: u32,
+    h_client: u32,
+    h_device: u32,
+    h_memory: u32,
+    h_class: u32,
+    phys_addr: u64,
+    size: u64,
+    pte_kind: u32,
+    flags: u32,
+) -> u32 {
+    let Some(g) = ga10x::get(gpu_id) else {
+        return ST_NOT_SUPPORTED;
+    };
+    if h_client == 0 || h_device == 0 || h_memory == 0 || size == 0 {
+        return ST_INVALID_ARGUMENT;
+    }
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+        return ST_INVALID_STATE;
+    }
+    // Map memory-list classes (`0x0082` FBMEM / `0x0081` SYSMEM) or standard RM classes
+    // (`0x0040` / `0x003e`) to `ALLOC_MEMORY` (`0x04`, `rpcAllocMemory_v13_01`, matching
+    // 580.178.04 `memRegisterWithGsp_IMPL`), with fixed-address `GSP_RM_ALLOC` fallback.
+    let (rm_class, location) = match h_class {
+        0 | 0x0040 | 0x0082 => (0x0040u32, 0u32), // VIDMEM
+        0x003e | 0x0081 => (0x003eu32, 1u32),     // PCI / SYSMEM
+        other => (other, 0u32),
+    };
+    let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
+        client: h_client,
+        device: h_device,
+        memory: h_memory,
+        class: rm_class,
+        flags: flags | if location == 1 { 0x100 } else { 0 },
+        pte_adjust: (phys_addr & 0xfff) as u32,
+        format: pte_kind,
+        length: size,
+        page_count: 1,
+    };
+    let mut r = g.rm_alloc_memory_contiguous(&hdr, phys_addr);
+    if r != Ok(0) {
+        let p = scratch(128);
+        wr(p, 0x00, h_client);
+        wr(p, 0x04, 0);
+        // FLAG_FIXED (0x10) | FLAG_MAP_NOT_REQUIRED (0x8000), clearing FLAG_VIRTUAL (0x8_0000).
+        wr(p, 0x08, (flags & !0x0008_0000) | 0x0000_8010);
+        // PHYSICALITY_CONTIGUOUS (2 << 27) | LOCATION (location << 25) | PAGE_SIZE_BIG/64K (2 << 23).
+        wr(p, 0x18, (2u32 << 27) | (location << 25) | (2u32 << 23));
+        wr(p, 0x20, pte_kind);
+        let _ = fw::wr64(p, 0x40, size);
+        let _ = fw::wr64(p, 0x48, 0x1_0000);
+        let _ = fw::wr64(p, 0x50, phys_addr);
+        let _ = fw::wr64(p, 0x58, size.saturating_sub(1));
+        r = g.rm_alloc(h_client, h_device, h_memory, rm_class, p);
+    }
+    trace(
+        b"modeset gsp register_mem (client, mem, class, status)\0",
+        h_client,
+        h_memory,
+        rm_class,
+        err(r),
+    );
+    if r != Ok(0) {
+        return status(r);
+    }
+    record(
+        g,
+        Mirror {
+            used: true,
+            gpu: gpu_id,
+            owner: KERNEL_MODESET_OWNER,
+            client: h_client,
+            parent: h_device,
+            object: h_memory,
+            class: rm_class,
+        },
+    )
+    .err()
+    .unwrap_or(0)
+}
+
+/// Allocates an `NV01_CONTEXT_DMA` (`0x0002`) object on GSP-RM matching 580.178.04
+/// `RmDeprecatedAllocContextDma` (`GSP_RM_ALLOC` with 32-byte `NV_CONTEXT_DMA_ALLOCATION_PARAMS`).
+///
+/// Caller holds `nv_rs_rmapi_lock`. Returns `0` (`NV_OK`) on success or `0x56`
+/// (`NV_ERR_NOT_SUPPORTED`) when `gpu_id` does not have an active GSP-RM session.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modeset_gsp_alloc_ctxdma(
+    gpu_id: u32,
+    h_client: u32,
+    h_device: u32,
+    h_subdevice: u32,
+    h_ctxdma: u32,
+    h_memory: u32,
+    flags: u32,
+    offset: u64,
+    limit: u64,
+) -> u32 {
+    let Some(g) = ga10x::get(gpu_id) else {
+        return ST_NOT_SUPPORTED;
+    };
+    if h_client == 0 || h_device == 0 || h_ctxdma == 0 || h_memory == 0 {
+        return ST_INVALID_ARGUMENT;
+    }
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+        return ST_INVALID_STATE;
+    }
+    // NV_CONTEXT_DMA_ALLOCATION_PARAMS (0x20 bytes, verified in RmDeprecatedAllocContextDma):
+    // +0x00 hSubDevice, +0x04 flags, +0x08 hMemory, +0x0c pad, +0x10 offset (u64), +0x18 limit (u64).
+    let p = scratch(0x20);
+    wr(p, 0x00, h_subdevice);
+    wr(p, 0x04, flags);
+    wr(p, 0x08, h_memory);
+    let _ = fw::wr64(p, 0x10, offset);
+    let _ = fw::wr64(p, 0x18, limit);
+    let r = g.rm_alloc(h_client, h_device, h_ctxdma, 0x0002, p);
+    trace(
+        b"modeset gsp alloc_ctxdma (client, ctxdma, mem, status)\0",
+        h_client,
+        h_ctxdma,
+        h_memory,
+        err(r),
+    );
+    if r != Ok(0) {
+        return status(r);
+    }
+    record(
+        g,
+        Mirror {
+            used: true,
+            gpu: gpu_id,
+            owner: KERNEL_MODESET_OWNER,
+            client: h_client,
+            parent: h_device,
+            object: h_ctxdma,
+            class: 0x0002,
+        },
+    )
+    .err()
+    .unwrap_or(0)
+}
+
+/// Binds an allocated `NV01_CONTEXT_DMA` (`h_ctxdma`) to display channel `h_channel` on GSP-RM
+/// matching 580.178.04 `RmDeprecatedBindContextDma` (`GSP_RM_CONTROL`
+/// `NV0002_CTRL_CMD_BIND_CONTEXTDMA` = `0x0002_0102`, 4-byte `hChannel` payload).
+///
+/// Caller holds `nv_rs_rmapi_lock`. Returns `0` (`NV_OK`) on success or `0x56`
+/// (`NV_ERR_NOT_SUPPORTED`) when `gpu_id` does not have an active GSP-RM session.
+#[inline(never)]
+pub(crate) fn modeset_gsp_bind_ctxdma(
+    gpu_id: u32,
+    h_client: u32,
+    h_channel: u32,
+    h_ctxdma: u32,
+) -> u32 {
+    let Some(g) = ga10x::get(gpu_id) else {
+        return ST_NOT_SUPPORTED;
+    };
+    if h_client == 0 || h_channel == 0 || h_ctxdma == 0 {
+        return ST_INVALID_ARGUMENT;
+    }
+    // NV0002_CTRL_BIND_CONTEXTDMA_PARAMS (4 bytes: hChannel).
+    let p = scratch(4);
+    wr(p, 0x00, h_channel);
+    let r = g.rm_control(h_client, h_ctxdma, 0x0002_0102, p);
+    trace(
+        b"modeset gsp bind_ctxdma (client, ctxdma, chan, status)\0",
+        h_client,
+        h_ctxdma,
+        h_channel,
+        err(r),
+    );
+    status(r)
 }

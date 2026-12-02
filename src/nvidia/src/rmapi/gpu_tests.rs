@@ -3330,3 +3330,246 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         Some(gb203_id)
     );
 }
+
+fn gsp_gpu(minor: u32, gpu_id: u32, device_id: u16, boot0: u32) -> Gpu {
+    let pci_id = u32::from(device_id) << 16 | 0x10de;
+    Gpu {
+        card: CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: (gpu_id >> 8) as u8,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id,
+            },
+            gpu_id,
+            interrupt_line: 0xd3,
+            reg_address: 0xa900_0000,
+            reg_size: 0x100_0000,
+            fb_address: 0x3870_0000_0000,
+            fb_size: 0x6_0000_0000,
+            minor_number: minor,
+            dev_name: [0; 10],
+        },
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(GpuFacts::new(boot0, pci_id, pci_id, 0xa1)),
+        opens: 0,
+    }
+}
+
+#[test]
+fn gsp_rm_uses_gsp_rm_arch_detection() {
+    // Pre-GSP architectures (Maxwell through Volta, arch 0x110..=0x140): false.
+    for &(boot0, expected_arch) in &[
+        (0x1170_00a1u32, 0x110u32), // Maxwell1 (GM107)
+        (0x1200_00a1, 0x120),       // Maxwell2 (GM200)
+        (0x1300_00a1, 0x130),       // Pascal (GP100)
+        (0x1400_00a1, 0x140),       // Volta (GV100)
+    ] {
+        let facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+        assert_eq!(facts.arch()[0], expected_arch, "boot0={boot0:#x}");
+        assert!(!facts.uses_gsp_rm(), "boot0={boot0:#x} should be pre-GSP");
+    }
+
+    // GSP-RM architectures (Turing through Rubin, arch 0x160..=0x1c0): true.
+    for &(boot0, expected_arch) in &[
+        (0x1620_00a1u32, 0x160u32), // Turing (TU102)
+        (0x1720_00a1, 0x170),       // Ampere (GA102)
+        (0x1800_00a1, 0x180),       // Hopper (GH100)
+        (0x1920_00a1, 0x190),       // Ada (AD102)
+        (0x1a00_00a1, 0x1a0),       // Blackwell (GB100)
+        (0x1b20_00a1, 0x1b0),       // Blackwell (GB202)
+        (0x1c00_00a1, 0x1c0),       // Rubin (GR100)
+    ] {
+        let facts = GpuFacts::new(boot0, 0x2684_10de, 0x2684_10de, 0xa1);
+        assert_eq!(facts.arch()[0], expected_arch, "boot0={boot0:#x}");
+        assert!(facts.uses_gsp_rm(), "boot0={boot0:#x} should use GSP-RM");
+    }
+}
+
+#[test]
+fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
+    use super::memory::Backing;
+
+    // 1. Ampere GA102 (boot0 = 0x1720_00a1): 3D (0xc797), 2D (0x902d), I2M (0xa140),
+    //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x690000),
+    //    SemaphoreSurface (0x00da), MemoryExport (0x00e0), Hopper usermode (0xc661 -> BAR0 0x010000).
+    {
+        let mut node = Box::new(Node::new());
+        node.gpus
+            .add(gsp_gpu(0, 0x0100, 0x2204, 0x1720_00a1))
+            .unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let (st, ch_group) = alloc(&mut node, &who, device, 0xa06c, &[0; 20]);
+        assert_eq!(st, 0);
+        let (st, channel) = alloc(&mut node, &who, ch_group, 0xc56f, &[0; 368]);
+        assert_eq!(st, 0);
+
+        // 3D (Ampere), 2D, and I2M engine classes on the channel.
+        assert_eq!(alloc(&mut node, &who, channel, 0xc797, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0x902d, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0xa140, &[0; 16]).0, 0);
+
+        // Display common, NvDisplay (0xc670), Core (0xc67d), and Window (0xc67e) channels.
+        assert_eq!(alloc(&mut node, &who, device, 0x0073, &[]).0, 0);
+        let (st, disp) = alloc(&mut node, &who, device, 0xc670, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67d, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67e, &[0; 40]).0, 0);
+
+        // DispSfUser (0xc671) maps BAR0 0x690000 (64 KiB, write_only).
+        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc671, &[]);
+        assert_eq!(st, 0);
+        let sf_mem = node.classes.memory.find(client, sf_user).expect("0xc671");
+        assert_eq!(
+            sf_mem.backing,
+            Backing::Register {
+                offset: 0x69_0000,
+                bytes: 0x1_0000,
+                write_only: true,
+            }
+        );
+
+        // SemaphoreSurface (0x00da) under subdevice and MemoryExport (0x00e0) under client.
+        assert_eq!(
+            alloc(
+                &mut node,
+                &who,
+                subdevice,
+                CLASS_SEMAPHORE_SURFACE,
+                &[0; 16]
+            )
+            .0,
+            0
+        );
+        assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
+
+        // Hopper usermode (0xc661) maps BAR0 0x010000 (64 KiB, write_only).
+        let (st, um_hopper) = alloc(&mut node, &who, subdevice, 0xc661, &[0; 2]);
+        assert_eq!(st, 0);
+        let um_mem = node.classes.memory.find(client, um_hopper).expect("0xc661");
+        assert_eq!(
+            um_mem.backing,
+            Backing::Register {
+                offset: 0x01_0000,
+                bytes: 0x1_0000,
+                write_only: true,
+            }
+        );
+    }
+
+    // 2. Ada AD102 (boot0 = 0x1920_00a1): 3D (0xc997), Display (0x0073, 0xc770, 0xc67d, 0xc67e),
+    //    DispSfUser (0xc671 -> BAR0 0x690000).
+    {
+        let mut node = Box::new(Node::new());
+        node.gpus
+            .add(gsp_gpu(0, 0x0200, 0x2684, 0x1920_00a1))
+            .unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let (st, channel) = alloc(&mut node, &who, device, 0xc86f, &[0; 368]);
+        assert_eq!(st, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0xc997, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0x902d, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0xa140, &[0; 16]).0, 0);
+
+        assert_eq!(alloc(&mut node, &who, device, 0x0073, &[]).0, 0);
+        let (st, disp) = alloc(&mut node, &who, device, 0xc770, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67d, &[0; 40]).0, 0);
+        assert_eq!(alloc(&mut node, &who, disp, 0xc67e, &[0; 40]).0, 0);
+
+        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc671, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, sf_user).unwrap().backing,
+            Backing::Register {
+                offset: 0x69_0000,
+                bytes: 0x1_0000,
+                write_only: true,
+            }
+        );
+    }
+
+    // 3. Blackwell GB202 (boot0 = 0x1b20_00a1): 3D (0xcd97), DispSfUser (0xc971 -> BAR0 0x6f0000),
+    //    Blackwell usermode (0xc761 -> BAR0 0x010000), SemaphoreSurface (0x00da), MemoryExport (0x00e0).
+    {
+        let mut node = Box::new(Node::new());
+        node.gpus
+            .add(gsp_gpu(0, 0x0300, 0x2b85, 0x1b20_00a1))
+            .unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let (st, channel) = alloc(&mut node, &who, device, 0xc96f, &[0; 368]);
+        assert_eq!(st, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0xcd97, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0x902d, &[0; 16]).0, 0);
+        assert_eq!(alloc(&mut node, &who, channel, 0xa140, &[0; 16]).0, 0);
+
+        assert_eq!(alloc(&mut node, &who, device, 0x0073, &[]).0, 0);
+        assert_eq!(alloc(&mut node, &who, device, 0xc770, &[]).0, 0);
+
+        // Blackwell DispSfUser (0xc971) maps BAR0 0x6f0000 (64 KiB, write_only).
+        let (st, sf_user) = alloc(&mut node, &who, subdevice, 0xc971, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, sf_user).unwrap().backing,
+            Backing::Register {
+                offset: 0x6f_0000,
+                bytes: 0x1_0000,
+                write_only: true,
+            }
+        );
+
+        // Blackwell usermode (0xc761) maps BAR0 0x010000 (64 KiB, write_only).
+        let (st, um_bw) = alloc(&mut node, &who, subdevice, 0xc761, &[0; 2]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, um_bw).unwrap().backing,
+            Backing::Register {
+                offset: 0x01_0000,
+                bytes: 0x1_0000,
+                write_only: true,
+            }
+        );
+
+        assert_eq!(
+            alloc(
+                &mut node,
+                &who,
+                subdevice,
+                CLASS_SEMAPHORE_SURFACE,
+                &[0; 16]
+            )
+            .0,
+            0
+        );
+        assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
+    }
+}

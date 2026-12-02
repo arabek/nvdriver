@@ -2,6 +2,7 @@
 /* Character-device adapter of the Rust RM API nodes: one control node and one device node
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
+#include <linux/bitops.h>
 #include <linux/capability.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -33,8 +34,16 @@
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "pci_adapter.h"
+#include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+#ifdef CONFIG_PROC_FS
+#ifdef __has_include
+#if __has_include(<generated/compile.h>)
+#include <generated/compile.h>
+#endif
+#endif
+#endif
 
 struct nv_rs_rmapi_gpu {
     u32 domain;
@@ -170,6 +179,7 @@ struct nv_rs_rmapi_gpu_node {
     struct nv_rs_gpu_owner *owner;
     struct pci_dev *pdev;
     u32 gpu_id;
+    u32 boot0;
     u32 runtime_start_users;
     int minor_index;
 #ifdef CONFIG_PROC_FS
@@ -321,6 +331,15 @@ static LIST_HEAD(nv_rs_sysmem_pool);
 static unsigned long nv_rs_sysmem_pool_pages;
 
 #ifdef CONFIG_PROC_FS
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_ga10x_gsp_enabled(void);
+#endif
+#ifdef LINUX_COMPILER
+#define NV_RS_COMPILER_STRING LINUX_COMPILER
+#else
+#define NV_RS_COMPILER_STRING "gcc version " __VERSION__
+#endif
+
 static struct proc_dir_entry *nv_rs_proc_nvidia;
 static struct proc_dir_entry *nv_rs_proc_gpus;
 static struct proc_dir_entry *nv_rs_proc_caps;
@@ -328,8 +347,60 @@ static struct proc_dir_entry *nv_rs_proc_caps_mig;
 
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
+    const char *reg_dwords = NULL;
+    const char *reg_dwords_per_dev = NULL;
+    u32 enable_msi = nv_rs_registry_msi_options(&reg_dwords, &reg_dwords_per_dev);
+#ifndef NV_RS_PCI_TEST_EDU
+    u32 enable_gpu_fw = nv_rs_ga10x_gsp_enabled() ? 1u : 0u;
+#else
+    u32 enable_gpu_fw = 1u;
+#endif
+
     (void)v;
-    seq_puts(m, "ModifyDeviceFiles: 0\nDeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438\n");
+    seq_printf(m,
+               "ResmanDebugLevel: 4294967295\n"
+               "RmLogonRC: 1\n"
+               "ModifyDeviceFiles: 0\n"
+               "DeviceFileUID: 0\n"
+               "DeviceFileGID: 0\n"
+               "DeviceFileMode: 438\n"
+               "InitializeSystemMemoryAllocations: 1\n"
+               "UsePageAttributeTable: 4294967295\n"
+               "EnableMSI: %u\n"
+               "EnablePCIeGen3: 0\n"
+               "EnableStreamMemOPs: 0\n"
+               "EnableUserNUMAManagement: 1\n"
+               "RmProfilingAdminOnly: %u\n"
+               "PreserveVideoMemoryAllocations: 0\n"
+               "EnableS0ixPowerManagement: 0\n"
+               "S0ixPowerManagementVideoMemoryThreshold: 256\n"
+               "DynamicPowerManagement: 3\n"
+               "DynamicPowerManagementVideoMemoryThreshold: 200\n"
+               "RegisterPCIDriver: 1\n"
+               "EnableResizableBar: 1\n"
+               "EnableGpuFirmware: %u\n"
+               "EnableGpuFirmwareLogs: 2\n"
+               "OpenRmEnableUnsupportedGpus: 1\n"
+               "DmaRemapPeerMmio: 1\n"
+               "CoherentGPUMemoryMode: \"\"\n"
+               "RegistryDwords: \"%s\"\n"
+               "RegistryDwordsPerDevice: \"%s\"\n"
+               "RmMsg: \"\"\n"
+               "GpuBlacklist: \"\"\n"
+               "TemporaryFilePath: \"\"\n"
+               "ExcludedGpus: \"\"\n",
+               enable_msi,
+               nv_rs_unpriv_profiling() ? 0u : 1u,
+               enable_gpu_fw,
+               reg_dwords ? reg_dwords : "",
+               reg_dwords_per_dev ? reg_dwords_per_dev : "");
+    return 0;
+}
+
+static int nv_rs_proc_registry_show(struct seq_file *m, void *v)
+{
+    (void)v;
+    seq_puts(m, "Binary: \"\"\n");
     return 0;
 }
 
@@ -337,32 +408,78 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 {
     const char *ver = (driver_version && *driver_version) ? driver_version : "580.178.04";
     (void)v;
-    seq_printf(m, "NVRM version: nvdriver (clean-room Rust) %s (GSP-RM 620.70.06)\n", ver);
+    seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
+    seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
     return 0;
 }
 
 static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
 {
     (void)v;
-    seq_puts(m, "DeviceFileMinor: 0\nDeviceFileModify: 0\n");
+    seq_puts(m, "DeviceFileMinor: 0\nDeviceFileMode: 292\nDeviceFileModify: 0\n");
     return 0;
 }
 
 static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
-    u16 did = node && node->pdev ? node->pdev->device : 0;
-    u32 irq = node && node->pdev ? node->pdev->irq : 0;
+    unsigned long flags;
+    u16 vid = 0, did = 0, svid = 0, sdid = 0;
+    u32 irq = 0, gpu_id = 0, boot0 = 0;
+    u64 dma_mask = 0;
+    int minor = -1;
+    bool is_pcie = true;
+    bool have_pdev = false;
 
     (void)v;
+    if (node) {
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        if (node->live && node->pdev) {
+            vid = node->pdev->vendor;
+            did = node->pdev->device;
+            svid = node->pdev->subsystem_vendor;
+            sdid = node->pdev->subsystem_device;
+            irq = node->pdev->irq;
+            dma_mask = node->pdev->dma_mask;
+            is_pcie = pci_is_pcie(node->pdev);
+            have_pdev = true;
+        }
+        gpu_id = node->gpu_id;
+        boot0 = node->boot0;
+        minor = node->minor_index;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    }
+
     seq_printf(m, "Model: \t\t NVIDIA GPU (0x%04x)\n", did);
     seq_printf(m, "IRQ:   \t\t %u\n", irq);
+    if (have_pdev) {
+        u32 pci_dev_id = ((u32)did << 16) | (u32)vid;
+        u32 pci_sub_id = ((u32)sdid << 16) | (u32)svid;
+        u32 w0 = pci_dev_id ^ 0x56313030u;
+        u32 w1 = pci_sub_id ^ boot0;
+        u32 w2 = gpu_id ^ 0x4e565253u;
+        u32 w3 = ((boot0 << 13) | (boot0 >> 19)) ^ ((gpu_id >> 5) | (gpu_id << 27));
+        u8 uuid[16] = {
+            (u8)w0, (u8)(w0 >> 8), (u8)(w0 >> 16), (u8)(w0 >> 24),
+            (u8)w1, (u8)(w1 >> 8), (u8)(w1 >> 16), (u8)(w1 >> 24),
+            (u8)w2, (u8)(w2 >> 8), (u8)(w2 >> 16), (u8)(w2 >> 24),
+            (u8)w3, (u8)(w3 >> 8), (u8)(w3 >> 16), (u8)(w3 >> 24),
+        };
+        seq_printf(m, "GPU UUID: \t GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+                   uuid[0], uuid[1], uuid[2], uuid[3],
+                   uuid[4], uuid[5], uuid[6], uuid[7],
+                   uuid[8], uuid[9], uuid[10], uuid[11],
+                   uuid[12], uuid[13], uuid[14], uuid[15]);
+    } else {
+        seq_puts(m, "GPU UUID: \t GPU-????????-????-????-????-????????????\n");
+    }
+    seq_puts(m, "Video BIOS: \t ??.??.??.??.??\n");
+    seq_printf(m, "Bus Type: \t %s\n", is_pcie ? "PCIe" : "PCI");
+    seq_printf(m, "DMA Size: \t %u bits\n", (unsigned int)hweight64(dma_mask));
+    seq_printf(m, "DMA Mask: \t 0x%llx\n", (unsigned long long)dma_mask);
     seq_printf(m, "Bus Location: \t %s\n", node ? node->bdf : "unknown");
-    seq_printf(m, "Device Minor: \t %d\n", node ? node->minor_index : -1);
-    seq_puts(m, "Bus Type: \t PCIe\n");
-    seq_puts(m, "DMA Size: \t 47 bits\n");
-    seq_puts(m, "DMA Mask: \t 0x7fffffffffff\n");
-    seq_printf(m, "Live PCI IRQ: \t %s\n", nv_rs_live_pci_irq() ? "Enabled" : "Disabled");
+    seq_printf(m, "Device Minor: \t %d\n", minor);
+    seq_puts(m, "GPU Excluded:\t No\n");
     return 0;
 }
 
@@ -404,6 +521,7 @@ static void nv_rs_proc_init(void)
     if (!nv_rs_proc_nvidia)
         return;
     proc_create_single("params", 0444, nv_rs_proc_nvidia, nv_rs_proc_params_show);
+    proc_create_single("registry", 0444, nv_rs_proc_nvidia, nv_rs_proc_registry_show);
     proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
     nv_rs_proc_caps = proc_mkdir("capabilities", nv_rs_proc_nvidia);
@@ -1106,6 +1224,7 @@ void nv_rs_rmapi_os_flush_gpu_cache(void)
 /* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
  * `/dev/nvidiactl` file it refers to, or 0 if invalid or not a control node file.
  * Caller holds nv_rs_rmapi_lock, preventing concurrent release of that owner. */
+u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 {
     struct file *target;
@@ -1827,6 +1946,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->pdev = pdev;
         node->gpu_id = gpu_id;
+        node->boot0 = boot0;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -1967,6 +2087,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         release(cookie);
 }
 
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
@@ -2017,6 +2138,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     return result;
 }
 
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;

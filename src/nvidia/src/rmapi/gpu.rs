@@ -2732,6 +2732,11 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         architecture == 0x170 && implementation >= 2
     }
+    /// Any Turing through Rubin GPU (`arch >= 0x160`) driven through GSP-RM.
+    pub fn uses_gsp_rm(&self) -> bool {
+        let [architecture, _, _] = self.arch();
+        architecture >= 0x160
+    }
 }
 
 /// System-wide inputs of the commands above.
@@ -4855,10 +4860,48 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         params: &mut [u8],
         scope: &Scope,
     ) -> NvStatus {
-        // On a GA10x GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs makes them there, or fails the
-        // allocation); nvdriver keeps a plain child for the handle: channel groups, context shares, channels, compute
-        // and copy objects, and events below them.
-        if matches!(object.class, 0xa06c | 0x9067 | 0xc56f | 0xc7c0 | 0xc7b5)
+        // On a Turing–Rubin GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs / gsp_bringup.rs
+        // makes them there, or fails the allocation); nvdriver keeps a plain child for the handle: channel groups,
+        // context shares, channels, compute/3D/2D/I2M/copy objects, display objects, sync/export objects, and
+        // events below them.
+        if matches!(
+            object.class,
+            0xa06c
+                | 0x9067
+                | 0xc46f
+                | 0xc56f
+                | 0xc86f
+                | 0xc96f
+                | 0xca6f
+                | 0xc5c0
+                | 0xc6c0
+                | 0xc7c0
+                | 0xc9c0
+                | 0xcbc0
+                | 0xcdc0
+                | 0xcec0
+                | 0xc597
+                | 0xc697
+                | 0xc797
+                | 0xc997
+                | 0xcb97
+                | 0xcd97
+                | 0xce97
+                | 0x902d
+                | 0xa040
+                | 0xa140
+                | 0xc5b5
+                | 0xc6b5
+                | 0xc7b5
+                | 0xc8b5
+                | 0xc9b5
+                | 0xcab5
+                | 0x00e0
+        ) || (crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
+            && !matches!(
+                object.class,
+                0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71
+            ))
             || (object.class == 0x79
                 && self
                     .classes
@@ -4866,7 +4909,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
         {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
-                if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_ga10x()) {
+                if self
+                    .gpus
+                    .facts_mut(d.gpu_id)
+                    .is_some_and(|f| f.uses_gsp_rm())
+                {
                     return self.child(object, Kind::BinaryApi);
                 }
             }
@@ -4929,8 +4976,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
-            // Turing / Ampere usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
+            // Turing / Ampere / Ada usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
             0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
+            // Hopper / Blackwell usermode doorbell window (`NV_VIRTUAL_FUNCTION`).
+            0xc661 | 0xc761 | 0xc861 => self.register_window(object, 0x01_0000, 0x1_0000, true),
+            // NvDisplay `DispSfUser` BAR0 register window (Volta–Ada `0x690000`, Blackwell `0x6f0000`).
+            0xc371 | 0xc671 | 0xc771 => self.register_window(object, 0x69_0000, 0x1_0000, true),
+            0xc971 | 0xca71 | 0xcb71 => self.register_window(object, 0x6f_0000, 0x1_0000, true),
+            // `NV_MEMORY_EXPORT` (`0x00e0`).
+            0x00e0 => self.child(object, Kind::BinaryApi),
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
             0xde => {
                 let mut synth = [0u8; memory::PARAMS];
