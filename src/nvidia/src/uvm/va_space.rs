@@ -683,7 +683,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
         }
-        if let Err(st) = self.split_managed_span(base, end, |p| p.range_group_id != group_id) {
+        if let Err(st) =
+            self.split_managed_span(base, end, |p| !migratable || p.range_group_id != group_id)
+        {
             return Ok(st);
         }
         for range in self.ranges.iter_mut().flatten() {

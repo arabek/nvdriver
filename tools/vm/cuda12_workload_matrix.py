@@ -297,38 +297,54 @@ def main():
 
     def test_cuda_graphs():
         h = ctypes.c_void_p()
-        assert blas.cublasCreate_v2(ctypes.byref(h)) == 0
         s = ctypes.c_void_p()
-        assert rt.cudaStreamCreate(ctypes.byref(s)) == 0
-        assert blas.cublasSetStream_v2(h, s) == 0
-        n = 64
-        sz = n * n * 4
+        g = ctypes.c_void_p()
+        ge = ctypes.c_void_p()
         d_a, d_b, d_c = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        for p in (d_a, d_b, d_c):
-            assert rt.cudaMalloc(ctypes.byref(p), sz) == 0
-        ones = (ctypes.c_float * (n * n))(*[1.0] * (n * n))
-        h_c = (ctypes.c_float * (n * n))()
-        assert rt.cudaMemcpy(d_a, ones, sz, 1) == 0
-        assert rt.cudaMemcpy(d_b, ones, sz, 1) == 0
-        assert rt.cudaMemset(d_c, 0, sz) == 0
-        alpha, beta = ctypes.c_float(1.0), ctypes.c_float(1.0)
-        assert rt.cudaStreamBeginCapture(s, 0) == 0
-        assert blas.cublasSgemm_v2(h, 0, 0, n, n, n, ctypes.byref(alpha), d_a, n, d_b, n, ctypes.byref(beta), d_c, n) == 0
-        g, ge = ctypes.c_void_p(), ctypes.c_void_p()
-        assert rt.cudaStreamEndCapture(s, ctypes.byref(g)) == 0
-        assert rt.cudaGraphInstantiateWithFlags(ctypes.byref(ge), g, 0) == 0
-        for _ in range(5):
-            assert rt.cudaGraphLaunch(ge, s) == 0
-        assert rt.cudaStreamSynchronize(s) == 0
-        assert rt.cudaMemcpy(h_c, d_c, sz, 2) == 0
-        assert abs(h_c[0] - 5.0 * n) < 1e-2
-        rt.cudaGraphExecDestroy(ge)
-        rt.cudaGraphDestroy(g)
-        rt.cudaStreamDestroy(s)
-        blas.cublasDestroy_v2(h)
-        for p in (d_a, d_b, d_c):
-            rt.cudaFree(p)
-        return f"replays=5 C0={h_c[0]}"
+        capturing = False
+        try:
+            assert blas.cublasCreate_v2(ctypes.byref(h)) == 0
+            assert rt.cudaStreamCreate(ctypes.byref(s)) == 0
+            assert blas.cublasSetStream_v2(h, s) == 0
+            n = 64
+            sz = n * n * 4
+            for p in (d_a, d_b, d_c):
+                assert rt.cudaMalloc(ctypes.byref(p), sz) == 0
+            ones = (ctypes.c_float * (n * n))(*[1.0] * (n * n))
+            h_c = (ctypes.c_float * (n * n))()
+            assert rt.cudaMemcpy(d_a, ones, sz, 1) == 0
+            assert rt.cudaMemcpy(d_b, ones, sz, 1) == 0
+            assert rt.cudaMemset(d_c, 0, sz) == 0
+            alpha, beta = ctypes.c_float(1.0), ctypes.c_float(1.0)
+            assert rt.cudaStreamBeginCapture(s, 0) == 0
+            capturing = True
+            try:
+                assert blas.cublasSgemm_v2(h, 0, 0, n, n, n, ctypes.byref(alpha), d_a, n, d_b, n, ctypes.byref(beta), d_c, n) == 0
+            finally:
+                end_rc = rt.cudaStreamEndCapture(s, ctypes.byref(g))
+                capturing = False
+            assert end_rc == 0
+            assert rt.cudaGraphInstantiateWithFlags(ctypes.byref(ge), g, 0) == 0
+            for _ in range(5):
+                assert rt.cudaGraphLaunch(ge, s) == 0
+            assert rt.cudaStreamSynchronize(s) == 0
+            assert rt.cudaMemcpy(h_c, d_c, sz, 2) == 0
+            assert abs(h_c[0] - 5.0 * n) < 1e-2
+            return f"replays=5 C0={h_c[0]}"
+        finally:
+            if capturing and s.value:
+                rt.cudaStreamEndCapture(s, ctypes.byref(g))
+            if ge.value:
+                rt.cudaGraphExecDestroy(ge)
+            if g.value:
+                rt.cudaGraphDestroy(g)
+            if s.value:
+                rt.cudaStreamDestroy(s)
+            if h.value:
+                blas.cublasDestroy_v2(h)
+            for p in (d_a, d_b, d_c):
+                if p.value:
+                    rt.cudaFree(p)
 
     def test_malloc_async():
         s = ctypes.c_void_p()
@@ -434,54 +450,71 @@ def main():
         rt.cudaHostUnregister(buf)
         return f"pitch={pitch.value} host_register_ok"
 
+    def _reap_children(procs):
+        for p in procs:
+            if p.pid is None:
+                continue
+            if p.is_alive():
+                p.terminate()
+                p.join(5)
+            if p.is_alive():
+                p.kill()
+                p.join(5)
+
     def test_multiprocess_cublas():
         ctx = multiprocessing.get_context("spawn")
         q = ctx.Queue()
         procs = [ctx.Process(target=_mp_worker, args=(i, q)) for i in range(4)]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(60)
-            if p.is_alive():
-                p.terminate()
-                p.join(5)
-                raise RuntimeError("multiprocess worker timed out")
-            assert p.exitcode == 0, f"worker exitcode={p.exitcode}"
-        results = [q.get(timeout=5) for _ in range(4)]
-        for idx, st, _ in results:
-            assert st == "OK", f"worker {idx}: {st}"
-        return "workers=4"
+        try:
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join(60)
+                if p.is_alive():
+                    raise RuntimeError("multiprocess worker timed out")
+                assert p.exitcode == 0, f"worker exitcode={p.exitcode}"
+            results = [q.get(timeout=5) for _ in range(4)]
+            for idx, st, _ in results:
+                assert st == "OK", f"worker {idx}: {st}"
+            return "workers=4"
+        finally:
+            _reap_children(procs)
 
     def test_cuda_ipc():
         dptr = ctypes.c_uint64()
-        assert cu.cuMemAlloc_v2(ctypes.byref(dptr), 65536) == 0
-        src = (ctypes.c_uint32 * 1024)(*[0xBEEF0000 + i for i in range(1024)])
-        assert cu.cuMemcpyHtoD_v2(dptr, src, 4096) == 0
-        mh = CUipcMemHandle()
-        assert cu.cuIpcGetMemHandle(ctypes.byref(mh), dptr) == 0
         ev = ctypes.c_void_p()
-        assert cu.cuEventCreate(ctypes.byref(ev), 0x6) == 0
-        assert cu.cuEventRecord(ev, None) == 0
-        eh = CUipcEventHandle()
-        assert cu.cuIpcGetEventHandle(ctypes.byref(eh), ev) == 0
-        ctx = multiprocessing.get_context("spawn")
-        q = ctx.Queue()
-        p = ctx.Process(target=_ipc_child, args=(bytes(mh.reserved), bytes(eh.reserved), q))
-        p.start()
-        p.join(30)
-        if p.is_alive():
-            p.terminate()
-            p.join(5)
-            raise RuntimeError("ipc child timed out")
-        assert p.exitcode == 0, f"ipc child exitcode={p.exitcode}"
-        st, info = q.get(timeout=5)
-        assert st == "OK", info
-        dst = (ctypes.c_uint32 * 1024)()
-        assert cu.cuMemcpyDtoH_v2(dst, dptr, 4096) == 0
-        assert dst[0] == 0xFEED0000 and dst[1023] == 0xFEED03FF
-        cu.cuEventDestroy_v2(ev)
-        cu.cuMemFree_v2(dptr)
-        return info
+        procs = []
+        try:
+            assert cu.cuMemAlloc_v2(ctypes.byref(dptr), 65536) == 0
+            src = (ctypes.c_uint32 * 1024)(*[0xBEEF0000 + i for i in range(1024)])
+            assert cu.cuMemcpyHtoD_v2(dptr, src, 4096) == 0
+            mh = CUipcMemHandle()
+            assert cu.cuIpcGetMemHandle(ctypes.byref(mh), dptr) == 0
+            assert cu.cuEventCreate(ctypes.byref(ev), 0x6) == 0
+            assert cu.cuEventRecord(ev, None) == 0
+            eh = CUipcEventHandle()
+            assert cu.cuIpcGetEventHandle(ctypes.byref(eh), ev) == 0
+            ctx = multiprocessing.get_context("spawn")
+            q = ctx.Queue()
+            p = ctx.Process(target=_ipc_child, args=(bytes(mh.reserved), bytes(eh.reserved), q))
+            procs.append(p)
+            p.start()
+            p.join(30)
+            if p.is_alive():
+                raise RuntimeError("ipc child timed out")
+            assert p.exitcode == 0, f"ipc child exitcode={p.exitcode}"
+            st, info = q.get(timeout=5)
+            assert st == "OK", info
+            dst = (ctypes.c_uint32 * 1024)()
+            assert cu.cuMemcpyDtoH_v2(dst, dptr, 4096) == 0
+            assert dst[0] == 0xFEED0000 and dst[1023] == 0xFEED03FF
+            return info
+        finally:
+            _reap_children(procs)
+            if ev.value:
+                cu.cuEventDestroy_v2(ev)
+            if dptr.value:
+                cu.cuMemFree_v2(dptr)
 
     def test_optional_ggml_and_nvml():
         notes = []

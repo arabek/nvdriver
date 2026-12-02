@@ -3273,8 +3273,30 @@ fn set_range_group_matches_580_layout_and_non_migratable_migration() {
     assert_eq!(rg_at(&file, 0x5000_0000), rg_id);
     assert_eq!(rg_at(&file, 0x5002_0000), rg_id);
 
+    // 5b. Re-assigning an interior span to the same non-migratable range group still splits
+    //     at the requested boundaries and migrates the interior span.
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x5000_8000);
+    put64(&mut set_rg, 16, 0x1_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        vec!["managed_prefetch_gpu 101 50008000 10000"]
+    );
+    assert_eq!(rg_at(&file, 0x5000_8000), rg_id);
+
     // 6. Clearing back to UVM_RANGE_GROUP_ID_NONE (0) detaches the range group.
     put64(&mut set_rg, 0, 0);
+    put64(&mut set_rg, 8, 0x5000_0000);
+    put64(&mut set_rg, 16, 0x4_0000);
     assert_eq!(
         run(
             &mut file,
