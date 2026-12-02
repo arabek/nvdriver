@@ -2554,6 +2554,17 @@ static const struct nv_rs_kms_drm_callbacks nv_rs_drm_kms_callbacks = {
 	.vblank      = nv_rs_drm_cb_vblank,
 };
 
+static struct pci_dev *nv_rs_drm_find_gpu_pci(void)
+{
+    struct pci_dev *pdev = NULL;
+
+    while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
+        if ((pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
+            return pdev;
+    }
+    return NULL;
+}
+
 static int __init nv_rs_drm_init(void)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
@@ -2581,7 +2592,7 @@ static int __init nv_rs_drm_init(void)
 
 	/* If nvidia_rs has not bound any GPU yet (e.g. headless/EDU VM), bind a PCI or platform node. */
 	if (count == 0) {
-		struct pci_dev *pdev = pci_get_device(0x10de, PCI_ANY_ID, NULL);
+		struct pci_dev *pdev = nv_rs_drm_find_gpu_pci();
 		u32 fallback_id = 0;
 
 		if (pdev) {

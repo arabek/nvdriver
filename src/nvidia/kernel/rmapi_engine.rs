@@ -481,6 +481,8 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
     pub scrub_ce: ScrubCeState,
+    /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
+    pub ce_pce2lce_key: u64,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
@@ -551,6 +553,7 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             scrub_ce: ScrubCeState::empty(),
+            ce_pce2lce_key: u64::MAX,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -1192,6 +1195,10 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -1215,8 +1222,57 @@ impl LiveEngine {
         Some(())
     }
 
+    /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
+    /// covering `va`, returning `None` if any intermediate table is absent.
+    #[inline(never)]
+    fn walk_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
+        let mut read_next = |entry_addr: u64| -> Option<u64> {
+            let existing = u64::from(self.pramin_read32(entry_addr))
+                | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
+            if (existing & 0x3) == 2 {
+                Some((existing >> 8) << 12)
+            } else {
+                None
+            }
+        };
+        let i3 = (va >> 47) & 0x3;
+        let pde2 = read_next(pde3 + i3 * 8)?;
+        let i2 = (va >> 38) & 0x1ff;
+        let pde1 = read_next(pde2 + i2 * 8)?;
+        let i1 = (va >> 29) & 0x1ff;
+        let pde0 = read_next(pde1 + i1 * 8)?;
+        let i0 = (va >> 21) & 0xff;
+        read_next(pde0 + i0 * 16 + 8)
+    }
+
+    /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
+    /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
+    #[inline(never)]
+    pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
+        if !self.active || self.pci.is_null() || self.rm_default_pdb == 0 || size == 0 {
+            return;
+        }
+        let pde3 = self.rm_default_pdb;
+        let page_count = size.div_ceil(0x1000);
+        let mut idx = 0u64;
+        while idx < page_count {
+            let va = va_base + idx * 0x1000;
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(page_count - idx);
+            if let Some(pte4k) = self.walk_v2_pte4k(pde3, va) {
+                for i in 0..chunk {
+                    self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                }
+            }
+            idx += chunk;
+        }
+        self.flush_bus();
+        self.flush_tlb(pde3);
+    }
+
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
-    /// RM-managed default VA space and invalidates the MMU TLB.
+    /// RM-managed default VA space and invalidates the MMU TLB. Rolls back any partially written
+    /// PTEs if intermediate page-table allocation fails midway.
     #[inline(never)]
     pub fn map_rm_default_vram(
         &mut self,
@@ -1230,11 +1286,21 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
+        vram_phys.checked_add(span - 1)?;
         let kind_bits = (u64::from(pte_kind) & 0xff) << 56;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            let pte4k = self.walk_or_alloc_v2_pte4k(pde3, va)?;
+            let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) else {
+                if idx > 0 {
+                    self.unmap_rm_default_vram(va_base, idx * 0x1000);
+                }
+                return None;
+            };
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
@@ -1324,46 +1390,75 @@ impl LiveEngine {
     /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
     /// and caches them so subsequent RM user runlist rebuilds preserve them.
     #[inline(never)]
-    pub fn uvm_submit_ce_runlist(&mut self, runlist: u32, entries: &[(u16, u16, u64, u64)]) {
-        if !self.active || self.pci.is_null() || (runlist as usize) >= MAX_RUNLISTS {
-            return;
+    pub fn uvm_submit_ce_runlist(
+        &mut self,
+        runlist: u32,
+        entries: &[(u16, u16, u64, u64)],
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if (runlist as usize) >= MAX_RUNLISTS {
+            return status::INVALID_ARGUMENT;
         }
         let rl = runlist as usize;
-        self.uvm_rl_entries[rl].clear_and_free();
+        let mut next = KernelVec::new();
         for &src in entries.iter() {
-            let _ = self.uvm_rl_entries[rl].push(src);
+            if next.push(src).is_none() {
+                next.clear_and_free();
+                return status::NO_MEMORY;
+            }
         }
+        let mut prev = core::mem::replace(&mut self.uvm_rl_entries[rl], next);
         let gpu_id = self.gpu_id;
-        if self.runlist_begin(gpu_id, runlist) != status::OK {
-            return;
+        let st = self.runlist_begin(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
         }
-        let _ = self.runlist_submit(gpu_id, runlist);
+        let st = self.runlist_submit(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
+        }
+        prev.clear_and_free();
+        status::OK
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
     #[inline(never)]
-    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) {
+    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
-        let _ = self.disable(gpu_id, hw_chid);
-        let _ = self.preempt_group(gpu_id, hw_tsg_id, true, None);
+        let st = self.disable(gpu_id, hw_chid);
+        if st != status::OK {
+            return st;
+        }
+        let st = self.preempt_group(gpu_id, hw_tsg_id, true, None);
         self.flush_bus();
+        st
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
     /// snapshot channel status, unbind CCSR, and flush bus.
     #[inline(never)]
-    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) {
+    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
         self.runlist_flush(gpu_id);
-        let _ = self.channel_status(gpu_id, hw_chid);
-        let _ = self.unbind(gpu_id, hw_chid);
+        let ch_st = self.channel_status(gpu_id, hw_chid);
+        if ch_st == u32::MAX {
+            return status::RESOURCE_LOST;
+        }
+        let st = self.unbind(gpu_id, hw_chid);
         self.flush_bus();
+        st
     }
 
     /// Migrates a UVM VA space's top-level PDE3 to UVM's externally allocated page directory
@@ -1653,6 +1748,11 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
+        let mut hw_pce_key = 0u64;
+        for i in 0..9u64 {
+            hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
+        }
+        self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
@@ -2009,12 +2109,19 @@ impl LiveEngine {
                 if self.scrub_ce_submit(n, seq, 100_000, runlists) == ScrubCeOutcome::Done {
                     self.scrub_ce.seq = seq;
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
+                } else {
+                    // Self-test never touched any user VRAM (only internal SCRUB_SEM_VA).
+                    // Disable CE scrubber cleanly and fall back to PRAMIN CPU scrub instead of
+                    // leaving `retire_pending = true` permanently (fixes #134 after stock unload).
+                    self.scrub_ce.active = false;
+                    self.scrub_ce.retire_pending = false;
                 }
             }
             _ => {
-                if self.stop_scrub_ce(runlists) {
-                    unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
-                }
+                let _ = self.stop_scrub_ce(runlists);
+                self.scrub_ce.active = false;
+                self.scrub_ce.retire_pending = false;
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
             }
         }
     }
@@ -2197,7 +2304,10 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
-        crate::rmapi_node::signal_hbm_instability();
+        crate::rmapi_node::signal_hbm_instability(
+            self.gpu_id,
+            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::CeTimeout,
+        );
         if self.stop_scrub_ce(runlists) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
             ScrubCeOutcome::Unavailable
@@ -2474,6 +2584,31 @@ impl LiveEngine {
                     }
                 }
             }
+            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31) or a stuck TSG
+            // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
+            // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
+            // WPR unlock never time out and leave BAR0 leaked across module reloads.
+            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
+                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
+            {
+                const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                    | (1 << 7)
+                    | (1 << 9)
+                    | (1 << 10)
+                    | (1 << 11)
+                    | (1 << 21)
+                    | (1 << 22)
+                    | (1 << 23)
+                    | (1 << 24);
+                let pmc = self.rd32(0x200);
+                self.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+                self.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+            }
+            self.clear_pfifo_pbdma_intrs();
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
             if rl_evt != 0 {
@@ -3257,6 +3392,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn unmap_default_vram(&mut self, _gpu: u32, va: u64, size: u64) {
+        self.unmap_rm_default_vram(va, size);
+    }
+
     fn method_buffers_alloc(
         &mut self,
         _gpu: u32,
@@ -3474,9 +3613,11 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
-            let tsg_len = ((header[0] >> 16) & 0xff) as u8;
-            let ts_timeout = ((header[0] >> 8) & 0xf) as u8;
-            let ts_scale = ((header[0] >> 12) & 0xf) as u8;
+            // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
+            // header[0][31:24] = timeout.
+            let tsg_len = (header[1] & 0xff) as u8;
+            let ts_scale = ((header[0] >> 16) & 0xf) as u8;
+            let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let v1 = legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
@@ -3497,7 +3638,8 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
-            let chid = entry[0] & 0x0fff;
+            // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
+            let chid = entry[2] & 0x0fff;
             let v1 = legacy_fifo::encode_runlist_channel_v1(chid);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
@@ -3981,7 +4123,7 @@ impl LiveEnginePool {
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
     /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
     #[inline(never)]
-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
+    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.nvlink_ready = true;
@@ -4355,7 +4497,41 @@ impl LiveEnginePool {
                     max_links,
                     num_peers as u32,
                 );
-                let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
+                let mut topo_key = 0u64;
+                for i in 0..9usize {
+                    topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
+                }
+                if eng.ce_pce2lce_key != topo_key {
+                    // Quiesce & unbind the internal CE3 scrubber, then reset CE0..CE8 in
+                    // NV_PMC_ENABLE (0x200) before changing PCE2LCE so newly-bonded PCEs
+                    // (notably PCE8 -> LCE3) latch the updated PCE-to-LCE mapping cleanly
+                    // instead of faulting with UNBOUND_INST_BLOCK.
+                    let had_scrub = eng.scrub_ce.active;
+                    let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
+                    if quiesced {
+                        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                            | (1 << 7)
+                            | (1 << 9)
+                            | (1 << 10)
+                            | (1 << 11)
+                            | (1 << 21)
+                            | (1 << 22)
+                            | (1 << 23)
+                            | (1 << 24);
+                        let pmc = eng.rd32(0x200);
+                        eng.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        eng.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
+                        eng.ce_pce2lce_key = topo_key;
+                        if had_scrub {
+                            eng.init_scrub_ce(runlists);
+                        }
+                    }
+                }
             }
         }
     }
@@ -5078,6 +5254,12 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.map_default_vram(gpu, va, vram_phys, size, pte_kind),
             None => status::OK,
+        }
+    }
+
+    fn unmap_default_vram(&mut self, gpu: u32, va: u64, size: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.unmap_default_vram(gpu, va, size);
         }
     }
 }

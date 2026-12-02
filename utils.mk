@@ -14,6 +14,10 @@ ifeq ($(LLVM),1)
 ifeq ($(origin LD),default)
 LD := $(or $(shell command -v ld.lld 2>/dev/null),ld)
 endif
+ifeq ($(origin AR),default)
+AR := $(or $(shell command -v llvm-ar 2>/dev/null),ar)
+endif
+NM ?= $(or $(shell command -v llvm-nm 2>/dev/null),nm)
 OBJCOPY ?= $(or $(shell command -v llvm-objcopy 2>/dev/null),objcopy)
 else
 OBJCOPY ?= objcopy
@@ -80,7 +84,7 @@ ifeq ($(NV_RS_KERNEL_RETPOLINE),1)
 RUST_KERNEL_FLAGS += -Z retpoline-external-thunk -C jump-tables=no -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk
 export RUSTC_BOOTSTRAP := 1
 endif
-# Auto-enable Straight-Line Speculation (SLS), kCFI, and 16B function alignment when configured.
+# Auto-enable Straight-Line Speculation (SLS), kCFI, call padding, and 16B function alignment when configured.
 NV_RS_KERNEL_SLS ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_SLS=y$$|^CONFIG_SLS=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_SLS),1)
 RUST_KERNEL_FLAGS += -C target-feature=+harden-sls-ret,+harden-sls-ijmp
@@ -88,6 +92,13 @@ endif
 NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_KCFI),1)
 RUST_KERNEL_FLAGS += -Z sanitizer=kcfi
+export RUSTC_BOOTSTRAP := 1
+endif
+# Match arch/x86/Makefile CONFIG_CALL_PADDING (required by objtool --prefix=N on call-depth-tracking kernels).
+NV_RS_KERNEL_CALL_PADDING ?= $(if $(shell grep -q '^CONFIG_CALL_PADDING=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_CALL_PADDING_BYTES ?= $(or $(shell sed -n 's/^CONFIG_FUNCTION_PADDING_BYTES=\([0-9][0-9]*\)$$/\1/p' $(KERNEL_OUTPUT)/.config 2>/dev/null | head -n 1),16)
+ifeq ($(NV_RS_KERNEL_CALL_PADDING),1)
+RUST_KERNEL_FLAGS += -Z patchable-function-entry=$(NV_RS_KERNEL_CALL_PADDING_BYTES),$(NV_RS_KERNEL_CALL_PADDING_BYTES)
 export RUSTC_BOOTSTRAP := 1
 endif
 NV_RS_KERNEL_FN_ALIGN16 ?= $(if $(shell grep -q '^CONFIG_FUNCTION_ALIGNMENT_16B=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
@@ -108,11 +119,18 @@ ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
 endif
 RUST_KERNEL_FLAGS += $(RUST_BUILD_PRODUCT_FLAGS)
+RUST_CALL_PADDING_RECEIPT := $(ROOT)/target/build-product/call-padding.txt
+RUST_CALL_PADDING_STATE := $(if $(filter 1,$(NV_RS_KERNEL_CALL_PADDING)),1:$(NV_RS_KERNEL_CALL_PADDING_BYTES),0)
+ifneq ($(strip $(shell cat $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) 2>/dev/null)),$(strip $(RUST_CALL_PADDING_STATE)))
+ifneq ($(shell mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_CALL_PADDING_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
+$(error Cannot write Rust call-padding receipt $(RUST_CALL_PADDING_RECEIPT))
+endif
+endif
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
-# A changed product receipt invalidates every Rust artifact using these cfgs.
+# Changed receipts invalidate every Rust artifact using these cfgs or padding flags.
 NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT)
+$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT)
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)

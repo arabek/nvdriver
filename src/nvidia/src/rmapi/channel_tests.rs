@@ -1193,6 +1193,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 bytes: 0x20_0000,
                 page: 0x20_0000,
                 pte_kind: 0,
+                scatter_id: 0,
             },
         },
     };
@@ -1231,6 +1232,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             &resolver,
             &owner_of,
             &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
                 client: 1,
                 handle,
                 parent: 0x10,
@@ -1966,6 +1968,7 @@ fn work_submit_token_writes_the_notifier() {
             &resolver,
             &|_| Some(1),
             &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
                 client: 1,
                 handle: 0x20,
                 parent: 0x10,
