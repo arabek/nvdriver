@@ -2505,11 +2505,15 @@ pub struct GpuFacts {
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
-    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz.
+    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
+    /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
     pub live_ecc_dram_dbe: u64,
     pub live_ecc_per_fbpa_sbe: [u16; 16],
     pub live_ecc_per_fbpa_dbe: [u16; 16],
+    pub live_ecc_baseline_set: bool,
+    pub live_ecc_base_sbe: [u16; 16],
+    pub live_ecc_base_dbe: [u16; 16],
     pub props: GpuProps,
 }
 
@@ -2687,10 +2691,57 @@ impl GpuFacts {
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
-            live_ecc_per_fbpa_sbe: [0; 16],
-            live_ecc_per_fbpa_dbe: [0; 16],
+            live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
+            live_ecc_per_fbpa_dbe: [core::hint::black_box(0); 16],
+            live_ecc_baseline_set: false,
+            live_ecc_base_sbe: [core::hint::black_box(0); 16],
+            live_ecc_base_dbe: [core::hint::black_box(0); 16],
             props: GpuProps::new(),
         }
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
+    /// snapshot. The first snapshot after driver load establishes the baseline so sticky
+    /// FBPA hardware latches from prior loads start at zero; if a hardware counter drops
+    /// below its baseline (external reset), that partition's baseline resets to zero.
+    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
+        if !self.live_ecc_baseline_set {
+            let mut i = 0usize;
+            while i < 16 {
+                // `black_box` prevents LLVM loop-idiom from turning these 16-element
+                // copies/zeroes into `memcpy`/`memset` GOT relocations in `nvidia_rs.ko`.
+                self.live_ecc_base_sbe[i] = core::hint::black_box(raw_sbe[i]);
+                self.live_ecc_base_dbe[i] = core::hint::black_box(raw_dbe[i]);
+                self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
+                self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
+                i += 1;
+            }
+            self.live_ecc_dram_sbe = 0;
+            self.live_ecc_dram_dbe = 0;
+            self.live_ecc_baseline_set = true;
+            return;
+        }
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let s = core::hint::black_box(raw_sbe[i]);
+            let d = core::hint::black_box(raw_dbe[i]);
+            if s < self.live_ecc_base_sbe[i] {
+                self.live_ecc_base_sbe[i] = 0;
+            }
+            if d < self.live_ecc_base_dbe[i] {
+                self.live_ecc_base_dbe[i] = 0;
+            }
+            let ds = s - self.live_ecc_base_sbe[i];
+            let dd = d - self.live_ecc_base_dbe[i];
+            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(ds);
+            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(dd);
+            total_sbe = total_sbe.saturating_add(u64::from(ds));
+            total_dbe = total_dbe.saturating_add(u64::from(dd));
+            i += 1;
+        }
+        self.live_ecc_dram_sbe = total_sbe;
+        self.live_ecc_dram_dbe = total_dbe;
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
