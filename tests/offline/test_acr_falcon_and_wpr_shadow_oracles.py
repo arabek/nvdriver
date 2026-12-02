@@ -53,6 +53,10 @@ class TestAcrFalconAndWprShadowOracles(unittest.TestCase):
                 helper.write_or_check_json(jp, {"x": 2}, True, "json")
             self.assertEqual(jp.read_text(), '{"x": 1}\n')
             helper.write_or_check_json(jp, {"x": 1}, True, "json")
+            jp.write_text('{"ok": false, "x": 1}\n')
+            helper.write_or_check_json(jp, {"x": 1, "ok": False}, True, "json")
+            with self.assertRaises(SystemExit):
+                helper.write_or_check_json(jp, {"x": 1, "ok": 0}, True, "json")
 
             bp = Path(td) / "vec.bin"
             bp.write_bytes(b"\x01\x02")

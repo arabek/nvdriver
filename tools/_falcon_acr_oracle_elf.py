@@ -50,11 +50,19 @@ def discover_rm_object(explicit=None) -> Path:
     return candidates[0].resolve()
 
 
+def _canonical_json(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
 def write_or_check_json(path: Path, report: dict, check: bool, label: str) -> None:
     if check:
         if not path.is_file():
             raise SystemExit(f"Missing {label}: {path}")
-        if json.loads(path.read_text()) != report:
+        try:
+            existing = json.loads(path.read_text())
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"Invalid JSON in {label}: {path}: {exc}") from exc
+        if _canonical_json(existing) != _canonical_json(report):
             raise SystemExit(f"{label} differs: {path}")
     else:
         path.write_text(json.dumps(report, indent=2) + "\n")
