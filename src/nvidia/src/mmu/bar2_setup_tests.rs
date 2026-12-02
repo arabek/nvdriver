@@ -438,14 +438,15 @@ struct Replay<'a> {
     name: &'a str,
 }
 impl<'a> Replay<'a> {
+    fn is_access(token: &str) -> bool {
+        !matches!(token.as_bytes()[0], b'm' | b'a' | b'v' | b'e' | b'D' | b'g')
+    }
     fn new(name: &'a str, events: &'a str) -> Self {
         Self {
             // Mapping, allocation, diagnostic and cleanup markers are fixture events.
             tokens: events
                 .split_whitespace()
-                .filter(|token| {
-                    !matches!(token.as_bytes()[0], b'm' | b'a' | b'v' | b'e' | b'D' | b'g')
-                })
+                .filter(|token| Self::is_access(token))
                 .collect(),
             position: 0,
             name,
@@ -961,6 +962,7 @@ fn compare_original_gp106_bar2_setup() {
         if *name == "teardown" {
             let mut replay = Replay::new(name, events);
             unbind(&mut replay).unwrap();
+            assert_eq!(status, 0, "{line}");
             assert!(replay.done(), "{line}");
             assert_eq!(replay.tokens.len(), 3);
             complete += 1;
@@ -1013,10 +1015,6 @@ fn compare_original_gp106_bar2_setup() {
             ),
             format!("v:{:x}:1000", plan.verify_va()),
         ];
-        assert!(
-            chosen.iter().zip(&policy).all(|(a, b)| a == b),
-            "{name} {inputs}"
-        );
         let mut window = pramin::Window::new();
         if cache != 0 {
             window.observe_window(register as u32).unwrap();
@@ -1024,6 +1022,32 @@ fn compare_original_gp106_bar2_setup() {
         let mut replay = Replay::new(name, events);
         let outcome = init_locked(&mut replay, &mut window, &plan);
         accesses += replay.position;
+        let mut position = 0;
+        let mut markers_in_prefix = 0;
+        for token in events.split_whitespace() {
+            if position == replay.position {
+                break;
+            }
+            markers_in_prefix += usize::from(token.starts_with("v:"));
+            position += usize::from(Replay::is_access(token));
+        }
+        let (recorded_markers, replayed_markers) = match outcome {
+            Err(Error::Timeout(Wait::Bind)) => (0, 0),
+            Err(Error::Timeout(Wait::Flush) | Error::Wait(_, _)) => {
+                // GP106's first BAR2 store starts the verification mapping.
+                let wrote_verify_pte = replay.tokens[..replay.position]
+                    .iter()
+                    .any(|token| token.starts_with("W:"));
+                (2, 1 + usize::from(wrote_verify_pte))
+            }
+            _ => (2, 2),
+        };
+        assert_eq!(
+            chosen.as_slice(),
+            &policy[..recorded_markers],
+            "{name} {inputs}"
+        );
+        assert_eq!(markers_in_prefix, replayed_markers, "{name} {inputs}");
         match outcome {
             Ok(()) => {
                 assert_eq!(status, 0, "{name} {inputs}");
@@ -1041,11 +1065,17 @@ fn compare_original_gp106_bar2_setup() {
                 stopped += 1;
             }
             Err(Error::Timeout(Wait::Flush)) => {
+                // The native flush logs its timeout and InitLocked continues
+                // to success. The Rust executor returns at the failing poll.
+                assert_eq!(status, 0, "{name} {inputs}");
                 assert!(replay.last().starts_with("r:70000:"), "{name} {inputs}");
                 assert_eq!(replay.tokens[replay.position - 2], "tc:2a3:65");
                 stopped += 1;
             }
             Err(Error::Wait(wait, code)) => {
+                // InitLocked continues after the native invalidate diagnostic
+                // in these rows. Compare the poll's status and the final OK.
+                assert_eq!(status, 0, "{name} {inputs}");
                 assert_eq!(
                     replay.last(),
                     format!("tc:{:x}:{:x}", wait.line(), code.0),

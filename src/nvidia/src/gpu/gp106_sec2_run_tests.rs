@@ -254,6 +254,10 @@ fn original_gp106_mapped_hs_runner_and_failure_prefixes() {
         assert_eq!(state.resources.running, case.status != 0);
         assert_eq!(state.resources.mapped, case.status != 0);
         assert_eq!(state.irq_restored, status == 0);
+        assert_eq!(
+            bus.registers[&(boot::BASE + 4)],
+            if status == 0 { 0x200 } else { 0 }
+        );
         let count = bus.events.len();
         assert_eq!(
             run(
@@ -282,12 +286,42 @@ fn original_gp106_mapped_hs_runner_and_failure_prefixes() {
                 &loader
             )
             .is_err());
-            assert_eq!(bus.events, expected[..fail], "case {index}, fail {fail}");
-            assert!(!state.irq_restored);
+            let failed = &expected[fail - 1];
+            let irq_restore = (String::from("w"), boot::BASE + 4, 0x200);
+            assert_eq!(
+                bus.events[..fail],
+                expected[..fail],
+                "case {index}, fail {fail}"
+            );
+            let restored = state.saved_irq.is_some() && *failed != irq_restore;
+            assert_eq!(state.irq_restored, restored);
+            if restored {
+                assert_eq!(bus.events[fail..], [irq_restore]);
+                assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+            } else {
+                assert_eq!(bus.events.len(), fail);
+            }
             // Once CPU start is attempted, an uncertain transport result
             // must keep running ownership until explicit halt recovery.
             if expected[fail - 1].0 == "w" && [0x87100, 0x87130].contains(&expected[fail - 1].1) {
                 assert!(state.resources.running);
+            }
+            if failed.0 == "unpin" {
+                assert!(state.resources.running && state.resources.pinned);
+                assert!(!state.resources.mapped);
+                let retry_at = bus.events.len();
+                assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+                assert!(!state.resources.running && !state.resources.instance);
+                assert!(state.irq_restored);
+                assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+                assert!(!bus.events[retry_at..]
+                    .iter()
+                    .any(|event| event.0 == "unmap"));
+            } else if state.saved_irq.is_some() && !restored {
+                // The restore itself failed after halt and retirement.
+                assert_eq!(state.finish(&mut bus), Ok(NvStatus(case.status)));
+                assert!(state.irq_restored);
+                assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
             }
             failure_count += 1;
         }
@@ -311,6 +345,23 @@ fn invalid_dma_index_never_submits_or_touches_registers() {
             &loader
         ),
         Err(Error::State)
+    );
+    assert!(!state.submitted);
+    assert!(bus.events.is_empty());
+    assert_eq!(
+        run(
+            &mut bus,
+            &mut state,
+            &mut control::ResetFields::default(),
+            control::ResetInputs {
+                enable_mask: 0,
+                ..inputs()
+            },
+            &mapping(),
+            &descriptor(),
+            &loader
+        ),
+        Err(Error::EnableMask)
     );
     assert!(!state.submitted);
     assert!(bus.events.is_empty());

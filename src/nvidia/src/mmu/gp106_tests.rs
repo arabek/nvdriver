@@ -363,8 +363,20 @@ fn compare_original_gp106_regions_and_heaps() {
                             alignment: hex(words[2]),
                             small_pages: words[3] != "0",
                         });
-                        let allocation = if words[4].starts_with('x') {
-                            assert!(actual.is_err(), "{line}");
+                        let allocation = if let Some(failure) = words[4].strip_prefix('x') {
+                            let (status, assertions) =
+                                failure.split_once('@').unwrap_or((failure, ""));
+                            let expected = match hex(status) {
+                                0 if !assertions.is_empty() => {
+                                    let first = assertions.split(',').next().unwrap();
+                                    p::Error::Asserted(hex(first) as u32)
+                                }
+                                0 => panic!("oracle failure lacks a status or assertion: {line}"),
+                                // NV_ERR_NO_MEMORY from the original framebuffer heap.
+                                0x51 => p::Error::NoSpace,
+                                status => p::Error::Status(status as u32),
+                            };
+                            assert_eq!(actual, Err(expected), "{line}");
                             None
                         } else {
                             let found = actual.unwrap();

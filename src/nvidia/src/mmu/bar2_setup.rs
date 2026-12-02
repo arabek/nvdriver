@@ -225,13 +225,15 @@ pub fn level_sizes(
     hidden_limit: u64,
 ) -> Result<LevelSizes, Error> {
     let page_aligned = |value: u64| value & (PAGE - 1) == 0;
-    if visible_limit == 0 || !page_aligned(visible_limit + 1) {
+    let visible_end = visible_limit.checked_add(1).ok_or(Error::Layout)?;
+    let hidden_end = hidden_limit.checked_add(1).ok_or(Error::Layout)?;
+    if visible_limit == 0 || !page_aligned(visible_end) {
         return Err(Error::Layout);
     }
     let hidden = hidden_limit != 0;
     if hidden
         && (!page_aligned(hidden_base)
-            || !page_aligned(hidden_limit.wrapping_add(1))
+            || !page_aligned(hidden_end)
             || hidden_limit <= hidden_base
             || hidden_base <= visible_limit)
     {
@@ -241,7 +243,7 @@ pub fn level_sizes(
     if va_limit >= SINGLE_DIRECTORY {
         return Err(Error::Unsupported);
     }
-    let contiguous = !hidden || visible_limit + 1 == hidden_base;
+    let contiguous = !hidden || visible_end == hidden_base;
     let mut directories = 0;
     for (shift, entry) in [(47u8, 8u64), (38, 8), (29, 8), (21, 16)] {
         let per = 1u64 << shift;
@@ -252,13 +254,7 @@ pub fn level_sizes(
                 + directory_bytes(0, visible_limit, shift, entry)
         };
     }
-    let span = visible_limit
-        + 1
-        + if hidden {
-            hidden_limit - hidden_base + 1
-        } else {
-            0
-        };
+    let span = visible_end + if hidden { hidden_end - hidden_base } else { 0 };
     let table_count = span.div_ceil(TABLE_SPAN);
     let (table_bytes, tables_bytes) = if span < TABLE_SPAN {
         let bytes = span.div_ceil(PAGE) * 8;
@@ -307,9 +303,8 @@ impl Plan {
     pub fn build(inputs: Inputs, pointer: FlushPointer) -> Result<Self, Error> {
         let i = inputs;
         let page_aligned = |value: u64| value & (PAGE - 1) == 0;
-        if i.visible_limit == 0
-            || !page_aligned(i.visible_limit + 1)
-            || !page_aligned(i.rm_aperture_limit.wrapping_add(1))
+        let rm_end = i.rm_aperture_limit.checked_add(1).ok_or(Error::Layout)?;
+        if !page_aligned(rm_end)
             || !page_aligned(i.reserved_base)
             || (pointer.present() && !page_aligned(i.flush_page))
             || !page_aligned(i.verify_page)

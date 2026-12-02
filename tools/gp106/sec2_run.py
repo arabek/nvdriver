@@ -172,7 +172,8 @@ def main():
         interrupt_managed=managed, cases=rows,
         scope='Complete mapped synchronous _nv028470rm, actual MC/reset/bind/loader/start/halt '
               'and outer restoration; VM create/map/unmap/unpin/destroy and backing release '
-              'are service fixtures. Native loader getter uses the retained firmware. '
+              'are service fixtures. A loader getter fixture supplies retained firmware bytes '
+              'to the native loader transfer. '
               'No GPU access or firmware execution.',
     ), indent=2) + '\n')
     print(f'GP106 SEC2 mapped runner: {len(rows)} original traces; interrupt_managed={managed}')

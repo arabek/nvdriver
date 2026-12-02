@@ -124,11 +124,16 @@ def main():
         assert result == 0, result
         unmap_events = list(o.state['events'])
         assert not any('diagnostic' in e for e in unmap_events), unmap_events
+        expected = {depth: bytearray([0xa5]) * 0x1000 for depth in descriptors.values()}
         for operation in unmap_events:
             if operation.startswith('clear '):
                 _, depth, offset, length = operation.split()
-                descriptor = next(d for d, n in descriptors.items() if n == int(depth, 16))
-                assert bytes(o.cpu.mem_read(buffers[descriptor] + int(offset, 16), int(length, 16))) == bytes(int(length, 16))
+                backing = expected[int(depth, 16)]
+                start, size = int(offset, 16), int(length, 16)
+                assert start + size <= len(backing), operation
+                backing[start:start + size] = bytes(size)
+        for descriptor, depth in descriptors.items():
+            assert o.cpu.mem_read(buffers[descriptor], 0x1000) == expected[depth], (pages, depth)
         assert o.d(levels[0][1] + 0x4c) == 1
         assert o.q(walker + 0x30) == levels[0][1]
         # Native root-format unpin spans one complete root entry (2^47).

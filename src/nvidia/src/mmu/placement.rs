@@ -631,8 +631,7 @@ pub fn split_internal_regions<const N: usize>(table: &mut RegionTable<N>) -> Res
         let region = table.regions[index];
         let size = region.limit.wrapping_add(1).wrapping_sub(region.base);
         if !region.reserved && region.reserved_bytes != 0 && region.reserved_bytes <= size {
-            table.regions[index].reserved_bytes = 0;
-            index = table.insert(Region {
+            let internal = table.insert(Region {
                 base: region
                     .limit
                     .wrapping_add(1)
@@ -641,6 +640,10 @@ pub fn split_internal_regions<const N: usize>(table: &mut RegionTable<N>) -> Res
                 lost_on_suspend: false,
                 ..region
             })?;
+            if internal != index {
+                table.regions[index].reserved_bytes = 0;
+            }
+            index = internal;
         }
         index += 1;
     }

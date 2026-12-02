@@ -216,7 +216,14 @@ def run_case(name, chip, case):
     inputs += [case["flush_page"], case["verify_page"]]
     case = {key: list(value) if isinstance(value, list) else value for key, value in case.items()}
     case["pages"] = list(pages)
+    bounded = name == "v100" or name == "layout" or case["fb_megabytes"] == 0x1800
+    if bounded:
+        fb_end = case["fb_megabytes"] << 20
+        for address in (case["flush_page"], case["verify_page"]):
+            assert address & 0xfff == 0 and 0 <= address <= fb_end - 0x1000, hex(address)
     relative = prepare(case, chip)
+    if bounded:
+        assert case["reserved_base"] + relative[2] <= fb_end, (name, case["reserved_base"], relative)
     status = H["call"]("_nv039592rm", H["GPU"], H["BUS"]) & 0xffffffff
     assert not H["state"]["continuations"]
     layout = (*relative, H["q"](H["BUS"] + 0x4620), H["q"](H["BUS"] + 0x4608),
@@ -270,23 +277,22 @@ def cases():
                        window_cache=0x17ff00000, reserved_base=0x17ffa0000,
                        visible_limit=0x1ffffff, rm_limit=0xffffff,
                        hidden_base=0x2000000, hidden_limit=0x2000fff,
-                       flush_page=0x17fdf7f000, verify_page=0x17fdf7e000)
+                       flush_page=0x17df7f000, verify_page=0x17df7e000)
     out.append(("gp106-6g", six))
-    out.append(("gp106-6g-hidden", dict(six, hidden_limit=0x15000fff)))
-    # The 256-table sweep needs the frozen "large" reservation point: a reserved
-    # base inside the last 6 GiB block is outside this fixture's page-level model
-    # and aborts identically under both chips (see the report's excluded_inputs).
+    out.append(("gp106-6g-hidden", dict(six, hidden_limit=0x15000fff,
+                                        reserved_base=0x17fe00000)))
+    # The 256-table sweep needs space for the full reservation below 6 GiB.
     out.append(("gp106-6g-large", dict(six, visible_limit=0x2fffff, rm_limit=0x2fffff,
                                        hidden_base=0x300000, hidden_limit=0x1fffffff,
-                                       reserved_base=0x7f0000000,
-                                       flush_page=0x7fdf7f000, verify_page=0x7fdf7e000)))
-    for base in (0x7fffa0000, 0x3ffe0e000):
+                                       reserved_base=0x17f000000)))
+    for base, megabytes in ((0x7fffa0000, 0x8000), (0x3ffe0e000, 0x4000)):
+        fb_end = megabytes << 20
         for hidden in ((0x400000, 0x400fff), (0x400000, 0xa00fff)):
             for window, cache in ((0x7fff0, 0x7fff00000), (0x0307ffe0, 0)):
-                megabytes = (0x8000, 0x4000)[(base + hidden[1]) % 2]
                 out.append(("layout", default_case(
                     reserved_base=base, hidden_base=hidden[0], hidden_limit=hidden[1],
-                    window_register=window, window_cache=cache, fb_megabytes=megabytes)))
+                    window_register=window, window_cache=cache, fb_megabytes=megabytes,
+                    flush_page=fb_end - 0x2081000, verify_page=fb_end - 0x2082000)))
     for base, hidden_limit in ((0x7fffa0000, 0x2000fff), (0x3ffe0e000, 0x2345fff),
                                (0x1f0000, 0x2200fff)):
         out.append(("default", default_case(reserved_base=base, visible_limit=0x1ffffff,
@@ -430,13 +436,13 @@ def main():
         "gp106_status_histogram": statuses,
         "excluded_inputs": [
             {
-                "inputs": "reserved_base=0x17f0000000 with visible_limit=0x2fffff and "
-                          "hidden_limit=0x1fffffff",
-                "outcome": "both chips abort inside the fixture's BAR2 translation "
-                           "(GV100 at offset 0x1fa000, GP106 at offset 0), so the case is "
-                           "not a chip difference and is left out of the oracle",
-                "replacement": "gp106-6g-large uses the frozen large-layout reservation "
-                               "point 0x7f0000000 with the 6 GiB framebuffer",
+                "inputs": "reserved_base=0x17f0000000 with a 6 GiB framebuffer, "
+                          "visible_limit=0x2fffff and hidden_limit=0x1fffffff",
+                "outcome": "the reservation starts above the framebuffer end (0x180000000). "
+                           "Both chips abort in the fixture's BAR2 translation "
+                           "(GV100 at offset 0x1fa000, GP106 at offset 0)",
+                "replacement": "gp106-6g-large uses reserved_base=0x17f000000 and "
+                               "completes on both chips",
             }
         ],
         "coverage_limits": [

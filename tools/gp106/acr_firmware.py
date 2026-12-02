@@ -76,6 +76,7 @@ def main():
                             payload=bytes(o.cpu.mem_read(o.q(address + 8), stored))))
     assert set(loader) == {0x12, 0x23}
     cached = (o.q(header_out), o.q(code_out))
+    header_out, code_out = o.allocate(8, 0xa5), o.allocate(8, 0x5a)
     assert o.call(loader_getter, o.GPU, o.SPACE, header_out, code_out) == 0
     assert (o.q(header_out), o.q(code_out)) == cached
 
@@ -85,7 +86,6 @@ def main():
     o.wq(o.GPU + 0x2120, o.PMUOBJ)
     output = Path('target/gp106-acr')
     output.mkdir(parents=True, exist_ok=True)
-    (output / 'layout.bin').write_bytes(decoded[0x18])
     (output / 'loader-header.bin').write_bytes(loader[0x12])
     (output / 'loader-code.bin').write_bytes(loader[0x23])
     for debug in (0, 1):
@@ -99,6 +99,7 @@ def main():
         assert o.call('_nv016965rm', o.GPU, o.FALCON, image, production, development, patch,
                       stack=(patch + 4, len(decoded[0x39]), 1, 0, 0, 0)) == 0
         (output / f'image-{debug}.bin').write_bytes(o.cpu.mem_read(image, len(decoded[0x23])))
+    (output / 'layout.bin').write_bytes(decoded[0x18])
     assert not [event for event in o.state['events'] if event.startswith('A:')]
 
     ls_records, ls_signatures = collect_ls(o, canonical)

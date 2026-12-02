@@ -61,7 +61,9 @@ case "${1:-}" in
         cargo test -p nv-rs-core --lib mmu::gp106_sec2:: -- --include-ignored
         ;;
     hs-wpr)
-        if [ ! -f target/gp106-acr/layout.bin ]; then
+        if [ ! -f target/gp106-acr/layout.bin ] ||
+           [ ! -f target/gp106-acr/image-0.bin ] ||
+           [ ! -f target/gp106-acr/image-1.bin ]; then
             "${REA_PYTHON:-python3}" tools/gp106/acr_firmware.py
         fi
         "${REA_PYTHON:-python3}" tools/gp106/hs_wpr.py
@@ -112,7 +114,8 @@ case "${1:-}" in
         NV_RS_GP106_BAR2_ORACLE="${NV_RS_GP106_BAR2_ORACLE:-target/gp106-bar2/original-bar2-setup.txt}" \
             cargo test -p nv-rs-core --lib mmu::bar2_setup:: -- --include-ignored \
                 --skip reproduce_physical_v100_transcript \
-                --skip compare_original_bar2_setup
+                --skip compare_original_bar2_setup --nocapture
+        cargo test -p nv-rs-core --lib mmu::gp106_bar2_tables::
         ;;
     pte-policy)
         "${REA_PYTHON:-python3}" tools/gp106/pte_policy.py

@@ -52,9 +52,9 @@ pub enum State {
     Failed,
 }
 impl State {
-    /// The PCI BAR2 mapping or the bound space is still owned.
+    /// The owner retains the backing until teardown completes.
     pub const fn retained(self) -> bool {
-        matches!(self, Self::Mapped | Self::Bound)
+        !matches!(self, Self::Unmapped)
     }
     pub const fn bound(self) -> bool {
         matches!(self, Self::Bound)
@@ -227,16 +227,29 @@ pub enum FifoRootPolicy {
     FifoPresent,
 }
 
-/// One live BAR2 mapping of a page-table page.
+/// One BAR2 slot, including offsets with an uncertain PTE or translation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Slot {
-    /// BAR2 offset the page is mapped at, once `map` succeeded.
-    offset: Option<u32>,
+enum Slot {
+    #[default]
+    Empty,
+    PendingMap(u32),
+    Mapped(u32),
+    PendingUnmap(u32),
+}
+impl Slot {
+    const fn owned_offset(self) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::PendingMap(offset) | Self::Mapped(offset) | Self::PendingUnmap(offset) => {
+                Some(offset)
+            }
+        }
+    }
 }
 
 /// Persistent BAR2 slot assignments across split `unmap` / `unpin` calls and
-/// retries, so a live PTE installed in one phase is always unmapped in the
-/// next rather than silently leaked when a temporary `Bar2Tables` drops.
+/// retries. Pending slots keep ownership of their offsets until either
+/// publication or removal completes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bar2Slots {
     entries: [Slot; SLOTS],
@@ -244,14 +257,17 @@ pub struct Bar2Slots {
 impl Bar2Slots {
     pub const fn empty() -> Self {
         Self {
-            entries: [Slot { offset: None }; SLOTS],
+            entries: [Slot::Empty; SLOTS],
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.iter().all(|slot| slot.offset.is_none())
+        self.entries.iter().all(|slot| *slot == Slot::Empty)
     }
     pub fn offset(&self, index: usize) -> Option<u32> {
-        self.entries.get(index).and_then(|slot| slot.offset)
+        match self.entries.get(index) {
+            Some(Slot::Mapped(offset)) => Some(*offset),
+            _ => None,
+        }
     }
 }
 
@@ -280,7 +296,7 @@ pub struct Bar2Tables<'a, I: bar2_setup::Io> {
     mapping: Mapping,
     binding: Binding,
     base: u32,
-    slots: [Slot; SLOTS],
+    slots: Bar2Slots,
     fifo: FifoRootPolicy,
 }
 impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
@@ -314,7 +330,7 @@ impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         for (index, slot) in slots.entries.iter().enumerate() {
-            let Some(offset) = slot.offset else {
+            let Some(offset) = slot.owned_offset() else {
                 continue;
             };
             if offset & 0xfff != 0
@@ -322,7 +338,7 @@ impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
                 || u64::from(offset) + PAGE > upper
                 || slots.entries[..index]
                     .iter()
-                    .any(|other| other.offset == Some(offset))
+                    .any(|other| other.owned_offset() == Some(offset))
             {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
@@ -333,22 +349,18 @@ impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
             mapping,
             binding,
             base: bar2_base,
-            slots: slots.entries,
+            slots,
             fifo: FifoRootPolicy::Unsupported,
         })
     }
     /// Snapshot the currently live BAR2 slot mappings so the caller can hand
     /// them to the next phase or keep them across a retry.
     pub const fn slots(&self) -> Bar2Slots {
-        Bar2Slots {
-            entries: self.slots,
-        }
+        self.slots
     }
     /// Consume the adapter and return its live BAR2 slot mappings.
     pub const fn into_slots(self) -> Bar2Slots {
-        Bar2Slots {
-            entries: self.slots,
-        }
+        self.slots
     }
     /// The space can be bound after construction (the owner activates later).
     pub fn rebind(&mut self, binding: Binding) {
@@ -365,7 +377,7 @@ impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
         self.fifo
     }
     pub fn offset(&self, index: usize) -> Option<u32> {
-        self.slots.get(index).and_then(|slot| slot.offset)
+        self.slots.offset(index)
     }
     fn bound(&self) -> Result<(), NvStatus> {
         if self.binding == Binding::Bound {
@@ -379,15 +391,15 @@ impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
     fn lowest_free(&self) -> u32 {
         let mut offset = self.base;
         loop {
-            let clash = self.slots.iter().find_map(|slot| {
-                let start = slot.offset?;
-                (offset < start + PAGE as u32 && start < offset + PAGE as u32)
-                    .then_some(start + PAGE as u32)
-            });
-            match clash {
-                Some(end) => offset = end,
-                None => return offset,
+            if self
+                .slots
+                .entries
+                .iter()
+                .all(|slot| slot.owned_offset() != Some(offset))
+            {
+                return offset;
             }
+            offset += PAGE as u32;
         }
     }
     /// Entries of one page: the PTE for the framebuffer page, or sparse when
@@ -411,21 +423,21 @@ impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
         bar2_setup::flush_page_read(self.io, self.plan).map_err(status)?;
         bar2_setup::invalidate_bar(self.io, self.plan).map_err(status)
     }
-    /// Map one page-table page and return its BAR2 offset. Idempotent.
+    /// Map one page-table page and return its published BAR2 offset.
+    /// Retry a pending map or unmap by rewriting and invalidating that slot.
     pub fn map(&mut self, index: usize) -> Result<u32, NvStatus> {
         self.bound()?;
-        if index >= SLOTS {
+        let Some(slot) = self.slots.entries.get(index).copied() else {
             return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        if let Some(offset) = self.slots[index].offset {
+        };
+        if let Slot::Mapped(offset) = slot {
             return Ok(offset);
         }
         let address = self.mapping.address(index);
-        let offset = self.lowest_free();
+        let offset = slot.owned_offset().unwrap_or_else(|| self.lowest_free());
+        self.slots.entries[index] = Slot::PendingMap(offset);
         self.entries(offset, Some(address), PAGE)?;
-        self.slots[index] = Slot {
-            offset: Some(offset),
-        };
+        self.slots.entries[index] = Slot::Mapped(offset);
         Ok(offset)
     }
     /// Write zero bytes into `[offset, offset + bytes)` of the mapped page.
@@ -457,14 +469,15 @@ impl<'a, I: bar2_setup::Io> Bar2Tables<'a, I> {
     /// Release one mapping: sparse entries, flush, flush read, invalidate.
     pub fn unmap(&mut self, index: usize) -> Result<(), NvStatus> {
         self.bound()?;
-        let Some(slot) = self.slots.get(index).copied() else {
+        let Some(slot) = self.slots.entries.get(index).copied() else {
             return Err(NvStatus::INVALID_ARGUMENT);
         };
-        let Some(offset) = slot.offset else {
+        let Some(offset) = slot.owned_offset() else {
             return Ok(());
         };
+        self.slots.entries[index] = Slot::PendingUnmap(offset);
         self.entries(offset, None, PAGE)?;
-        self.slots[index] = Slot { offset: None };
+        self.slots.entries[index] = Slot::Empty;
         Ok(())
     }
 }

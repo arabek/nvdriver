@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Selected GP106 CPU-only PF/architecture constructors in private Unicorn RAM."""
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -25,6 +26,9 @@ def normalize(image, root):
     return result
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--write', action='store_true', help='update the tracked GP106 metadata')
+    args = parser.parse_args()
     o.TEMPLATE = o.build_template(0x20, 0x136000a1, 0x136a1000)
     o.reset(dict(registers={}, registry={}, sizes={}))
     gpu = o.allocate(0x40000)
@@ -47,9 +51,17 @@ def main():
         kind = 'Gpu' if gpu <= value < gpu + 0x6e70 else 'Constant'
         value = value - gpu if kind == 'Gpu' else canonical(value)
         lines.append(f'Store{{offset:{at},width:{width},value:Value::{kind}({value})}},')
-    Path('src/nvidia/src/gpu/gp106_pf_metadata.rs').write_text(
+    output = Path('target/gp106-pf-cpu')
+    output.mkdir(parents=True, exist_ok=True)
+    generated = output / 'gp106_pf_metadata.rs'
+    generated.write_text(
         '// Original005722/005825; GP106 arch13/impl6, physical PF runtime3.\n'
         '#[rustfmt::skip]\nconst GP106_PF_METADATA: &[Store] = &[\n' + '\n'.join(lines) + '\n];\n')
+    tracked = Path('src/nvidia/src/gpu/gp106_pf_metadata.rs')
+    if args.write:
+        tracked.write_bytes(generated.read_bytes())
+    elif not tracked.is_file() or tracked.read_bytes() != generated.read_bytes():
+        sys.exit(f'{tracked} differs from {generated}; review the difference or regenerate with --write')
     state = {}
     def allocate(args):
         index = state['allocations']
@@ -60,8 +72,6 @@ def main():
         state['next'] += (args[0] + 15) & ~15
         return result
     o.install(o.by_name['_nv052687rm'], allocate, replace=True)
-    output = Path('target/gp106-pf-cpu')
-    output.mkdir(parents=True, exist_ok=True)
     cases = []
     for case in range(8):
         fill = 0xa5 if case < 4 else 0

@@ -17,9 +17,18 @@ pub trait Services: control::Retire {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     State,
+    EnableMask,
     Service(NvStatus),
     Executed(NvStatus),
     Loader(boot::Error),
+}
+impl From<control::ResetError> for Error {
+    fn from(error: control::ResetError) -> Self {
+        match error {
+            control::ResetError::EnableMask => Self::EnableMask,
+            control::ResetError::Service(status) => Self::Service(status),
+        }
+    }
 }
 impl From<NvStatus> for Error {
     fn from(status: NvStatus) -> Self {
@@ -57,6 +66,46 @@ impl State {
             completion: None,
         }
     }
+
+    /// Restore the saved DMA-index interrupt mask. A failed write leaves the
+    /// saved value available for another attempt.
+    pub fn restore_irq<I: control::Io>(&mut self, io: &mut I) -> Result<(), Error> {
+        if let Some(saved) = self.saved_irq
+            && !self.irq_restored
+        {
+            io.write32(boot::BASE + 4, saved)?;
+            self.irq_restored = true;
+        }
+        Ok(())
+    }
+
+    /// Retry a submitted halt/teardown and restore the interrupt mask again,
+    /// including when an earlier attempt retired only some of the resources.
+    pub fn finish<I: control::Retire>(&mut self, io: &mut I) -> Result<NvStatus, Error> {
+        if !self.resources.running {
+            let status = self.completion.ok_or(Error::State)?;
+            self.restore_irq(io)?;
+            return Ok(status);
+        }
+        self.irq_restored = false;
+        let outcome = self.poll_and_retire(io);
+        self.restore_after(io, outcome)
+    }
+
+    fn poll_and_retire<I: control::Retire>(&mut self, io: &mut I) -> Result<NvStatus, Error> {
+        let status = control::finish(io, &mut self.resources)?;
+        self.completion = Some(status);
+        Ok(status)
+    }
+
+    fn restore_after<I: control::Io>(
+        &mut self,
+        io: &mut I,
+        outcome: Result<NvStatus, Error>,
+    ) -> Result<NvStatus, Error> {
+        let restored = self.restore_irq(io);
+        outcome.and_then(|status| restored.map(|()| status))
+    }
 }
 impl Default for State {
     fn default() -> Self {
@@ -84,6 +133,8 @@ fn prepare_mc<I: control::Io>(io: &mut I) -> Result<(), NvStatus> {
 /// Executed bind/scrub statuses retain their original void-call semantics and
 /// are recorded. Nonzero halt status retains all VM resources and is returned
 /// after restoring the saved DMA-index register, as in the native runner.
+/// The native create/map status exits leave the mask cleared. A provider
+/// failure after saving the mask attempts restoration before returning.
 pub fn run<I: Services>(
     io: &mut I,
     state: &mut State,
@@ -106,6 +157,7 @@ pub fn run<I: Services>(
     if fields.word_582 as u8 != 0 {
         return Err(Error::Executed(NvStatus(0x63)));
     }
+    inputs.validate()?;
     state.submitted = true;
     prepare_mc(io)?;
     for (index, enable) in [true, false, true].into_iter().enumerate() {
@@ -113,32 +165,32 @@ pub fn run<I: Services>(
     }
     io.delay_us(1)?;
     io.write32(boot::BASE + 0x14, u32::MAX)?;
-    let saved = io.read32(boot::BASE + 4)?;
-    state.saved_irq = Some(saved);
-    io.write32(boot::BASE + 4, 0)?;
-    let status = io.create_space()?;
-    if status != NvStatus::OK {
-        return Err(Error::Executed(status));
+    state.saved_irq = Some(io.read32(boot::BASE + 4)?);
+    let outcome = (|| {
+        io.write32(boot::BASE + 4, 0)?;
+        let status = io.create_space()?;
+        if status != NvStatus::OK {
+            return Err(Error::Executed(status));
+        }
+        state.resources.instance = true;
+        state.resources.space = true;
+        state.resources.pinned = true;
+        let status = io.map_image()?;
+        if status != NvStatus::OK {
+            return Err(Error::Executed(status));
+        }
+        state.resources.mapped = true;
+        state.binding = Some(control::bind(io, mapping, false)?);
+        loader.load(io, descriptor).map_err(Error::Loader)?;
+        // Keep ownership when the result of issuing CPU start is uncertain.
+        state.resources.running = true;
+        boot::start(io).map_err(Error::Loader)?;
+        state.poll_and_retire(io)
+    })();
+    if matches!(outcome, Err(Error::Executed(_))) {
+        return outcome;
     }
-    state.resources.instance = true;
-    state.resources.space = true;
-    state.resources.pinned = true;
-    let status = io.map_image()?;
-    if status != NvStatus::OK {
-        return Err(Error::Executed(status));
-    }
-    state.resources.mapped = true;
-    state.binding = Some(control::bind(io, mapping, false)?);
-    loader.load(io, descriptor).map_err(Error::Loader)?;
-    // A failed write service may already have issued CPU start. Retain the
-    // running ownership before entering that service, including its read.
-    state.resources.running = true;
-    boot::start(io).map_err(Error::Loader)?;
-    let status = control::finish(io, &mut state.resources)?;
-    state.completion = Some(status);
-    io.write32(boot::BASE + 4, saved)?;
-    state.irq_restored = true;
-    Ok(status)
+    state.restore_after(io, outcome)
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@ struct Model {
     log: Vec<(char, u32, u32)>,
     stores: usize,
     fail_at: Option<usize>,
+    fail_flush: bool,
+    wait_status: NvStatus,
 }
 impl Model {
     fn new() -> Self {
@@ -30,6 +32,8 @@ impl Model {
             log: Vec::new(),
             stores: 0,
             fail_at: None,
+            fail_flush: false,
+            wait_status: NvStatus::OK,
         }
     }
     fn words(&self, offset: u32, count: u32) -> Vec<u32> {
@@ -74,6 +78,9 @@ impl bar2_setup::Io for Model {
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == 0x70000 && core::mem::take(&mut self.fail_flush) {
+            return Err(INVALID_STATE);
+        }
         match offset {
             0x1700 => self.window = value,
             0x1714 => {}
@@ -103,7 +110,7 @@ impl bar2_setup::Io for Model {
     }
     fn timeout_start(&mut self, _wait: bar2_setup::Wait) {}
     fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        NvStatus::OK
+        self.wait_status
     }
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
@@ -206,6 +213,11 @@ fn reservation_takes_two_tokens_and_refuses_release_while_retained() {
     assert_eq!(reservation.state(), State::Mapped);
     reservation.set_state(State::Bound);
     assert_eq!(reservation.release(&mut heap), Err(INVALID_STATE));
+    reservation.set_state(State::Failed);
+    let before = heap.free_ranges().to_vec();
+    assert_eq!(reservation.release(&mut heap), Err(INVALID_STATE));
+    assert_eq!(heap.free_ranges(), before);
+    assert!(reservation.reserved().is_some() && reservation.verify().is_some());
     reservation.set_state(State::Unmapped);
     reservation.release(&mut heap).unwrap();
     assert!(reservation.reserved().is_none() && reservation.verify().is_none());
@@ -224,6 +236,108 @@ fn an_input_set_the_chip_cannot_use_is_refused_without_keeping_tokens() {
     };
     assert!(Reservation::allocate(&mut heap, bad).is_err());
     assert_eq!(heap.free_ranges(), &before[..]);
+}
+
+#[test]
+fn overflowing_aperture_limits_are_rejected_before_reserving() {
+    assert_eq!(
+        bar2_setup::level_sizes(u64::MAX, 0, 0),
+        Err(bar2_setup::Error::Layout)
+    );
+    assert_eq!(
+        bar2_setup::level_sizes(0x1ff_ffff, 0x200_0000, u64::MAX),
+        Err(bar2_setup::Error::Layout)
+    );
+    let mut heap = heap();
+    let before = heap.free_ranges().to_vec();
+    let oversized = Inputs {
+        visible_limit: u64::MAX,
+        ..inputs()
+    };
+    assert!(matches!(
+        Reservation::allocate(&mut heap, oversized),
+        Err(NvStatus::INVALID_ARGUMENT)
+    ));
+    assert_eq!(heap.free_ranges(), before);
+}
+
+#[test]
+fn a_failed_publication_keeps_its_offset_for_map_or_unmap() {
+    let (_heap, reservation) = reservation();
+    let plan = reservation.plan();
+    let pte = plan.entry_offset(u64::from(BASE)).unwrap();
+    let mapped = bar2_setup::page_entry(mapping().address(5)).unwrap();
+    for remove_pending in [false, true] {
+        let mut model = Model::new();
+        model.fail_flush = true;
+        let slots = {
+            let mut tables =
+                Bar2Tables::new(&mut model, plan, mapping(), Binding::Bound, BASE).unwrap();
+            assert_eq!(tables.map(5), Err(INVALID_STATE));
+            assert_eq!(tables.offset(5), None);
+            assert!(!tables.slots().is_empty());
+            tables.into_slots()
+        };
+        assert_eq!(model.entry(pte), mapped);
+        let mut tables =
+            Bar2Tables::with_slots(&mut model, plan, mapping(), Binding::Bound, BASE, slots)
+                .unwrap();
+        assert_eq!(tables.map(4), Ok(BASE + 0x1000));
+        if remove_pending {
+            tables.unmap(5).unwrap();
+            assert_eq!(tables.offset(5), None);
+            assert_eq!(model.entry(pte), bar2_setup::SPARSE_PTE);
+        } else {
+            assert_eq!(tables.map(5), Ok(BASE));
+            assert_eq!(tables.offset(5), Some(BASE));
+            assert_eq!(model.entry(pte), mapped);
+            assert_eq!(model.count('w', 0x10_0cbc, 0x8000_0005), 2);
+        }
+    }
+}
+
+#[test]
+fn clear_republishes_a_slot_after_its_sparse_pte_fails_invalidation() {
+    let (_heap, reservation) = reservation();
+    let plan = reservation.plan();
+    let pte = plan.entry_offset(u64::from(BASE)).unwrap();
+    let mut model = Model::new();
+    let slots = {
+        let mut tables =
+            Bar2Tables::new(&mut model, plan, mapping(), Binding::Bound, BASE).unwrap();
+        assert_eq!(tables.map(5), Ok(BASE));
+        tables.into_slots()
+    };
+    model.mmu.push_back(0);
+    model.wait_status = bar2_setup::TIMEOUT;
+    let slots = {
+        let mut tables =
+            Bar2Tables::with_slots(&mut model, plan, mapping(), Binding::Bound, BASE, slots)
+                .unwrap();
+        assert_eq!(tables.unmap(5), Err(bar2_setup::TIMEOUT));
+        assert_eq!(tables.offset(5), None);
+        assert!(!tables.slots().is_empty());
+        tables.into_slots()
+    };
+    assert_eq!(model.entry(pte), bar2_setup::SPARSE_PTE);
+    let retry = model.log.len();
+    let mut tables =
+        Bar2Tables::with_slots(&mut model, plan, mapping(), Binding::Bound, BASE, slots).unwrap();
+    tables.clear_range(5, 8, 4).unwrap();
+    assert_eq!(tables.offset(5), Some(BASE));
+    let mapped = bar2_setup::page_entry(mapping().address(5)).unwrap();
+    assert_eq!(model.entry(pte), mapped);
+    let log = &model.log[retry..];
+    assert_eq!(log[0], ('W', pte, mapped as u32));
+    let invalidate = log
+        .iter()
+        .position(|entry| *entry == ('w', 0x10_0cbc, 0x8000_0005))
+        .unwrap();
+    let clear = log
+        .iter()
+        .position(|entry| *entry == ('W', BASE + 8, 0))
+        .unwrap();
+    assert!(invalidate < clear);
 }
 
 #[test]
@@ -499,22 +613,28 @@ fn walker_runs_its_nine_steps_through_bar2() {
     assert_eq!(model.count('w', 0x70000, 1), 14);
     // The order of the walker: PT cleared at its low words, dual PD0 cleared
     // as 16 bytes at offset 0, then the release chain from PT up to PD2.
-    let stores = model.stores();
-    assert!(stores.len() > 20);
-    // The clear of the image table covers the whole entry range of the image.
-    let image_entries = (0x1000u64).div_ceil(4096) * 8;
-    assert_eq!(image_entries, 8);
+    let pt_clear: Vec<_> = model
+        .log
+        .split(|&(kind, _, _)| kind == 'c')
+        .nth(1)
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|&(kind, _, _)| kind == 'W')
+        .collect();
+    assert_eq!(pt_clear, [('W', BASE + 8, 0), ('W', BASE + 12, 0)]);
 }
 
 #[test]
 fn a_failed_step_keeps_progress_and_the_retry_finishes() {
     let mut finished = 0;
+    let mut recovered_pt = false;
     for fail_at in 1..=40 {
         let (_heap, reservation) = reservation();
         let mut model = Model::new();
         model.fail_at = Some(fail_at);
         let mut removal = Removal::new();
-        let outcome = {
+        let (outcome, slots) = {
             let mut tables = Bar2Tables::new(
                 &mut model,
                 reservation.plan(),
@@ -523,27 +643,47 @@ fn a_failed_step_keeps_progress_and_the_retry_finishes() {
                 BASE,
             )
             .unwrap();
-            removal.unmap(&mapping(), &mut tables)
+            let outcome = removal.unmap(&mapping(), &mut tables);
+            (outcome, tables.into_slots())
         };
         if outcome.is_err() {
             assert!(!removal.unmapped(), "stopped before the last step");
             model.fail_at = None;
-            let mut tables = Bar2Tables::new(
+            let pt_entry = reservation.plan().entry_offset(u64::from(BASE)).unwrap();
+            let mapped = bar2_setup::page_entry(mapping().address(5)).unwrap();
+            let first_sparse_failed = model.entry(pt_entry) == mapped
+                && model.log.last() == Some(&('X', pt_entry, bar2_setup::SPARSE_PTE as u32));
+            let retry_at = model.log.len();
+            let mut tables = Bar2Tables::with_slots(
                 &mut model,
                 reservation.plan(),
                 mapping(),
                 Binding::Bound,
                 BASE,
+                slots,
             )
             .unwrap();
             removal.unmap(&mapping(), &mut tables).unwrap();
             assert!(removal.unmapped());
+            if first_sparse_failed {
+                // Later steps may reuse the offset. The retry retires its
+                // original PTE before doing any more work.
+                assert_eq!(
+                    model.log[retry_at..retry_at + 2],
+                    [
+                        ('W', pt_entry, bar2_setup::SPARSE_PTE as u32),
+                        ('W', pt_entry + 4, (bar2_setup::SPARSE_PTE >> 32) as u32),
+                    ]
+                );
+                recovered_pt = true;
+            }
             finished += 1;
         } else {
             assert!(removal.unmapped());
         }
     }
     assert!(finished >= 30, "{finished} injected failures were retried");
+    assert!(recovered_pt, "retried the first sparse store for the PT");
 }
 
 #[test]

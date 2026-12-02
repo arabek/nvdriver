@@ -99,6 +99,24 @@ pub struct ResetInputs {
     pub boot0: u32,
     pub interrupt_managed: bool, // Falcon+3a6
 }
+impl ResetInputs {
+    pub(super) fn validate(self) -> Result<(), ResetError> {
+        if self.enable_mask.count_ones() != 1 {
+            return Err(ResetError::EnableMask);
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetError {
+    EnableMask,
+    Service(NvStatus),
+}
+impl From<NvStatus> for ResetError {
+    fn from(status: NvStatus) -> Self {
+        Self::Service(status)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResetStatus {
     pub interface_scrub: Option<NvStatus>,
@@ -141,11 +159,9 @@ pub fn reset<I: Io>(
     fields: &mut ResetFields,
     inputs: ResetInputs,
     enable: bool,
-) -> Result<ResetStatus, NvStatus> {
+) -> Result<ResetStatus, ResetError> {
+    inputs.validate()?;
     let mask = inputs.enable_mask;
-    if mask.count_ones() != 1 {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
     let mut result = ResetStatus {
         interface_scrub: None,
         engine_scrub: None,
@@ -188,7 +204,8 @@ pub fn reset<I: Io>(
 }
 
 /// _nv028782rm with the HS runner's default duration and flags. A halt read
-/// precedes the timeout check; nonzero non-timeout statuses persist to return.
+/// precedes the timeout check. Return the last timer status, or OK when
+/// the first read finds HALTED. TIMEOUT ends the loop immediately.
 pub fn wait_halt<I: Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
     let mut timer = io.timeout_start()?;
     let mut status = NvStatus::OK;
@@ -220,9 +237,8 @@ pub struct RunState {
     pub instance: bool,
 }
 /// _nv028781rm's single-mapping path with successful teardown services.
-/// Any nonzero halt status retains all resources, including when CPUCTL
-/// eventually reported HALTED after a nonzero timer status. Completed service
-/// stages are tracked separately so recovery need not repeat their releases.
+/// A nonzero final halt status retains all resources. Completed service
+/// stages are tracked separately so recovery can resume at the failed release.
 pub fn finish<I: Retire>(io: &mut I, state: &mut RunState) -> Result<NvStatus, NvStatus> {
     if !state.running {
         return Ok(NvStatus::OK);

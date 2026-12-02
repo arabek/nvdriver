@@ -32,9 +32,10 @@ def main():
 
     def check(a):
         assert a[2] == 0x76
+        status = state['statuses'][min(state['checks'], len(state['statuses']) - 1)]
         state['checks'] += 1
-        o.emit(f'c 76 {state["status"]:x}')
-        return state['status']
+        o.emit(f'c 76 {status:x}')
+        return status
 
     def unmap(a):
         assert (a[2], a[3], a[4]) == (space, 0x1000, image)
@@ -63,9 +64,10 @@ def main():
     output = Path('target/gp106-sec2-halt')
     output.mkdir(parents=True, exist_ok=True)
     rows = []
-    for running, halt_after, status in ((True, 0, 0), (True, 2, 0),
-                                       (True, 3, 0x65), (True, 2, 7), (False, 0, 0)):
-        state.update(checks=0, halt_after=halt_after, status=status)
+    for running, halt_after, statuses in ((True, 0, (0,)), (True, 2, (0,)),
+                                         (True, 3, (0x65,)), (True, 2, (7,)),
+                                         (False, 0, (0,)), (True, 2, (7, 0))):
+        state.update(checks=0, halt_after=halt_after, statuses=statuses)
         o.wb(o.FALCON + 0x3b1, int(running))
         o.wb(o.FALCON + 0x628, 1)
         o.wq(o.FALCON + 0x630, 0x1000)
@@ -77,10 +79,11 @@ def main():
         events = o.state['events']
         index = len(rows)
         (output / f'halt-{index}.txt').write_text('\n'.join(events) + ('\n' if events else ''))
-        rows.append(dict(running=running, halt_after=halt_after, check_status=status,
+        rows.append(dict(running=running, halt_after=halt_after, check_statuses=statuses,
                          result=result, events=len(events),
                          retained=bool(o.q(o.FALCON + 0x618)),
                          running_after=bool(o.cpu.mem_read(o.FALCON + 0x3b1, 1)[0])))
+    assert rows[-1]['result'] == 0 and not rows[-1]['retained'] and not rows[-1]['running_after']
     Path('target/gp106-reports').mkdir(parents=True, exist_ok=True)
     Path('target/gp106-reports/gp106-sec2-halt-original.json').write_text(json.dumps(dict(
         original_sha256=o.DIGEST, evidence='E: original GP106 instructions under Unicorn',

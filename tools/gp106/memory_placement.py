@@ -25,6 +25,11 @@ def main():
     parser.add_argument("--report", type=Path,
                         default=Path("target/gp106-reports/gp106-memory-placement-original.json"))
     args = parser.parse_args()
+    hidden_path = args.output.with_name("hidden.txt")
+    extra_path = args.output.with_name("dram-extra.txt")
+    paths = [args.output, hidden_path, extra_path, args.report]
+    if len({path.resolve() for path in paths}) != len(paths):
+        parser.error("placement, hidden, DRAM and report paths must be distinct")
     # GP106 architecture 0x130, implementation 6. _nv030179rm and _nv030823rm
     # must themselves select HAL 0x20; build_template asserts that selection.
     o.TEMPLATE = o.build_template(0x20, 0x136000a1, 0x136a1000)
@@ -90,7 +95,12 @@ def main():
                     allocation_trace.append(f"f:{index:x}")
                 else:
                     size, alignment, small = operation
+                    mark = len(o.state["events"])
                     descriptor, address = o.allocation(size, alignment, 0, small)
+                    assertions = [event[2:] for event in o.state["events"][mark:]
+                                  if event.startswith("A:")]
+                    if assertions:
+                        address += "@" + ",".join(assertions)
                     held.append(descriptor)
                     allocation_trace.append(f"a:{size:x}:{alignment:x}:{small:x}:{address}")
         lines.append(" ".join(f"{value:x}" for value in inputs) + ";" +
@@ -128,9 +138,7 @@ def main():
     oracle = "\n".join(lines) + "\n"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(oracle)
-    hidden_path = args.output.with_name("hidden.txt")
     hidden_path.write_text("\n".join(hidden) + "\n")
-    extra_path = args.output.with_name("dram-extra.txt")
     extra_path.write_text("\n".join(extras) + "\n")
     report = {
         "original_sha256": o.DIGEST, "chip_hal": "0x20", "rm_hal": 2,

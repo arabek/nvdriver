@@ -27,7 +27,9 @@ done
 
 The checks generate fixtures and firmware-derived data under `target/`. JSON
 summaries from the original-instruction checks are under
-`target/gp106-reports/`.
+`target/gp106-reports/`. The PF CPU check compares generated metadata with
+the tracked Rust file before compiling. To regenerate the tracked metadata
+explicitly, run `target/rea-python/bin/python tools/gp106/pf_cpu.py --write`.
 
 ## Validation results
 
@@ -36,10 +38,11 @@ Rust `1.100.0` and Unicorn `2.1.2`.
 
 | Validation | Result |
 | --- | --- |
-| Rust workspace | 1,030 passed |
-| GP106 offline groups [E] | 18/18 groups, 68 Rust tests passed, including all 26 opt-in comparisons added by the core change |
-| GP106 placement and BAR2 [E] | 1,296 and 113 original-instruction cases, respectively |
+| Rust workspace | 1,034 passed, 150 opt-in tests ignored |
+| GP106 offline groups [E] | 18/18 groups, 87 Rust tests passed, including all 26 GP106 opt-in comparisons |
+| GP106 placement and BAR2 [E] | 1,296 placement cases and 113 BAR2 cases. BAR2 replay matched 97 complete traces and 16 stopping prefixes over 1,122,188 accesses |
 | Shared GV100 placement oracle [E] | 11,427 original-instruction cases compared successfully |
+| Kernel Rust object | 14/14 static checks passed, IBT enforced, 222 data relocations to code, 1,000-byte maximum stack frame |
 | Production kernel module | 18/18 module checks passed, IBT enforced, 0 unsupported GOT relocations, 1,000-byte maximum stack frame |
 | QEMU/KVM EDU | Both normal and IOMMU configurations passed, with two validated guest results each |
 | Project validation | All 32 offline stages listed in `tools/validate_all.sh` passed when run individually |
@@ -52,6 +55,19 @@ The chip selection regression passed 12 BAR2 tests, including comparisons
 against 113 GP106 and 175 GV100 original-instruction cases. It also passed
 five GPU architecture and physical-function constructor tests, the constructor
 code-generation audit, and all 18 production module checks.
+
+## SEC2 failure behavior
+
+The native halt wait `_nv028782rm+0x49` replaces the saved timer status after
+each poll. With CPUCTL reads `0, 0, 0x10` and timer statuses `7, 0`, the
+original returns OK and `_nv028781rm` retires the mapping and VM resources.
+The control oracle replays this sequence. A nonzero final status retains the
+resources.
+
+The mapped runner preserves the original create and map status exits, which
+leave the DMA-index interrupt mask cleared. A Rust provider error after the
+mask has been saved triggers restoration. The runner's teardown retry
+resumes from the retained resource state and restores the mask after the retry.
 
 ## Evidence boundary
 

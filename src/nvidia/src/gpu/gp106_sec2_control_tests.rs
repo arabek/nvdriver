@@ -15,7 +15,7 @@ enum Mode {
     },
     Halt {
         delay: u32,
-        status: NvStatus,
+        statuses: [NvStatus; 2],
     },
 }
 struct Bus {
@@ -25,6 +25,7 @@ struct Bus {
     wait: u32,
     checks: u32,
     fail: Option<usize>,
+    fail_status: NvStatus,
 }
 impl Bus {
     fn new(mode: Mode) -> Self {
@@ -35,12 +36,13 @@ impl Bus {
             wait: 0,
             checks: 0,
             fail: None,
+            fail_status: NvStatus(0x40),
         }
     }
     fn event(&mut self, kind: &str, address: u32, value: u32) -> Result<(), NvStatus> {
         self.events.push((kind.into(), address, value));
         if self.fail == Some(self.events.len()) {
-            Err(NvStatus(0x40))
+            Err(self.fail_status)
         } else {
             Ok(())
         }
@@ -119,7 +121,7 @@ impl Io for Bus {
                     NvStatus::OK
                 }
             }
-            Mode::Halt { status, .. } => status,
+            Mode::Halt { statuses, .. } => statuses[(self.checks - 1).min(1) as usize],
         };
         self.event("c", line, status.0)?;
         Ok(status)
@@ -234,7 +236,6 @@ fn original_gp106_context_binding_and_transport_failures() {
 #[ignore = "run tools/gp106/check.sh control"]
 fn original_gp106_reset_and_partial_fields() {
     let mut index = 0;
-    let mut fields = ResetFields::default();
     for bit in [14, 22] {
         for (enable, initially, delay, timeout) in [
             (true, false, 0, false),
@@ -255,8 +256,14 @@ fn original_gp106_reset_and_partial_fields() {
                 .into();
                 bus
             };
-            fields.word_582 = 0x101;
-            let before = fields;
+            let before = ResetFields {
+                capable: !enable,
+                flag_3ab: !enable,
+                byte_5d4: if enable { 0x32 } else { 96 },
+                byte_5d5: if enable { 0x54 } else { 3 },
+                word_582: 0x101,
+            };
+            let mut fields = before;
             let inputs = ResetInputs {
                 enable_mask: 1 << bit,
                 boot0: 0x136000a1,
@@ -279,15 +286,27 @@ fn original_gp106_reset_and_partial_fields() {
             if enable && timeout {
                 assert_eq!(status.engine_scrub, Some(TIMEOUT));
             }
+            let mut expected_partial = before;
             for fail in 1..=original.len() {
                 let mut bus = create();
                 bus.fail = Some(fail);
                 let mut partial = before;
                 assert_eq!(
                     reset(&mut bus, &mut partial, inputs, enable),
-                    Err(NvStatus(0x40))
+                    Err(ResetError::Service(NvStatus(0x40)))
                 );
                 assert_eq!(bus.events, original[..fail]);
+                assert_eq!(partial, expected_partial, "case {index}, failure {fail}");
+                let (kind, register, _) = &original[fail - 1];
+                if kind == "r" && *register == BASE + 0x12c {
+                    if expected_partial.capable {
+                        expected_partial.flag_3ab = true;
+                        expected_partial.byte_5d4 = 96;
+                    } else {
+                        expected_partial.capable = true;
+                        expected_partial.byte_5d5 = 3;
+                    }
+                }
             }
             index += 1;
         }
@@ -306,19 +325,21 @@ fn running(value: bool) -> RunState {
 #[test]
 #[ignore = "run tools/gp106/check.sh control"]
 fn original_gp106_halt_release_order_and_status_retention() {
-    for (index, (active, delay, status)) in [
-        (true, 0, 0),
-        (true, 2, 0),
-        (true, 3, 0x65),
-        (true, 2, 7),
-        (false, 0, 0),
+    for (index, (active, delay, statuses, status)) in [
+        (true, 0, [0, 0], 0),
+        (true, 2, [0, 0], 0),
+        (true, 3, [0x65, 0x65], 0x65),
+        (true, 2, [7, 7], 7),
+        (false, 0, [0, 0], 0),
+        // _nv028782rm replaces the previous status on every poll.
+        (true, 2, [7, 0], 0),
     ]
     .into_iter()
     .enumerate()
     {
         let mut bus = Bus::new(Mode::Halt {
             delay,
-            status: NvStatus(status),
+            statuses: statuses.map(NvStatus),
         });
         let mut state = running(active);
         assert_eq!(
@@ -329,10 +350,13 @@ fn original_gp106_halt_release_order_and_status_retention() {
         assert_eq!(bus.events, original);
         assert_eq!(state.instance, !active || status != 0);
         assert_eq!(state.running, active && status != 0);
+        assert_eq!(state.mapped, state.instance);
+        assert_eq!(state.pinned, state.instance);
+        assert_eq!(state.space, state.instance);
         for fail in 1..=original.len() {
             let mut bus = Bus::new(Mode::Halt {
                 delay,
-                status: NvStatus(status),
+                statuses: statuses.map(NvStatus),
             });
             bus.fail = Some(fail);
             let mut state = running(active);
@@ -361,8 +385,24 @@ fn reset_rejects_an_absent_or_ambiguous_enable_mask_before_io() {
                 },
                 true
             ),
-            Err(NvStatus::INVALID_ARGUMENT)
+            Err(ResetError::EnableMask)
         );
         assert!(bus.events.is_empty());
     }
+    bus.fail = Some(1);
+    bus.fail_status = NvStatus::INVALID_ARGUMENT;
+    assert_eq!(
+        reset(
+            &mut bus,
+            &mut ResetFields::default(),
+            ResetInputs {
+                enable_mask: 1 << 14,
+                boot0: 0,
+                interrupt_managed: false,
+            },
+            true
+        ),
+        Err(ResetError::Service(NvStatus::INVALID_ARGUMENT))
+    );
+    assert_eq!(bus.events.len(), 1);
 }
