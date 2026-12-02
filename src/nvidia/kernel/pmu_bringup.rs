@@ -2596,12 +2596,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                 };
                                 let mut applied_gpc_ndiv = target_gpc;
-                                let (init_hbm_ndiv, _) =
+                                let init_hbm_snap =
                                     effective_v100_hbm_ndiv(io.registers.pci_token());
                                 let (mut hbm_session, init_hbm_st) =
                                     nv_rs_core::gpu::hbm_clock::HbmSession::begin(
                                         io.registers,
-                                        init_hbm_ndiv,
+                                        init_hbm_snap.ndiv,
                                         |us| unsafe { nv_rs_os_busy_us(us) },
                                     );
                                 if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
@@ -2620,9 +2620,10 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                 }
-                                let mut seen_hbm_gen = unsafe { nv_rs_v100_hbm_ndiv_gen() };
-                                let mut seen_hbm_map_gen =
-                                    unsafe { nv_rs_v100_hbm_ndiv_map_gen() };
+                                let mut hbm_write_tracker =
+                                    nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(
+                                        init_hbm_snap,
+                                    );
                                 let mut seen_instability_epoch =
                                     crate::rmapi_node::hbm_instability_epoch(unsafe {
                                         nv_rs_pci_gpu_id(io.registers.pci_token())
@@ -2722,24 +2723,15 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // of the same NDIV value after a backoff (#260).
                                     let cur_epoch =
                                         crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
-                                    let cur_hbm_gen = unsafe { nv_rs_v100_hbm_ndiv_gen() };
-                                    let cur_hbm_map_gen = unsafe { nv_rs_v100_hbm_ndiv_map_gen() };
-                                    let (new_hbm, hbm_from_map) =
-                                        effective_v100_hbm_ndiv(regs.pci_token());
-                                    let user_wrote_hbm = if hbm_from_map {
-                                        cur_hbm_map_gen != seen_hbm_map_gen
-                                    } else {
-                                        cur_hbm_gen != seen_hbm_gen
-                                    };
-                                    seen_hbm_gen = cur_hbm_gen;
-                                    seen_hbm_map_gen = cur_hbm_map_gen;
+                                    let cur_hbm_snap = effective_v100_hbm_ndiv(regs.pci_token());
+                                    let user_wrote_hbm = hbm_write_tracker.observe(cur_hbm_snap);
                                     let mut backoff_reason_mask = 0u32;
                                     let user_step = if user_wrote_hbm {
-                                        hbm_session.on_user_write(regs, new_hbm, |us| unsafe {
+                                        hbm_session.on_user_write(regs, cur_hbm_snap.ndiv, |us| unsafe {
                                             nv_rs_os_busy_us(us)
                                         })
                                     } else {
-                                        hbm_session.on_user_request(regs, new_hbm, |us| unsafe {
+                                        hbm_session.on_user_request(regs, cur_hbm_snap.ndiv, |us| unsafe {
                                             nv_rs_os_busy_us(us)
                                         })
                                     };
@@ -3454,22 +3446,33 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn effective_v100_hbm_ndiv(pci: *mut c_void) -> (u8, bool) {
+fn effective_v100_hbm_ndiv(pci: *mut c_void) -> nv_rs_core::gpu::hbm_clock::HbmNdivSnapshot {
+    let global_gen = unsafe { nv_rs_v100_hbm_ndiv_gen() };
+    let map_gen = unsafe { nv_rs_v100_hbm_ndiv_map_gen() };
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
+    let mut map_entry = None;
+    let mut map_hash = 0u64;
     if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
         let mut buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
         let n = unsafe { nv_rs_v100_hbm_ndiv_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
         let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-        if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
+        map_hash = nv_rs_core::gpu::hbm_clock::hash_bdf_clock_map_bytes(bytes);
+        map_entry = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
             bytes, dom, bus, dev, func,
-        ) {
-            return (val.min(255) as u8, true);
-        }
+        )
+        .map(|val| val.min(255) as u8);
     }
-    (unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8, false)
+    let ndiv = map_entry.unwrap_or_else(|| unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8);
+    nv_rs_core::gpu::hbm_clock::HbmNdivSnapshot {
+        ndiv,
+        map_entry,
+        map_hash,
+        global_gen,
+        map_gen,
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

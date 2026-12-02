@@ -890,6 +890,78 @@ pub fn parse_bdf_clock_override(
     parse_bdf_clock_override_bytes(spec.as_bytes(), domain, bus, dev, func)
 }
 
+/// FNV-1a 64-bit hash of a trimmed `v100_hbm_ndiv_map` byte buffer, used to
+/// distinguish an explicit same-map re-write from an edit to a different GPU's
+/// entry without retaining a 256-byte buffer on the monitor thread's stack.
+pub fn hash_bdf_clock_map_bytes(spec: &[u8]) -> u64 {
+    let trimmed = trim_ascii_bytes(spec);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0;
+    while i < trimmed.len() {
+        hash ^= u64::from(trimmed[i]);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+/// Snapshot of the HBM NDIV sysfs parameters as seen by one GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmNdivSnapshot {
+    pub ndiv: u8,
+    pub map_entry: Option<u8>,
+    pub map_hash: u64,
+    pub global_gen: u32,
+    pub map_gen: u32,
+}
+
+/// Per-GPU tracker determining whether a new sysfs write to `v100_hbm_ndiv` or
+/// `v100_hbm_ndiv_map` explicitly targeted this GPU (and should therefore clear
+/// an active backoff and re-apply even when the requested NDIV equals the
+/// previous request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmWriteTracker {
+    prev_map_entry: Option<u8>,
+    prev_map_hash: u64,
+    seen_global_gen: u32,
+    seen_map_gen: u32,
+}
+
+impl HbmWriteTracker {
+    pub const fn new(initial: HbmNdivSnapshot) -> Self {
+        Self {
+            prev_map_entry: initial.map_entry,
+            prev_map_hash: initial.map_hash,
+            seen_global_gen: initial.global_gen,
+            seen_map_gen: initial.map_gen,
+        }
+    }
+
+    /// Observe the latest sysfs snapshot and return `true` iff an explicit write
+    /// targeted this GPU:
+    /// - When governed by a per-BDF map entry (`cur.map_entry.is_some()`), returns
+    ///   `true` on a new `map_gen` only if this GPU's entry changed OR the user
+    ///   re-wrote the identical map string. Editing another GPU's entry in the
+    ///   shared map leaves this GPU's backed-off clock intact.
+    /// - When governed by global `v100_hbm_ndiv` (`cur.map_entry.is_none()`),
+    ///   returns `true` on a new `global_gen`.
+    pub fn observe(&mut self, cur: HbmNdivSnapshot) -> bool {
+        let global_wrote = cur.global_gen != self.seen_global_gen;
+        let map_wrote = cur.map_gen != self.seen_map_gen;
+        let targets_this_gpu = if cur.map_entry.is_some() {
+            map_wrote
+                && (cur.map_entry != self.prev_map_entry || cur.map_hash == self.prev_map_hash)
+        } else {
+            global_wrote
+        };
+        self.prev_map_entry = cur.map_entry;
+        self.prev_map_hash = cur.map_hash;
+        self.seen_global_gen = cur.global_gen;
+        self.seen_map_gen = cur.map_gen;
+        targets_this_gpu
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,5 +1224,45 @@ mod tests {
         assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 1), Some(74));
         assert_eq!(parse_bdf_clock_override(spec, 0, 0xc1, 0, 0), None);
         assert_eq!(parse_bdf_clock_override("", 0, 0x81, 0, 0), None);
+    }
+
+    #[test]
+    fn hbm_write_tracker_preserves_backoff_when_other_gpu_map_entry_changes() {
+        let snap = |map: &str, global: u8, global_gen: u32, map_gen: u32, bus: u8| {
+            let entry = parse_bdf_clock_override(map, 0, bus, 0, 0).map(|v| v.min(255) as u8);
+            HbmNdivSnapshot {
+                ndiv: entry.unwrap_or(global),
+                map_entry: entry,
+                map_hash: hash_bdf_clock_map_bytes(map.as_bytes()),
+                global_gen,
+                map_gen,
+            }
+        };
+
+        // Initial map: GPU A (0x81) = 81, GPU B (0x82) = 82.
+        let mut tracker_a = HbmWriteTracker::new(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x81));
+        let mut tracker_b = HbmWriteTracker::new(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x82));
+
+        // Unchanged poll -> neither GPU sees a write.
+        assert!(!tracker_a.observe(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x81)));
+        assert!(!tracker_b.observe(snap("81:00.0=81,82:00.0=82", 0, 0, 1, 0x82)));
+
+        // User edits ONLY GPU B (82 -> 80). GPU A's backed-off clock must NOT reset!
+        assert!(!tracker_a.observe(snap("81:00.0=81,82:00.0=80", 0, 0, 2, 0x81)));
+        assert!(tracker_b.observe(snap("81:00.0=81,82:00.0=80", 0, 0, 2, 0x82)));
+
+        // User explicitly re-writes the exact same map string (with trailing newline)
+        // to re-apply GPU A after backoff -> targets GPU A!
+        assert!(tracker_a.observe(snap("81:00.0=81,82:00.0=80\n", 0, 0, 3, 0x81)));
+        assert!(tracker_b.observe(snap("81:00.0=81,82:00.0=80\n", 0, 0, 3, 0x82)));
+
+        // Unrelated global v100_hbm_ndiv write does NOT disturb map-governed GPU A.
+        assert!(!tracker_a.observe(snap("81:00.0=81,82:00.0=80", 78, 1, 3, 0x81)));
+
+        // GPU C (0x83, not in map) IS governed by global v100_hbm_ndiv, and is NOT
+        // disturbed by map edits for A/B.
+        let mut tracker_c = HbmWriteTracker::new(snap("81:00.0=81,82:00.0=80", 78, 1, 3, 0x83));
+        assert!(!tracker_c.observe(snap("81:00.0=82,82:00.0=80", 78, 1, 4, 0x83)));
+        assert!(tracker_c.observe(snap("81:00.0=82,82:00.0=80", 78, 2, 4, 0x83)));
     }
 }
