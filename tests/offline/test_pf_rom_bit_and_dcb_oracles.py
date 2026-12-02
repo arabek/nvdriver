@@ -67,6 +67,8 @@ class TestPfRomBitAndDcbOracles(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 helper.write_or_check_text(tp, "const V: u32 = 2;\n", True, "vectors")
             self.assertEqual(tp.read_text(), "const V: u32 = 1;\n")
+            missing = Path(td) / "missing.o_binary"
+            self.assertEqual(helper.discover_rm_object(str(missing)), missing.resolve())
 
     def test_live_stdlib_elf_linking_all_five_against_580_rm_object(self):
         helper = _load("_pf_rom_bd_helper_live", "tools/_pf_rom_bit_dcb_elf.py")
