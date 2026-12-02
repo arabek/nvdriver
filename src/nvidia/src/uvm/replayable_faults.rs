@@ -550,6 +550,8 @@ pub struct ReplayableFaultRing {
     pub pending_replay_pdb: Option<u64>,
     pub pending_replay_multi_pdb: bool,
     pub pending_cancel_global: bool,
+    pub pending_cancel_count: u32,
+    pub pending_first_cancelled: Option<CoalescedFault>,
 }
 
 impl Default for ReplayableFaultRing {
@@ -575,6 +577,8 @@ impl ReplayableFaultRing {
             pending_replay_pdb: None,
             pending_replay_multi_pdb: false,
             pending_cancel_global: false,
+            pending_cancel_count: 0,
+            pending_first_cancelled: None,
         }
     }
 
@@ -602,9 +606,21 @@ impl ReplayableFaultRing {
         self.pending_replay_multi_pdb = false;
     }
 
-    /// Retries any retained MMU replay/cancel operations from a prior timeout.
-    fn flush_pending_replays(&mut self, io: &mut impl RegisterIo) -> Result<ReplayType, NvStatus> {
+    fn clear_pending_cancel(&mut self) {
+        self.pending_cancel_global = false;
+        self.pending_cancel_count = 0;
+        self.pending_first_cancelled = None;
+    }
+
+    /// Retries any retained MMU replay/cancel operations from a prior timeout,
+    /// returning `(replay_issued, cancelled_count, first_cancelled)` once completed.
+    fn flush_pending_replays(
+        &mut self,
+        io: &mut impl RegisterIo,
+    ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
         let mut issued = ReplayType::None;
+        let mut cancelled = 0u32;
+        let mut first_cancelled = None;
         if self.pending_replay_start {
             let target_pdb = if self.pending_replay_multi_pdb {
                 None
@@ -618,13 +634,16 @@ impl ReplayableFaultRing {
         }
         if self.pending_cancel_global {
             issue_mmu_replay(io, None, ReplayType::CancelGlobal)?;
+            cancelled = self.pending_cancel_count;
+            first_cancelled = self.pending_first_cancelled.take();
             self.pending_cancel_global = false;
+            self.pending_cancel_count = 0;
             self.total_cancels = self.total_cancels.saturating_add(1);
             if issued == ReplayType::None {
                 issued = ReplayType::CancelGlobal;
             }
         }
-        Ok(issued)
+        Ok((issued, cancelled, first_cancelled))
     }
 
     /// Initializes the ring software state and enables the hardware fault buffer.
@@ -641,7 +660,7 @@ impl ReplayableFaultRing {
         self.cached_get = read_get(io)?;
         self.cached_put = read_put(io)?.index;
         self.clear_pending_replay_start();
-        self.pending_cancel_global = false;
+        self.clear_pending_cancel();
         Ok(rb)
     }
 
@@ -649,7 +668,7 @@ impl ReplayableFaultRing {
     pub fn disable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         self.enabled = false;
         self.clear_pending_replay_start();
-        self.pending_cancel_global = false;
+        self.clear_pending_cancel();
         disable_replayable_fault_buffer(io)
     }
 
@@ -811,19 +830,20 @@ impl ReplayableFaultRing {
         let max_raw = (scratch.len() as u32).saturating_mul(8).max(16);
         let fetched = self.fetch_and_coalesce(io, ring, scratch, max_raw)?;
         if fetched.raw_fetched == 0 {
-            let replay_issued = if self.pending_replay_start || self.pending_cancel_global {
-                self.flush_pending_replays(io)?
-            } else {
-                ReplayType::None
-            };
+            let (replay_issued, cancelled, first_cancelled) =
+                if self.pending_replay_start || self.pending_cancel_global {
+                    self.flush_pending_replays(io)?
+                } else {
+                    (ReplayType::None, 0, None)
+                };
             return Ok(ServiceSummary {
                 raw_fetched: 0,
                 coalesced_count: 0,
                 pages_mapped: 0,
                 already_mapped: 0,
-                cancelled: 0,
+                cancelled,
                 replay_issued,
-                first_cancelled: None,
+                first_cancelled,
             });
         }
 
@@ -884,17 +904,19 @@ impl ReplayableFaultRing {
         // FIFO, ACK, or FB-flush timeout retains the unfinished replay/cancel steps for
         // retry on the next pass (preserving partial progress when Start succeeds and a
         // follow-up CancelGlobal times out).
-        if cancelled > 0 && pages_mapped == 0 && already_mapped == 0 {
+        if cancelled > 0 {
             self.pending_cancel_global = true;
-        } else {
+            self.pending_cancel_count = self.pending_cancel_count.saturating_add(cancelled);
+            if self.pending_first_cancelled.is_none() {
+                self.pending_first_cancelled = first_cancelled;
+            }
+        }
+        if !(cancelled > 0 && pages_mapped == 0 && already_mapped == 0) {
             self.pending_replay_start = true;
             let target_pdb = if multi_pdb { None } else { single_pdb };
             self.record_pending_replay_pdb(target_pdb, multi_pdb);
-            if cancelled > 0 {
-                self.pending_cancel_global = true;
-            }
         }
-        let replay_issued = self.flush_pending_replays(io)?;
+        let (replay_issued, cancelled, first_cancelled) = self.flush_pending_replays(io)?;
 
         Ok(ServiceSummary {
             raw_fetched: fetched.raw_fetched,
@@ -1568,17 +1590,32 @@ mod tests {
         assert_eq!(ring_state2.total_cancels, 0);
         assert!(!ring_state2.pending_replay_start);
         assert!(ring_state2.pending_cancel_global);
+        assert_eq!(ring_state2.pending_cancel_count, 1);
+        assert_eq!(
+            ring_state2
+                .pending_first_cancelled
+                .map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x8000_0000))
+        );
         assert_eq!(ring_state2.has_pending_faults(&mut io2, &ring2), Ok(true));
-        // Unblock FIFO -> retry issues ONLY CancelGlobal (triggers_seen goes 1 -> 2, total_replays stays 1).
+        // Unblock FIFO -> empty-ring retry issues ONLY CancelGlobal and delivers the retained
+        // fatal-fault identity + cancel count so RC recovery can notify the faulting channel.
         io2.fail_second = false;
         let sum2 = ring_state2
             .service_batch(&mut io2, &mut ring2, &mut scratch, &mut mapper)
             .unwrap();
         assert_eq!(sum2.replay_issued, ReplayType::CancelGlobal);
+        assert_eq!(sum2.cancelled, 1);
+        assert_eq!(
+            sum2.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x8000_0000))
+        );
         assert_eq!(ring_state2.total_replays, 1);
         assert_eq!(ring_state2.total_cancels, 1);
         assert_eq!(io2.triggers_seen, 2);
         assert!(!ring_state2.pending_cancel_global);
+        assert_eq!(ring_state2.pending_cancel_count, 0);
+        assert!(ring_state2.pending_first_cancelled.is_none());
         assert_eq!(ring_state2.has_pending_faults(&mut io2, &ring2), Ok(false));
     }
 }
