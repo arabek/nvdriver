@@ -332,10 +332,15 @@ pub fn issue_mmu_replay(
     replay: ReplayType,
 ) -> Result<(), NvStatus> {
     // 1. Wait for MMU invalidate FIFO space (`0x100c80 & 0x00ff_0000 != 0`).
+    let mut fifo_ready = false;
     for _ in 0..10_000 {
         if (io.read32(MMU_INVALIDATE_STATUS)? & 0x00ff_0000) != 0 {
+            fifo_ready = true;
             break;
         }
+    }
+    if !fifo_ready {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
 
     // 2. Program PDB address (or 0 for ALL_PDB).
@@ -359,18 +364,28 @@ pub fn issue_mmu_replay(
     io.write32(MMU_INVALIDATE, trigger)?;
 
     // 4. Wait for global ACK (`0x100c80 & 0x8000 != 0`).
+    let mut acked = false;
     for _ in 0..10_000 {
         if (io.read32(MMU_INVALIDATE_STATUS)? & 0x8000) != 0 {
+            acked = true;
             break;
         }
+    }
+    if !acked {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
 
     // 5. FB flush (`0x70000 = 1`, poll `& 3 == 0`).
     io.write32(FB_FLUSH_REG, 1)?;
+    let mut flushed = false;
     for _ in 0..10_000 {
         if (io.read32(FB_FLUSH_REG)? & 3) == 0 {
+            flushed = true;
             break;
         }
+    }
+    if !flushed {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
 
     Ok(())
@@ -847,18 +862,19 @@ pub fn issue_mmu_cancel_targeted<R: RegisterIo>(
     Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
 }
 
-/// Non-replayable MMU fault queue 0 BAR0 registers (`NV_PFB_PRI_MMU_FAULT_BUFFER_*`,
-/// Volta/Turing/Ampere `0x100e20..0x100e58`).
-pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_LO: u32 = 0x0010_0e20;
-pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_HI: u32 = 0x0010_0e24;
+/// Non-replayable MMU fault queue 0 BAR0 registers (`NV_PFB_PRI_MMU_FAULT_BUFFER_*(0)`,
+/// `hwref/volta/gv100/dev_fb.h:29-65`: `0x100e24..0x100e34`).
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_LO: u32 = 0x0010_0e24;
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_HI: u32 = 0x0010_0e28;
 pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET: u32 = 0x0010_0e2c;
 pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_PUT: u32 = 0x0010_0e30;
 pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_SIZE: u32 = 0x0010_0e34;
 
-/// `NV_MMU_FAULT_TYPE_POISONED` (`0x1c`) — ECC poison consumption fault.
-pub const FAULT_TYPE_POISONED: u8 = 0x1c;
+/// `NV_PFAULT_FAULT_TYPE_POISONED` (`0x0e`, `hwref/{volta,turing,ampere,hopper}/dev_fault.h`)
+/// — ECC poison consumption fault.
+pub const FAULT_TYPE_POISONED: u8 = 0x0e;
 
-/// Summary of draining non-replayable fault queue 0 (`0x100e20..0x100e58`) and classifying
+/// Summary of draining non-replayable fault queue 0 (`0x100e24..0x100e34`) and classifying
 /// ECC poison faults through `EccPoisonController` (Xid 94 contained vs Xid 95 uncontained).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NonReplayableDrainSummary {
@@ -868,7 +884,7 @@ pub struct NonReplayableDrainSummary {
 }
 
 /// Drains pending entries from non-replayable fault queue 0 (`0x100e2c`/`0x100e30`) and
-/// feeds any `FAULT_TYPE_POISONED` (`0x1c`) packets into `poison` for Xid 94/95 containment.
+/// feeds any `FAULT_TYPE_POISONED` (`0x0e`) packets into `poison` for Xid 94/95 containment.
 pub fn drain_non_replayable_fault_queue<R: RegisterIo>(
     io: &mut R,
     ring_bytes: &[u8],
@@ -1338,7 +1354,16 @@ mod tests {
         assert_eq!(inv & (1 << 1), 0);
         assert_eq!((inv >> 3) & 0x7, 3);
 
-        // Drain 1 non-replayable ECC poison packet (type 0x1c) -> Xid 94 contained.
+        // Drain 1 non-replayable ECC poison packet (NV_PFAULT_FAULT_TYPE_POISONED = 0x0e) -> Xid 94.
+        assert_eq!(
+            NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_LO + FAULT_BUFFER_STRIDE,
+            FAULT_BUFFER_LO
+        );
+        assert_eq!(
+            NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_HI + FAULT_BUFFER_STRIDE,
+            FAULT_BUFFER_HI
+        );
+        assert_eq!(FAULT_TYPE_POISONED, 0x0e);
         let mut ring = [0u8; 64];
         ring[0..4].copy_from_slice(&(5u32 << 12).to_le_bytes()); // chid hint 5
         ring[8..12].copy_from_slice(&0x0002_3000u32.to_le_bytes());
@@ -1353,6 +1378,32 @@ mod tests {
         assert_eq!(
             *io.0.get(&NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET).unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn issue_mmu_replay_returns_timeout_on_stalled_fifo_ack_or_fb_flush() {
+        // 1. FIFO space never becomes available.
+        let mut gpu = MockGpu::new();
+        gpu.inv_status = 0x0000_8000;
+        assert_eq!(
+            issue_mmu_replay(&mut gpu, None, ReplayType::Start),
+            Err(NvStatus(0x65))
+        );
+
+        // 2. Global ACK bit never asserts.
+        gpu.inv_status = 0x0020_0000;
+        assert_eq!(
+            issue_mmu_replay(&mut gpu, None, ReplayType::Start),
+            Err(NvStatus(0x65))
+        );
+
+        // 3. FB flush never drains.
+        gpu.inv_status = 0x0020_8000;
+        gpu.fb_flush = 1;
+        assert_eq!(
+            issue_mmu_replay(&mut gpu, None, ReplayType::Start),
+            Err(NvStatus(0x65))
         );
     }
 }
