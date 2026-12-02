@@ -780,7 +780,7 @@ impl UvmInterfaceRegistry {
             if let Some(t) = *tsg {
                 if t.va_space_handle == va_space {
                     for ch in self.channels.iter_mut() {
-                        if ch.is_some_and(|c| c.tsg_handle == t.handle) {
+                        if ch.is_some_and(|c| c.tsg_handle == t.handle && c.hw_inst_phys == 0) {
                             *ch = None;
                         }
                     }
@@ -928,7 +928,7 @@ impl UvmInterfaceRegistry {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
         for ch in self.channels.iter_mut() {
-            if ch.is_some_and(|c| c.tsg_handle == tsg) {
+            if ch.is_some_and(|c| c.tsg_handle == tsg && c.hw_inst_phys == 0) {
                 *ch = None;
             }
         }
@@ -1777,6 +1777,42 @@ impl UvmInterfaceRegistry {
                 None
             }
         })
+    }
+
+    /// Returns the next channel handle belonging to `tsg` (for FFI hardware unbind before destroy).
+    pub fn next_channel_in_tsg(&self, tsg: u64) -> Option<u64> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|c| c.tsg_handle == tsg)
+            .map(|c| c.handle)
+    }
+
+    /// Returns the next channel handle belonging to any TSG under `va_space`.
+    pub fn next_channel_in_va_space(&self, va_space: u64) -> Option<u64> {
+        self.tsgs
+            .iter()
+            .flatten()
+            .filter(|t| t.va_space_handle == va_space)
+            .find_map(|t| self.next_channel_in_tsg(t.handle))
+    }
+
+    /// Returns the next channel handle belonging to any VA space under `device`.
+    pub fn next_channel_in_device(&self, device: u64) -> Option<u64> {
+        self.address_spaces
+            .iter()
+            .flatten()
+            .filter(|vas| vas.device_handle == device)
+            .find_map(|vas| self.next_channel_in_va_space(vas.handle))
+    }
+
+    /// Returns the next channel handle belonging to any device under `session`.
+    pub fn next_channel_in_session(&self, session: u64) -> Option<u64> {
+        self.devices
+            .iter()
+            .flatten()
+            .filter(|d| d.session_handle == session)
+            .find_map(|d| self.next_channel_in_device(d.handle))
     }
 
     /// Collects all hardware-bound channels on `(gpu_id, runlist)` into `out`.
@@ -2647,5 +2683,53 @@ mod tests {
         let h = reg.access_bits_buf_alloc(dev3).unwrap();
         assert_eq!(reg.access_bits_buf_dump(dev3, h), Err(NV_ERR_NOT_SUPPORTED));
         assert_eq!(reg.access_bits_buf_free(dev3, h), NvStatus::OK);
+    }
+
+    #[test]
+    fn hw_bound_channel_enumeration_and_protection_on_cascade_destroy() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x88u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(dev, 0, 1u64 << 49, false).unwrap();
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let ch = reg
+            .channel_allocate(
+                tsg,
+                UvmGpuChannelAllocParams {
+                    num_gp_fifo_entries: 1024,
+                    gp_fifo_loc: 1,
+                    gp_put_loc: 1,
+                },
+            )
+            .unwrap();
+        let chid = reg
+            .channel_set_hw(ch, 1, 2, 3, 0x10_0000, 0x20_0000)
+            .unwrap();
+
+        // Cascade helpers discover the channel at every parent level.
+        assert_eq!(reg.next_channel_in_tsg(tsg), Some(ch));
+        assert_eq!(reg.next_channel_in_va_space(vas), Some(ch));
+        assert_eq!(reg.next_channel_in_device(dev), Some(ch));
+        assert_eq!(reg.next_channel_in_session(sess), Some(ch));
+
+        // Direct session_destroy without explicit hardware unbind must retain the
+        // hardware-bound channel metadata so hw_chid cannot be reused before unbind.
+        assert_eq!(reg.session_destroy(sess), NvStatus::OK);
+        assert_eq!(reg.channel_hw_info(ch), Some((1, 2, 3, chid)));
+
+        // Explicit channel_destroy removes the hardware-bound channel slot cleanly.
+        assert_eq!(reg.channel_destroy(ch), NvStatus::OK);
+        assert_eq!(reg.channel_hw_info(ch), None);
     }
 }

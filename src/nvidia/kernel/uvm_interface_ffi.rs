@@ -168,7 +168,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_create(
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        iface_mut().session_destroy(session).0
+        let iface = iface_mut();
+        while let Some(ch) = iface.next_channel_in_session(session) {
+            let _ = destroy_channel_hw(iface, ch);
+        }
+        iface.session_destroy(session).0
     }
 }
 
@@ -199,7 +203,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
 pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
     unsafe {
         let _guard = LockGuard::acquire();
-        iface_mut().device_destroy(device);
+        let iface = iface_mut();
+        while let Some(ch) = iface.next_channel_in_device(device) {
+            let _ = destroy_channel_hw(iface, ch);
+        }
+        iface.device_destroy(device);
     }
 }
 
@@ -461,7 +469,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
 pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        iface_mut().address_space_destroy(va_space).0
+        let iface = iface_mut();
+        while let Some(ch) = iface.next_channel_in_va_space(va_space) {
+            let _ = destroy_channel_hw(iface, ch);
+        }
+        iface.address_space_destroy(va_space).0
     }
 }
 
@@ -630,7 +642,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_allocate(
 pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_destroy(tsg: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        iface_mut().tsg_destroy(tsg).0
+        let iface = iface_mut();
+        while let Some(ch) = iface.next_channel_in_tsg(tsg) {
+            let _ = destroy_channel_hw(iface, ch);
+        }
+        iface.tsg_destroy(tsg).0
     }
 }
 
@@ -720,12 +736,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
     }
 }
 
-#[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_channel_destroy(channel: u64) -> u32 {
+unsafe fn destroy_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        let iface = iface_mut();
         let hw_info = iface.channel_hw_info(channel);
         if let Some((gpu_id, _runlist, hw_tsg_id, hw_chid)) = hw_info {
             crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(
@@ -742,6 +755,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_destroy(channel: u64) -> u32 {
             crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(gpu_id, u32::from(hw_chid));
         }
         st
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_channel_destroy(channel: u64) -> u32 {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        destroy_channel_hw(iface_mut(), channel)
     }
 }
 
