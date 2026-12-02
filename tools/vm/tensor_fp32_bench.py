@@ -12,9 +12,9 @@ import argparse
 import ctypes
 import json
 import math
+import statistics
 import sys
-import time
-from ctypes import byref, c_char_p, c_int, c_size_t, c_uint, c_uint64, c_void_p
+from ctypes import byref, c_char_p, c_float, c_int, c_size_t, c_uint, c_uint64, c_void_p
 
 CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
@@ -38,6 +38,10 @@ def ck(rc: int, what: str) -> None:
 
 
 def ptx_version_for_sm(sm: int) -> str:
+    if sm >= 120:
+        return "8.7"
+    if sm >= 100:
+        return "8.6"
     if sm >= 90:
         return "8.0"
     if sm >= 89:
@@ -199,6 +203,28 @@ DONE:
     return ptx.encode("ascii") + b"\x00"
 
 
+def compute_ratio_and_rate(
+    fp32_median_s: float, fp16_median_s: float
+) -> tuple[float | None, str]:
+    """Computes FP32/FP16 throughput ratio from unrounded median GPU times.
+
+    Both modes execute identical FLOPs, so throughput(fp32) / throughput(fp16) ==
+    fp16_median_s / fp32_median_s. Returns `(None, "inconclusive")` if either median
+    is non-positive or non-finite.
+    """
+    if (
+        not math.isfinite(fp32_median_s)
+        or not math.isfinite(fp16_median_s)
+        or fp32_median_s <= 0.0
+        or fp16_median_s <= 0.0
+    ):
+        return None, "inconclusive"
+    ratio = fp16_median_s / fp32_median_s
+    if not math.isfinite(ratio):
+        return None, "inconclusive"
+    return ratio, ("full" if ratio >= 0.78 else "half")
+
+
 def run_kernel(
     cu: ctypes.CDLL,
     ptx: bytes,
@@ -208,7 +234,7 @@ def run_kernel(
     iters: int,
     inner_unroll: int,
     repeats: int,
-) -> dict[str, float]:
+) -> tuple[dict[str, float | None], float]:
     mod = c_void_p()
     err_buf = ctypes.create_string_buffer(4096)
     opts = (c_int * 2)(CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES)
@@ -218,8 +244,12 @@ def run_kernel(
         msg = err_buf.value.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"cuModuleLoadDataEx failed with CUDA error {rc}: {msg}")
     fn = c_void_p()
+    ev_start = c_void_p()
+    ev_stop = c_void_p()
     try:
         ck(cu.cuModuleGetFunction(byref(fn), mod, b"mma_bench"), "cuModuleGetFunction")
+        ck(cu.cuEventCreate(byref(ev_start), 0), "cuEventCreate(start)")
+        ck(cu.cuEventCreate(byref(ev_stop), 0), "cuEventCreate(stop)")
 
         p_out = c_uint64(d_out.value)
         p_iters = c_uint(iters)
@@ -239,27 +269,46 @@ def run_kernel(
         flops_per_run = warps * iters * inner_unroll * 4 * 4096
 
         times_s: list[float] = []
+        elapsed_ms = c_float()
         for _ in range(repeats):
-            t0 = time.perf_counter()
+            ck(cu.cuEventRecord(ev_start, c_void_p(0)), "cuEventRecord(start)")
             ck(
                 cu.cuLaunchKernel(
                     fn, grid_x, 1, 1, block_x, 1, 1, 0, c_void_p(0), params, c_void_p(0)
                 ),
                 "cuLaunchKernel",
             )
-            ck(cu.cuCtxSynchronize(), "cuCtxSynchronize")
-            times_s.append(time.perf_counter() - t0)
+            ck(cu.cuEventRecord(ev_stop, c_void_p(0)), "cuEventRecord(stop)")
+            ck(cu.cuEventSynchronize(ev_stop), "cuEventSynchronize")
+            ck(cu.cuEventElapsedTime(byref(elapsed_ms), ev_start, ev_stop), "cuEventElapsedTime")
+            times_s.append(elapsed_ms.value / 1e3)
     finally:
+        if ev_stop.value:
+            cu.cuEventDestroy_v2(ev_stop)
+        if ev_start.value:
+            cu.cuEventDestroy_v2(ev_start)
         ck(cu.cuModuleUnload(mod), "cuModuleUnload")
-    times_s.sort()
-    median_s = times_s[len(times_s) // 2]
-    best_s = times_s[0]
-    return {
-        "median_ms": round(median_s * 1e3, 3),
-        "best_ms": round(best_s * 1e3, 3),
-        "median_tflops": round((flops_per_run / median_s) / 1e12, 3),
-        "best_tflops": round((flops_per_run / best_s) / 1e12, 3),
-    }
+    median_s = float(statistics.median(times_s))
+    best_s = float(min(times_s))
+    median_tflops = (
+        round((flops_per_run / median_s) / 1e12, 3)
+        if (math.isfinite(median_s) and median_s > 0.0)
+        else None
+    )
+    best_tflops = (
+        round((flops_per_run / best_s) / 1e12, 3)
+        if (math.isfinite(best_s) and best_s > 0.0)
+        else None
+    )
+    return (
+        {
+            "median_ms": round(median_s * 1e3, 3) if math.isfinite(median_s) else None,
+            "best_ms": round(best_s * 1e3, 3) if math.isfinite(best_s) else None,
+            "median_tflops": median_tflops,
+            "best_tflops": best_tflops,
+        },
+        median_s,
+    )
 
 
 def main() -> int:
@@ -268,8 +317,10 @@ def main() -> int:
     ap.add_argument("--iters", type=int, default=512)
     ap.add_argument("--repeats", type=int, default=3)
     args = ap.parse_args()
-    if args.iters < 1 or args.repeats < 1:
-        raise ValueError("--iters and --repeats must be >= 1")
+    if args.iters < 1 or args.iters > 0xFFFFFFFF:
+        raise ValueError("--iters must be between 1 and 4294967295 (u32)")
+    if args.repeats < 1:
+        raise ValueError("--repeats must be >= 1")
 
     cu = load_cuda()
     cu.cuInit.argtypes = [c_uint]
@@ -287,6 +338,11 @@ def main() -> int:
         ctypes.POINTER(c_void_p),
     ]
     cu.cuModuleGetFunction.argtypes = [ctypes.POINTER(c_void_p), c_void_p, c_char_p]
+    cu.cuEventCreate.argtypes = [ctypes.POINTER(c_void_p), c_uint]
+    cu.cuEventRecord.argtypes = [c_void_p, c_void_p]
+    cu.cuEventSynchronize.argtypes = [c_void_p]
+    cu.cuEventElapsedTime.argtypes = [ctypes.POINTER(c_float), c_void_p, c_void_p]
+    cu.cuEventDestroy_v2.argtypes = [c_void_p]
     cu.cuLaunchKernel.argtypes = [
         c_void_p,
         c_uint, c_uint, c_uint,
@@ -320,11 +376,11 @@ def main() -> int:
         ck(cu.cuMemAlloc_v2(byref(d_out), out_bytes), "cuMemAlloc_v2")
         try:
             inner_unroll = 16
-            fp32 = run_kernel(
+            fp32, fp32_median_s = run_kernel(
                 cu, build_mma_ptx(sm, True, inner_unroll), d_out, grid_x, block_x,
                 args.iters, inner_unroll, args.repeats,
             )
-            fp16 = run_kernel(
+            fp16, fp16_median_s = run_kernel(
                 cu, build_mma_ptx(sm, False, inner_unroll), d_out, grid_x, block_x,
                 args.iters, inner_unroll, args.repeats,
             )
@@ -333,19 +389,17 @@ def main() -> int:
     finally:
         cu.cuCtxDestroy_v2(ctx)
 
-    ratio = fp32["median_tflops"] / fp16["median_tflops"] if fp16["median_tflops"] > 0 else 0.0
-    if not math.isfinite(ratio):
-        ratio = 0.0
+    ratio, inferred_rate = compute_ratio_and_rate(fp32_median_s, fp16_median_s)
     report = {
         "device": name_buf.value.decode("utf-8", errors="replace"),
         "sm": f"sm_{sm}",
         "sm_count": sm_count.value,
         "fp16_to_fp32_acc": fp32,
         "fp16_to_fp16_acc": fp16,
-        "fp32_to_fp16_ratio": round(ratio, 3),
-        "inferred_rate": "full" if ratio >= 0.78 else "half",
+        "fp32_to_fp16_ratio": round(ratio, 3) if ratio is not None else None,
+        "inferred_rate": inferred_rate,
     }
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0
 
 

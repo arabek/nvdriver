@@ -818,8 +818,7 @@ impl Ga10xGsp {
             return self.booter_build_from_blob(which, blob, false);
         }
         let (load_name, unload_name) =
-            nv_rs_core::gpu::gsp_ucode::booter_firmware_names(self.fw_family)
-                .ok_or(EOPNOTSUPP)?;
+            nv_rs_core::gpu::gsp_ucode::booter_firmware_names(self.fw_family).ok_or(EOPNOTSUPP)?;
         let path = if which == 1 { unload_name } else { load_name };
         let (data, size, handle) = self.request_fw_path(path)?;
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
@@ -842,7 +841,13 @@ impl Ga10xGsp {
         unsafe { ptr::write_volatile(dst.add(raw.len()), 0) };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
         let rc = unsafe {
-            nv_rs_firmware_request(self.pci, dst.cast_const(), &mut data, &mut size, &mut handle)
+            nv_rs_firmware_request(
+                self.pci,
+                dst.cast_const(),
+                &mut data,
+                &mut size,
+                &mut handle,
+            )
         };
         if rc != 0 || data.is_null() {
             if !handle.is_null() {
@@ -936,7 +941,13 @@ impl Ga10xGsp {
             self.fw_family,
             GspFwRelease::V580_178_04,
         ) else {
-            self.error(b"gsp firmware: no 580.178.04 image for family\0", 0, 0, 0, 0);
+            self.error(
+                b"gsp firmware: no 580.178.04 image for family\0",
+                0,
+                0,
+                0,
+                0,
+            );
             return Err(EOPNOTSUPP);
         };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
@@ -959,7 +970,13 @@ impl Ga10xGsp {
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         let elf = GspFirmware::parse(file).map_err(|_| EINVAL)?;
         if !elf.validate_version(GSP_RM_VERSION) {
-            self.error(b"gsp firmware: unsupported .fwversion (want 580.178.04)\0", 0, 0, 0, 0);
+            self.error(
+                b"gsp firmware: unsupported .fwversion (want 580.178.04)\0",
+                0,
+                0,
+                0,
+                0,
+            );
             return Err(EINVAL);
         }
         let image = elf.fwimage().ok_or(EINVAL)?;
@@ -1667,22 +1684,14 @@ impl Ga10xGsp {
                 .unwrap_or(0)
         };
         let vram_lim = unsafe { nv_rs_vram_limit_mb() };
-        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(
-            u64::from(raw_fb_mb) << 20,
-            vram_lim,
-        ) >> 20) as u32;
-        let has_frts =
-            !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
-        self.layout = fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
-            self.error(
-                b"usable FB size register\0",
-                u64::from(fb_mb),
-                0,
-                0,
-                0,
-            );
-            fw_errno(e)
-        })?;
+        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(u64::from(raw_fb_mb) << 20, vram_lim)
+            >> 20) as u32;
+        let has_frts = !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
+        self.layout =
+            fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
+                self.error(b"usable FB size register\0", u64::from(fb_mb), 0, 0, 0);
+                fw_errno(e)
+            })?;
         if !self.is_fmc_boot() {
             self.booter_build(0)?;
             self.booter_build(1)?;
@@ -1945,7 +1954,10 @@ impl Ga10xGsp {
                     }
                     AdaUnlockStatus::PlmLocked { plm } => (3u8, plm, probe.ss0, probe.ss1),
                     AdaUnlockStatus::UnsupportedArch { arch } => (4u8, arch, 0, 0),
-                    AdaUnlockStatus::BusError => (5u8, 0, 0, 0),
+                    AdaUnlockStatus::BusError => {
+                        final_rate = TensorFp32Rate::Unknown;
+                        (5u8, 0, 0, 0)
+                    }
                 };
                 unsafe {
                     nv_rs_ada_tensor_unlock_log(gpu_id, tag, plm, ss0, ss1);
@@ -1998,8 +2010,7 @@ impl Ga10xGsp {
                 os_version: 0,
                 cc_scratch_val: 0,
             };
-            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args)
-                .map_err(|_| EIO)?;
+            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args).map_err(|_| EIO)?;
             let mut fmc_ok = false;
             let fmc_end = now_ns() + 5_000_000_000;
             loop {
