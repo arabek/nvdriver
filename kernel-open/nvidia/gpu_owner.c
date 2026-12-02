@@ -36,9 +36,12 @@ struct nv_rs_gpu_owner {
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
+    struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
     bool runtime_stop_req;
+    bool runtime_stopping;
+    bool aer_recovering;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -239,11 +242,13 @@ MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
-MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Ada Lovelace (RTX 40-series) pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)");
+MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");
+module_param_named(unlock_tensor_fp32_acc, unlock_ada_tensor, bool, 0444);
+MODULE_PARM_DESC(unlock_tensor_fp32_acc, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)");
 bool nv_rs_unlock_ada_tensor(void) { return unlock_ada_tensor; }
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1)
 {
-    pr_info("nvidia_rs: Ada Tensor unlock gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n",
+    pr_info("nvidia_rs: Tensor FP32-acc speed-select gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n",
             gpu_id, status, plm, ss0, ss1);
 }
 static bool dyn_bar1_p2p = true;
@@ -321,6 +326,7 @@ static int runtime_kthread_fn(void *data)
         }
     }
     mutex_unlock(&runtime_owner_lock);
+    WRITE_ONCE(owner->runtime_task, NULL);
     complete(&owner->runtime_stopped);
     return 0;
 }
@@ -343,7 +349,10 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
-    if (!owner)
+    /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
+     * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
+     * must never sleep waiting on runtime_stop_req (#57). */
+    if (!owner || READ_ONCE(owner->runtime_task) != current)
         return 0;
     if (!owner->runtime_parked) {
         owner->runtime_parked = true;
@@ -486,6 +495,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
+    WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_error = 0;
@@ -508,7 +518,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_runtime_owners[slot] = owner;
     mutex_unlock(&runtime_owner_lock);
-    task = kthread_run(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
+    task = kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
     if (IS_ERR(task)) {
         mutex_lock(&runtime_owner_lock);
         if (nv_rs_runtime_owners[slot] == owner)
@@ -521,6 +531,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return err;
     }
+    WRITE_ONCE(owner->runtime_task, task);
+    wake_up_process(task);
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
     if (err) {
@@ -551,17 +563,35 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         return;
     mutex_lock(&owner->runtime_lock);
     if (READ_ONCE(owner->runtime_started)) {
+        bool stopped;
+
+        /* Mark teardown in progress and drop runtime_started before waking the
+         * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
+         * reusing a dying session or racing into first-open before retirement. */
+        smp_store_release(&owner->runtime_stopping, true);
+        smp_store_release(&owner->runtime_started, false);
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        if (!wait_for_completion_timeout(&owner->runtime_stopped, msecs_to_jiffies(10000))) {
+        stopped = wait_for_completion_timeout(&owner->runtime_stopped,
+                                              msecs_to_jiffies(10000)) != 0;
+        if (!stopped) {
             dev_warn(nv_rs_pci_device(owner->pci),
                      "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
         }
-        smp_store_release(&owner->runtime_started, false);
         owner->runtime_parked = false;
+        /* Only lift the admission veto once the worker has actually retired. */
+        if (stopped)
+            smp_store_release(&owner->runtime_stopping, false);
     }
     mutex_unlock(&owner->runtime_lock);
+}
+
+void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
+{
+    if (!owner)
+        return;
+    smp_store_release(&owner->aer_recovering, recovering);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
@@ -729,6 +759,25 @@ static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+
+    /* If the background runtime worker already owns a live, ready session,
+     * reuse it instead of re-entering first-open under misc_mtx (#57).
+     * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
+     * instead of reporting false success or racing into first-open. Once a
+     * stop and any AER recovery complete cleanly, allow first-open again. */
+    if (smp_load_acquire(&owner->runtime_stopping) ||
+        smp_load_acquire(&owner->aer_recovering))
+        return -EBUSY;
+    if (smp_load_acquire(&owner->runtime_started)) {
+        if (smp_load_acquire(&owner->runtime_stopping) ||
+            smp_load_acquire(&owner->aer_recovering))
+            return -EBUSY;
+        return 0;
+    }
+    if (READ_ONCE(owner->runtime_task) != NULL ||
+        smp_load_acquire(&owner->runtime_stopping) ||
+        smp_load_acquire(&owner->aer_recovering))
+        return -EBUSY;
 
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
