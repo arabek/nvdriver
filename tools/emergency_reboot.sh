@@ -34,12 +34,20 @@ mkdir -p "$OUT" 2>/dev/null || OUT=/var/tmp
   cat /proc/1/stack 2>&1
 } > "$OUT/state.txt" 2>&1
 # Ask the kernel to log every task's stack and all blocked tasks, then keep the log.
-echo w > /proc/sysrq-trigger 2>/dev/null
-echo t > /proc/sysrq-trigger 2>/dev/null
+# Temporarily enable all sysrq functions if kernel.sysrq restricts w/t (e.g. default 176 or 0).
+ORIG_SYSRQ=$(cat /proc/sys/kernel/sysrq 2>/dev/null || echo "")
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+echo w > /proc/sysrq-trigger 2>/dev/null || true
+echo t > /proc/sysrq-trigger 2>/dev/null || true
 dmesg > "$OUT/dmesg.txt" 2>&1
 echo "evidence written to $OUT"
 
-if [ "$MODE" = "--capture" ]; then exit 0; fi
+if [ "$MODE" = "--capture" ]; then
+  if [ -n "$ORIG_SYSRQ" ]; then
+    echo "$ORIG_SYSRQ" > /proc/sys/kernel/sysrq 2>/dev/null || true
+  fi
+  exit 0
+fi
 
 echo "restarting through sysrq in 5 seconds (Ctrl-C to abort)"
 sleep 5
