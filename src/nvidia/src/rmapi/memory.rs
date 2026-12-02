@@ -2190,6 +2190,7 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .take_while(|e| e.base == offset)
                 .filter(|e| e.last == last)
+                .take(2)
                 .count();
             let share = if holders <= 1 {
                 VideoShare::Private

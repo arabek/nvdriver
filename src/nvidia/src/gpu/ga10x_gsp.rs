@@ -212,6 +212,16 @@ const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
 /// to fit before they are read.
 pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
+    find_fwsec_inner(rom, None)
+}
+
+/// Like [`find_fwsec`], but filters BIT FWSEC entries to V2 (`want_v2 = true`, Turing) or V3
+/// (`want_v2 = false`, Ampere/Ada+) so a GA10x VBIOS carrying both descriptors never selects V2.
+pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
+    find_fwsec_inner(rom, Some(want_v2))
+}
+
+fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
     if rd16(rom, 0)? != ROM_SIG {
         return Err(Error::BadMagic);
     }
@@ -288,9 +298,9 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
         let Ok(hdr) = rd32(rom, desc as usize) else {
             continue;
         };
-        let fixed = match ((hdr >> 8) & 0xff, hdr >> 16) {
-            (2, 60..) => 60,
-            (3, 44..) => 44,
+        let fixed = match ((hdr >> 8) & 0xff, hdr >> 16, want_v2) {
+            (2, 60.., None | Some(true)) => 60,
+            (3, 44.., None | Some(false)) => 44,
             _ => continue,
         };
         if hdr & 1 != 0 && span(rom, desc as usize, fixed).is_ok() {
@@ -544,6 +554,7 @@ pub fn parse_fwsec_v2(rom: &[u8], v: &VbiosFwsec) -> Result<FwsecV2> {
         u64::from(pa) + u64::from(len) <= u64::from(room) && pa < room
     };
     if !fits(fw.imem_ns_pa, fw.imem_size, fw.code_bytes())
+        || !fits(fw.imem_sec_pa, fw.imem_sec_size, fw.code_bytes())
         || !fits(fw.dmem_pa, fw.dmem_size, fw.data_bytes())
         || interface >= dmem_load
     {
