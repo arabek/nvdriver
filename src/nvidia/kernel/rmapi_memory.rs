@@ -774,13 +774,26 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_cpu(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_dma_pop_dev(
-    dev: *mut c_void,
-    out: *mut UvmCpuDmaRecord,
-) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_dma_detach_dev(dev: *mut c_void) -> u32 {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
-    match ledger.pop_for_dev(slots.as_mut_slice(), dev as usize) {
+    ledger.detach_for_dev(slots.as_mut_slice(), dev as usize)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached(
+    head: *mut u32,
+    out: *mut UvmCpuDmaRecord,
+) -> bool {
+    if head.is_null() {
+        return false;
+    }
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    let mut cur = unsafe { *head };
+    let res = ledger.pop_detached(slots.as_mut_slice(), &mut cur);
+    unsafe { *head = cur };
+    match res {
         Some(rec) => {
             if !out.is_null() {
                 unsafe { *out = rec };

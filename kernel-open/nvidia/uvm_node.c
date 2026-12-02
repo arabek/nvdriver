@@ -146,7 +146,8 @@ extern bool nv_rs_uvm_dma_find(void *cpu_ptr, u32 gpu_id, u64 *dma_out);
 extern int nv_rs_uvm_dma_insert(void *cpu_ptr, struct page *page, u32 gpu_id,
                                 struct device *dev, u64 dma, u64 *existing_dma_out);
 extern bool nv_rs_uvm_dma_pop_cpu(void *cpu_ptr, struct nv_rs_uvm_cpu_dma_record *out);
-extern bool nv_rs_uvm_dma_pop_dev(struct device *dev, struct nv_rs_uvm_cpu_dma_record *out);
+extern u32 nv_rs_uvm_dma_detach_dev(struct device *dev);
+extern bool nv_rs_uvm_dma_pop_detached(u32 *head, struct nv_rs_uvm_cpu_dma_record *out);
 extern bool nv_rs_uvm_dma_pop_any(struct nv_rs_uvm_cpu_dma_record *out);
 extern void nv_rs_uvm_dma_release_storage(void);
 
@@ -323,14 +324,18 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
+    u32 dead_head;
 
     if (!dev)
         return;
-    for (;;) {
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    dead_head = nv_rs_uvm_dma_detach_dev(dev);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    while (dead_head) {
         bool found;
 
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_dev(dev, &rec);
+        found = nv_rs_uvm_dma_pop_detached(&dead_head, &rec);
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!found)
             break;

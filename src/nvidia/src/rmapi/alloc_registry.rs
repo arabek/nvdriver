@@ -602,11 +602,13 @@ mod tests {
         assert_eq!(ledger.find(&slots, 0x1000, 1), Some(0x5000_0000));
         assert_eq!(ledger.find(&slots, 0x1000, 2), Some(0x6000_0000));
 
-        // Hot-unplug of device 0xd1 drains both r1 and r3 without touching 0xd2.
+        // Hot-unplug of device 0xd1 detaches both r1 and r3 in one single pass without touching 0xd2.
+        let mut dead = ledger.detach_for_dev(&mut slots, 0xd1);
         let mut drained = Vec::new();
-        while let Some(rec) = ledger.pop_for_dev(&mut slots, 0xd1) {
+        while let Some(rec) = ledger.pop_detached(&mut slots, &mut dead) {
             drained.push(rec);
         }
+        assert_eq!(dead, 0);
         assert_eq!(drained.len(), 2);
         assert!(drained.contains(&r1));
         assert!(drained.contains(&r3));
@@ -1185,15 +1187,15 @@ impl UvmCpuDmaLedger {
         None
     }
 
-    /// Pops one mapping belonging to `dev` (called in a loop on GPU hot-unplug).
-    pub fn pop_for_dev(
-        &mut self,
-        slots: &mut [UvmCpuDmaSlot],
-        dev: usize,
-    ) -> Option<UvmCpuDmaRecord> {
+    /// Detaches all mappings belonging to `dev` in a single O(UVM_DMA_BUCKETS + N) pass,
+    /// returning the 1-based head of a caller-owned intrusive chain to drain via
+    /// [`Self::pop_detached`] in O(1) per record without rescanning retained entries for
+    /// other devices.
+    pub fn detach_for_dev(&mut self, slots: &mut [UvmCpuDmaSlot], dev: usize) -> u32 {
         if dev == 0 || self.live_count == 0 {
-            return None;
+            return 0;
         }
+        let mut dead_head: u32 = 0;
         for bucket in 0..UVM_DMA_BUCKETS {
             let mut prev: u32 = 0;
             let mut cur = self.buckets[bucket];
@@ -1202,20 +1204,47 @@ impl UvmCpuDmaLedger {
                 let Some(slot) = slots.get(idx).copied() else {
                     break;
                 };
+                let next = slot.next;
                 if slot.occupied && slot.rec.dev == dev {
                     if prev == 0 {
-                        self.buckets[bucket] = slot.next;
+                        self.buckets[bucket] = next;
                     } else {
-                        slots[(prev - 1) as usize].next = slot.next;
+                        slots[(prev - 1) as usize].next = next;
                     }
-                    self.push_free(slots, idx);
-                    return Some(slot.rec);
+                    slots[idx].occupied = false;
+                    slots[idx].next = dead_head;
+                    dead_head = cur;
+                    self.live_count = self.live_count.saturating_sub(1);
+                } else {
+                    prev = cur;
                 }
-                prev = cur;
-                cur = slot.next;
+                cur = next;
             }
         }
-        None
+        dead_head
+    }
+
+    /// Pops one record from a detached chain returned by [`Self::detach_for_dev`] in O(1)
+    /// time and recycles its slot onto the free list.
+    pub fn pop_detached(
+        &mut self,
+        slots: &mut [UvmCpuDmaSlot],
+        dead_head: &mut u32,
+    ) -> Option<UvmCpuDmaRecord> {
+        let cur = *dead_head;
+        if cur == 0 {
+            return None;
+        }
+        let idx = (cur - 1) as usize;
+        let Some(slot) = slots.get(idx).copied() else {
+            *dead_head = 0;
+            return None;
+        };
+        *dead_head = slot.next;
+        slots[idx].occupied = false;
+        slots[idx].next = self.free_head;
+        self.free_head = cur;
+        Some(slot.rec)
     }
 
     /// Pops any remaining mapping (called in a loop on UVM node exit).
