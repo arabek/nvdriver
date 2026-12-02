@@ -101,6 +101,11 @@ def main(argv=None) -> None:
     for name in WANTED:
         if name in defs:
             s = defs[name]
+            if s[1] != ti:
+                sec_name = sections[s[1]][0] if 0 <= s[1] < len(sections) else str(s[1])
+                raise SystemExit(
+                    f'symbol {name!r} is in section {sec_name!r}, expected .text'
+                )
             records[name].update(
                 module_text_offset=hex(s[2]),
                 bytes=s[3],
@@ -115,7 +120,7 @@ def main(argv=None) -> None:
         r_type = r_info & 0xFFFFFFFF
         owners = [
             name for name in WANTED
-            if name in defs and defs[name][2] <= off < defs[name][2] + defs[name][3]
+            if name in defs and defs[name][1] == ti and defs[name][2] <= off < defs[name][2] + defs[name][3]
         ]
         if not owners:
             continue
@@ -132,12 +137,26 @@ def main(argv=None) -> None:
                 'addend': r_addend,
             })
 
+    module_version = None
+    if '.modinfo' in by_name:
+        mi_h = sections[by_name['.modinfo']][1]
+        for entry in raw[mi_h[4]:mi_h[4] + mi_h[5]].split(b'\x00'):
+            if entry.startswith(b'version='):
+                module_version = entry[8:].decode('utf-8', errors='replace')
+                break
+    version_tag = (
+        'Installed580'
+        if module_version and module_version.startswith('580.')
+        else f'Installed({module_version or "unknown"})'
+    )
+
     report = {
         'read_only': True,
         'installed_module': str(module_path),
+        'installed_module_version': module_version,
         'installed_module_sha256': hashlib.sha256(raw).hexdigest(),
         'functions': records,
-        'claim': 'Installed580 usesjiffytimer branch andqueuesRMwork; relocationfactsnotlivecallbackexecution.',
+        'claim': f'{version_tag} usesjiffytimer branch andqueuesRMwork; relocationfactsnotlivecallbackexecution.',
         'tracing_changed': False,
     }
     out = ROOT / 'reports/timer-alarm-context-os-evidence.json'
