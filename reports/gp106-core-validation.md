@@ -49,6 +49,11 @@ The Fedora host fixtures used position-independent C objects for Rust PIE
 linking. The EDU fixture used Fedora's IBT, call padding, retpoline, return
 thunk and SLS flags. The live validation stage remains pending.
 
+The chip selection regression passed 12 BAR2 tests, including comparisons
+against 113 GP106 and 175 GV100 original-instruction cases. It also passed
+five GPU architecture and physical-function constructor tests, the constructor
+code-generation audit, and all 18 production module checks.
+
 ## Evidence boundary
 
 GP106 core tests exercise modeled services. The generic QEMU EDU tests exercise

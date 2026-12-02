@@ -20,14 +20,11 @@ pub struct Architecture {
 pub struct ImageInitializer {
     base: NonZeroU64,
     key: Key,
+    hal_index: u32,
 }
 impl ImageInitializer {
     pub const fn hal_index(&self) -> u32 {
-        if self.key.architecture == 0x13 {
-            0x20
-        } else {
-            0x23
-        }
+        self.hal_index
     }
     pub fn write(self, mut store: impl FnMut(usize, [u8; 8])) {
         let base = self.base.get();
@@ -61,19 +58,22 @@ impl ImageInitializer {
 }
 impl Architecture {
     pub fn prepare_image(base: NonZeroU64, key: Key) -> Result<ImageInitializer, NvStatus> {
-        if !matches!(
-            (
-                key.architecture,
-                key.implementation,
-                key.hidrev,
-                key.tegra_type
-            ),
-            (0x14, 0, 0, 0) | (0x13, 6, 0, 0)
+        let hal_index = match (
+            key.architecture,
+            key.implementation,
+            key.hidrev,
+            key.tegra_type,
         ) {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
+            (0x14, 0, 0, 0) => 0x23, // GV100
+            (0x13, 6, 0, 0) => 0x20, // GP106
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
         base.get().checked_add(0x98).ok_or(NvStatus(0x40))?;
-        Ok(ImageInitializer { base, key })
+        Ok(ImageInitializer {
+            base,
+            key,
+            hal_index,
+        })
     }
     pub fn construct(base: NonZeroU64, key: Key) -> Result<Self, NvStatus> {
         let initializer = Self::prepare_image(base, key)?;
@@ -160,6 +160,17 @@ mod tests {
                 NonZeroU64::new(1).unwrap(),
                 Key {
                     architecture: 0x16,
+                    ..key
+                }
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        ));
+        assert!(matches!(
+            Architecture::prepare_image(
+                NonZeroU64::new(1).unwrap(),
+                Key {
+                    architecture: 0x13,
+                    implementation: 4,
                     ..key
                 }
             ),

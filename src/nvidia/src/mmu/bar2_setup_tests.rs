@@ -797,17 +797,7 @@ fn gp106_plan_never_needs_a_flush_page() {
 }
 
 #[test]
-fn architecture_selects_the_measured_flush_pointer_binding() {
-    assert_eq!(
-        FlushPointer::for_architecture(Architecture::Volta),
-        Some(FlushPointer::Present)
-    );
-    assert_eq!(
-        FlushPointer::for_architecture(Architecture::Pascal),
-        Some(FlushPointer::Absent)
-    );
-    assert_eq!(FlushPointer::for_architecture(Architecture::Maxwell), None);
-    // The GV100 constructor keeps its exact behaviour.
+fn gv100_plan_defaults_to_bus_flush_page() {
     assert_eq!(
         Plan::new(v100()).unwrap().flush_pointer(),
         FlushPointer::Present

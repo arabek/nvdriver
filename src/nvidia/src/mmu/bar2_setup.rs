@@ -289,17 +289,6 @@ pub enum FlushPointer {
     Absent,
 }
 impl FlushPointer {
-    /// The binding measured for a family: Volta is 039577 (run with chip HAL
-    /// 0x23) and Pascal is 039578 (run with chip HAL 0x20, GP106). No other
-    /// family was executed, so none is claimed: a new chip must be measured
-    /// with `tools/gp106/bar2_setup.py` before it is wired here.
-    pub const fn for_architecture(architecture: Architecture) -> Option<Self> {
-        match architecture {
-            Architecture::Volta => Some(Self::Present),
-            Architecture::Pascal => Some(Self::Absent),
-            _ => None,
-        }
-    }
     pub const fn present(self) -> bool {
         matches!(self, Self::Present)
     }
