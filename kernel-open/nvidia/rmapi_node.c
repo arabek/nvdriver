@@ -333,11 +333,17 @@ static struct proc_dir_entry *nv_rs_proc_nvidia_caps;
  * NVML reads /proc/driver/nvidia/capabilities/mig/{config,monitor} and looks up
  * the "nvidia-caps" major in /proc/devices; exposing the procfs capability files
  * without registering this chrdev causes NVML to abort with "GPU access blocked". */
-#define NV_RS_CAPS_MINOR_COUNT 8
+#define NV_RS_CAPS_MINOR_COUNT             8192u
 #define NV_RS_CAP_MINOR_NVLINK_FABRIC_MGMT 0u
 #define NV_RS_CAP_MINOR_MIG_CONFIG         1u
 #define NV_RS_CAP_MINOR_MIG_MONITOR        2u
-#define NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT   3u
+#define NV_RS_CAP_MIG_MAX_GPUS             32u
+#define NV_RS_CAP_MIG_MAX_GIS              15u
+#define NV_RS_CAP_MIG_MAX_CIS              8u
+#define NV_RS_CAP_MINOR_MIG_GPU_BASE       3u
+#define NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT   \
+    (NV_RS_CAP_MINOR_MIG_GPU_BASE +        \
+     NV_RS_CAP_MIG_MAX_GPUS * NV_RS_CAP_MIG_MAX_GIS * (1u + NV_RS_CAP_MIG_MAX_CIS))
 
 static struct cdev nv_rs_caps_cdev;
 static dev_t nv_rs_caps_devno;
@@ -367,6 +373,8 @@ static int nv_rs_caps_chrdev_init(void)
 {
     int rc;
 
+    BUILD_BUG_ON(NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT != 4323u);
+    BUILD_BUG_ON(NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT >= NV_RS_CAPS_MINOR_COUNT);
     if (nv_rs_caps_registered)
         return 0;
     rc = alloc_chrdev_region(&nv_rs_caps_devno, 0, NV_RS_CAPS_MINOR_COUNT, "nvidia-caps");
@@ -417,9 +425,19 @@ static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
 
 static int nv_rs_proc_caps_mig_minors_show(struct seq_file *m, void *v)
 {
+    unsigned int gpu, gi, ci;
+    unsigned int minor = NV_RS_CAP_MINOR_MIG_GPU_BASE;
+
     (void)v;
     seq_printf(m, "config %u\nmonitor %u\n",
                NV_RS_CAP_MINOR_MIG_CONFIG, NV_RS_CAP_MINOR_MIG_MONITOR);
+    for (gpu = 0; gpu < NV_RS_CAP_MIG_MAX_GPUS; gpu++) {
+        for (gi = 0; gi < NV_RS_CAP_MIG_MAX_GIS; gi++) {
+            seq_printf(m, "gpu%u/gi%u/access %u\n", gpu, gi, minor++);
+            for (ci = 0; ci < NV_RS_CAP_MIG_MAX_CIS; ci++)
+                seq_printf(m, "gpu%u/gi%u/ci%u/access %u\n", gpu, gi, ci, minor++);
+        }
+    }
     return 0;
 }
 
