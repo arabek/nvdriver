@@ -59,6 +59,9 @@ unsafe extern "C" {
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
+    fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
+    fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_vram_limit_mb() -> u32;
 }
@@ -2247,18 +2250,62 @@ impl Ga10xGsp {
 
         let t0 = now_ns();
         let meta_dma = self.wpr_meta.addr();
-        // Opt-in pre-GSP Ada SM Speed-Select FP32-accumulate Tensor unlock (#173) on default ga10x_gsp=1 path.
-        if unsafe { nv_rs_unlock_ada_tensor() } {
-            let mut io = PciRegIo(self.pci);
-            let st = nv_rs_core::gpu::ada_tensor_unlock::try_unlock_ada_tensor(&mut io);
-            let tag = match st {
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::Unlocked { .. } => 1u64,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::AlreadyUnlocked => 2,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::PlmLocked { .. } => 3,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::UnsupportedArch { .. } => 4,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::BusError => 5,
+        // Read-only SM Speed-Select probe (detects workstation SKUs and pre-boot external unlockers)
+        // plus opt-in multi-gen (Turing/Ampere/Ada) pre-GSP FP32-accumulate Tensor unlock (#173).
+        {
+            use nv_rs_core::gpu::ada_tensor_unlock::{
+                probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus,
+                TensorFp32Rate,
             };
-            self.note(b"pre-GSP tensor speed-select (status)\0", tag, 0, 0, 0);
+            let mut io = PciRegIo(self.pci);
+            let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+            let probe = probe_tensor_speed_select(&mut io);
+            let mut final_rate = probe.rate;
+            if probe.rate != TensorFp32Rate::Unknown {
+                self.note(
+                    b"pre-GSP tensor speed-select probe (rate, plm, ss0, readout)\0",
+                    u64::from(probe.rate as u8),
+                    u64::from(probe.plm),
+                    u64::from(probe.ss0),
+                    u64::from(probe.readout),
+                );
+            }
+            if unsafe { nv_rs_unlock_ada_tensor() } {
+                let st = try_unlock_tensor_fp32_acc(&mut io);
+                let (tag, plm, ss0, ss1) = match st {
+                    AdaUnlockStatus::Unlocked {
+                        ss0_after,
+                        ss1_after,
+                        ..
+                    } => {
+                        final_rate = TensorFp32Rate::Full;
+                        (1u8, probe.plm, ss0_after, ss1_after)
+                    }
+                    AdaUnlockStatus::AlreadyUnlocked => {
+                        final_rate = TensorFp32Rate::Full;
+                        (2u8, probe.plm, probe.ss0, probe.ss1)
+                    }
+                    AdaUnlockStatus::PlmLocked { plm } => (3u8, plm, probe.ss0, probe.ss1),
+                    AdaUnlockStatus::UnsupportedArch { arch } => (4u8, arch, 0, 0),
+                    AdaUnlockStatus::BusError => {
+                        final_rate = TensorFp32Rate::Unknown;
+                        (5u8, 0, 0, 0)
+                    }
+                };
+                unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, tag, plm, ss0, ss1);
+                }
+                self.note(
+                    b"pre-GSP tensor speed-select (status, plm, ss0, ss1)\0",
+                    u64::from(tag),
+                    u64::from(plm),
+                    u64::from(ss0),
+                    u64::from(ss1),
+                );
+            }
+            unsafe {
+                nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
+            }
         }
         // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
         let req_gen = unsafe { nv_rs_force_pcie_gen() };
@@ -2570,10 +2617,12 @@ impl Ga10xGsp {
     }
 }
 
-/// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the hardware allows).
-pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
+/// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
+/// hardware allows); returns `Err((errno, dma_still_open))` so the caller can quarantine the GPU slot
+/// whenever the falcons could not be confirmed stopped and system memory had to be retained.
+pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool)> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
-    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
+    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false))?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
@@ -2611,7 +2660,7 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     };
     g.dma = dma.map_err(|e| {
         error(pci, b"DMA context\0", e.0 as u64, 0, 0, 0);
-        e.0
+        (e.0, false)
     })?;
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
@@ -2625,11 +2674,12 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         g.fini();
-        if g.dma_open {
+        let still_open = g.dma_open;
+        if still_open {
             // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
             let _ = h.into_raw();
         }
-        return Err(e);
+        return Err((e, still_open));
     }
     Ok(h)
 }
