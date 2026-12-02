@@ -100,6 +100,10 @@ impl NvlinkC2cController {
         let link = &mut self.links[idx];
         link.crc_errors = crc_errors;
         link.replay_count = replay_count;
+        if link.power_state == C2cPowerState::Faulted {
+            // Preserve the latched fault reason until explicit fault recovery.
+            return Ok(link.last_error);
+        }
         let err = if self.crc_threshold > 0 && crc_errors >= self.crc_threshold {
             link.power_state = C2cPowerState::Faulted;
             link.last_error = C2cErrorKind::CrcFailureThresholdReached;
@@ -108,9 +112,6 @@ impl NvlinkC2cController {
             link.power_state = C2cPowerState::Faulted;
             link.last_error = C2cErrorKind::ReplayCountThresholdReached;
             C2cErrorKind::ReplayCountThresholdReached
-        } else if link.power_state == C2cPowerState::Faulted {
-            // Preserve the latched fault reason until explicit fault recovery.
-            link.last_error
         } else {
             link.last_error = C2cErrorKind::None;
             C2cErrorKind::None
@@ -179,9 +180,14 @@ mod tests {
         );
         assert_eq!(c2c.links[0].power_state, C2cPowerState::Faulted);
 
-        // Latched fault reason persists until explicit clear_link_fault.
+        // Latched fault reason persists until explicit clear_link_fault, even if another
+        // threshold is crossed while faulted.
         assert_eq!(
             c2c.update_link_errors(0, 0, 0).unwrap(),
+            C2cErrorKind::CrcFailureThresholdReached
+        );
+        assert_eq!(
+            c2c.update_link_errors(0, 0, 64).unwrap(),
             C2cErrorKind::CrcFailureThresholdReached
         );
         assert_eq!(c2c.clear_link_fault(0), NvStatus::OK);
