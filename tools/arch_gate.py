@@ -74,8 +74,8 @@ def main():
                         help="fail if the implementation is N (0xb = GB20y/Tegra)")
     arguments = parser.parse_args()
     try:
-        report = json.loads(arguments.report.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        report = json.loads(arguments.report.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(json.dumps({"passed": False, "reason": f"failed to read report: {exc}"}, indent=2))
         raise SystemExit(1)
     if not isinstance(report, dict):

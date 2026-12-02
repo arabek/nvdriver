@@ -11,6 +11,7 @@ is a set of observed states and not a trace. Run with sudo.
 """
 import argparse
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -32,8 +33,8 @@ def parse_args(argv=None):
     arguments = parser.parse_args(argv)
     if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", arguments.pci):
         parser.error("a lowercase domain:bus:device.function is required")
-    if arguments.seconds <= 0:
-        parser.error("--seconds must be positive")
+    if not math.isfinite(arguments.seconds) or arguments.seconds <= 0:
+        parser.error("--seconds must be a finite positive number")
     if arguments.distinct < 1:
         parser.error("--distinct must be >= 1")
     return arguments
@@ -76,8 +77,11 @@ def main(argv=None) -> int:
                          for offset, values in sorted(seen.items())}}
     text = json.dumps(report, indent=1) + "\n"
     if arguments.out:
-        arguments.out.parent.mkdir(parents=True, exist_ok=True)
-        arguments.out.write_text(text)
+        try:
+            arguments.out.parent.mkdir(parents=True, exist_ok=True)
+            arguments.out.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise SystemExit(f"cannot write {arguments.out}: {exc.strerror or exc}")
     print(text, end="")
     return 0
 
