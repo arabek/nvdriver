@@ -6,7 +6,7 @@ Reference tree: `target/ref/ogkm`, `version.mk` `NVIDIA_VERSION = 620.73.04` —
 on the RTX 5050 under test.
 
 Oracle run: `OPEN_GPU_ROOT=target/ref/ogkm python3 tools/oracle_gsp_620.py` →
-`passed: true, checked_fields: 29, diffs: []`.
+`passed: true, checked_fields: 107, diffs: []`.
 
 ## 1. Machine-checked claims (oracle, C headers → our constants)
 
@@ -57,7 +57,7 @@ Consequences for the RTX 5000 track:
 
 ## 4. WPR2 metadata (`GspFwWprMeta`) — machine-checked
 
-The oracle probe now emits **95 fields** (was 29), all with 0 diffs against the 620.73.04 headers
+The oracle probe now emits **107 fields** (was 29), all with 0 diffs against the 620.73.04 headers
 including `gsp_fw_wpr_meta.h`:
 
 - `sizeof(GspFwWprMeta) == 256`, and every field offset we serialize — magic `0x00`, revision
