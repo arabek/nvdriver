@@ -11,6 +11,8 @@ Note: The input must be the open-kernel-modules object
 (`kernel-open/nvidia/nv-kernel.o_binary` from the 580.x `.run` installer or
 `open-gpu-kernel-modules` build). The proprietary `kernel/nvidia/nv-kernel.o_binary`
 strips the `kgspBinArchive*` bindata symbols and cannot be used here.
+Currently supports Ampere (`ga102`) and Ada (`ad102`); Hopper and Blackwell
+bootloaders are out of scope for this extractor.
 
 Usage:
   python3 tools/extract_gsp_boot_ucode.py \\
