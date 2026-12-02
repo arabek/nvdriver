@@ -166,6 +166,8 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->gpc_mhz));
 }
@@ -177,6 +179,8 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->mem_mhz));
 }
@@ -188,6 +192,8 @@ static ssize_t gpu_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->gpu_util_pct));
 }
@@ -199,6 +205,8 @@ static ssize_t mem_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_poll(slot);
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->mem_util_pct));
 }
@@ -250,11 +258,13 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     atomic_set(&slot->gpu_util_pct, 0);
     atomic_set(&slot->mem_util_pct, 0);
 
+    slot->in_use = true;
     hwmon = hwmon_device_register_with_info(&pdev->dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
                                             nv_rs_hwmon_extra_groups);
     if (IS_ERR(hwmon)) {
         int err = PTR_ERR(hwmon);
+        slot->in_use = false;
         slot->pdev = NULL;
         slot->gpu_id = 0;
         mutex_unlock(&nv_rs_hwmon_lock);
@@ -262,7 +272,6 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     }
 
     slot->hwmon_dev = hwmon;
-    slot->in_use = true;
     mutex_unlock(&nv_rs_hwmon_lock);
     return 0;
 }
@@ -279,11 +288,11 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
             struct device *hwmon = nv_rs_hwmon_slots[i].hwmon_dev;
             nv_rs_hwmon_slots[i].hwmon_dev = NULL;
             nv_rs_hwmon_slots[i].pdev = NULL;
-            nv_rs_hwmon_slots[i].gpu_id = 0;
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
             mutex_lock(&nv_rs_hwmon_lock);
+            nv_rs_hwmon_slots[i].gpu_id = 0;
             nv_rs_hwmon_slots[i].in_use = false;
             mutex_unlock(&nv_rs_hwmon_lock);
             return;

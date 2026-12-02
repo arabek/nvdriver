@@ -2276,17 +2276,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 owner,
                 value,
             );
-            // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor (#136).
-            if value == 0 && escape == 0x2a && top.len() >= 32 {
-                let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-                let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
-                if cmd == 0x2080_e61e && st == 0 {
-                    if let Some(gid) =
-                        (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
-                    {
-                        if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
-                            set_gpu_power_limit_mw(gid, f.power_limit_mw);
-                        }
+        }
+        // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor (#136)
+        // on all architectures (including pure Pre-GSP / GV100 hosts where ga10x is inactive).
+        #[cfg(not(nv_rs_edu_guest))]
+        if value == 0 && escape == 0x2a && top.len() >= 32 {
+            let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+            let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+            if cmd == 0x2080_e61e && st == 0 {
+                if let Some(gid) =
+                    (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
+                {
+                    if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
+                        set_gpu_power_limit_mw(gid, f.power_limit_mw);
                     }
                 }
             }

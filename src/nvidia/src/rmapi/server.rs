@@ -482,14 +482,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::OBJECT_NOT_FOUND;
         };
         // RS_SHARE_ACTION_FLAG_SHARE = 1, RS_SHARE_ACTION_FLAG_REVOKE = 2.
-        // RS_SHARE_TYPE_PID = 5 (target = PID); other share types grant broad share.
-        if action == 2 {
-            res.shared_all = false;
-            res.shared_pid = 0;
-        } else if share_type == 5 && target != 0 {
-            res.shared_pid = target;
-        } else {
-            res.shared_all = true;
+        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 5 (target = non-zero PID).
+        match action {
+            2 => {
+                res.shared_all = false;
+                res.shared_pid = 0;
+            }
+            1 => match share_type {
+                5 => {
+                    if target == 0 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    res.shared_pid = target;
+                }
+                1 => {
+                    res.shared_all = true;
+                }
+                _ => return status::NOT_SUPPORTED,
+            },
+            _ => return status::INVALID_ARGUMENT,
         }
         status::OK
     }

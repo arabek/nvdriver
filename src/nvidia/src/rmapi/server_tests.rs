@@ -427,4 +427,21 @@ fn may_share_follows_the_dup_share_policy() {
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
+    // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 5, 1),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 99, 1),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
 }

@@ -310,6 +310,15 @@ impl SysmemPageTree {
                     if let Some(pt) = self.find_child(p0, i0) {
                         let pt_cpu = self.pages.as_slice()[pt].cpu;
                         unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, 0) };
+                    } else {
+                        // A 2 MiB THP leaf PDE0 has no 4 KiB PT child: clear the PDE0 leaf
+                        // entry so it can never remain valid after a sub-2M or 4K unmap.
+                        let slot_off = u32::from(i0) * 16;
+                        let p0_cpu = self.pages.as_slice()[p0].cpu;
+                        unsafe {
+                            nv_rs_uvm_write64(p0_cpu, slot_off, 0);
+                            nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
+                        }
                     }
                 }
             }
@@ -666,9 +675,18 @@ impl Backend for KernelUvmBackend {
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
-        _rm: &RmUserObject,
+        rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
-        let minor = unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map_or(0, |(m, _)| m);
+        if rm.control_fd >= 0 && rm.client != 0 && rm.object != 0 {
+            let st =
+                unsafe { rmapi_node::uvm_may_use_rm_object(rm.control_fd, rm.client, rm.object) };
+            if st != status::OK {
+                return Ok(Err(st));
+            }
+        }
+        let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
+            return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
+        };
         Ok(Ok(GpuProperties::volta(minor, *uuid)))
     }
 
@@ -1375,11 +1393,17 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let tree_owner = tree.owner;
         let pages = length / PAGE_4K;
         for i in 0..pages {
-            let va = base + i * PAGE_4K;
+            let Some(va) = i.checked_mul(PAGE_4K).and_then(|d| base.checked_add(d)) else {
+                return Ok(status::INVALID_ADDRESS);
+            };
             let Some(range) = table.iter().find(|r| {
-                r.active && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+                r.active
+                    && (tree_owner == 0 || r.owner == tree_owner)
+                    && va >= r.base
+                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
             }) else {
                 return Ok(status::INVALID_ADDRESS);
             };
@@ -1414,10 +1438,7 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree(gpu_va_space) {
-            let pages = length / PAGE_4K;
-            for i in 0..pages {
-                tree.unmap_page_4k(base + i * PAGE_4K);
-            }
+            tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
         Ok(())
@@ -1458,28 +1479,30 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    for i in 0..pages {
-        for tree in trees.iter() {
-            if tree.active && tree.owner == owner {
-                tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
-            }
-        }
-        if !ptr_array.is_null() {
-            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-            if !cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(cpu) };
-            }
+    let total_len = (pages as u64).saturating_mul(PAGE_4K);
+    // 1. Unmap both 4 KiB and 2 MiB THP PDE0 entries before flushing TLB.
+    for tree in trees.iter() {
+        if tree.active && tree.owner == owner {
+            tree.unmap_range(base, total_len);
         }
     }
-    if !ptr_array.is_null() {
-        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-    }
+    // 2. Flush GPU TLBs before returning backing host pages to Linux.
     for tree in trees.iter() {
         if tree.active && tree.owner == owner {
             if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
                 TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
             }
         }
+    }
+    // 3. Free backing host pages and pointer array.
+    if !ptr_array.is_null() {
+        for i in 0..pages {
+            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+            if !cpu.is_null() {
+                unsafe { nv_rs_uvm_free_pt_page(cpu) };
+            }
+        }
+        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
     }
     *slot = ManagedRange::empty();
 }
@@ -1507,8 +1530,16 @@ impl FaultPageMapper for ManagedFaultMapper {
     fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
         let va = fault.page_va;
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let trees_ro = unsafe { &*ptr::addr_of!(PAGE_TREES) };
         let Some(range) = table.iter().find(|r| {
-            r.active && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+            r.active
+                && va >= r.base
+                && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+                && trees_ro.iter().any(|t| {
+                    t.active
+                        && (self.faulting_gpu_id == 0 || t.gpu_id == self.faulting_gpu_id)
+                        && (r.owner == 0 || t.owner == 0 || t.owner == r.owner)
+                })
         }) else {
             return FaultMapResult::Cancel;
         };

@@ -155,7 +155,8 @@ impl Ga10xGpu {
             ArchFamily::Ampere => (0xc56f, 0xc797),
             ArchFamily::Ada => (0xc56f, 0xc997),
             ArchFamily::Hopper => (0xc86f, 0xcb97),
-            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xc96f, 0xcd97),
+            ArchFamily::Blackwell1 => (0xc96f, 0xcd97),
+            ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xca6f, 0xce97),
             _ => (0xc56f, 0xc797),
         }
     }
