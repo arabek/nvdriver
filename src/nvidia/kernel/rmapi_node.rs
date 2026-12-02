@@ -1974,7 +1974,7 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     let node = unsafe { RMAPI_NODE_PTR };
     #[cfg(nv_rs_edu_guest)]
     let node: *mut Node = ptr::null_mut();
-    if !unsafe { valid(node) } {
+    if !valid(node) {
         return None;
     }
     let node = unsafe { &*node };
