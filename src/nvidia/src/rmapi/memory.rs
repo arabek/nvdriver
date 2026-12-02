@@ -455,10 +455,49 @@ fn free_scatter_chain<A: RmAlloc>(scatters: &mut Slab<ScatterSegment, 0, A>, mut
     }
 }
 
-fn push_backing_extents<A: RmAlloc>(
-    scatters: &Slab<ScatterSegment, 0, A>,
+/// In-place O(N log N) heapsort of `u32` IDs (zero recursion, zero extra stack,
+/// zero `memcpy`/`memmove`).
+fn sort_u32(ids: &mut [u32]) {
+    let n = ids.len();
+    if n < 2 {
+        return;
+    }
+    let sift_down = |a: &mut [u32], mut root: usize, end: usize| loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut largest = root;
+        if a[left] > a[largest] {
+            largest = left;
+        }
+        let right = left + 1;
+        if right < end && a[right] > a[largest] {
+            largest = right;
+        }
+        if largest == root {
+            break;
+        }
+        a.swap(root, largest);
+        root = largest;
+    };
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(ids, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        ids.swap(0, end);
+        sift_down(ids, 0, end);
+    }
+}
+
+fn collect_backing_extent_or_scatter<A: RmAlloc>(
     backing: Backing,
-    out: &mut DynVec<Extent, A>,
+    extents: &mut DynVec<Extent, A>,
+    scatter_ids: &mut DynVec<u32, A>,
 ) -> Result<(), NvStatus> {
     if let Backing::Video {
         offset,
@@ -475,27 +514,36 @@ fn push_backing_extents<A: RmAlloc>(
                 base: offset,
                 last: offset.saturating_add(bytes - 1),
             };
-            if !out.try_push(ext) {
+            if !extents.try_push(ext) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
-        } else {
-            let mut id = scatter_id;
-            let mut guard = scatters.len();
-            while id != 0 && guard > 0 {
-                guard -= 1;
-                let Some(seg) = scatters
-                    .as_slice()
-                    .get((id - 1) as usize)
-                    .and_then(|s| s.as_ref())
-                else {
-                    break;
-                };
-                if !out.try_push(seg.extent) {
-                    return Err(status::INSUFFICIENT_RESOURCES);
-                }
-                id = seg.next;
-            }
+        } else if !scatter_ids.try_push(scatter_id) {
+            return Err(status::INSUFFICIENT_RESOURCES);
         }
+    }
+    Ok(())
+}
+
+fn push_scatter_chain_extents<A: RmAlloc>(
+    scatters: &Slab<ScatterSegment, 0, A>,
+    scatter_id: u32,
+    out: &mut DynVec<Extent, A>,
+) -> Result<(), NvStatus> {
+    let mut id = scatter_id;
+    let mut guard = scatters.len();
+    while id != 0 && guard > 0 {
+        guard -= 1;
+        let Some(seg) = scatters
+            .as_slice()
+            .get((id - 1) as usize)
+            .and_then(|s| s.as_ref())
+        else {
+            break;
+        };
+        if !out.try_push(seg.extent) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        id = seg.next;
     }
     Ok(())
 }
@@ -1629,6 +1677,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
+    scatter_id_scratch: DynVec<u32, A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1673,6 +1722,7 @@ impl<A: RmAlloc> Table<A> {
             export_pins: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
+            scatter_id_scratch: DynVec::new(),
         }
     }
 
@@ -1868,6 +1918,39 @@ impl<A: RmAlloc> Table<A> {
             *slot = None;
         }
     }
+    /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
+    /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
+    fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        self.scratch.clear();
+        self.scatter_id_scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if object.gpu == gpu {
+                collect_backing_extent_or_scatter(
+                    object.backing,
+                    &mut self.scratch,
+                    &mut self.scatter_id_scratch,
+                )?;
+            }
+        }
+        for &(pin_gpu, pin_backing) in self.export_pins.iter().flatten() {
+            if pin_gpu == gpu {
+                collect_backing_extent_or_scatter(
+                    pin_backing,
+                    &mut self.scratch,
+                    &mut self.scatter_id_scratch,
+                )?;
+            }
+        }
+        sort_u32(self.scatter_id_scratch.as_mut_slice());
+        let mut prev_id = 0u32;
+        for &id in self.scatter_id_scratch.as_slice() {
+            if id != prev_id {
+                prev_id = id;
+                push_scatter_chain_extents(&self.scatter_segments, id, &mut self.scratch)?;
+            }
+        }
+        Ok(())
+    }
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) in
     /// O(N log N) using `self.scratch`.
     pub fn video_alloc(
@@ -1876,17 +1959,7 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         region: &VideoRegion,
     ) -> Result<Video, NvStatus> {
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if object.gpu == gpu {
-                push_backing_extents(&self.scatter_segments, object.backing, &mut self.scratch)?;
-            }
-        }
-        for &(pin_gpu, pin_backing) in self.export_pins.iter().flatten() {
-            if pin_gpu == gpu {
-                push_backing_extents(&self.scatter_segments, pin_backing, &mut self.scratch)?;
-            }
-        }
+        self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let used_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let mut params = Params::read(block);
@@ -2013,17 +2086,7 @@ impl<A: RmAlloc> Table<A> {
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
     /// IPC-aliased handles are counted once).
     pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if object.gpu == gpu {
-                push_backing_extents(&self.scatter_segments, object.backing, &mut self.scratch)?;
-            }
-        }
-        for &(pin_gpu, pin_backing) in self.export_pins.iter().flatten() {
-            if pin_gpu == gpu {
-                push_backing_extents(&self.scatter_segments, pin_backing, &mut self.scratch)?;
-            }
-        }
+        self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut total = 0u64;
         let mut current: Option<Extent> = None;
@@ -2104,17 +2167,7 @@ impl<A: RmAlloc> Table<A> {
         if region.base > region.last {
             return Ok((0, 0));
         }
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if object.gpu == gpu {
-                push_backing_extents(&self.scatter_segments, object.backing, &mut self.scratch)?;
-            }
-        }
-        for &(pin_gpu, pin_backing) in self.export_pins.iter().flatten() {
-            if pin_gpu == gpu {
-                push_backing_extents(&self.scatter_segments, pin_backing, &mut self.scratch)?;
-            }
-        }
+        self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut cursor = region.base;
         let mut used = 0u64;
@@ -2820,21 +2873,132 @@ mod tests {
         );
         assert_eq!(table.scatter_segment_count(), 0);
 
-        // Fixed NONCONTIGUOUS request whose alignment adjustment (offset % alignment) >= size
-        // must wrap in NvU64 arithmetic (matching the original driver) without trapping or
-        // leaking scatter slots.
+        // Fixed NONCONTIGUOUS request with DEFAULT (64 KiB) pages: 64 KiB - 8 KiB does not underflow.
+        let mut fixed_default = make_video_block(0x1000, 1, FLAG_FIXED | FLAG_ALIGNMENT_HINT, 0);
+        put_quad(&mut fixed_default, 72, 0x1_0000);
+        put_quad(&mut fixed_default, 80, 0x2000);
+        let g_default = table
+            .video_alloc(3, &mut fixed_default, &region)
+            .expect("fixed default-page alignment adjustment must succeed");
+        assert_eq!(g_default.scatter_id, 0);
+        assert_eq!(table.scatter_segment_count(), 0);
+        let reply_default = Params::read(&fixed_default);
+        assert_eq!(reply_default.size, 0x1_0000u64 - 0x2000);
+        assert_eq!(reply_default.limit, reply_default.size - 1);
+
+        // Explicit 4 KiB page fixed NONCONTIGUOUS request where (offset % alignment) > size
+        // (0x2000 > 0x1000): must wrap in NvU64 arithmetic (matching the original driver)
+        // without trapping or leaking scatter slots.
         let mut fixed_underflow = make_video_block(0x1000, 1, FLAG_FIXED | FLAG_ALIGNMENT_HINT, 0);
-        // Set alignment = 64 KiB (offset 72), fixed offset = 8 KiB (offset 80, inside hole 0).
+        put(&mut fixed_underflow, 24, (1 << 27) | (1 << 23)); // NONCONTIGUOUS | PAGE_SIZE=4K
         put_quad(&mut fixed_underflow, 72, 0x1_0000);
         put_quad(&mut fixed_underflow, 80, 0x2000);
         let g_fixed = table
             .video_alloc(3, &mut fixed_underflow, &region)
-            .expect("fixed wrapping alignment adjustment must not trap");
+            .expect("fixed 4K wrapping alignment adjustment must not trap");
+        assert_eq!(g_fixed.page, PAGE_4K);
         assert_eq!(g_fixed.scatter_id, 0);
         assert_eq!(table.scatter_segment_count(), 0);
         let reply = Params::read(&fixed_underflow);
-        assert_eq!(reply.size, 0x1_0000u64.wrapping_sub(0x2000));
+        assert_eq!(reply.size, 0x1000u64.wrapping_sub(0x2000));
         assert_eq!(reply.limit, reply.size.wrapping_sub(1));
+    }
+
+    #[test]
+    fn scatter_chains_are_deduplicated_across_aliases_and_export_pins() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff, // 16 MiB
+        };
+        let mut table: Table = Table::new();
+        // Blocker at [4 MiB, 8 MiB) splits VRAM into [0, 4 MiB) and [8 MiB, 16 MiB).
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 5,
+                size: 0x0040_0000,
+                backing: Backing::Video {
+                    offset: 0x0040_0000,
+                    bytes: 0x0040_0000,
+                    page: PAGE_2M,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+
+        // Allocate a 10 MiB scattered object across both holes (2 segments).
+        let mut blk = make_video_block(0x00a0_0000, 3, 0, 0);
+        let granted = table.video_alloc(5, &mut blk, &region).unwrap();
+        assert_ne!(granted.scatter_id, 0);
+        let backing = Backing::Video {
+            offset: granted.offset,
+            bytes: granted.size,
+            page: granted.page,
+            pte_kind: granted.pte_kind,
+            scatter_id: granted.scatter_id,
+        };
+        let obj = Object {
+            client: 1,
+            handle: 2,
+            gpu: 5,
+            size: granted.size,
+            backing,
+            p2p: 0,
+            duped: false,
+        };
+        table.insert(obj).unwrap();
+        // Add a duped handle and two export pins referencing the exact same scatter_id.
+        table
+            .insert(Object {
+                client: 2,
+                handle: 3,
+                duped: true,
+                ..obj
+            })
+            .unwrap();
+        assert!(table.pin_export(5, backing));
+        assert!(table.pin_export(5, backing));
+
+        // Each distinct scatter chain must only be walked once (1 contiguous blocker + 2 scatter segments = 3).
+        table.collect_video_extents(5).unwrap();
+        assert_eq!(table.scratch.as_slice().len(), 3);
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
+        assert_eq!(
+            table.video_heap_stats(
+                5,
+                Extent {
+                    base: region.base,
+                    last: region.last
+                }
+            ),
+            Ok((0x00e0_0000, 0x0020_0000))
+        );
+
+        // Drop both live objects so the scatter chain is held ONLY by export pins.
+        assert!(table.remove(1, 2).is_some());
+        assert!(table.remove(2, 3).is_some());
+        assert!(table.has_backing_ref(5, backing));
+        table.collect_video_extents(5).unwrap();
+        assert_eq!(table.scratch.as_slice().len(), 3);
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
+
+        // Next 2 MiB allocation must still avoid the export-pinned scatter extents and land at 14 MiB.
+        let mut tail_blk = make_video_block(0x0020_0000, 3, 0, 0);
+        let tail = table.video_alloc(5, &mut tail_blk, &region).unwrap();
+        assert_eq!(tail.offset, 0x00e0_0000);
+
+        // Unpin both export pins and release the scatter chain.
+        table.unpin_export(5, backing);
+        assert!(table.has_backing_ref(5, backing));
+        table.unpin_export(5, backing);
+        assert!(!table.has_backing_ref(5, backing));
+        table.release_video_scatter(backing);
+        assert_eq!(table.scatter_segment_count(), 0);
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
     }
 
     #[test]

@@ -898,6 +898,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || (map_len & 0xfff) != 0 {
                         return status::INVALID_ARGUMENT;
                     }
+                    if map_len != 0 && va.checked_add(map_len - 1).is_none() {
+                        return status::NO_MEMORY;
+                    }
                     if let Err(st) = self.classes.memory.visit_video_range(
                         &mem,
                         mem_offset,
@@ -918,9 +921,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         mem_offset,
                         map_len,
                         |cur, phys, chunk| {
+                            let dst_va = va.checked_add(cur).ok_or(status::NO_MEMORY)?;
                             let st = engine.map_default_vram(
                                 gpu,
-                                va.saturating_add(cur),
+                                dst_va,
                                 phys,
                                 chunk,
                                 pte_kind,
