@@ -78,10 +78,10 @@ fn is_gsp_copy_class(class: u32) -> bool {
     matches!(class, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5)
 }
 
-/// Desktop 2D / inline-to-memory graphics channel subchannel classes.
+/// Desktop 2D / inline-to-memory / DispSw graphics channel subchannel classes.
 #[inline]
 fn is_gsp_2d_i2m_class(class: u32) -> bool {
-    matches!(class, 0x902d | 0xa040 | 0xa140)
+    matches!(class, 0x902d | 0x9072 | 0xa040 | 0xa140)
 }
 
 /// Display RM classes (DispCommon `0x0073`, NvDisplay `*70`, DispSfUser `*71`,
@@ -91,10 +91,11 @@ fn is_gsp_display_class(class: u32) -> bool {
     nv_rs_core::gpu::display::DisplayProfile::is_display_rm_class(class)
 }
 
-/// Desktop explicit-sync semaphore surface (`0x00da`) & memory export (`0x00e0`).
+/// Desktop explicit-sync semaphore surface (`0x00da`), memory export (`0x00e0`),
+/// ZBC clear table (`0x9096`), and async memory mapper (`0x00fe`).
 #[inline]
 fn is_gsp_sync_export_class(class: u32) -> bool {
-    matches!(class, 0x00da | 0x00e0)
+    matches!(class, 0x00da | 0x00e0 | 0x00fe | 0x9096)
 }
 
 fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
@@ -378,6 +379,12 @@ pub(crate) fn pre(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
+    // Deprecated v1 NV2080_CTRL_CMD_FB_GET_INFO (0x2080_1301): not in NVOC_EXPORTED_METHOD_DEF;
+    // translate its nested { index, data } list through GSP-RM 0x2080_1303 (FB_GET_INFO_V2)
+    // and patch client-VRAM heap accounting identically to V2.
+    if cmd == 0x2080_1301 && m.class == 0x2080 && params.len() == 16 {
+        return fb_get_info_v1_gsp(g, node, m.gpu, client, object, top, params, nested);
+    }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;
     if let Err(st) = validate(cmd, params.len(), kernel_caller) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
@@ -550,6 +557,53 @@ pub(crate) fn pre(
         }
     }
     wr(top, 28, 0);
+    Some(0)
+}
+
+/// Translates deprecated v1 `NV2080_CTRL_CMD_FB_GET_INFO` (`0x2080_1301`, 16 B + nested
+/// `{ index, data }[count]`) through GSP-RM `0x2080_1303` (`FB_GET_INFO_V2`, 1028 B) and
+/// applies `patch_fb_info_v2_heap` for client-side VRAM accounting.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fb_get_info_v1_gsp(
+    g: &mut Ga10xGpu,
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    object: u32,
+    top: &mut [u8],
+    params: &[u8],
+    nested: &mut [u8],
+) -> Option<i32> {
+    let n = rd(params, 0) as usize;
+    if n == 0 || n > 128 || nested.len() < n * 8 {
+        wr(top, 28, ST_INVALID_ARGUMENT);
+        return Some(0);
+    }
+    let v2 = scratch(1028);
+    wr(v2, 0, n as u32);
+    for i in 0..n {
+        wr(v2, 4 + i * 8, rd(nested, i * 8));
+    }
+    let r = g.rm_control(client, object, 0x2080_1303, v2);
+    if r != Ok(0) {
+        return None;
+    }
+    if let Err(st) = patch_fb_info_v2_heap(g, node, gpu_id, v2) {
+        wr(top, 28, st);
+        return Some(0);
+    }
+    for i in 0..n {
+        wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+    }
+    wr(top, 28, 0);
+    trace(
+        b"control FB_GET_INFO v1->v2 (object, count, status)\0",
+        object,
+        n as u32,
+        0,
+        0,
+    );
     Some(0)
 }
 
@@ -842,42 +896,61 @@ fn post_alloc(
             }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
-        // Events (NV01_EVENT_OS_EVENT) and the debugger (GT200_DEBUGGER) below GSP-RM objects: forwarded as NVIDIA's
-        // kernel side does (an event's OS-event pointer stays kernel-side: data 0). An event GSP-RM refuses keeps
-        // nvdriver's own answer.
-        0x79 | 0x83de => {
+        // Events (NV01_EVENT 0x05, NV01_EVENT_OS_EVENT 0x79, KERNEL_CALLBACK 0x78/0x7e) and the
+        // debugger (GT200_DEBUGGER) below GSP-RM objects: forwarded as NVIDIA's kernel side does
+        // (an event's OS-event / callback pointer stays kernel-side: data 0). An event GSP-RM
+        // refuses keeps nvdriver's own answer.
+        0x05 | 0x78 | 0x79 | 0x7e | 0x83de => {
             let par = find(client, parent)?;
             let g = ga10x::get(par.gpu)?;
+            let is_event = class != 0x83de;
+            let eff_class = if class == 0x05 && params.len() >= 12 {
+                let inner = rd(params, 8);
+                if inner != 0 { inner } else { 0x79 }
+            } else {
+                class
+            };
             // a non-stall event on the subdevice (GR0, CE..): the GPU's interrupts go on
-            if class == 0x79 && par.class == 0x2080 && rd(params, 12) & 0x0800_0000 != 0 {
+            if is_event && par.class == 0x2080 && params.len() >= 16 && rd(params, 12) & 0x0800_0000 != 0 {
                 crate::ga10x_events::arm(g);
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
             fw::copy(p, &params[..len]);
-            if class == 0x79 && len >= 0x18 {
+            if is_event && len >= 0x18 {
                 wr(p, 0x10, 0);
                 wr(p, 0x14, 0);
             }
-            let r = g.rm_alloc(client, parent, object, class, p);
+            let r = g.rm_alloc(client, parent, object, eff_class, p);
             trace(
                 b"alloc event / debugger (client, object, class, status)\0",
                 client,
                 object,
-                class,
+                eff_class,
                 err(r),
             );
             if r != Ok(0) {
-                return Some(if class == 0x79 { 0 } else { status(r) });
+                return Some(if is_event { 0 } else { status(r) });
             }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
         // pure GSP-side objects below a mirrored device / subdevice / display:
         // NV2081_BINAPI, Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
-        // SemaphoreSurface (0x00da), MemoryExport (0x00e0).
+        // SemaphoreSurface (0x00da), MemoryExport (0x00e0), MemoryMapper (0x00fe), ZBC (0x9096).
         c if c == 0x2081 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
             let par = find(client, parent)?;
+            // NV_SEMAPHORE_SURFACE (0x00da) references hSemaphoreMem (+0) and optional
+            // hMaxSubmittedMem (+4) from Node's memory table; ensure they are mirrored into
+            // GSP-RM before forwarding the 0x00da allocation.
+            if c == 0x00da && params.len() >= 8 {
+                let h_sem = rd(params, 0);
+                let h_max = rd(params, 4);
+                mirror_node_memory_to_gsp(node, par.gpu, owner, client, h_sem);
+                if h_max != 0 && h_max != h_sem {
+                    mirror_node_memory_to_gsp(node, par.gpu, owner, client, h_max);
+                }
+            }
             let g = ga10x::get(par.gpu)?;
             let len = params.len().min(1024);
             let p = scratch(len);
@@ -986,6 +1059,85 @@ fn channel(
         (err_pa >> 32) as u32,
     );
     objs::channel_alloc(g, client, parent, object, p, userd_pa, err_pa, err_token)
+}
+
+fn device_of(client: u32, gpu: u32) -> Option<u32> {
+    table()
+        .iter()
+        .find(|m| m.used && m.client == client && m.class == 0x80 && m.gpu == gpu)
+        .map(|m| m.object)
+}
+
+/// Ensures a `Node` video/system memory object (`h_mem`) owned by `client` is mirrored into
+/// GSP-RM (used before forwarding `NV_SEMAPHORE_SURFACE` `0x00da` allocations that reference
+/// client-allocated semaphore/max-submitted surfaces).
+#[inline(never)]
+fn mirror_node_memory_to_gsp(
+    node: &Node,
+    gpu_id: u32,
+    owner: u64,
+    client: u32,
+    h_mem: u32,
+) {
+    if h_mem == 0 || find(client, h_mem).is_some() {
+        return;
+    }
+    let Some(h_device) = device_of(client, gpu_id) else {
+        return;
+    };
+    let Some(mem) = node.classes.memory.find(client, h_mem) else {
+        return;
+    };
+    let (rm_class, phys_addr, size) = match mem.backing {
+        nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } => {
+            (0x0040u32, offset, bytes)
+        }
+        nv_rs_core::rmapi::memory::Backing::System { pages, .. } => {
+            let mut dma = 0u64;
+            if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, 0, &mut dma) } != 0 || dma == 0 {
+                return;
+            }
+            (0x003eu32, dma, mem.size)
+        }
+        _ => return,
+    };
+    let Some(g) = ga10x::get(gpu_id) else {
+        return;
+    };
+    let location = if rm_class == 0x0040 { 0u32 } else { 1u32 };
+    let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
+        client,
+        device: h_device,
+        memory: h_mem,
+        class: rm_class,
+        flags: if location == 1 { 0x100 } else { 0 },
+        pte_adjust: (phys_addr & 0xfff) as u32,
+        format: 0,
+        length: size,
+        page_count: 1,
+    };
+    let r = g.rm_alloc_memory_contiguous(&hdr, phys_addr);
+    trace(
+        b"mirror user mem -> GSP (client, mem, class, status)\0",
+        client,
+        h_mem,
+        rm_class,
+        err(r),
+    );
+    if r == Ok(0) {
+        let _ = record(
+            g,
+            Mirror {
+                used: true,
+                gpu: gpu_id,
+                owner,
+                client,
+                parent: h_device,
+                object: h_mem,
+                class: rm_class,
+            },
+        );
+    }
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
