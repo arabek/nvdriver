@@ -12,7 +12,7 @@ This guide explains how contributors can safely test `nvdriver` on new NVIDIA GP
   1. **Prefer a disposable VFIO QEMU/KVM VM** (`tools/vm/run_vfio_guest.py`) whenever your host has IOMMU enabled. A guest panic or hang exits in ~3 seconds without tainting or rebooting your host kernel.
   2. **Never reset a GPU via sysfs** (`.../reset`, `.../remove` + rescan, or `setpci` bridge resets) on a host where stock `nvidia.ko` may be reloaded — many boards cannot recover without a full power cycle.
   3. **Stop all GPU services before unbinding stock `nvidia.ko`:** Ensure no display manager, `nvidia-persistenced`, container, or compute process holds `/dev/nvidia*` open before unbinding.
-  4. **Use timeouts on every `/dev/nvidia*` command:** Run `timeout 15 nvidia-smi` / `timeout 15 ./probe` so an uninterruptible open does not stall your script.
+  4. **Use short timeouts on every `/dev/nvidia*` command and treat a hang as a stop signal:** Run `timeout 15 nvidia-smi` / `timeout 15 ./probe` to bound userspace stalls. **Warning:** a process blocked in kernel uninterruptible sleep (`D` state) cannot respond to `timeout` signals until the kernel wait wakes, so `timeout` does **not** protect against a wedged driver open; if a command hangs, stop immediately and do not open `/dev/nvidia*` again.
   5. **Keep an SSH / root console open** and pass `pci_target=<bdf>` to bind only the single GPU under test.
 
 ---
@@ -27,11 +27,13 @@ This guide explains how contributors can safely test `nvdriver` on new NVIDIA GP
 
 ### Extracting Firmware Blobs
 
-- **Pre-GSP (Maxwell / Pascal / Volta):** Extract the firmware pack from NVIDIA's `580.178.04` package into `/lib/firmware/nvidia/nvdriver/`:
+- **Pre-GSP (Maxwell / Pascal / Volta):** Extract the signed firmware pack from your installed `580.178.04` package into `/lib/firmware/nvidia-rs/580.178.04/` (or run `./install.sh`, which handles extraction automatically):
   ```bash
-  python3 tools/extract_firmware.py --help
+  python3 tools/extract_gv100_firmware.py --help
+  # Example (Volta GV100; use --family gm20x|gp100|gp10x|all for Maxwell/Pascal):
+  sudo python3 tools/extract_gv100_firmware.py --family gv100 --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
   ```
-- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `580.178.04` `gsp_*.bin` (and RISC-V bootloader if needed) under `/lib/firmware/nvidia/580.178.04/` and boot with `gsp_abi=580`.
+- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `580.178.04` `gsp_*.bin` under `/lib/firmware/nvidia/580.178.04/` (and extract RISC-V boot ucode if needed via `python3 tools/extract_gsp_boot_ucode.py --help`), then boot with `gsp_abi=580`.
 
 ---
 
@@ -89,15 +91,14 @@ python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:b3:00.0 \
   --cmd 'timeout 15 nvidia-smi -q | head -n 60'
 
-# Example: Turing / Ampere / Ada / Blackwell consumer card (use --rombar-off if host ROM hangs)
+# Example: Turing / Ampere / Ada / Blackwell consumer card
 python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
-  --rombar-off \
   --modparams 'gsp_abi=580' \
-  --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite'
+  --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 ```
 
-Logs and structured JSON results are saved automatically under `reports/vfio-guest-<bdf>-rust.{log,json}`.
+Logs and structured JSON results are saved automatically under `reports/vfio-guest-<bdf_underscored>-rust.{log,json}` (with `:` and `.` replaced by `_`, e.g. `reports/vfio-guest-0000_b3_00_0-rust.{log,json}`).
 
 ---
 
@@ -117,15 +118,27 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 | `bringup=9` | Full LS PMU / SEC2 / FECS / GPCCS + golden GR context + reverse-order unload. |
 | `runtime_engines=1` | Full bring-up + persistent runtime engines for `nvidia-smi` / CUDA / UVM. |
 
-Example manual bare-metal smoke test on a single GPU (`0000:01:00.0`):
+Example manual bare-metal staged bring-up on a single GPU (`0000:01:00.0`):
 ```bash
+# 1. Start with the software-only gate (zero hardware register writes),
+#    then step bringup=1..9 one stage at a time, unloading between stages:
+sudo insmod kernel-open/nvidia_rs.ko \
+  pci_target=0000:01:00.0 \
+  driver_version=580.178.04 \
+  bringup=0 runtime_engines=0
+
+# Inspect bring-up notes after each stage
+dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
+
+# Clean unload before advancing to the next stage
+sudo sh -c 'echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind'
+sudo rmmod nvidia_rs
+
+# 2. Once staged bringup=1..9 succeeds, load persistent runtime engines:
 sudo insmod kernel-open/nvidia_rs.ko \
   pci_target=0000:01:00.0 \
   driver_version=580.178.04 \
   runtime_engines=1
-
-# Inspect bring-up notes and any rejected RM controls
-dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
 
 # Test NVML and CUDA with short timeouts
 timeout 15 nvidia-smi
