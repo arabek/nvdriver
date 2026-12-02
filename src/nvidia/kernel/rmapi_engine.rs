@@ -2441,7 +2441,7 @@ impl LiveEngine {
             } else {
                 match self.alloc_vram(main_sz, 0x1000) {
                     Some(v) => v,
-                    None => return Ok((self.gr_ctx_vram, main_sz)),
+                    None => return Err(status::NO_MEMORY),
                 }
             };
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
@@ -2466,7 +2466,7 @@ impl LiveEngine {
         }
         let vram = match self.alloc_vram(main_sz, 0x1000) {
             Some(v) => v,
-            None => return Ok((self.gr_ctx_vram, main_sz)),
+            None => return Err(status::NO_MEMORY),
         };
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {}
