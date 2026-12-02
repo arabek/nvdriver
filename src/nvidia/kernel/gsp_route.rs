@@ -1400,6 +1400,16 @@ pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     Some(ok)
 }
 
+/// Flushes MMU TLBs on every active GSP-RM GPU (for broadcast `gpu_id == 0` flushes on
+/// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127).
+pub(crate) fn ga10x_flush_all() {
+    ga10x::each_active(|g| {
+        if g.mem.tlb_invalidate(0).is_err() {
+            crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
+        }
+    });
+}
+
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, 4 PDE3
 /// entries, aperture) or UNSET_PAGE_DIRECTORY in GSP-RM, on the device above the space. `None`: not one.
 #[inline(never)]

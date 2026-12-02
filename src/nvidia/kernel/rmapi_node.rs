@@ -1101,6 +1101,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
     unsafe {
+        if gpu_id == 0 {
+            // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
+            // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
+            crate::gsp_route::ga10x_flush_all();
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
+            return;
+        }
         if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
             return;
         }
@@ -2077,15 +2084,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
-                } else if let Some(st) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                    .handle_pmu_mig_control(0, cmd, params_slice)
+                } else if let Some(target_gpu) =
+                    (&*node).escape_target_gpu_id(escape, top, params_slice)
                 {
-                    let b = st.0.to_le_bytes();
-                    top[28] = b[0];
-                    top[29] = b[1];
-                    top[30] = b[2];
-                    top[31] = b[3];
-                    return 0;
+                    if !crate::ga10x::is_ga10x(target_gpu)
+                        && !crate::gsp_bringup::has_session_for(target_gpu)
+                    {
+                        if let Some(st) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                            .handle_pmu_mig_control(target_gpu, cmd, params_slice)
+                        {
+                            let b = st.0.to_le_bytes();
+                            top[28] = b[0];
+                            top[29] = b[1];
+                            top[30] = b[2];
+                            top[31] = b[3];
+                            return 0;
+                        }
+                    }
                 }
             }
         }
