@@ -714,7 +714,8 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    for m in table().iter() {
+    let mirrors = table();
+    for m in mirrors.iter() {
         if !m.used || m.gpu != gpu {
             continue;
         }
@@ -722,7 +723,12 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && find(m.client, m.parent).is_some_and(|p| is_gsp_channel_class(p.class))
+                    && mirrors.iter().any(|p| {
+                        p.used
+                            && p.client == m.client
+                            && p.object == m.parent
+                            && is_gsp_channel_class(p.class)
+                    })
             }
             pi::PidQuery::Nothing => false,
         };
