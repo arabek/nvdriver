@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""Disposable VFIO QEMU/KVM VM runner for testing nvidia_rs.ko on a real physical Tesla V100.
+"""Disposable VFIO QEMU/KVM VM runner for testing nvidia_rs.ko on real physical GPUs.
 
-Passes a single IOMMU-isolated V100 (default 0000:b3:00.0) into a lightweight QEMU/KVM VM
-running the exact host kernel (5.15.0-204-generic) + 9p mounts of /usr and the repo, loads
-kernel-open/nvidia_rs.ko inside the VM, runs cuda-parity-suite (or any custom command), and
-powers off the VM.
+Passes one or more IOMMU-isolated NVIDIA GPUs (default 0000:b3:00.0) into a lightweight
+QEMU/KVM VM running the host kernel + 9p mounts of /usr and the repo, loads
+kernel-open/nvidia_rs.ko inside the VM, runs a test command (default: cuda-parity-suite),
+and powers off the VM.
 
 If nvidia_rs.ko oopses, deadlocks, or panics inside the VM, only the disposable VM exits (~3s);
 the host kernel stays 100% untainted and never needs a reboot.
+
+Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
+import lzma
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
@@ -41,23 +47,151 @@ def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedP
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
 
-def ensure_vfio_bound(bdf: str) -> None:
+def pci_slot_prefix(bdf: str) -> str:
+    """Returns `domain:bus:slot` (dropping `.func`), e.g. `0000:01:00.0` -> `0000:01:00`."""
+    return bdf.rsplit(".", 1)[0]
+
+
+def validate_iommu_group(bdf: str, members: Sequence[str]) -> List[str]:
+    """Validates an IOMMU group for VFIO passthrough.
+
+    Accepts either a single-device group (`[bdf]`) or a consumer multifunction GPU
+    group where every member shares the exact same `domain:bus:slot` prefix (e.g.,
+    `.0` GPU + `.1` HDA audio + `.2` USB-C + `.3` UCSI). Rejects any group containing
+    unrelated PCI devices.
+    """
+    ordered = sorted(set(members))
+    if bdf not in ordered:
+        raise RuntimeError(f"{bdf} not present in IOMMU group members: {ordered}")
+    slot = pci_slot_prefix(bdf)
+    foreign = [m for m in ordered if pci_slot_prefix(m) != slot]
+    if foreign:
+        raise RuntimeError(f"{bdf} IOMMU group is not isolated (unrelated devices: {foreign}, all: {ordered})")
+    return ordered
+
+
+def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open."""
+    holders: List[Tuple[int, str, str]] = []
+    if not proc_root.exists():
+        return holders
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        fd_dir = entry / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        comm = ""
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("/dev/nvidia"):
+                if not comm:
+                    try:
+                        comm = (entry / "comm").read_text().strip()
+                    except OSError:
+                        comm = "?"
+                holders.append((pid, comm, target))
+                break
+    return holders
+
+
+def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
-        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on active?)")
-    members = sorted(p.name for p in iommu_dir.iterdir())
-    if members != [bdf]:
-        raise RuntimeError(f"{bdf} IOMMU group is not isolated: {members}")
+        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
+    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
 
-    drv_link = Path(f"/sys/bus/pci/devices/{bdf}/driver")
-    if drv_link.exists():
-        drv = drv_link.resolve().name
-        if drv == "vfio-pci":
-            return
-        sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
+    # Check whether any member is still bound to stock `nvidia` while processes hold `/dev/nvidia*`.
+    needs_nvidia_unbind = False
+    for dev in members:
+        drv_link = Path(f"/sys/bus/pci/devices/{dev}/driver")
+        if drv_link.exists() and drv_link.resolve().name == "nvidia":
+            needs_nvidia_unbind = True
+            break
+    if needs_nvidia_unbind and not force_unbind:
+        holders = find_nvidia_dev_holders()
+        if holders:
+            summary = ", ".join(f"pid={p}({c}:{t})" for p, c, t in holders[:8])
+            raise RuntimeError(
+                f"Refusing to unbind {bdf} from stock nvidia while processes hold /dev/nvidia* "
+                f"({summary}). Stop GPU services first (or pass --force-unbind at your own risk)."
+            )
 
-    sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{bdf}/driver_override >/dev/null")
-    sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+    # Bind every member of the same-slot IOMMU group to vfio-pci so VFIO group ownership succeeds.
+    for dev in members:
+        drv_link = Path(f"/sys/bus/pci/devices/{dev}/driver")
+        if drv_link.exists():
+            drv = drv_link.resolve().name
+            if drv == "vfio-pci":
+                continue
+            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
+
+        sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
+        sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+
+
+def resolve_host_kmod(kbase: Path, rel_ko: str, builtin_lines: Optional[set[str]] = None) -> Tuple[str, Optional[Path]]:
+    """Resolves a host kernel module path across `.ko`, `.ko.zst`, `.ko.xz`, `.ko.gz`, or built-in.
+
+    Returns `(kind, path)` where `kind` is one of `"builtin"`, `"raw"`, `"zst"`, `"xz"`, `"gz"`, or `"missing"`.
+    """
+    if builtin_lines is not None and rel_ko in builtin_lines:
+        return "builtin", None
+    raw = kbase / rel_ko
+    if raw.exists():
+        return "raw", raw
+    for kind, suffix in (("zst", ".zst"), ("xz", ".xz"), ("gz", ".gz")):
+        cand = kbase / (rel_ko + suffix)
+        if cand.exists():
+            return kind, cand
+    return "missing", None
+
+
+def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
+    """Stages a raw or compressed kernel module as an uncompressed `.ko` inside the initramfs."""
+    if kind == "raw":
+        shutil.copy2(src, dst_ko)
+    elif kind == "gz":
+        with gzip.open(src, "rb") as fin, dst_ko.open("wb") as fout:
+            shutil.copyfileobj(fin, fout)
+    elif kind == "xz":
+        with lzma.open(src, "rb") as fin, dst_ko.open("wb") as fout:
+            shutil.copyfileobj(fin, fout)
+    elif kind == "zst":
+        zstd_bin = shutil.which("zstd") or shutil.which("unzstd")
+        if not zstd_bin:
+            raise RuntimeError(f"zstd is required to decompress {src}")
+        subprocess.run([zstd_bin, "-d", "-q", "-f", str(src), "-o", str(dst_ko)], check=True)
+    else:
+        raise ValueError(f"unsupported kmod kind: {kind}")
+
+
+def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfile: Optional[str] = None) -> str:
+    """Constructs the QEMU `-device vfio-pci,...` argument."""
+    parts = ["vfio-pci", f"host={bdf}", f"bus={bus}"]
+    if rombar_off:
+        parts.append("rombar=0")
+    if romfile:
+        parts.append(f"romfile={romfile}")
+    return ",".join(parts)
+
+
+def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
+    """Checks whether the guest driver unloaded cleanly across GV100, Maxwell/Pascal, and GSP-RM."""
+    if any(tok in serial_log for tok in ("BUG:", "Oops:", "Kernel panic")):
+        return False
+    if driver != "rust":
+        return True
+    # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
+    if "bringup note 475200" in serial_log:
+        return "4752001a 00000000" in serial_log
+    return "NV_RS_VFIO_RMMOD_OK" in serial_log
 
 
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path) -> None:
@@ -74,15 +208,24 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     kver = os.uname().release
     kbase = Path(f"/lib/modules/{kver}")
+    builtin_file = kbase / "modules.builtin"
+    builtin_lines = set(builtin_file.read_text().splitlines()) if builtin_file.exists() else set()
+    staged_kmods: List[str] = []
     for _, rel in KMODS_ORDER:
-        src = kbase / rel
-        if not src.exists():
-            raise FileNotFoundError(f"Missing host kernel module: {src}")
-        shutil.copy2(src, fs / "kmods" / src.name)
+        kind, src = resolve_host_kmod(kbase, rel, builtin_lines)
+        if kind == "builtin":
+            continue
+        if kind == "missing" or src is None:
+            raise FileNotFoundError(f"Missing host kernel module: {kbase / rel} (also checked .zst/.xz/.gz/builtin)")
+        ko_name = Path(rel).name
+        stage_host_kmod(kind, src, fs / "kmods" / ko_name)
+        staged_kmods.append(ko_name)
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
         sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+
+    kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
         load_block = f"""
@@ -164,11 +307,7 @@ mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs tmpfs /tmp
 
 echo "NV_RS_VFIO_BOOT_OK"
-insmod /kmods/netfs.ko
-insmod /kmods/fscache.ko
-insmod /kmods/9pnet.ko
-insmod /kmods/9pnet_virtio.ko
-insmod /kmods/9p.ko
+{kmod_insmod_lines}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
@@ -184,6 +323,11 @@ GPU_COUNT=0
 for p in /sys/bus/pci/devices/*; do
     v=$(cat "$p/vendor" 2>/dev/null || true)
     d=$(cat "$p/device" 2>/dev/null || true)
+    c=$(cat "$p/class" 2>/dev/null || true)
+    case "$c" in
+        0x03*) ;;
+        *) continue ;;
+    esac
     if [ "$v" = "0x10de" ]; then
         bdf=$(basename "$p")
         if [ -z "$GPU_BDF" ]; then
@@ -194,7 +338,7 @@ for p in /sys/bus/pci/devices/*; do
         fi
         GPU_BDF_LIST="$GPU_BDF_LIST $bdf"
         GPU_COUNT=$((GPU_COUNT + 1))
-        echo "NV_RS_VFIO_FOUND_GPU $bdf vendor=$v device=$d index=$((GPU_COUNT - 1))"
+        echo "NV_RS_VFIO_FOUND_GPU $bdf vendor=$v device=$d class=$c index=$((GPU_COUNT - 1))"
     fi
 done
 
@@ -218,8 +362,59 @@ poweroff -f
     sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
 
 
+def run_self_check() -> int:
+    """Offline unit test suite verifying VFIO runner helpers without touching any GPU."""
+    # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
+    assert validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"]
+    assert validate_iommu_group(
+        "0000:01:00.0",
+        ["0000:01:00.1", "0000:01:00.0", "0000:01:00.2", "0000:01:00.3"],
+    ) == ["0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3"]
+    try:
+        validate_iommu_group("0000:01:00.0", ["0000:01:00.0", "0000:02:00.0"])
+        raise AssertionError("expected unrelated PCI device in IOMMU group to fail")
+    except RuntimeError:
+        pass
+
+    # 2. QEMU vfio-pci device argument generation with --rombar-off and --romfile.
+    assert build_vfio_device_arg("0000:01:00.0", "rp0") == "vfio-pci,host=0000:01:00.0,bus=rp0"
+    assert (
+        build_vfio_device_arg("0000:01:00.0", "rp0", rombar_off=True)
+        == "vfio-pci,host=0000:01:00.0,bus=rp0,rombar=0"
+    )
+    assert (
+        build_vfio_device_arg("0000:01:00.0", "sw_dn0", rombar_off=True, romfile="/tmp/vbios.rom")
+        == "vfio-pci,host=0000:01:00.0,bus=sw_dn0,rombar=0,romfile=/tmp/vbios.rom"
+    )
+
+    # 3. Clean unload verification across GV100, GSP-RM/Pascal, and Oops detection.
+    assert evaluate_clean_unload("rust", "bringup note 47520001\nbringup note 4752001a 00000000\nNV_RS_VFIO_RMMOD_OK")
+    assert not evaluate_clean_unload("rust", "bringup note 47520001\nNV_RS_VFIO_RMMOD_OK")
+    assert evaluate_clean_unload("rust", "GSP-RM up\nNV_RS_VFIO_RMMOD_OK")
+    assert not evaluate_clean_unload("rust", "GSP-RM up\nBUG: unable to handle\nNV_RS_VFIO_RMMOD_OK")
+
+    # 4. Compressed & built-in kmod resolution + staging.
+    with tempfile.TemporaryDirectory() as td:
+        kbase = Path(td)
+        (kbase / "kernel/net/9p").mkdir(parents=True)
+        gz_src = kbase / "kernel/net/9p/9pnet.ko.gz"
+        with gzip.open(gz_src, "wb") as f:
+            f.write(b"\x7fELFfake-kmod")
+        kind, src = resolve_host_kmod(kbase, "kernel/net/9p/9pnet.ko", set())
+        assert kind == "gz" and src == gz_src
+        out_ko = kbase / "9pnet.ko"
+        stage_host_kmod(kind, src, out_ko)
+        assert out_ko.read_bytes() == b"\x7fELFfake-kmod"
+        assert resolve_host_kmod(kbase, "kernel/fs/9p/9p.ko", {"kernel/fs/9p/9p.ko"}) == ("builtin", None)
+        assert resolve_host_kmod(kbase, "kernel/fs/missing.ko", set()) == ("missing", None)
+
+    print(json.dumps({"self_check": "PASS", "checks": 4}, indent=2))
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed V100s inside a disposable QEMU/KVM VM")
+    ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed GPUs inside a disposable QEMU/KVM VM")
+    ap.add_argument("--self-check", action="store_true", help="Run offline unit tests without touching any GPU")
     ap.add_argument(
         "--bdf",
         action="append",
@@ -229,12 +424,17 @@ def main() -> int:
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
+    ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
+    ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
+    ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
         "--cmd",
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
     args = ap.parse_args()
+    if args.self_check:
+        return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
@@ -250,7 +450,7 @@ def main() -> int:
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"
 
     for bdf in bdfs:
-        ensure_vfio_bound(bdf)
+        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path)
 
     hole64_gb = max(64, 64 * len(bdfs))
@@ -280,14 +480,14 @@ def main() -> int:
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", f"vfio-pci,host={bdf},bus=sw_dn{idx}",
+                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=args.rombar_off, romfile=args.romfile),
             ]
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", f"vfio-pci,host={bdf},bus=rp{idx}",
+                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=args.rombar_off, romfile=args.romfile),
             ]
     qemu_cmd += [
         "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
@@ -326,7 +526,7 @@ def main() -> int:
             except json.JSONDecodeError:
                 pass
 
-    clean_unload = ("4752001a 00000000" in out) if args.driver == "rust" else True
+    clean_unload = evaluate_clean_unload(args.driver, out)
     rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
         suite_json is None or suite_json.get("passed") is True
