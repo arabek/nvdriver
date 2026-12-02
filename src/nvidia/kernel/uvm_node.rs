@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
+    fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
@@ -1547,6 +1548,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         slot.pending_free = true;
         slot.owner = 0;
         slot.base = 0;
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
     }
 }
 
@@ -1920,6 +1922,16 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
+}
+
+/// Drains any pending GPU TLB flushes and deferred managed-range page frees
+/// scheduled when `vma_closed` contended on `nv_rs_rmapi_lock`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
+    drain_deferred_tlb_and_frees(true);
 }
 
 /// Releases all dynamically allocated UVM kernel slabs on module unload.
