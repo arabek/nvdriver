@@ -51,6 +51,11 @@ class TestAcrSec2LsfRecoverAndUnpack(unittest.TestCase):
             self.assertEqual(p.read_text(), '{"a": 2}\n')
             harness.write_or_check_json(p, {"a": 1}, False, "test report")
             harness.write_or_check_json(p, {"a": 1}, True, "test report")
+            # Distinct JSON types (false vs 0) must not compare equal.
+            p.write_text('{"physical_gpu_access": false, "b": 1}\n')
+            harness.write_or_check_json(p, {"b": 1, "physical_gpu_access": False}, True, "test report")
+            with self.assertRaises(SystemExit):
+                harness.write_or_check_json(p, {"b": 1, "physical_gpu_access": 0}, True, "test report")
 
     def test_resolve_repo_path_handles_relative_and_absolute(self):
         harness = _load("_acr_elf_harness_paths", "tools/_acr_elf_harness.py")
