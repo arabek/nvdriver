@@ -376,6 +376,65 @@ class KernelModuleGate(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             CASES_RUN.append("sls-rejects-unhardened-ret")
 
+    def test_call_padding_section_relative_entries_and_metadata(self):
+        # Under CONFIG_CALL_PADDING (-Z patchable-function-entry=16,16), each per-function code
+        # section begins with 16 NOP bytes before the STT_FUNC entry, and __patchable_function_entries
+        # points to the NOP preamble. A section-relative pointer to the padded STT_FUNC entry passes
+        # iff the entry starts with endbr64 and the preamble is strictly NOP padding.
+        OUT.mkdir(parents=True, exist_ok=True)
+        cases = [
+            (
+                "call-padding-valid",
+                ".section .text.padded_ok,\"ax\"\n"
+                ".Lpad:\n .rept 16\n nop\n .endr\n"
+                ".type padded_ok, @function\n"
+                "padded_ok:\n endbr64\n ret\n"
+                ".section __patchable_function_entries,\"a\"\n .quad .Lpad\n"
+                ".section .rodata,\"a\"\n .quad padded_ok\n",
+                True, 0, 0,
+            ),
+            (
+                "call-padding-no-endbr",
+                ".section .text.padded_bad,\"ax\"\n"
+                ".Lpad:\n .rept 16\n nop\n .endr\n"
+                ".type padded_bad, @function\n"
+                "padded_bad:\n ret\n"
+                ".section __patchable_function_entries,\"a\"\n .quad .Lpad\n"
+                ".section .rodata,\"a\"\n .quad padded_bad\n",
+                False, 1, 0,
+            ),
+            (
+                "call-padding-non-nop-prefix",
+                ".section .text.non_nop,\"ax\"\n"
+                "xor %eax, %eax\n .rept 14\n nop\n .endr\n"
+                ".type non_nop, @function\n"
+                "non_nop:\n endbr64\n ret\n"
+                ".section .rodata,\"a\"\n .quad non_nop\n",
+                False, 0, 1,
+            ),
+            (
+                "call-padding-func-sym-nonzero-addend",
+                ".section .text.sym_off,\"ax\"\n"
+                ".globl base_fn\n"
+                ".type base_fn, @function\n"
+                "base_fn:\n .rept 16\n nop\n .endr\n"
+                ".type target_fn, @function\n"
+                "target_fn:\n endbr64\n ret\n"
+                ".section .rodata,\"a\"\n .quad base_fn+16\n",
+                False, 0, 1,
+            ),
+        ]
+        for name, source, want_rule, want_no_endbr, want_nonzero in cases:
+            with self.subTest(case=name):
+                path = OUT / f"{name}.o"
+                subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                report = check(path)
+                self.assertEqual(report["data_relocations_to_code"], 1)
+                self.assertEqual(report["data_relocation_targets_without_endbr"], want_no_endbr)
+                self.assertEqual(report["data_relocations_with_nonzero_addend"], want_nonzero)
+                self.assertEqual(report["checks"]["endbr64_at_data_relocation_targets"], want_rule)
+                CASES_RUN.append(name)
+
 
 if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(
