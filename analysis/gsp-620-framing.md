@@ -61,21 +61,27 @@ message-queue source, not as `[A]` from the 620 binary.
 
 `src/nvidia/kernel/ga10x_gsp.rs`:
 
-- `push` selects the framing with `gsp_bringup::gsp_abi()` and frames through `frame_element_abi`
-  instead of copying the payload at a fixed 48 + 32 offset and calling `frame_element`.
-- `recv` and `drop_message` use `element_header_bytes` / `parse_reply_abi` / `element_pages`, so the
-  reply header offset, the page count and the bad-message skip all follow the selected ABI.
-- The ABI is the same session-wide value the boot transport uses (`gsp_abi`, default `R620`,
-  overridable through `nv_rs_rmapi_set_gsp_abi`), so a 620 boot and its runtime session cannot
-  disagree about framing.
+- `push` frames through `frame_element_abi` instead of copying the payload at a fixed 48 + 32 offset
+  and calling `frame_element`, but with a fixed `RPC_ABI = R580`. This graph's `gsprm_load` requests
+  GSP-RM **580.178.04** and `gsprm_copy` rejects any other image, so it must speak the ABI of the
+  firmware it actually boots. Reading the process-wide `gsp_abi` here would send MCTP+NVDM elements
+  to 580 firmware whenever the default `gsp_abi=620` is in force.
+- `recv` and `drop_message` use that same fixed `R580` with `element_header_bytes` /
+  `parse_reply_abi` / `element_pages`, so the reply header offset, the page count and the
+  bad-message skip agree with what `push` sent.
+- The R620 helpers (`frame_element_abi`, `parse_reply_abi` and `element_pages` with `R620`) remain
+  offline and are exercised by tests; they belong to `gsp_bringup`'s 620 path, whose firmware and
+  framing `gsp_abi` does select. Changing `gsp_abi` does not enable R620 framing on this path.
 
 ## 3. Checks run
 
-- `cargo test -p nv-rs-core --lib gpu::ga10x_gsp`: 17 passed, including `[E]`
+- `cargo test -p nv-rs-core --lib gpu::ga10x_gsp`: 18 passed, including `[E]`
   `frame_element_abi_r580_is_frame_element` (byte-identical to the old path),
   `frame_element_abi_r620_writes_mctp_nvdm_and_round_trips` (0x3a8-byte `GSP_SET_SYSTEM_INFO`
   payload survives, type 0x25, sequence preserved),
-  `parse_reply_abi_reads_each_framing`, `r620_payload_limit_is_one_header_smaller_than_r580`.
+  `parse_reply_abi_reads_each_framing`,
+  `r620_reply_rejects_lengths_that_disagree_with_its_element_header`,
+  `r620_payload_limit_is_one_header_smaller_than_r580`.
 - `make -C src/nvidia` builds `kernel-open/nvidia/nv-rust.o_binary`; `tools/check_kernel_module.py`
   passes (largest stack 1000 bytes, no GOT relocations, no SIMD).
 - `cargo clippy -p nv-rs-core --all-targets -- -D warnings` and `cargo fmt --all -- --check` clean.
@@ -86,8 +92,9 @@ message-queue source, not as `[A]` from the 620 binary.
 - It changes **framing**, not boot stages. The multi-generation path still needs its GSP-RM boot
   (FWSEC-FRTS, SEC2 Booter-Load, RISC-V bootloader, LIBOS args) verified on GB20x; nothing here
   claims a GB207 `GSP_INIT_DONE`.
-- The R580 branch is unchanged by construction and still chosen when `gsp_abi=580`, so nothing
-  about the V100 / GA100 behaviour moves.
+- This graph stays on R580 framing regardless of `gsp_abi`, because it still loads and checks
+  GSP-RM 580.178.04; nothing about the V100 / GA100 behaviour moves. R620 framing on the runtime
+  session returns only when this path also loads matching 620 firmware.
 - Encryption (`MSG_ELEM_HDR_620_WITH_ENC`) is not used: confidential compute is off on consumer
   Blackwell, and `pack_message_620` is called with `encrypted = false` as `send_rpc_620` does.
 
