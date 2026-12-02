@@ -345,7 +345,7 @@ impl Ga10xMem {
         self.wr64(pd2, pde_vid(pd1));
         self.wr64(root, pde_vid(pd2));
         let _ = self.rd32(root);
-        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check());
+        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(len));
         if let Err(e) = r {
             self.wr64(root, old);
             let _ = self.tlb_invalidate(0);
@@ -376,8 +376,11 @@ impl Ga10xMem {
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
     #[inline(never)]
-    fn bar1_check(&self) -> Result<(), i32> {
-        let va = self.info.heap_base + 0x1000;
+    fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
+        let va = self.info.heap_base.checked_add(0x1000).ok_or(EINVAL)?;
+        if va.checked_add(0x1000).is_none_or(|end| end > mapped_len) {
+            return Err(EINVAL);
+        }
         let pci = self.regs.0;
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);

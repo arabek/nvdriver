@@ -884,7 +884,7 @@ impl Ga10xGsp {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
         }
         let rom: &[u8] = rom;
-        self.vb = fw::find_fwsec(rom).map_err(|e| {
+        self.vb = fw::find_fwsec_for_arch(rom, self.turing()).map_err(|e| {
             self.error(
                 b"VBIOS: no FWSEC (error)\0",
                 e as u64,
@@ -2443,6 +2443,7 @@ impl Ga10xGsp {
         if self.turing() && !self.frts_started {
             return true;
         }
+        let mut booter_unload_ok = true;
         if !self.is_fmc_boot()
             && (self.rd(0x1f_a828) >> 4) != 0
             && (self.turing() || self.booter_unload.buf.live)
@@ -2469,6 +2470,7 @@ impl Ga10xGsp {
             // kgspExecuteBooterUnloadIfNeeded_TU102: mailbox 0 is 0 and WPR2 is down
             let wpr2_hi = self.rd(0x1f_a828) >> 4;
             if !matches!(r, Ok((0, _))) || wpr2_hi != 0 {
+                booter_unload_ok = false;
                 self.error(
                     b"booter-unload failed (mbox0, WPR2 hi)\0",
                     r.map(|(m0, _)| u64::from(m0)).unwrap_or(u64::MAX),
@@ -2499,7 +2501,7 @@ impl Ga10xGsp {
             );
             return false;
         }
-        true
+        booter_unload_ok
     }
     #[inline(never)]
     fn free_all(&mut self) {
