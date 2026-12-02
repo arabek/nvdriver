@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Offline tests for tools/oracle_maxwell_pascal.py hwref discovery and golden vectors."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "tools/oracle_maxwell_pascal.py"
+sys.path.insert(0, str(ROOT / "tools"))
+
+import oracle_maxwell_pascal as omp  # noqa: E402
+
+
+class OracleMaxwellPascalTests(unittest.TestCase):
+    def test_help_works_without_unicorn(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-O", str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--kernel-src", proc.stdout)
+        self.assertIn("--check-offline", proc.stdout)
+
+    def test_explicit_missing_kernel_src_fails_without_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = pathlib.Path(tmp) / "does-not-exist"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-O",
+                    str(SCRIPT),
+                    "--check-offline",
+                    "--kernel-src",
+                    str(missing),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload["passed"])
+            self.assertTrue(any("not found" in d for r in payload["results"] for d in r["diffs"]))
+
+            env = dict(os.environ, NV_RS_KERNEL_SRC=str(missing))
+            proc_env = subprocess.run(
+                [sys.executable, "-O", str(SCRIPT), "--check-offline", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(proc_env.returncode, 0)
+            payload_env = json.loads(proc_env.stdout)
+            self.assertFalse(payload_env["passed"])
+
+    def test_detects_hwref_macro_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gm107 = root / omp.GM107_DEV_MMU_REL
+            gp100 = root / omp.GP100_DEV_MMU_REL
+            gm107.parent.mkdir(parents=True)
+            gp100.parent.mkdir(parents=True)
+            gm107.write_text("#define NV_MMU_PDE_APERTURE_BIG (0*32+9):(0*32+0)\n")
+            gp100.write_text("#define NV_MMU_VER2_PDE_IS_PDE 1:1\n")
+
+            gm_diffs = omp.check_gm107_dev_mmu_hwref(root)
+            gp_diffs = omp.check_gp100_dev_mmu_hwref(root)
+            self.assertTrue(any("NV_MMU_PDE_APERTURE_BIG" in d for d in gm_diffs))
+            self.assertTrue(any("NV_MMU_VER2_PDE_IS_PDE" in d for d in gp_diffs))
+
+    def test_live_shipped_headers_when_present(self) -> None:
+        hdr_gm, _ = omp.discover_hwref_header(omp.GM107_DEV_MMU_REL)
+        hdr_gp, _ = omp.discover_hwref_header(omp.GP100_DEV_MMU_REL)
+        if hdr_gm is None or hdr_gp is None:
+            self.skipTest("shipped 580.178.04 dev_mmu.h headers not present")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-O",
+                str(SCRIPT),
+                "--check-offline",
+                "--require-hwref",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["passed"], payload)
+        self.assertEqual(payload["passed_count"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
