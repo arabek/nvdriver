@@ -231,6 +231,29 @@ strata --pack <pack> --tokens-file <4k-ids> --native <shard1.gguf> --ple-gguf <s
        --prefill 2048 --spec 4 --max-context 262144 --kv k8v4 --max-new 128 --stats
 ```
 
+## Stability soak
+
+30 minutes of continuous load (`llama-bench`, 4B BF16, 512/512, 400 repetitions), telemetry
+sampled every 30 s. This is the run that decides whether the card is safe to leave on this
+driver.
+
+| Metric | Result |
+|---|---|
+| Sustained utilisation | 94–96% |
+| Peak die temperature | **71 °C** (the driver steps GPC down at 80 °C) |
+| Clocks | 1290 MHz SM / 1107 MHz HBM, **no stepping** |
+| ECC | **0 corrected, 0 uncorrected** across the whole run |
+| Xid | none |
+| Throughput | `pp512` 5228 ± 59, `tg512` **136.05 ± 0.06** |
+| Cool-down | 41 °C at 0% utilisation afterwards |
+
+The ±0.06 tok/s spread over 400 repetitions is the meaningful part: no drift, no silent
+throttling, no degradation as the run progressed. Nothing in dmesg.
+
+For contrast, the adapter-board V100-SXM2-16GB in #136 settles at 84 °C at the same 1290 MHz
+and steps to 1200 MHz at ~80 °C. On a real server chassis (SYS-6028R-T, stock fans) the same
+silicon holds 71 °C, so that gap is the heatsink and airflow, not the driver.
+
 ## Operational recovery notes
 
 Two failure modes cost real time on this host and are worth writing down.
