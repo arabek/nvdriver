@@ -319,7 +319,11 @@ const _: () = {
 /// Verified against `nv-kernel.o_binary` class tables (`0x103bd60..0x103f230`) and
 /// `nvidia-uvm/uvm_hal.c` (`ce_table` / `host_table`):
 /// - GM10x (`Maxwell1`) reports `KEPLER_CHANNEL_GPFIFO_B` (`0xa16f`), while GM20x reports `0xb06f`.
-/// - GA102+ (`Ampere`) and AD10x (`Ada`) report `AMPERE_DMA_COPY_B` (`0xc7b5`), not `HOPPER_DMA_COPY_A` (`0xc8b5`).
+/// - `Pascal` returns the GP100 baseline (`0xc0b5`/`0xc0c0`) and `Ampere` returns the GA100
+///   baseline (`0xc6b5`/`0xc6c0`); per-chip callers use [`arch_uvm_classes_for_chip`] or
+///   [`arch_uvm_classes_for_boot0`] to split GP102..108 (`0xc1b5`/`0xc1c0`) and GA102..107
+///   (`0xc7b5`/`0xc7c0`).
+/// - AD10x (`Ada`) reports `AMPERE_DMA_COPY_B` (`0xc7b5`), not `HOPPER_DMA_COPY_A` (`0xc8b5`).
 /// - GB20x (`Blackwell2`) reports `BLACKWELL_CHANNEL_GPFIFO_B` (`0xca6f`), `BLACKWELL_DMA_COPY_B` (`0xcab5`),
 ///   and `BLACKWELL_COMPUTE_B` (`0xcec0`).
 pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
@@ -329,7 +333,7 @@ pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
         ArchFamily::Pascal => (0xc06f, 0xc0b5, 0xc0c0, 0),
         ArchFamily::Volta => (0xc36f, 0xc3b5, 0xc3c0, 1),
         ArchFamily::Turing => (0xc46f, 0xc5b5, 0xc5c0, 1),
-        ArchFamily::Ampere => (0xc56f, 0xc7b5, 0xc7c0, 1),
+        ArchFamily::Ampere => (0xc56f, 0xc6b5, 0xc6c0, 1),
         ArchFamily::Ada => (0xc56f, 0xc7b5, 0xc9c0, 1),
         ArchFamily::Hopper => (0xc86f, 0xc8b5, 0xcbc0, 1),
         ArchFamily::Blackwell1 | ArchFamily::Rubin => (0xc96f, 0xc9b5, 0xcdc0, 2),
@@ -337,31 +341,42 @@ pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
     }
 }
 
-/// Exact per-chip UVM class lookup splitting:
+/// Exact per-chip UVM class lookup using `ArchFamily` plus RM `gpu_arch`/`gpu_implementation`
+/// (`NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` and `IMPLEMENTATION_*`), splitting:
 /// - Pascal `GP100` (`0x130` -> `0xc0b5`/`0xc0c0`) from `GP102..GP108` (`0x131..=0x13f` -> `0xc1b5`/`0xc1c0`)
 /// - Ampere `GA100` (`0x170` -> `0xc6b5`/`0xc6c0`) from `GA102..GA107` (`0x171..=0x17f` -> `0xc7b5`/`0xc7c0`)
+pub const fn arch_uvm_classes_for_chip(
+    family: ArchFamily,
+    gpu_arch: u32,
+    gpu_implementation: u32,
+) -> (u32, u32, u32, u32) {
+    let chip = (gpu_arch & 0x1f0) | (gpu_implementation & 0x0f);
+    match (family, chip) {
+        (ArchFamily::Pascal, 0x130) => (0xc06f, 0xc0b5, 0xc0c0, 0),
+        (ArchFamily::Pascal, 0x131..=0x13f) => (0xc06f, 0xc1b5, 0xc1c0, 0),
+        (ArchFamily::Ampere, 0x170) => (0xc56f, 0xc6b5, 0xc6c0, 1),
+        (ArchFamily::Ampere, 0x171..=0x17f) => (0xc56f, 0xc7b5, 0xc7c0, 1),
+        _ => arch_uvm_classes(family),
+    }
+}
+
+/// Exact per-chip UVM class lookup from raw `NV_PMC_BOOT_0` (`boot0`).
 pub const fn arch_uvm_classes_for_boot0(boot0: u32) -> (u32, u32, u32, u32) {
     let arch = (boot0 >> 20) & 0x1ff;
-    match arch {
-        0x130 => (0xc06f, 0xc0b5, 0xc0c0, 0),
-        0x131..=0x13f => (0xc06f, 0xc1b5, 0xc1c0, 0),
-        0x170 => (0xc56f, 0xc6b5, 0xc6c0, 1),
-        0x171..=0x17f => (0xc56f, 0xc7b5, 0xc7c0, 1),
-        _ => {
-            let family = match arch {
-                0x110..=0x11f => ArchFamily::Maxwell1,
-                0x120..=0x12f => ArchFamily::Maxwell2,
-                0x140..=0x14f => ArchFamily::Volta,
-                0x160..=0x16f => ArchFamily::Turing,
-                0x180..=0x18f => ArchFamily::Hopper,
-                0x190..=0x19f => ArchFamily::Ada,
-                0x1a0..=0x1af => ArchFamily::Blackwell1,
-                0x1b0..=0x1bf => ArchFamily::Blackwell2,
-                _ => ArchFamily::Volta,
-            };
-            arch_uvm_classes(family)
-        }
-    }
+    let family = match arch {
+        0x110..=0x11f => ArchFamily::Maxwell1,
+        0x120..=0x12f => ArchFamily::Maxwell2,
+        0x130..=0x13f => ArchFamily::Pascal,
+        0x140..=0x14f => ArchFamily::Volta,
+        0x160..=0x16f => ArchFamily::Turing,
+        0x170..=0x17f => ArchFamily::Ampere,
+        0x180..=0x18f => ArchFamily::Hopper,
+        0x190..=0x19f => ArchFamily::Ada,
+        0x1a0..=0x1af => ArchFamily::Blackwell1,
+        0x1b0..=0x1bf => ArchFamily::Blackwell2,
+        _ => ArchFamily::Volta,
+    };
+    arch_uvm_classes_for_chip(family, arch & 0x1f0, arch & 0x0f)
 }
 
 #[cfg(test)]
