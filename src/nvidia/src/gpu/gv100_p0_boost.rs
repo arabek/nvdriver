@@ -142,17 +142,25 @@ pub enum P0BoostStatus {
 }
 
 const NAFLLS: [u32; 4] = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+const VID_DUTY_UNKNOWN: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VidWriteResult {
+    Applied,
+    PreWriteFailed,
+    PostWriteAmbiguous,
+}
 
 fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     period: u32,
     duty: u32,
     delay_us: &mut D,
-) -> bool {
+) -> VidWriteResult {
     let cur0 = rd(regs, VID0_PWM_0);
     let cur1 = rd(regs, VID0_PWM_1);
     if is_bus_error(cur0) || is_bus_error(cur1) {
-        return false;
+        return VidWriteResult::PreWriteFailed;
     }
     let new0 = (cur0 & 0xffff_f000) | (period & 0x0fff);
     let new1 = (cur1 & 0xffff_f000) | (duty & 0x0fff) | VID_PWM_TRIGGER;
@@ -162,15 +170,15 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     while polls < VID_POLL_LIMIT {
         let v = rd(regs, VID0_PWM_1);
         if is_bus_error(v) {
-            return false;
+            return VidWriteResult::PostWriteAmbiguous;
         }
         if (v & VID_PWM_TRIGGER) == 0 {
-            return true;
+            return VidWriteResult::Applied;
         }
         delay_us(10);
         polls += 1;
     }
-    false
+    VidWriteResult::PostWriteAmbiguous
 }
 
 fn write_nafll_ndiv<R: RegisterIo>(regs: &mut R, base: u32, ndiv: u16) -> bool {
@@ -310,10 +318,14 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     };
 
     // Step 1: Raise core voltage rail FIRST and wait for VR settling.
-    if !write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
-        // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
-        let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-        return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+    match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
+        VidWriteResult::Applied => {}
+        VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
+        VidWriteResult::PostWriteAmbiguous => {
+            // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
+            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+        }
     }
     delay_us(VR_SETTLE_US);
 
@@ -380,23 +392,30 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             }
         }
     };
-    if next_tier == state.tier {
-        return None;
-    }
     let next_ndiv = match next_tier {
         ThermalTier::Full => state.max_gpc_ndiv,
         ThermalTier::Warm => state.max_gpc_ndiv.min(WARM_GPC_NDIV),
         ThermalTier::Hot => state.max_gpc_ndiv.min(HOT_GPC_NDIV),
     };
+    if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv {
+        return None;
+    }
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     if next_ndiv > state.cur_gpc_ndiv {
-        // Raising clock: raise voltage FIRST, wait VR settle, then ramp clock UP.
-        if next_duty != state.cur_vid_duty {
-            if !write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
-                return None;
+        // Raising clock: raise voltage FIRST (and always reprogram when voltage is unknown),
+        // wait VR settle, then ramp clock UP.
+        if state.cur_vid_duty == VID_DUTY_UNKNOWN || next_duty != state.cur_vid_duty {
+            match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
+                VidWriteResult::Applied => {
+                    delay_us(VR_SETTLE_US);
+                    state.cur_vid_duty = next_duty;
+                }
+                VidWriteResult::PreWriteFailed => return None,
+                VidWriteResult::PostWriteAmbiguous => {
+                    state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                    return None;
+                }
             }
-            delay_us(VR_SETTLE_US);
-            state.cur_vid_duty = next_duty;
         }
         let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
         state.cur_gpc_ndiv = reached;
@@ -411,10 +430,16 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         if !ok {
             return None;
         }
-        if next_duty != state.cur_vid_duty {
-            if write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
-                delay_us(VR_SETTLE_US);
-                state.cur_vid_duty = next_duty;
+        if state.cur_vid_duty == VID_DUTY_UNKNOWN || next_duty != state.cur_vid_duty {
+            match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
+                VidWriteResult::Applied => {
+                    delay_us(VR_SETTLE_US);
+                    state.cur_vid_duty = next_duty;
+                }
+                VidWriteResult::PreWriteFailed => {}
+                VidWriteResult::PostWriteAmbiguous => {
+                    state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                }
             }
         }
     }
@@ -455,7 +480,8 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     if !is_bus_error(saved.ldiv1) {
         wr(regs, LDIV_1, saved.ldiv1);
     }
-    if write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us) {
+    if write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us) == VidWriteResult::Applied
+    {
         delay_us(VR_SETTLE_US);
     }
 }
@@ -647,5 +673,81 @@ mod tests {
         assert_eq!(saved.cur_gpc_ndiv, DEFAULT_P0_GPC_NDIV);
         assert_eq!(saved.cur_vid_duty, duty_before);
         assert_eq!(rd(&mut gpu3, VID0_PWM_1), pwm1_before);
+
+        // Partial Hot->Full upclock progress (e.g. 160 -> 176 before failure) must still
+        // be ramped back down to HOT_GPC_NDIV on a subsequent Hot tick.
+        let mut gpu4 = MockGv100::new(BOOT0_GV100);
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut gpu4, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        saved.tier = ThermalTier::Hot;
+        saved.cur_gpc_ndiv = HOT_GPC_NDIV + 16;
+        gpu4.regs.insert(
+            NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+            (u32::from(saved.cur_gpc_ndiv) << 4) | NAFLL_SW_OVERRIDE_NDIV,
+        );
+        gpu4.regs.insert(THERM_TEMP_C, 82);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut gpu4, &mut saved, |_| {}),
+            Some((82, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+
+        // Post-write ambiguous PWM failure during downclock must mark cur_vid_duty unknown
+        // so the subsequent upclock reprograms and settles voltage before raising GPC.
+        struct PollErrorAfterWrite {
+            inner: MockGv100,
+            arm_poll_fail: bool,
+            saw_write: bool,
+            pwm_writes: u32,
+        }
+        impl RegisterIo for PollErrorAfterWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == VID0_PWM_1 && self.arm_poll_fail && self.saw_write {
+                    self.arm_poll_fail = false;
+                    self.saw_write = false;
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == VID0_PWM_1 {
+                    self.pwm_writes += 1;
+                    if self.arm_poll_fail {
+                        self.saw_write = true;
+                    }
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut gpu6 = PollErrorAfterWrite {
+            inner: MockGv100::new(BOOT0_GV100),
+            arm_poll_fail: false,
+            saw_write: false,
+            pwm_writes: 0,
+        };
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut gpu6, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        gpu6.arm_poll_fail = true;
+        gpu6.inner.regs.insert(THERM_TEMP_C, 82);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut gpu6, &mut saved, |_| {}),
+            Some((82, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
+        let writes_after_downclock = gpu6.pwm_writes;
+        // Cooldown must reprogram VID0_PWM_1 before upclocking back to Full.
+        gpu6.inner.regs.insert(THERM_TEMP_C, 65);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut gpu6, &mut saved, |_| {}),
+            Some((65, ndiv_to_khz(DEFAULT_P0_GPC_NDIV)))
+        );
+        assert_eq!(gpu6.pwm_writes, writes_after_downclock + 1);
+        assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV));
     }
 }
