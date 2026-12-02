@@ -35,23 +35,31 @@ This guide explains how contributors can safely test `nvdriver` on new NVIDIA GP
 
 ---
 
-## 3. Step 1 — Run the Offline Validation Gate First
+## 3. Step 1 — Run Offline Validation First
 
-Before touching any physical GPU, verify that the tree builds cleanly and passes all offline checks and software QEMU EDU guest tests:
+Before touching any physical GPU or loading any kernel module on the host, verify that the tree builds cleanly and passes all offline checks and software QEMU EDU guest tests:
 
 ```bash
-# Full 31-check offline gate (Rust unit/oracle tests, kernel module hygiene, QEMU EDU)
-sh tools/validate_all.sh
-
-# Or run the core checks directly:
-cargo fmt --check
+# Strictly offline checks (no host module load, no physical GPU access):
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 tests/kernel-module-gate/test_gate_cases.py
+python3 tests/kernel-module-gate/test_kernel_archive.py
 make modules
+make -C src/nvidia audit-codegen
 python3 tools/check_native_codegen.py
+
+# Build and run the software QEMU EDU guest checks (no GPU passthrough):
+sh tools/vm/build_guest_test.sh
+sh tools/vm/build_initramfs.sh
 python3 tools/vm/run_guest.py
 python3 tools/vm/run_guest.py --iommu
+python3 tests/vm/test_result_gate.py
 ```
+
+> [!NOTE]
+> `sh tools/validate_all.sh` runs the steps above **plus** a final host-kernel `live` step (`sudo -n python3 tools/run_live_control.py`, which loads `nvidia_rs.ko` with an empty `pci_target` to test `/dev/nvidia-rsctl`). Do **not** run `sh tools/validate_all.sh` if you want strictly offline validation without loading a kernel module on the host.
 
 Key kernel-module hygiene invariants enforced automatically by `tools/check_kernel_module.py`:
 - **0** unsupported GOT relocations (`R_X86_64_GOTPCREL`)
