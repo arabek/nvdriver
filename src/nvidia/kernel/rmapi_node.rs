@@ -502,6 +502,22 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
     }
 }
 
+/// Returns the allocation page size (in bytes) of a `0x40` video memory object.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<u64> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let obj = (&*ptr).classes.memory.find(client, handle)?;
+        match obj.backing {
+            nv_rs_core::rmapi::memory::Backing::Video { page, .. } => Some(page),
+            _ => None,
+        }
+    }
+}
+
 /// Whether the process calling into `/dev/nvidia-rs-uvm` may use the RM object
 /// `(client, handle)` it names in a `uvm_rm_user_object_t` (`rmCtrlFd`, `hClient`, `hObject`).
 /// The original dups that object through RM, so the RM dup share policy applies
@@ -564,6 +580,30 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
             } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
             _ => None,
         }
+    }
+}
+
+/// Visits every physical sub-range of a `0x40` video memory object overlapping
+/// `[start_off, start_off + length)` in a single O(S) pass over the scatter chain,
+/// passing `(delta_from_start, phys_addr, chunk_len)` to `visit`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn visit_video_range(
+    client: u32,
+    handle: u32,
+    start_off: u64,
+    length: u64,
+    visit: impl FnMut(u64, u64, u64) -> Result<(), nv_rs_abi::NvStatus>,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        let table = &(&*ptr).classes.memory;
+        let Some(obj) = table.find(client, handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+        };
+        table.visit_video_range(&obj, start_off, length, visit)
     }
 }
 
