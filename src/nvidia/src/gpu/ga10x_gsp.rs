@@ -1016,6 +1016,18 @@ pub fn parse_reply_abi(head: &[u8], abi: GspAbiVersion) -> Result<RpcReply> {
             if (rpc.length as usize) < RPC_HEADER_BYTES {
                 return Err(Error::BadLayout);
             }
+            // The MCTP and NVDM declarations have to agree with the RPC header. A frame that declares one page
+            // in its element header but thousands of bytes in its RPC would otherwise pass here, and the receive
+            // path would then walk into the message queued behind it.
+            let mctp_bytes = rd32(head, 4)? as usize;
+            let nvdm_bytes = rd32(head, 0x10)? as usize;
+            if !(MSG_ELEM_HDR_620_NO_ENC..=MAX_ELEMENT_BYTES).contains(&mctp_bytes)
+                || nvdm_bytes < RPC_HEADER_BYTES
+                || nvdm_bytes > mctp_bytes - MSG_ELEM_HDR_620_NO_ENC
+                || rpc.length as usize > nvdm_bytes
+            {
+                return Err(Error::BadLayout);
+            }
             Ok(RpcReply {
                 length: rpc.length,
                 function: rpc.function,
@@ -1685,6 +1697,23 @@ mod tests {
             let pages = element_pages(&buf, abi).unwrap();
             assert_eq!(pages, len.div_ceil(GSP_PAGE as usize) as u32);
         }
+    }
+
+    #[test]
+    fn r620_reply_rejects_lengths_that_disagree_with_its_element_header() {
+        let payload = [0x5au8; 16];
+        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, GspAbiVersion::R620).unwrap();
+        let rpc_len = (RPC_HEADER_BYTES + payload.len()) as u32;
+        assert!(parse_reply_abi(&buf[..len], GspAbiVersion::R620).is_ok());
+        // The NVDM declaration no longer holds the RPC its header claims.
+        let mut short_nvdm = buf.clone();
+        short_nvdm[0x10..0x14].copy_from_slice(&(rpc_len - 4).to_le_bytes());
+        assert!(parse_reply_abi(&short_nvdm[..len], GspAbiVersion::R620).is_err());
+        // The MCTP declaration no longer holds the element header and its NVDM.
+        let mut short_mctp = buf.clone();
+        short_mctp[4..8].copy_from_slice(&(MSG_ELEM_HDR_620_NO_ENC as u32).to_le_bytes());
+        assert!(parse_reply_abi(&short_mctp[..len], GspAbiVersion::R620).is_err());
     }
 
     #[test]

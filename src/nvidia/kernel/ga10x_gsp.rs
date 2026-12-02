@@ -92,6 +92,10 @@ const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
 const GSP_RM_VERSION: &str = "580.178.04";
+/// Element framing of this path's RPC transport. `gsprm_load` boots GSP-RM 580.178.04 and checks it, so the
+/// transport speaks the 580 legacy element header whatever `gsp_abi` says: that parameter selects the firmware
+/// and framing of `gsp_bringup`'s path, not this one.
+const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion = nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580;
 const QUEUE_BYTES: u64 = 0x4_0000;
 const IMAGE_RUN: u64 = 0x20_0000;
 const MAX_IMAGE_RUNS: usize = 48;
@@ -1060,9 +1064,8 @@ impl Ga10xGsp {
     // ---- RPC transport (nouveau r535/rpc.c) ----
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
-        // 620.7x firmware only accepts MCTP+NVDM elements, 580 firmware only the legacy element header;
-        // `gsp_abi` selects which, as it does for the boot transport.
-        let abi = crate::gsp_bringup::gsp_abi();
+        // This path boots 580 firmware, which only accepts the legacy element header.
+        let abi = RPC_ABI;
         if payload.len() > fw::max_rpc_payload(abi) {
             return Err(E2BIG);
         }
@@ -1125,7 +1128,7 @@ impl Ga10xGsp {
         if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
             return Ok(None);
         }
-        let abi = crate::gsp_bringup::gsp_abi();
+        let abi = RPC_ABI;
         let hdr = fw::element_header_bytes(abi);
         let q = self.queues;
         let rptr = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
@@ -1167,7 +1170,7 @@ impl Ga10xGsp {
     /// transport stops (`running` off), since the read pointer cannot be placed again.
     #[inline(never)]
     fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<Option<fw::RpcReply>, i32> {
-        let abi = crate::gsp_bringup::gsp_abi();
+        let abi = RPC_ABI;
         let q = self.queues;
         let elem_pages = fw::element_pages(head, abi).unwrap_or(0);
         let (length, function) = match fw::parse_reply_abi(head, abi) {
