@@ -60,7 +60,7 @@ impl DrmKmsManager {
         }
         let free_idx = self.objects.iter().position(|s| s.is_none());
         let Some(idx) = free_idx else {
-            return Err(NvStatus(0x28));
+            return Err(NvStatus(0x1a));
         };
         let mut h = self.next_handle.max(1);
         while self
@@ -178,7 +178,7 @@ impl PeermemRegistry {
         }
         let free_idx = self.registrations.iter().position(|s| s.is_none());
         let Some(idx) = free_idx else {
-            return Err(NvStatus(0x28));
+            return Err(NvStatus(0x1a));
         };
         let mut ticket = self.next_ticket.max(1);
         while self
