@@ -2193,14 +2193,25 @@ impl<A: RmAlloc> Table<A> {
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
     /// so duped or IPC-aliased handles are counted once.
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
+        self.video_heap_stats_with_base(gpu, region)
+            .map(|(used, largest_free, _)| (used, largest_free))
+    }
+    /// Returns `(allocated_bytes, largest_free_bytes, largest_free_base)` within `region`
+    /// on `gpu`. When the heap is empty, `largest_free_base == region.base`.
+    pub fn video_heap_stats_with_base(
+        &mut self,
+        gpu: u32,
+        region: Extent,
+    ) -> Result<(u64, u64, u64), NvStatus> {
         if region.base > region.last {
-            return Ok((0, 0));
+            return Ok((0, 0, region.base));
         }
         self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;
+        let mut largest_free_base = region.base;
         let mut exhausted = false;
         for &ext in self.scratch.as_slice() {
             if ext.last < cursor {
@@ -2213,6 +2224,7 @@ impl<A: RmAlloc> Table<A> {
                 let gap = ext.base - cursor;
                 if gap > largest_free {
                     largest_free = gap;
+                    largest_free_base = cursor;
                 }
                 cursor = ext.base;
             }
@@ -2228,9 +2240,10 @@ impl<A: RmAlloc> Table<A> {
             let gap = region.last.saturating_sub(cursor).saturating_add(1);
             if gap > largest_free {
                 largest_free = gap;
+                largest_free_base = cursor;
             }
         }
-        Ok((used, largest_free))
+        Ok((used, largest_free, largest_free_base))
     }
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).

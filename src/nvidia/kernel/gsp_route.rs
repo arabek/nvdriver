@@ -1192,10 +1192,14 @@ pub(crate) fn post(
             };
             if let Some(par) = find(dst_client, dst_parent) {
                 if src.gpu != par.gpu {
+                    node.drop_failed_alloc(os, owner, dst_client, dst_object);
+                    wr(top, 24, ST_INVALID_ARGUMENT);
                     return;
                 }
             }
             let Some(g) = ga10x::get(src.gpu) else {
+                node.drop_failed_alloc(os, owner, dst_client, dst_object);
+                wr(top, 24, ST_INVALID_STATE);
                 return;
             };
             if !ensure_client(g, dst_client, owner) {
@@ -1731,13 +1735,14 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
         raw_dev
     };
     let g = ga10x::get(dev.gpu)?;
-    let explicit_vas = match node.classes.memory.find(client, dma).map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. })
+    let (explicit_vas, dma_range) = match node.classes.memory.find(client, dma).map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range })
             if space != 0 && objs::vas_root(g, client, space).is_some() =>
         {
-            Some(space)
+            (Some(space), range)
         }
-        _ => None,
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { range, .. }) => (None, range),
+        _ => (None, None),
     };
     let vas_handle = match explicit_vas {
         Some(s) => s,
@@ -1762,7 +1767,21 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
         return Some(ST_INVALID_ARGUMENT);
     }
     let avail = size - mem_offset;
-    let map_len = if req_len != 0 {
+    let map_len = if let Some(r) = dma_range {
+        if va < r.base || va > r.last {
+            return Some(ST_INVALID_ARGUMENT);
+        }
+        let range_avail = r.last.saturating_sub(va).saturating_add(1);
+        if req_len != 0 {
+            let requested = req_len.min(avail);
+            if requested > range_avail {
+                return Some(ST_INVALID_ARGUMENT);
+            }
+            requested
+        } else {
+            avail.min(range_avail)
+        }
+    } else if req_len != 0 {
         req_len.min(avail)
     } else {
         avail

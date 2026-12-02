@@ -816,6 +816,9 @@ pub(crate) fn channel_alloc(
     err_mem: u32,
     err_off: u64,
 ) -> Result<u32, i32> {
+    if err_pa != 0 && err_size < 32 {
+        return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
+    }
     let tsg_idx = g.objs.tsg(client, parent);
     let slot = g
         .objs
@@ -951,11 +954,7 @@ pub(crate) fn channel_alloc(
         c.err_off = if err_pa != 0 && !err_vram { err_off } else { 0 };
         c.err_vram = err_pa != 0 && err_vram;
         c.err_pa = err_pa;
-        c.err_size = if err_pa != 0 {
-            err_size.max(0x1000)
-        } else {
-            0
-        };
+        c.err_size = if err_pa != 0 { err_size } else { 0 };
         c.notif_index = 1;
         c.userd_pa = userd_pa;
         c.userd_mem = fw::rd32(user, 0x20).unwrap_or(0);

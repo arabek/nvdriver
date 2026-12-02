@@ -70,7 +70,7 @@ enum {
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
     VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT = 1000358000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT = 1000353000,
 };
 
 enum {
@@ -763,14 +763,13 @@ int main(int argc, char **argv) {
     fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
     uint32_t qf_idx = UINT32_MAX;
     for (uint32_t i = 0; i < qf_count; i++) {
-        if ((qfs[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) ==
-            (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) {
+        if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
             qf_idx = i;
             break;
         }
     }
     if (qf_idx == UINT32_MAX) {
-        fprintf(stderr, "No compute+transfer queue family\n");
+        fprintf(stderr, "No compute queue family\n");
         return 1;
     }
 

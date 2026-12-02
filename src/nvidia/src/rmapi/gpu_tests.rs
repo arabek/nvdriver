@@ -3471,6 +3471,20 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         (mem_h, 0x1000)
     );
 
+    // Allocate a real channel (TSG + GA10x GPFIFO) for channel-binding checks.
+    let tsg_h = 0x5000_0080u32;
+    let ch_h = 0x5000_0081u32;
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, tsg_h, 0xa06c, &[0u8; 64]),
+        status::OK.0
+    );
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, tsg_h, ch_h, 0xc56f, &[0u8; 64]),
+        status::OK.0
+    );
+
+    // Non-channel target (Device) must fail RM_BIND_CONTEXT_DMA with INVALID_OBJECT_HANDLE;
+    // a real channel with NV01_CONTEXT_DMA (0x2) returns NOT_SUPPORTED while HW bind is unavailable.
     let mut bind_req = [0u8; 0x10];
     bind_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
     bind_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
@@ -3481,7 +3495,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         control_node: true,
     };
     let (rc, top) = escape_call(&mut node, &bind_call, &bind_req, &mut Vec::new());
-    assert_eq!((rc, word(&top, 0x0c)), (0, status::OK.0));
+    assert_eq!((rc, word(&top, 0x0c)), (0, status::INVALID_OBJECT_HANDLE.0));
+    bind_req[0x04..0x08].copy_from_slice(&ch_h.to_le_bytes());
+    let (rc, top) = escape_call(&mut node, &bind_call, &bind_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x0c)), (0, status::NOT_SUPPORTED.0));
 
     // 5. NV_SEMAPHORE_SURFACE (0xda) BIND_CHANNEL / UNBIND_CHANNEL + NV_MEMORY_MAPPER (0xfe).
     let sem_h = 0x5000_0003u32;
@@ -3499,8 +3516,9 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         ),
         status::OK.0
     );
+    // Positive bind/unbind using a real channel handle:
     let mut bind_ch = [0u8; 40];
-    bind_ch[0..4].copy_from_slice(&dev.to_le_bytes());
+    bind_ch[0..4].copy_from_slice(&ch_h.to_le_bytes());
     bind_ch[4..8].copy_from_slice(&1u32.to_le_bytes());
     bind_ch[8..12].copy_from_slice(&12u32.to_le_bytes()); // NV2080_NOTIFIERS_GR0
     assert_eq!(
@@ -3511,6 +3529,18 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         ctrl_call(&mut node, c, cl, sem_h, 0x00da_0006, &mut bind_ch),
         status::OK.0
     );
+    // Wrong-type target (Device) must be rejected with INVALID_OBJECT_HANDLE:
+    bind_ch[0..4].copy_from_slice(&dev.to_le_bytes());
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::INVALID_OBJECT_HANDLE.0
+    );
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0006, &mut bind_ch),
+        status::INVALID_OBJECT_HANDLE.0
+    );
+    // Too many notify indices (> 8) on a valid channel must fail with INVALID_PARAMETER:
+    bind_ch[0..4].copy_from_slice(&ch_h.to_le_bytes());
     bind_ch[4..8].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(
         ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
@@ -3521,6 +3551,105 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     assert_eq!(
         ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
         status::INVALID_OBJECT_HANDLE.0
+    );
+
+    // 5b. NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT (6) exact nvos.h layout + NVOS32_FUNCTION_INFO (5)
+    //     largest-free-block base vs heap base.
+    let tiled_h = 0x5000_0082u32;
+    let mut tiled = [0u8; 0xb8];
+    tiled[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    tiled[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    tiled[0x08..0x0c].copy_from_slice(&6u32.to_le_bytes()); // ALLOC_TILED_PITCH_HEIGHT
+    tiled[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    tiled[0x2c..0x30].copy_from_slice(&tiled_h.to_le_bytes()); // hMemory
+    tiled[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes()); // FLAG_HANDLE_PROVIDED
+    tiled[0x38..0x3c].copy_from_slice(&64u32.to_le_bytes()); // height = 64
+    tiled[0x3c..0x40].copy_from_slice(&256u32.to_le_bytes()); // pitch = 256 -> size = 16 KiB
+    let (rc, top) = escape_call(&mut node, &heap_call, &tiled, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x14)), (0, status::OK.0));
+    assert_eq!(word(&top, 0x3c), 256); // pitch echoed at +0x3c
+    let tiled_size = u64::from_le_bytes(top[0x58..0x60].try_into().unwrap());
+    assert!(tiled_size >= 64 * 256);
+    assert!(node.classes.memory.find(cl, tiled_h).is_some());
+
+    // Info (func 5) must return Info.offset == start of largest free block (> Info.base when head is allocated).
+    let mut info_req = [0u8; 0xb8];
+    info_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    info_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    info_req[0x08..0x0c].copy_from_slice(&5u32.to_le_bytes()); // NVOS32_FUNCTION_INFO
+    let (rc, top) = escape_call(&mut node, &heap_call, &info_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x14)), (0, status::OK.0));
+    let info_offset = u64::from_le_bytes(top[0x30..0x38].try_into().unwrap());
+    let info_base = u64::from_le_bytes(top[0x40..0x48].try_into().unwrap());
+    assert!(info_offset > info_base);
+
+    // 5c. Duplicated externally owned VA spaces must synchronize set_page_directory commit & revoke.
+    let ext_va_a = 0x5000_0083u32;
+    let ext_va_b = 0x5000_0084u32;
+    let mut vas_p = [0u8; 0x38];
+    vas_p[0x00..0x04].copy_from_slice(&0u32.to_le_bytes()); // index = 0 (new)
+    vas_p[0x04..0x08]
+        .copy_from_slice(&crate::rmapi::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, ext_va_a, 0x90f1, &vas_p),
+        status::OK.0
+    );
+    let pd = crate::rmapi::channel::PageDir {
+        address: 0x1000_0000,
+        entries: 512,
+        sysmem: false,
+    };
+    assert_eq!(
+        node.classes.set_page_directory(cl, ext_va_a, Some(pd)),
+        status::OK
+    );
+    let mut dup_req = [0u8; 28];
+    dup_req[0..4].copy_from_slice(&cl.to_le_bytes());
+    dup_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    dup_req[8..12].copy_from_slice(&ext_va_b.to_le_bytes());
+    dup_req[12..16].copy_from_slice(&cl.to_le_bytes());
+    dup_req[16..20].copy_from_slice(&ext_va_a.to_le_bytes());
+    let dup_call = Call {
+        caller: c,
+        escape: escape::RM_DUP_OBJECT,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &dup_call, &dup_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 24)), (0, status::OK.0));
+    assert_eq!(node.classes.page_directory(cl, ext_va_b), Some(pd));
+    assert_eq!(
+        node.classes.set_page_directory(cl, ext_va_a, None),
+        status::OK
+    );
+    assert_eq!(node.classes.page_directory(cl, ext_va_a), None);
+    assert_eq!(node.classes.page_directory(cl, ext_va_b), None);
+
+    // 5d. A GSP-RM VA space starting inside the kernel context-buffer reservation (>= 0xf0_0000_0000)
+    //     must return NO_MEMORY rather than panicking on reversed heap bounds.
+    let high_vas = 0x5000_0085u32;
+    let mut high_vas_p = [0u8; 0x38];
+    high_vas_p[0x08..0x10].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes()); // vaSize (+8)
+    high_vas_p[0x28..0x30].copy_from_slice(&0x0000_00f0_0000_0000u64.to_le_bytes()); // vaBase (+40)
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, high_vas, 0x90f1, &high_vas_p),
+        status::OK.0
+    );
+    let mut high_virt = [0u8; memory::PARAMS];
+    high_virt[0..4].copy_from_slice(&1u32.to_le_bytes()); // owner
+    high_virt[8..12].copy_from_slice(&0x0008_0000u32.to_le_bytes()); // FLAG_VIRTUAL
+    high_virt[64..72].copy_from_slice(&0x1000u64.to_le_bytes()); // size
+    high_virt[108..112].copy_from_slice(&high_vas.to_le_bytes()); // hVASpace
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            dev,
+            0x5000_0086,
+            memory::CLASS_VIRTUAL,
+            &high_virt
+        ),
+        status::NO_MEMORY.0
     );
 
     let mapper_h = 0x5000_0004u32;

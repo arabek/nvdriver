@@ -3875,6 +3875,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
     }
+    /// Whether the entries slab can accept another object entry.
+    pub fn has_entry_room(&self) -> bool {
+        self.entries.has_room()
+    }
+    /// Whether the VA-space slab can accept another `SpaceEntry`.
+    pub fn has_space_room(&self) -> bool {
+        self.spaces.has_room()
+    }
+    /// Whether `(client, handle)` is a channel object (native Volta `Kind::Channel` or
+    /// GSP-RM GPFIFO placeholder `Kind::BinaryApi` with a GPFIFO class).
+    pub fn is_channel(&self, client: u32, handle: u32) -> bool {
+        self.find(client, handle).is_some_and(|e| {
+            e.kind == Kind::Channel
+                || (e.kind == Kind::BinaryApi
+                    && matches!(
+                        e.instance,
+                        0xc36f | 0xc46f | 0xc56f | 0xc86f | 0xc96f | 0xca6f
+                    ))
+        })
+    }
     /// Duplicates a 0x90f1 `SpaceEntry` from `(src_client, src_handle)` into
     /// `(dst_client, dst_handle)` so `NV_ESC_RM_DUP_OBJECT` preserves VA space metadata.
     pub fn dup_space(
@@ -3906,7 +3926,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .and_then(|entry| entry.directory)
     }
     /// Records (or with `None` forgets) the page directory of an externally owned
-    /// address space: what `gvaspaceExternalRootDirCommit` `_nv034568rm` and
+    /// address space across every live handle sharing its `space_id`: what
+    /// `gvaspaceExternalRootDirCommit` `_nv034568rm` and
     /// `gvaspaceExternalRootDirRevoke` `_nv034570rm` leave in the space. The UVM side
     /// calls this from its `set_page_directory` and `unset_page_directory`; a context
     /// share or a channel in the space needs the directory (`rmapi::channel`).
@@ -3916,21 +3937,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         handle: u32,
         directory: Option<PageDir>,
     ) -> NvStatus {
-        let Some(entry) = self
-            .spaces
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
-        else {
-            return status::OBJECT_NOT_FOUND;
-        };
-        match entry.space {
-            Constructed::New(space) if space.externally_owned => {
-                entry.directory = directory;
-                status::OK
+        let target_space_id = {
+            let Some(entry) = self
+                .spaces
+                .iter()
+                .flatten()
+                .find(|entry| entry.client == client && entry.handle == handle)
+            else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            match entry.space {
+                Constructed::New(space) if space.externally_owned => entry.space_id,
+                _ => return status::INVALID_ARGUMENT,
             }
-            _ => status::INVALID_ARGUMENT,
+        };
+        for entry in self.spaces.iter_mut().flatten() {
+            if entry.space_id == target_space_id {
+                entry.directory = directory;
+            }
         }
+        status::OK
     }
     /// The device at or above an object.
     fn ancestor_device(&self, client: u32, handle: u32) -> Option<Entry> {
@@ -4583,6 +4609,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             space.limit
         };
+        if space.start > limit {
+            return status::NO_MEMORY;
+        }
         let heap = memory::Heap {
             start: space.start,
             limit,
@@ -5154,7 +5183,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             parent: object.parent,
             kind,
             gpu_id,
-            instance: 0,
+            instance: if kind == Kind::BinaryApi {
+                object.class
+            } else {
+                0
+            },
             cache_instance: None,
             watchdog: Requests::default(),
             va_mode: 0,
@@ -7185,7 +7218,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 let h_channel = get(params, 0);
                 let num_indices = get(params, 4);
-                if self.classes.find(object.client, h_channel).is_none() {
+                if !self.classes.is_channel(object.client, h_channel) {
                     return status::INVALID_OBJECT_HANDLE;
                 }
                 if num_indices > 8 {

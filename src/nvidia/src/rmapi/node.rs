@@ -696,6 +696,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        if !self.classes.has_entry_room()
+            || (src_mem.is_some() && !self.classes.memory.has_room())
+            || (src_entry.kind == Kind::VaSpace && !self.classes.has_space_room())
+        {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let obj = match self.server.dup_resource(
             caller,
             dst_client,
@@ -987,10 +993,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
         let in_va = quad(top, 0x30);
-        let va = if let Some(Backing::Virtual {
-            range: Some(range), ..
-        }) = self.classes.memory.find(client, dma).map(|m| m.backing)
-        {
+        let dma_range = match self.classes.memory.find(client, dma).map(|m| m.backing) {
+            Some(Backing::Virtual { range, .. }) => range,
+            _ => None,
+        };
+        let va = if let Some(range) = dma_range {
             if in_va >= range.base && in_va <= range.last {
                 in_va
             } else {
@@ -1001,27 +1008,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             0x2_0000_0000u64 | (u64::from(handle & 0xffff) << 20)
         };
-        top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
-        if let Some(mem) = self.classes.memory.find(client, handle) {
+        let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
+        let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if let Some(mem) = self.classes.memory.find(client, mem_h) {
             let (gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
-            let avail = size.saturating_sub(mem_offset);
-            let map_len = if req_len != 0 {
+            if eff_offset > size {
+                return status::INVALID_ARGUMENT;
+            }
+            let avail = size - eff_offset;
+            let map_len = if let Some(range) = dma_range {
+                if va < range.base || va > range.last {
+                    return status::INVALID_ARGUMENT;
+                }
+                let range_avail = range.last.saturating_sub(va).saturating_add(1);
+                if req_len != 0 {
+                    let requested = req_len.min(avail);
+                    if requested > range_avail {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    requested
+                } else {
+                    avail.min(range_avail)
+                }
+            } else if req_len != 0 {
                 req_len.min(avail)
             } else {
                 avail
             };
+            top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
             match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
                     return engine.map_default_sysmem(
                         gpu,
                         va,
                         pages,
-                        mem_offset / 0x1000,
+                        eff_offset / 0x1000,
                         map_len.div_ceil(0x1000),
                     );
                 }
                 Backing::Video { pte_kind, .. } => {
-                    if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || (map_len & 0xfff) != 0 {
+                    if (va & 0xfff) != 0 || (eff_offset & 0xfff) != 0 || (map_len & 0xfff) != 0 {
                         return status::INVALID_ARGUMENT;
                     }
                     if map_len != 0 && va.checked_add(map_len - 1).is_none() {
@@ -1029,7 +1057,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                     if let Err(st) = self.classes.memory.visit_video_range(
                         &mem,
-                        mem_offset,
+                        eff_offset,
                         map_len,
                         |cur, phys, chunk| {
                             if (cur & 0xfff) != 0 || (phys & 0xfff) != 0 || (chunk & 0xfff) != 0 {
@@ -1121,16 +1149,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             2 | 6 | 14 => {
                 let mut block = [0u8; memory::PARAMS];
                 let flags = word(top, 0x34);
-                let attr = word(top, 0x38);
-                set_word(&mut block, 0, word(top, 0x28)); // owner
-                set_word(&mut block, 4, word(top, 0x30)); // type
-                set_word(&mut block, 8, flags);
-                set_word(&mut block, 24, attr);
-                set_word(&mut block, 32, word(top, 0x3c)); // format
-                set_word(&mut block, 36, word(top, 0x40)); // comprCovg
-                set_word(&mut block, 40, word(top, 0x44)); // zcullCovg
-                set_word(&mut block, 108, h_vaspace);
                 let (
+                    attr_off,
+                    format_off,
+                    compr_off,
+                    zcull_off,
+                    stride_off,
                     size_off,
                     align_off,
                     off_off,
@@ -1142,26 +1166,59 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     ctag_off,
                     numa_off,
                 ) = match func {
+                    // NVOS32_PARAMETERS::data.AllocSize
                     2 => {
                         set_word(&mut block, 12, word(top, 0x4c)); // width
                         set_word(&mut block, 16, word(top, 0x50)); // height
-                        (0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x94, 0x98)
+                        (
+                            0x38, 0x3c, 0x40, 0x44, 0x48, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80,
+                            0x88, 0x90, 0x94, 0x98,
+                        )
                     }
+                    // NVOS32_PARAMETERS::data.AllocTiledPitchHeight (580 nvos.h):
+                    // height@0x38, pitch@0x3c, attr@0x40, width@0x44, format@0x48,
+                    // comprCovg@0x4c, zcullCovg@0x50, partitionStride@0x54, size@0x58...
                     6 => {
-                        let height = word(top, 0x4c);
-                        let pitch = word(top, 0x50);
+                        let height = word(top, 0x38);
+                        let pitch = word(top, 0x3c);
                         set_word(&mut block, 16, height);
                         set_word(&mut block, 20, pitch);
-                        set_word(&mut block, 12, word(top, 0x5c)); // width
-                        let computed = u64::from(height).saturating_mul(u64::from(pitch));
-                        set_quad(top, 0x58, computed);
-                        (0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x94, 0x98)
+                        set_word(&mut block, 12, word(top, 0x44)); // width
+                        (
+                            0x40, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80,
+                            0x88, 0x90, 0x94, 0x98,
+                        )
                     }
-                    _ => (0x50, 0x58, 0x60, 0x68, 0x80, 0x70, 0x78, 0x88, 0x8c, 0x90),
+                    // NVOS32_PARAMETERS::data.AllocSizeRange
+                    _ => (
+                        0x38, 0x3c, 0x40, 0x44, 0x48, 0x50, 0x58, 0x60, 0x68, 0x80, 0x70, 0x78,
+                        0x88, 0x8c, 0x90,
+                    ),
                 };
+                let attr = word(top, attr_off);
+                let req_size = if func == 6 {
+                    let s = quad(top, size_off);
+                    if s != 0 {
+                        s
+                    } else {
+                        let height = word(top, 0x38);
+                        let pitch = (word(top, 0x3c) as i32).max(0) as u32;
+                        u64::from(height).saturating_mul(u64::from(pitch))
+                    }
+                } else {
+                    quad(top, size_off)
+                };
+                set_word(&mut block, 0, word(top, 0x28)); // owner
+                set_word(&mut block, 4, word(top, 0x30)); // type
+                set_word(&mut block, 8, flags);
+                set_word(&mut block, 24, attr);
+                set_word(&mut block, 32, word(top, format_off)); // format
+                set_word(&mut block, 36, word(top, compr_off)); // comprCovg
+                set_word(&mut block, 40, word(top, zcull_off)); // zcullCovg
+                set_word(&mut block, 108, h_vaspace);
                 let attr2 = word(top, attr2_off);
                 set_word(&mut block, 28, attr2);
-                set_quad(&mut block, 64, quad(top, size_off));
+                set_quad(&mut block, 64, req_size);
                 set_quad(&mut block, 72, quad(top, align_off));
                 set_quad(&mut block, 80, quad(top, off_off));
                 set_quad(&mut block, 88, quad(top, lim_off));
@@ -1172,7 +1229,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 set_word(&mut block, 104, word(top, ctag_off));
                 set_word(&mut block, 120, word(top, numa_off));
-                set_word(top, 0x48, 256); // partitionStride = 256
+                set_word(top, stride_off, 256); // partitionStride = 256
 
                 let h_mem = if (flags & FLAG_HANDLE_PROVIDED) != 0 {
                     word(top, 0x2c)
@@ -1206,15 +1263,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(top, 0x2c, req.new);
                 set_quad(top, 0x18, 0); // total
                 set_quad(top, 0x20, 0); // free
+                if func == 6 {
+                    set_word(top, 0x3c, word(&block, 20)); // pitch
+                }
                 set_quad(top, size_off, quad(&block, 64));
                 set_quad(top, off_off, quad(&block, 80));
-                set_word(top, 0x38, word(&block, 24)); // attr
+                set_word(top, attr_off, word(&block, 24)); // attr
                 set_word(top, attr2_off, word(&block, 28)); // attr2
-                set_word(top, 0x3c, word(&block, 32)); // format
+                set_word(top, format_off, word(&block, 32)); // format
                 set_quad(top, lim_off, quad(&block, 88));
                 set_quad(top, addr_off, quad(&block, 96));
-                set_word(top, 0x40, word(&block, 36)); // comprCovg
-                set_word(top, 0x44, word(&block, 40)); // zcullCovg
+                set_word(top, compr_off, word(&block, 36)); // comprCovg
+                set_word(top, zcull_off, word(&block, 40)); // zcullCovg
                 set_word(top, ctag_off, word(&block, 104));
                 st
             }
@@ -1253,17 +1313,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let stats = self
                         .classes
                         .memory
-                        .video_heap_stats(dev.gpu_id, region)
-                        .map(|(used, largest_free)| (tot, tot.saturating_sub(used), largest_free));
+                        .video_heap_stats_with_base(dev.gpu_id, region)
+                        .map(|(used, largest_free, largest_free_base)| {
+                            (tot, tot.saturating_sub(used), largest_free, largest_free_base)
+                        });
                     (v.base, stats)
                 } else {
-                    (0u64, Ok((0, 0, 0)))
+                    (0u64, Ok((0, 0, 0, 0)))
                 };
                 match res {
-                    Ok((total, free, largest_free)) => {
+                    Ok((total, free, largest_free, largest_free_base)) => {
                         set_quad(top, 0x18, total);
                         set_quad(top, 0x20, free);
-                        set_quad(top, 0x30, base); // largest free region base
+                        set_quad(top, 0x30, largest_free_base); // largest free region base
                         set_quad(top, 0x38, largest_free);
                         set_quad(top, 0x40, base);
                         status::OK
@@ -1975,14 +2037,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             // 0x59 NV_ESC_RM_BIND_CONTEXT_DMA (`RmDeprecatedBindContextDma`): NVOS49_PARAMETERS (0x10 B, status at +0x0c).
+            // Matches 580 `rmapi_deprecated_misc.c:RmDeprecatedBindContextDma`: promoted
+            // `NV01_MEMORY_SYSTEM_DYNAMIC` (0x70) binds silently with OK; `NV01_CONTEXT_DMA` (0x0002)
+            // requires a valid `hChannel` (+0x04) and returns NOT_SUPPORTED while hardware display
+            // hash-table bind is unavailable.
             escape::RM_BIND_CONTEXT_DMA => {
                 let h_client = word(top, 0);
+                let h_channel = word(top, 4);
                 let h_ctx_dma = word(top, 8);
                 if self.server.client_owner(h_client) != Some(caller.owner) {
                     status::INVALID_CLIENT
                 } else {
                     match self.server.object(h_client, h_ctx_dma) {
-                        Some(obj) if obj.class == 0x70 || obj.class == 0x0002 => status::OK,
+                        Some(obj) if obj.class == 0x70 => status::OK,
+                        Some(obj) if obj.class == 0x0002 => {
+                            if self.classes.is_channel(h_client, h_channel) {
+                                status::NOT_SUPPORTED
+                            } else {
+                                status::INVALID_OBJECT_HANDLE
+                            }
+                        }
                         Some(_) => status::NOT_SUPPORTED,
                         None => status::OBJECT_NOT_FOUND,
                     }

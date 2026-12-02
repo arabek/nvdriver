@@ -218,6 +218,9 @@ static const struct file_operations nv_rs_modeset_fops = {
     .open = nv_rs_modeset_open,
     .release = nv_rs_modeset_release,
     .unlocked_ioctl = nv_rs_modeset_ioctl,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = compat_ptr_ioctl,
+#endif
 };
 
 static struct miscdevice nv_rs_modeset_misc = {
