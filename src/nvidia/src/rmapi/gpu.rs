@@ -3494,9 +3494,6 @@ pub fn ce_all_caps_for_arch(
             };
             let max_mask: u32 = (1u32 << max_lce) - 1;
             let mut present = (!mapping.stubbed()) & max_mask;
-            if arch[1] == 0 && active_nvlink_mask != 0 {
-                present |= 0x3f;
-            }
             if present == 0 {
                 present = if arch[1] >= 7 { 0x05 } else { 0x0f };
             }

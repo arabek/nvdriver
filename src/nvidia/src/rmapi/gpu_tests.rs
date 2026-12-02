@@ -1479,10 +1479,31 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
 
-    // GP100 with active NVLink exposes CE0..CE5 (present=0x3f).
-    let p100_map = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &bad).unwrap();
+    // GP100 default fallback stubs CE4/CE5: even with active_nvlink_mask != 0,
+    // CE_GET_ALL_CAPS must not advertise unallocatable stubbed engines.
+    let p100_default = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &bad).unwrap();
     assert_eq!(
-        ce_all_caps_for_arch([0x130, 0, 0xa1], 0x0f, &p100_map, &mut params),
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0x0f, &p100_default, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x0f);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x0000);
+    assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x0000);
+
+    // GP100 with live PCE2LCE mapping CE4/CE5 and active NVLink exposes CE0..CE5 (present=0x3f).
+    let mut p100_nvlink_regs = bad;
+    p100_nvlink_regs[0] = 2;
+    p100_nvlink_regs[1] = 3;
+    p100_nvlink_regs[2] = 4;
+    p100_nvlink_regs[3] = 5;
+    p100_nvlink_regs[4] = 0xf;
+    p100_nvlink_regs[5] = 0xf;
+    p100_nvlink_regs[9] = (1 << 30) | 2;
+    p100_nvlink_regs[10] = (1 << 30) | 3;
+    let p100_nvlink =
+        CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &p100_nvlink_regs).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0x0f, &p100_nvlink, &mut params),
         status::OK
     );
     assert_eq!(params[0x80], 0x3f);
