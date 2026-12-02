@@ -97,6 +97,8 @@ pub const CLASS_GF100_TIMED_SEMAPHORE_SW: u32 = 0x9074;
 pub const CLASS_SUBDEVICE_DIAG: u32 = 0x208f;
 pub const CLASS_NV40_I2C: u32 = 0x402c;
 pub const CLASS_GF100_DISP_SF_USER: u32 = 0x9072;
+pub const CLASS_GF100_ZBC_CLEAR: u32 = 0x9096;
+pub const CLASS_MEMORY_MAPPER: u32 = 0x00fe;
 pub const CLASS_AMPERE_SMC_PARTITION_REF: u32 = 0xc637;
 pub const CLASS_AMPERE_SMC_EXEC_PARTITION_REF: u32 = 0xc638;
 pub const CLASS_KEPLER_DEVICE_VGPU: u32 = 0xa080;
@@ -240,6 +242,7 @@ pub const CMD_GR_GPC_MASK: u32 = 0x2080_122a;
 pub const CMD_GR_TPC_MASK: u32 = 0x2080_122b;
 pub const CMD_GR_ZCULL_MASK: u32 = 0x2080_1234;
 pub const CMD_GR_PES_MASK: u32 = 0x2080_1237;
+pub const CMD_FB_INFO_V1: u32 = 0x2080_1301;
 pub const CMD_FB_INFO_V2: u32 = 0x2080_1303;
 pub const CMD_FB_GET_GPU_CACHE_INFO: u32 = 0x2080_1315;
 pub const CMD_FB_SET_MEMSYS_8C49: u32 = 0x2080_1341;
@@ -3076,16 +3079,13 @@ pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) 
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit hardware-detected VRAM size
 /// (for cards where BAR1 is smaller than total framebuffer size, e.g. PCIe V100-16GB).
-pub fn fb_info_v2_with_usable(
+/// Evaluates a single `NV2080_CTRL_FB_INFO` index entry for `fb_info_v1` / `fb_info_v2`.
+fn fb_info_entry(
     bars: &PciBars,
     usable_vram_bytes: u64,
     allocated_vram_bytes: u64,
-    params: &mut [u8],
-) -> NvStatus {
-    let count = get(params, 0) as usize;
-    if count == 0 || count > 128 {
-        return status::INVALID_ARGUMENT;
-    }
+    idx: u32,
+) -> Option<u32> {
     let ram_kib = if usable_vram_bytes >= (1u64 << 30) {
         (usable_vram_bytes >> 10) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
@@ -3101,27 +3101,70 @@ pub fn fb_info_v2_with_usable(
         0x200_0000
     };
     let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    let val = match idx {
+        0x5 => bar1_kib,
+        0x6 | 0x1d => bar1_avail_kib,
+        0x7 => 0,
+        0x8 => ram_kib,
+        0x9 => heap_kib,
+        0x12 => free_kib,
+        0x16 => free_kib,
+        0xb => 0x1000, // 4096-bit HBM2 bus width
+        0xd => 0xf,    // HBM2
+        0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        0x19 => 8,         // FBP / partition count
+        0x1a => 0xff,      // active LTC mask
+        0x1b => 0x60_0000, // 6 MiB L2 cache
+        0x22 => 0x10,      // compbit backing store
+        0x23 => 0x40,      // page size / stride
+        0x3b => 0xffff_ffff,
+        _ => return None,
+    };
+    Some(val)
+}
+
+pub fn fb_info_v2_with_usable(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 128 {
+        return status::INVALID_ARGUMENT;
+    }
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
-        let val = match idx {
-            0x5 => bar1_kib,
-            0x6 | 0x1d => bar1_avail_kib,
-            0x7 => 0,
-            0x8 => ram_kib,
-            0x9 => heap_kib,
-            0x16 => free_kib,
-            0xb => 0x1000, // 4096-bit HBM2 bus width
-            0xd => 0xf,    // HBM2
-            0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-            0x19 => 8,         // FBP / partition count
-            0x1a => 0xff,      // active LTC mask
-            0x1b => 0x60_0000, // 6 MiB L2 cache
-            0x22 => 0x10,      // compbit backing store
-            0x23 => 0x40,      // page size / stride
-            0x3b => 0xffff_ffff,
-            _ => return status::INVALID_ARGUMENT,
+        let Some(val) = fb_info_entry(bars, usable_vram_bytes, allocated_vram_bytes, idx) else {
+            return status::INVALID_ARGUMENT;
         };
         put(params, 8 + 8 * i, val);
+    }
+    status::OK
+}
+
+/// Deprecated v1 `NV2080_CTRL_CMD_FB_GET_INFO` (`0x2080_1301`, 16-byte params with
+/// nested `NV2080_CTRL_FB_INFO` `{ index, data }` array).
+pub fn fb_info_v1_with_usable(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    allocated_vram_bytes: u64,
+    params: &[u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 128 || nested.len() < 8 * count {
+        return status::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let idx = get(nested, 8 * i);
+        let Some(val) = fb_info_entry(bars, usable_vram_bytes, allocated_vram_bytes, idx) else {
+            return status::INVALID_ARGUMENT;
+        };
+        put(nested, 4 + 8 * i, val);
     }
     status::OK
 }
@@ -4888,6 +4931,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xcd97
                 | 0xce97
                 | 0x902d
+                | 0x9072
+                | 0x9096
                 | 0xa040
                 | 0xa140
                 | 0xc5b5
@@ -4896,7 +4941,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc8b5
                 | 0xc9b5
                 | 0xcab5
+                | 0x00da
                 | 0x00e0
+                | 0x00fe
         ) || (crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
             && !matches!(
                 object.class,
@@ -4945,6 +4992,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_SUBDEVICE_DIAG
             | CLASS_NV40_I2C
             | CLASS_GF100_DISP_SF_USER
+            | CLASS_GF100_ZBC_CLEAR
+            | CLASS_MEMORY_MAPPER
             | CLASS_AMPERE_SMC_PARTITION_REF
             | CLASS_AMPERE_SMC_EXEC_PARTITION_REF
             | CLASS_KEPLER_DEVICE_VGPU
@@ -4975,7 +5024,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
+            memory::CLASS_USERMODE => {
+                // `VOLTA_USERMODE_A` (0xc361) is allocated by OpenGL/Vulkan on Volta through
+                // Blackwell; BAR0 offset follows the GPU's `NV_VIRTUAL_FUNCTION` base:
+                // Volta (`0x140`) = `0x81_0000`, Turing/Ampere/Ada (`0x160`/`0x170`/`0x190`)
+                // = `0xbb_0000` (verified live on GA102: `0x94bb0000 - 0x94000000`),
+                // Hopper/Blackwell/Rubin (`0x180`/`0x1a0`/`0x1b0`/`0x1c0`) = `0x01_0000`.
+                let offset = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .map_or(0x81_0000, |f| match f.arch()[0] {
+                        0x160 | 0x170 | 0x190 => 0xbb_0000,
+                        0x180 | 0x1a0 | 0x1b0 | 0x1c0 => 0x01_0000,
+                        _ => 0x81_0000,
+                    });
+                self.register_window(object, offset, 0x1_0000, true)
+            }
             // Turing / Ampere / Ada usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
             0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
             // Hopper / Blackwell usermode doorbell window (`NV_VIRTUAL_FUNCTION`).
@@ -5589,6 +5653,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 &gpu.live_ecc_per_fbpa_dbe,
                 params,
             ),
+            CMD_FB_INFO_V1 => match &gpu.bars {
+                Some(bars) => {
+                    let usable_vram = gpu
+                        .video
+                        .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+                    match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
+                        Ok(used) => {
+                            fb_info_v1_with_usable(bars, usable_vram, used, params, self.nested)
+                        }
+                        Err(st) => st,
+                    }
+                }
+                None => status::NOT_SUPPORTED,
+            },
             CMD_FB_INFO_V2 => match &gpu.bars {
                 Some(bars) => {
                     let usable_vram = gpu

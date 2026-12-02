@@ -501,6 +501,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
+        if cmd == crate::rmapi::gpu::CMD_FB_INFO_V1 && params.len() == 16 {
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: 8 * count as usize,
+            });
+        }
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);

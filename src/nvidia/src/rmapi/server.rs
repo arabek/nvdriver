@@ -1201,7 +1201,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
             method
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
-            || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO)
+            || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
+            || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
             && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
             && request.params_size == 16)
             || (request.cmd == 0x80_1b01

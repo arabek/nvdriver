@@ -3573,3 +3573,105 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
     }
 }
+
+#[test]
+fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
+    use super::memory::{Backing, CLASS_USERMODE};
+
+    // 1. 0xc361 (VOLTA_USERMODE_A) BAR0 offset follows GPU architecture:
+    //    Volta = 0x81_0000, Turing/Ampere/Ada = 0xbb_0000, Hopper/Blackwell = 0x01_0000.
+    for (boot0, expected_off) in [
+        (0x1400_00a1u32, 0x81_0000u64),
+        (0x1620_00a1u32, 0xbb_0000u64),
+        (0x1720_00a1u32, 0xbb_0000u64),
+        (0x1920_00a1u32, 0xbb_0000u64),
+        (0x1800_00a1u32, 0x01_0000u64),
+        (0x1b20_00a1u32, 0x01_0000u64),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = gsp_gpu(0, 0x0100, 0x2208, boot0);
+        if let Some(facts) = gpu.facts.as_mut() {
+            facts.bars = Some(PciBars {
+                bar0: 0x9400_0000,
+                bar0_size: 0x100_0000,
+                bar1: 0x44_0000_0000,
+                bar1_size: 0x4_0000_0000,
+                bar2: 0,
+                bar2_size: 0,
+            });
+            facts.video = Some(super::memory::VideoRegion {
+                base: 0x0080_0000,
+                last: 0x2_dff0_0000,
+            });
+        }
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let (st, um) = alloc(&mut node, &who, subdevice, CLASS_USERMODE, &[]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.classes.memory.find(client, um).unwrap().backing,
+            Backing::Register {
+                offset: expected_off,
+                bytes: 0x1_0000,
+                write_only: true,
+            }
+        );
+
+        // 2. Desktop 3D auxiliary classes: 0x9096 (GF100_ZBC_CLEAR), 0x00fe (NV_MEMORY_MAPPER).
+        assert_eq!(
+            alloc(&mut node, &who, subdevice, CLASS_GF100_ZBC_CLEAR, &[]).0,
+            0
+        );
+        assert_eq!(
+            alloc(&mut node, &who, subdevice, CLASS_MEMORY_MAPPER, &[0; 24]).0,
+            0
+        );
+
+        // 3. Deprecated v1 NV2080_CTRL_CMD_FB_GET_INFO (0x2080_1301) nested list parity with V2.
+        let mut p1 = [0u8; 16];
+        p1[0..4].copy_from_slice(&3u32.to_le_bytes()); // BAR1 (0x5), RAM (0x8), HEAP (0x9)
+        p1[8..16].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+        let mut nested = [0u8; 24];
+        nested[0..4].copy_from_slice(&0x5u32.to_le_bytes());
+        nested[8..12].copy_from_slice(&0x8u32.to_le_bytes());
+        nested[16..20].copy_from_slice(&0x9u32.to_le_bytes());
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        top[8..12].copy_from_slice(&CMD_FB_INFO_V1.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7ffe_0000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(p1.len() as u32).to_le_bytes());
+        let plan = Node::nested_plan(&top, &p1).expect("0x2080_1301 nested plan");
+        assert_eq!(plan.len, 24);
+        let mut writes = UserWrites::default();
+        let rc = node.execute_full(
+            &mut super::memory::NoOs,
+            &mut super::channel::NoEngine,
+            &Call {
+                caller: who,
+                escape: super::escape::RM_CONTROL,
+                control_node: true,
+            },
+            &mut top,
+            &mut p1,
+            &mut nested,
+            &mut writes,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(u32::from_le_bytes(top[28..32].try_into().unwrap()), 0);
+        let bar1_kib = u32::from_le_bytes(nested[4..8].try_into().unwrap());
+        let ram_kib = u32::from_le_bytes(nested[12..16].try_into().unwrap());
+        let heap_kib = u32::from_le_bytes(nested[20..24].try_into().unwrap());
+        assert!(bar1_kib > 0, "BAR1 KiB should be populated");
+        assert!(ram_kib > 0, "RAM KiB should be populated");
+        assert!(heap_kib > 0, "HEAP KiB should be populated");
+    }
+}
