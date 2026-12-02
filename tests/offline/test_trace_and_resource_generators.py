@@ -35,8 +35,14 @@ class TraceAndResourceGeneratorsTest(unittest.TestCase):
             "tools/generate_trace_fixtures.py",
             "tools/generate_transport_trace.py",
         ):
+            self.assertNotIn("/home/geodd", (ROOT / rel).read_text(encoding="utf-8"), rel)
             mod = _load(Path(rel).stem, rel)
             self.assertTrue(callable(mod.main))
+            if hasattr(mod, "DEFAULT_ANALYSIS_ROOT"):
+                self.assertEqual(
+                    mod.DEFAULT_ANALYSIS_ROOT,
+                    Path.home() / "nvidia-driver/analysis-580.178.04",
+                )
 
     def test_rmapi_class_db_check_fails_under_O_and_rejects_bad_cli(self):
         mod = _load("generate_rmapi_class_db", "tools/generate_rmapi_class_db.py")
