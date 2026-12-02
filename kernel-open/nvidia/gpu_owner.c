@@ -153,12 +153,18 @@ MODULE_PARM_DESC(gddr5x_timing_map, "Optional per-PCI-BDF Pascal GDDR5X timing p
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap)
 {
     size_t n;
+    size_t i;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(gddr5x_timing_map, sizeof(gddr5x_timing_map));
     if (n > cap)
         n = cap;
-    memcpy(out, gddr5x_timing_map, n);
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gddr5x_timing_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1)

@@ -255,6 +255,9 @@ pub enum Gddr5xTimingError {
         expected: u32,
         observed: u32,
     },
+    /// Automatic rollback to `baseline` failed or could not be verified on readback;
+    /// callers must retain `baseline` and retry restoration before continuing or reporting success.
+    RollbackFailed { baseline: Gddr5xTimingSnapshot },
     /// Underlying BAR0 I/O error.
     Io(NvStatus),
 }
@@ -313,11 +316,113 @@ pub const fn validate_refresh_and_trfc(config0: u32, timing1_refresh: u32) -> bo
     trc != 0 && trfc != 0 && timing1_refresh != 0
 }
 
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_hex_u32(s: &[u8], max_digits: usize) -> Option<u32> {
+    if s.is_empty() || s.len() > max_digits {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in s {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn parse_dec_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(val)
+}
+
+fn entry_is_well_formed(entry: &[u8]) -> bool {
+    let eq = match entry.iter().position(|&b| b == b'=') {
+        Some(pos) => pos,
+        None => return false,
+    };
+    let lhs = trim_ascii(&entry[..eq]);
+    let rhs = trim_ascii(&entry[eq + 1..]);
+    if parse_dec_u32(rhs).is_none() {
+        return false;
+    }
+    let dot = match lhs.iter().rposition(|&b| b == b'.') {
+        Some(pos) => pos,
+        None => return false,
+    };
+    let func = match parse_hex_u32(&lhs[dot + 1..], 1) {
+        Some(f) if f <= 7 => f,
+        _ => return false,
+    };
+    let _ = func;
+    let before_dot = &lhs[..dot];
+    let last_colon = match before_dot.iter().rposition(|&b| b == b':') {
+        Some(pos) => pos,
+        None => return false,
+    };
+    match parse_hex_u32(&before_dot[last_colon + 1..], 2) {
+        Some(d) if d <= 0x1f => {}
+        _ => return false,
+    }
+    let prefix = &before_dot[..last_colon];
+    if let Some(first_colon) = prefix.iter().rposition(|&b| b == b':') {
+        let dom = &prefix[..first_colon];
+        let bus = &prefix[first_colon + 1..];
+        parse_hex_u32(dom, 4).is_some() && parse_hex_u32(bus, 2).is_some()
+    } else {
+        parse_hex_u32(prefix, 2).is_some()
+    }
+}
+
+fn map_is_well_formed(map_spec: &[u8]) -> bool {
+    let trimmed = trim_ascii(map_spec);
+    if trimmed.is_empty() {
+        return true;
+    }
+    for part in trimmed.split(|&b| b == b',') {
+        let entry = trim_ascii(part);
+        if entry.is_empty() || !entry_is_well_formed(entry) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolves the effective GDDR5X timing profile for a PCI BDF, preferring a per-BDF
 /// entry in `gddr5x_timing_map` over the global `gddr5x_timing_profile`.
 ///
 /// An explicit per-BDF entry of `0` forces [`Gddr5xTimingProfile::Stock`] for that GPU
-/// even when the global default is `1` or `2`. Invalid values fail closed to `Stock`.
+/// even when the global default is `1` or `2`. Any malformed map entry or invalid profile
+/// value fails closed to `Stock` for every card.
 pub fn effective_profile_for_bdf(
     global_raw: u32,
     map_spec: &[u8],
@@ -326,6 +431,9 @@ pub fn effective_profile_for_bdf(
     dev: u8,
     func: u8,
 ) -> Gddr5xTimingProfile {
+    if !map_spec.is_empty() && !map_is_well_formed(map_spec) {
+        return Gddr5xTimingProfile::Stock;
+    }
     let raw = if !map_spec.is_empty() {
         parse_bdf_clock_override_bytes(map_spec, domain, bus, dev, func).unwrap_or(global_raw)
     } else {
@@ -387,8 +495,29 @@ pub fn snapshot_and_verify<R: RegisterIo + ?Sized>(
     })
 }
 
+fn rollback_to_baseline<R: RegisterIo + ?Sized>(
+    io: &mut R,
+    baseline: &Gddr5xTimingSnapshot,
+) -> Result<(), Gddr5xTimingError> {
+    let w3 = io.write32(FBPA_CONFIG3, baseline.config3);
+    let w4 = io.write32(FBPA_CONFIG4, baseline.config4);
+    if w3.is_err() || w4.is_err() {
+        return Err(Gddr5xTimingError::RollbackFailed {
+            baseline: *baseline,
+        });
+    }
+    let rb3 = read_checked(io, FBPA_CONFIG3);
+    let rb4 = read_checked(io, FBPA_CONFIG4);
+    match (rb3, rb4) {
+        (Ok(v3), Ok(v4)) if v3 == baseline.config3 && v4 == baseline.config4 => Ok(()),
+        _ => Err(Gddr5xTimingError::RollbackFailed {
+            baseline: *baseline,
+        }),
+    }
+}
+
 /// Applies custom `(t0, t1)` values with full safety verification and automatic rollback
-/// to `baseline` on any PRI fault or readback mismatch.
+/// to `baseline` on any PRI fault, write error, or readback mismatch.
 pub fn apply_custom_t0_t1<R: RegisterIo + ?Sized>(
     io: &mut R,
     profile: Gddr5xTimingProfile,
@@ -413,13 +542,17 @@ pub fn apply_custom_t0_t1<R: RegisterIo + ?Sized>(
     let next_cfg4 = patch_config4_t1(baseline.config4, target_t1);
 
     if cur_cfg3 != next_cfg3 {
-        io.write32(FBPA_CONFIG3, next_cfg3)
-            .map_err(Gddr5xTimingError::Io)?;
+        if let Err(err) = io.write32(FBPA_CONFIG3, next_cfg3) {
+            return Err(rollback_to_baseline(io, &baseline)
+                .err()
+                .unwrap_or(Gddr5xTimingError::Io(err)));
+        }
     }
     if cur_cfg4 != next_cfg4 {
         if let Err(err) = io.write32(FBPA_CONFIG4, next_cfg4) {
-            let _ = io.write32(FBPA_CONFIG3, baseline.config3);
-            return Err(Gddr5xTimingError::Io(err));
+            return Err(rollback_to_baseline(io, &baseline)
+                .err()
+                .unwrap_or(Gddr5xTimingError::Io(err)));
         }
     }
 
@@ -460,9 +593,7 @@ pub fn apply_custom_t0_t1<R: RegisterIo + ?Sized>(
     })();
 
     if let Err(err) = verify {
-        let _ = io.write32(FBPA_CONFIG3, baseline.config3);
-        let _ = io.write32(FBPA_CONFIG4, baseline.config4);
-        return Err(err);
+        return Err(rollback_to_baseline(io, &baseline).err().unwrap_or(err));
     }
 
     Ok(Gddr5xTimingOutcome {
@@ -564,6 +695,9 @@ mod tests {
         regs: BTreeMap<u32, u32>,
         writes: Vec<(u32, u32)>,
         corrupt_readback_reg: Option<(u32, u32)>,
+        corrupt_readback_once: bool,
+        fail_write_on_call: Option<usize>,
+        fail_all_writes_from_call: Option<usize>,
     }
 
     impl MockBar0 {
@@ -581,6 +715,9 @@ mod tests {
                 regs,
                 writes: Vec::new(),
                 corrupt_readback_reg: None,
+                corrupt_readback_once: false,
+                fail_write_on_call: None,
+                fail_all_writes_from_call: None,
             }
         }
     }
@@ -589,6 +726,9 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if let Some((reg, val)) = self.corrupt_readback_reg {
                 if reg == offset && !self.writes.is_empty() {
+                    if self.corrupt_readback_once {
+                        self.corrupt_readback_reg = None;
+                    }
                     return Ok(val);
                 }
             }
@@ -596,7 +736,13 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            let call_idx = self.writes.len() + 1;
             self.writes.push((offset, value));
+            if self.fail_write_on_call == Some(call_idx)
+                || self.fail_all_writes_from_call.is_some_and(|n| call_idx >= n)
+            {
+                return Err(NvStatus(0x40));
+            }
             self.regs.insert(offset, value);
             Ok(())
         }
@@ -732,8 +878,10 @@ mod tests {
 
     #[test]
     fn rolls_back_automatically_on_pri_fault_or_readback_mismatch() {
+        // Transient PRI fault on verify readback -> rollback writes & verifies -> returns original PriFault.
         let mut io = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
         io.corrupt_readback_reg = Some((FBPA_CONFIG4, 0xbadf_5040));
+        io.corrupt_readback_once = true;
         let err = apply_profile(&mut io, Gddr5xTimingProfile::Aggressive).unwrap_err();
         assert_eq!(
             err,
@@ -745,6 +893,31 @@ mod tests {
         // Both CONFIG3 and CONFIG4 must have been rolled back to factory values.
         assert_eq!(io.regs[&FBPA_CONFIG3], STOCK_CFG3);
         assert_eq!(io.regs[&FBPA_CONFIG4], STOCK_CFG4);
+
+        // Trigger 1: CONFIG4 write fails AND rollback write fails -> RollbackFailed { baseline }.
+        let mut io_cfg4 = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
+        io_cfg4.fail_all_writes_from_call = Some(2);
+        let err_cfg4 = apply_profile(&mut io_cfg4, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        assert!(matches!(err_cfg4, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4));
+
+        // Trigger 2: Verify fails AND rollback readback remains corrupted -> RollbackFailed { baseline }.
+        let mut io_persist = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
+        io_persist.corrupt_readback_reg = Some((FBPA_CONFIG4, 0xbadf_5040));
+        let err_persist = apply_profile(&mut io_persist, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        assert!(matches!(err_persist, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4));
+
+        // Trigger 3: CONFIG3 write fails -> rollback attempted; if rollback succeeds returns Io, else RollbackFailed.
+        let mut io_cfg3_ok = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
+        io_cfg3_ok.fail_write_on_call = Some(1);
+        let err_cfg3_ok = apply_profile(&mut io_cfg3_ok, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        assert_eq!(err_cfg3_ok, Gddr5xTimingError::Io(NvStatus(0x40)));
+        assert_eq!(io_cfg3_ok.regs[&FBPA_CONFIG3], STOCK_CFG3);
+        assert_eq!(io_cfg3_ok.regs[&FBPA_CONFIG4], STOCK_CFG4);
+
+        let mut io_cfg3_fail = MockBar0::pascal_gddr5x(BOOT0_GP104_A1);
+        io_cfg3_fail.fail_all_writes_from_call = Some(1);
+        let err_cfg3_fail = apply_profile(&mut io_cfg3_fail, Gddr5xTimingProfile::Aggressive).unwrap_err();
+        assert!(matches!(err_cfg3_fail, Gddr5xTimingError::RollbackFailed { baseline } if baseline.config3 == STOCK_CFG3 && baseline.config4 == STOCK_CFG4));
     }
 
     #[test]
@@ -769,6 +942,23 @@ mod tests {
         assert_eq!(
             effective_profile_for_bdf(1, map, 0, 0x04, 0, 0),
             Gddr5xTimingProfile::Mild
+        );
+        // Malformed entry (`01:00.0=x`) fails closed to Stock for EVERY card (including unlisted ones).
+        assert_eq!(
+            effective_profile_for_bdf(2, b"01:00.0=x", 0, 0x01, 0, 0),
+            Gddr5xTimingProfile::Stock
+        );
+        assert_eq!(
+            effective_profile_for_bdf(2, b"01:00.0=x,02:00.0=1", 0, 0x02, 0, 0),
+            Gddr5xTimingProfile::Stock
+        );
+        assert_eq!(
+            effective_profile_for_bdf(2, b"badbdf=0", 0, 0x04, 0, 0),
+            Gddr5xTimingProfile::Stock
+        );
+        assert_eq!(
+            effective_profile_for_bdf(2, b"01:00.0=1,,02:00.0=0", 0, 0x01, 0, 0),
+            Gddr5xTimingProfile::Stock
         );
     }
 }
