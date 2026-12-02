@@ -578,7 +578,9 @@ fn publish_facts(gpu_id: u32) {
 }
 
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
-/// runtime thread parks like nvdriver's GV100 one; GSP-RM stays up until the GPU is removed.
+/// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
+/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
+/// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
 #[inline(never)]
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
@@ -592,6 +594,13 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
         }
+        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+        // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
+        // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
+        unsafe { nv_rs_rmapi_node_lock() };
+        end(gpu_id);
+        crate::gsp_route::forget_gpu(gpu_id);
+        unsafe { nv_rs_rmapi_node_unlock() };
     }
     Ok(())
 }

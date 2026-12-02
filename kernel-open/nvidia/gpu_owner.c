@@ -430,10 +430,21 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
     } else {
-        owner->runtime_started = true;
+        WRITE_ONCE(owner->runtime_started, true);
     }
     mutex_unlock(&owner->runtime_lock);
     return err;
+}
+
+bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
+{
+    bool active;
+    if (!owner)
+        return false;
+    mutex_lock(&owner->runtime_lock);
+    active = owner->runtime_started;
+    mutex_unlock(&owner->runtime_lock);
+    return active;
 }
 
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
@@ -449,7 +460,7 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
             dev_warn(nv_rs_pci_device(owner->pci),
                      "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
         }
-        owner->runtime_started = false;
+        WRITE_ONCE(owner->runtime_started, false);
         owner->runtime_parked = false;
     }
     mutex_unlock(&owner->runtime_lock);
