@@ -16,8 +16,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +133,30 @@ def run_self_check() -> int:
     assert "_nv041332rm" in cited and "_nv041222rm" in cited and "_nv041429rm" in cited, (
         f"unexpected GSP citation set: {sorted(cited)[:10]}"
     )
+
+    # 3. Verify a noncanonical ELF defining every cited symbol is still rejected.
+    cc = shutil.which("cc")
+    nm = shutil.which("nm")
+    if cc and nm:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src_rs = td_path / "sample.rs"
+            src_rs.write_text("// _nv041332rm\n", encoding="utf-8")
+            src_c = td_path / "fake.c"
+            src_c.write_text("void _nv041332rm(void) {}\n", encoding="utf-8")
+            obj = td_path / "fake.o"
+            subprocess.run([cc, "-c", str(src_c), "-o", str(obj)], check=True)
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__)), "--binary", str(obj), "--paths", str(src_rs), "--json"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 1, f"expected rc=1 for noncanonical binary, got {proc.returncode}: {proc.stdout}"
+            payload = json.loads(proc.stdout)
+            assert payload["missing_count"] == 0, payload
+            assert payload["canonical_580_sha256_match"] is False, payload
+            assert payload["passed"] is False, payload
+
     print(f"verify_580_citations self-check PASS ({len(cited)} distinct GSP symbols collected)")
     return 0
 
@@ -167,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     digest = sha256_file(binary)
+    sha256_match = digest == CANONICAL_580_SHA256
     defined = load_defined_symbols(binary)
     scan_paths = [Path(p) for p in args.paths]
     cited = collect_citations(scan_paths)
@@ -174,10 +201,10 @@ def main(argv: list[str] | None = None) -> int:
     inspected = [inspect_symbol(binary, sym) for sym in args.inspect]
 
     report = {
-        "passed": len(missing) == 0,
+        "passed": len(missing) == 0 and sha256_match,
         "binary": str(binary),
         "binary_sha256": digest,
-        "canonical_580_sha256_match": digest == CANONICAL_580_SHA256,
+        "canonical_580_sha256_match": sha256_match,
         "defined_symbols": len(defined),
         "cited_distinct": len(cited),
         "missing_count": len(missing),
@@ -192,6 +219,11 @@ def main(argv: list[str] | None = None) -> int:
             f"defined in {binary} (sha256_match={report['canonical_580_sha256_match']}, "
             f"missing={len(missing)})"
         )
+        if not sha256_match:
+            print(
+                f"  SHA256 MISMATCH: expected canonical 580.178.04 {CANONICAL_580_SHA256}, "
+                f"got {digest}"
+            )
         for sym, locs in missing.items():
             print(f"  MISSING {sym}: {', '.join(locs[:5])}")
         for info in inspected:
