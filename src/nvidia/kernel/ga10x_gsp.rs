@@ -2570,10 +2570,12 @@ impl Ga10xGsp {
     }
 }
 
-/// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the hardware allows).
-pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
+/// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
+/// hardware allows); returns `Err((errno, dma_still_open))` so the caller can quarantine the GPU slot
+/// whenever the falcons could not be confirmed stopped and system memory had to be retained.
+pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool)> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
-    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
+    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false))?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
@@ -2611,7 +2613,7 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     };
     g.dma = dma.map_err(|e| {
         error(pci, b"DMA context\0", e.0 as u64, 0, 0, 0);
-        e.0
+        (e.0, false)
     })?;
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
@@ -2625,11 +2627,12 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, i32> {
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         g.fini();
-        if g.dma_open {
+        let still_open = g.dma_open;
+        if still_open {
             // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
             let _ = h.into_raw();
         }
-        return Err(e);
+        return Err((e, still_open));
     }
     Ok(h)
 }
