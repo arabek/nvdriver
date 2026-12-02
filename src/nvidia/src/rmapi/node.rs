@@ -717,7 +717,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let result = os.add_context(&MappingContext {
                     descriptor,
-                    protection: 3,
+                    protection: memory::map_protection(flags),
                     pages,
                     page_index,
                     address,
@@ -1381,23 +1381,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // NVOS32_FUNCTION_INFO (5): query VRAM heap size/free/largestFree.
                         5 => {
                             if let Some(dev) = self.classes.find(h_root, h_parent) {
-                                let (total, free) = if let Some(f) = self.gpus.facts_mut(dev.gpu_id)
+                                let res = if let Some(v) =
+                                    self.gpus.facts_mut(dev.gpu_id).and_then(|f| f.video)
                                 {
-                                    let tot = f.video.map_or(0u64, |v| {
+                                    let tot = if v.base <= v.last {
                                         v.last.saturating_sub(v.base).saturating_add(1)
-                                    });
-                                    let used =
-                                        self.classes.memory.video_allocated_bytes(dev.gpu_id);
-                                    (tot, tot.saturating_sub(used))
+                                    } else {
+                                        0
+                                    };
+                                    let region = super::memory::Extent {
+                                        base: v.base,
+                                        last: v.last,
+                                    };
+                                    self.classes
+                                        .memory
+                                        .video_heap_stats(dev.gpu_id, region)
+                                        .map(|(used, largest_free)| {
+                                            (tot, tot.saturating_sub(used), largest_free)
+                                        })
                                 } else {
-                                    (0, 0)
+                                    Ok((0, 0, 0))
                                 };
-                                // NVOS32_PARAMETERS.data.Info: attr(+0x20), offset(+0x28), size(+0x30),
-                                // free(+0x38), total(+0x40).
-                                top[0x30..0x38].copy_from_slice(&free.to_le_bytes());
-                                top[0x38..0x40].copy_from_slice(&free.to_le_bytes());
-                                top[0x40..0x48].copy_from_slice(&total.to_le_bytes());
-                                status::OK
+                                match res {
+                                    Ok((total, free, largest_free)) => {
+                                        // NVOS32_PARAMETERS.data.Info: attr(+0x20), offset(+0x28), size(+0x30),
+                                        // free(+0x38), total(+0x40).
+                                        top[0x30..0x38]
+                                            .copy_from_slice(&largest_free.to_le_bytes());
+                                        top[0x38..0x40].copy_from_slice(&free.to_le_bytes());
+                                        top[0x40..0x48].copy_from_slice(&total.to_le_bytes());
+                                        status::OK
+                                    }
+                                    Err(st) => st,
+                                }
                             } else {
                                 status::INVALID_OBJECT_PARENT
                             }
@@ -1603,6 +1619,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        if let Some(mem_obj) = mem {
+            if !self.classes.memory.pin_export(mem_obj.gpu, mem_obj.backing) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        if let Some(old_exp) = self.exports.slots[slot_idx].take() {
+            if let Some(old_mem) = old_exp.mem {
+                self.classes
+                    .memory
+                    .unpin_export(old_mem.gpu, old_mem.backing);
+            }
+        }
         self.exports.slots[slot_idx] = Some(ExportedObject {
             fd_owner,
             index,
@@ -1910,6 +1938,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.classes.events.purge_file(owner);
+        // Unpin any exported memory backings held by this closing FD owner; release any
+        // orphaned backing whose source handle was already freed before import.
+        for slot in self.exports.slots.iter_mut() {
+            if slot.is_some_and(|s| s.fd_owner == owner) {
+                if let Some(exp) = slot.take() {
+                    if let Some(mem) = exp.mem {
+                        self.classes.memory.unpin_export(mem.gpu, mem.backing);
+                        if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                            memory::release(&mem, os);
+                        }
+                    }
+                }
+            }
+        }
         self.exports.purge_owner(owner);
         let mut bound = Bound {
             classes: &mut self.classes,
@@ -1942,12 +1984,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: a GV100 whose display fuse this driver has not read yet.
+    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .is_some_and(|facts| facts.is_gv100() && facts.display_fuse.is_none())
+            .is_some_and(|facts| facts.is_pre_gsp() && facts.display_fuse.is_none())
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -1976,7 +2018,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
             &fs_words,
         ));
-        facts.ecc_enabled = (values[22] & 1) != 0;
+        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
             if (val >> 20) != 0xbad && (val & 0xff) == 3 {
@@ -1984,9 +2026,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         facts.active_nvlink_mask = active_nvlink_mask;
+        // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         let tsense = values[29];
-        if (tsense >> 20) != 0xbad {
-            let c = crate::gpu::thermal_power::NvTemp::from_tsense_raw(tsense).whole_celsius();
+        if (tsense >> 20) != 0xbad && tsense != u32::MAX {
+            let c = (tsense & 0x1ff) as i32;
             if (1..=125).contains(&c) {
                 facts.temp_celsius = c;
             }

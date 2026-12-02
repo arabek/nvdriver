@@ -92,6 +92,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         return;
     /* only tried: the RM API side may stop this worker while it holds the lock (same order as elsewhere) */
     if (nv_rs_rmapi_node_trylock()) {
+        u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
         if (mutex_trylock(&nv_rs_uvm_lock)) {
             raw = nv_rs_uvm_service_replayable_faults(&mapped, &replays,
                                                       &cancelled_gpu_id,
@@ -99,14 +100,24 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                                                       &cancelled_va);
             mutex_unlock(&nv_rs_uvm_lock);
         }
+        if (cancelled_inst_ptr != 0) {
+            extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
+                                                    u32 *ch_out, u32 *tsg_out, u32 *diag_out);
+            notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
+                                                    31, &chid, &tsg_id, diag);
+        }
         nv_rs_rmapi_node_unlock();
         if (raw > 0) {
             pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
                     raw, mapped, replays);
         }
         if (cancelled_inst_ptr != 0) {
-            nv_rs_rmapi_handle_rc_fault(cancelled_gpu_id, cancelled_inst_ptr,
-                                        cancelled_va, 31);
+            pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, pid=%d, name=%s, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+                   (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
+                   cancelled_gpu_id & 0xffu, task_pid_nr(current), current->comm,
+                   chid, tsg_id, (unsigned long long)cancelled_va,
+                   (unsigned long long)cancelled_inst_ptr, notified,
+                   diag[0], diag[1], diag[2]);
         }
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))

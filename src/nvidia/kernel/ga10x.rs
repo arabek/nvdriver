@@ -86,6 +86,54 @@ pub(crate) struct Ga10xGpu {
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
+        if self.gsp.is_null() {
+            return nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0);
+        }
+        unsafe { (*self.gsp).boot_id }
+    }
+
+    /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes queried from GSP-RM via
+    /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (`0x20800a32`), falling back
+    /// to architecture defaults only when a slot is 0.
+    pub fn ctx_sizes(&self) -> [u64; 3] {
+        let fallback = self
+            .boot_id()
+            .arch_family()
+            .map(crate::ga10x_objects::ctx_sizes_for_family)
+            .unwrap_or([0x19_6000, 0x1_1b00, 0x5000]);
+        let pick = |queried: u32, fb: u64| {
+            if queried != 0 {
+                u64::from(queried)
+            } else {
+                fb
+            }
+        };
+        [
+            pick(self.gr_size[0], fallback[0]),
+            pick(self.gr_size[9], fallback[1]),
+            pick(self.gr_size[0x10], fallback[2]),
+        ]
+    }
+
+    /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM
+    /// generations (Turing through Blackwell/Rubin).
+    pub fn golden_classes(&self) -> (u32, u32) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let Some(profile) = self.boot_id().profile() else {
+            return (0xc56f, 0xc797);
+        };
+        match profile.family {
+            ArchFamily::Turing => (0xc46f, 0xc597),
+            ArchFamily::Ampere if profile.boot42_impl == 0x0 => (0xc56f, 0xc697),
+            ArchFamily::Ampere => (0xc56f, 0xc797),
+            ArchFamily::Ada => (0xc56f, 0xc997),
+            ArchFamily::Hopper => (0xc86f, 0xcb97),
+            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xc96f, 0xcd97),
+            _ => (0xc56f, 0xc797),
+        }
+    }
+
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
         if len > SCRATCH_BYTES {
             return Err(EINVAL);

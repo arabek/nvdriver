@@ -963,7 +963,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 }
 
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
-/// on `gpu_id` (or all active GPUs if `gpu_id == 0`).
+/// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
     unsafe {
@@ -971,6 +971,25 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
             return;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+    }
+}
+
+/// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
+/// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
+/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_trylock() -> i32;
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        if nv_rs_rmapi_node_trylock() == 0 {
+            return false;
+        }
+        flush_gpu_tlb(gpu_id, pdb_phys);
+        nv_rs_rmapi_node_unlock();
+        true
     }
 }
 
@@ -1795,6 +1814,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
             if crate::ga10x::any_active() {
                 if let Some(v) = crate::gsp_route::pre(
+                    &mut *node,
                     owner,
                     escape,
                     top,

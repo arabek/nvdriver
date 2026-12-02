@@ -429,7 +429,10 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        wait_for_completion(&owner->runtime_stopped);
+        if (!wait_for_completion_timeout(&owner->runtime_stopped, msecs_to_jiffies(10000))) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
+        }
         owner->runtime_started = false;
         owner->runtime_parked = false;
     }

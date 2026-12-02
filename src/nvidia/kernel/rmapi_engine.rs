@@ -3474,9 +3474,11 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
-            let tsg_len = ((header[0] >> 16) & 0xff) as u8;
-            let ts_timeout = ((header[0] >> 8) & 0xf) as u8;
-            let ts_scale = ((header[0] >> 12) & 0xf) as u8;
+            // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
+            // header[0][31:24] = timeout.
+            let tsg_len = (header[1] & 0xff) as u8;
+            let ts_scale = ((header[0] >> 16) & 0xf) as u8;
+            let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let v1 = legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
@@ -3497,7 +3499,8 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
-            let chid = entry[0] & 0x0fff;
+            // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
+            let chid = entry[2] & 0x0fff;
             let v1 = legacy_fifo::encode_runlist_channel_v1(chid);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
