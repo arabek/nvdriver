@@ -931,7 +931,7 @@ def main():
             raise SystemExit(f"memory oracle missing: {target}")
         if target.read_text() != text:
             raise SystemExit(f"memory oracle differs from the checked copy: {target}")
-    else:
+    elif "--only" not in sys.argv:
         OUT.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     kinds = {}
