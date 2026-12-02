@@ -2913,20 +2913,22 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
             }
         }
     };
-    for byte in &mut params[4..132] {
-        *byte = core::hint::black_box(0);
-    }
+    // The string area is 128 bytes in the 580 layout (132-byte control) and 64 bytes in
+    // the R620 layout (68 bytes, `r620_resized_control`). Bound every write by the buffer
+    // the caller passed so the shorter layout cannot index past its end.
+    let string = &mut params[4..];
+    clear(string);
     match flags {
         0 => {
-            for (index, &byte) in name.iter().enumerate() {
-                params[4 + index] = byte;
+            for (slot, &byte) in string.iter_mut().zip(name) {
+                *slot = byte;
             }
             status::OK
         }
         1 => {
-            for (index, &byte) in name.iter().enumerate() {
-                params[4 + 2 * index] = byte;
-                params[4 + 2 * index + 1] = 0;
+            for (pair, &byte) in string.as_chunks_mut::<2>().0.iter_mut().zip(name) {
+                pair[0] = byte;
+                pair[1] = 0;
             }
             status::OK
         }

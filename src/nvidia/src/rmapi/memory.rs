@@ -823,15 +823,17 @@ fn video_request(
         return Err(status::INVALID_ARGUMENT);
     }
     if fixed {
-        // The part of a fixed offset below the alignment comes off the size.
-        params.size -= params.offset % params.alignment;
+        // The part of a fixed offset below the alignment comes off the size. This is
+        // NvU64 arithmetic in the original: when that part exceeds the page-rounded size
+        // (an alignment hint larger than the page) it wraps rather than trapping.
+        params.size = params.size.wrapping_sub(params.offset % params.alignment);
     }
     // SMMU_ON_GPU ENABLE (attr2 9:8) is refused at the very end.
     if params.attr2 >> 8 & 3 == 2 {
         return Err(status::NOT_SUPPORTED);
     }
     params.offset = offset;
-    params.limit = params.size - 1;
+    params.limit = params.size.wrapping_sub(1);
     Ok(Video {
         offset,
         size: bytes,
@@ -1946,6 +1948,30 @@ mod tests {
             (reply.size, reply.alignment, reply.offset, reply.limit),
             (0x40_0000, 0x20_0000, 0x40_0000, 0x3f_ffff)
         );
+    }
+
+    #[test]
+    fn fixed_video_offset_below_alignment_larger_than_size_does_not_trap() {
+        // A fixed 4 KiB request with a 2 MiB alignment hint at an offset 128 KiB into a
+        // 2 MiB block: the part of the offset below the alignment (128 KiB) is larger than
+        // the page-rounded size (64 KiB). The original's NvU64 arithmetic wraps; it must
+        // not be an overflow trap (a kernel oops in the module build).
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, FLAG_FIXED | FLAG_ALIGNMENT_HINT);
+        put_quad(&mut block, 64, 0x1000);
+        put_quad(&mut block, 72, 0x20_0000);
+        put_quad(&mut block, 80, 0x42_0000);
+        let region = VideoRegion {
+            base: 0,
+            last: 0x7_eef5_ffff,
+        };
+        let granted = video(&mut block, &region, &none).unwrap();
+        assert_eq!(granted.offset, 0x40_0000);
+        let reply = Params::read(&block);
+        assert_eq!(reply.alignment, 0x20_0000);
+        assert_eq!(reply.size, 0x1_0000u64.wrapping_sub(0x2_0000));
+        assert_eq!(reply.limit, reply.size.wrapping_sub(1));
     }
 
     #[test]
