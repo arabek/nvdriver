@@ -668,6 +668,80 @@ mod tests {
         }
         assert_eq!(ledger.live_count(), 0);
         assert_eq!(ledger.pop_any(&mut slots), None);
+
+        // Module-exit drain (`pop_any`) across multiple buckets including both same-page
+        // multi-GPU and distinct-address hash-bucket collisions.
+        ledger.reset();
+        slots.clear();
+        let target_bkt = UvmCpuDmaLedger::bucket_index(0x1000);
+        let colliding_ptr = (2usize..100_000)
+            .map(|i| i * 0x1000)
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p) == target_bkt)
+            .expect("must find hash collision in 1024-bucket table");
+        let other_ptr_a = (2usize..100_000)
+            .map(|i| i * 0x1000)
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p) != target_bkt)
+            .unwrap();
+        let other_bkt_a = UvmCpuDmaLedger::bucket_index(other_ptr_a);
+        let other_ptr_b = (2usize..100_000)
+            .map(|i| i * 0x1000)
+            .find(|&p| {
+                let b = UvmCpuDmaLedger::bucket_index(p);
+                b != target_bkt && b != other_bkt_a
+            })
+            .unwrap();
+        let exit_recs = [
+            UvmCpuDmaRecord {
+                cpu_ptr: 0x1000,
+                page: 0xbb01,
+                gpu_id: 1,
+                dev: 0xd1,
+                dma: 0x7000_0000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: 0x1000,
+                page: 0xbb01,
+                gpu_id: 2,
+                dev: 0xd2,
+                dma: 0x7000_1000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: colliding_ptr,
+                page: 0xbb02,
+                gpu_id: 1,
+                dev: 0xd1,
+                dma: 0x7000_2000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: other_ptr_a,
+                page: 0xbb03,
+                gpu_id: 1,
+                dev: 0xd1,
+                dma: 0x7000_3000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: other_ptr_b,
+                page: 0xbb04,
+                gpu_id: 3,
+                dev: 0xd3,
+                dma: 0x7000_4000,
+            },
+        ];
+        for rec in exit_recs {
+            assert_eq!(insert_rec(&mut ledger, &mut slots, rec), Ok(()));
+        }
+        assert_eq!(ledger.live_count(), exit_recs.len());
+        let mut exit_drained = Vec::new();
+        while let Some(rec) = ledger.pop_any(&mut slots) {
+            exit_drained.push(rec);
+        }
+        assert_eq!(ledger.live_count(), 0);
+        assert_eq!(ledger.pop_any(&mut slots), None);
+        assert_eq!(exit_drained.len(), exit_recs.len());
+        for rec in exit_recs {
+            assert_eq!(exit_drained.iter().filter(|&&r| r == rec).count(), 1);
+            assert_eq!(ledger.find(&slots, rec.cpu_ptr, rec.gpu_id), None);
+        }
     }
 
     #[test]
