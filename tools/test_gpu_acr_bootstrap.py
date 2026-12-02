@@ -16,13 +16,17 @@ def find_cargo() -> str:
     which = shutil.which('cargo')
     if which:
         return which
-    candidates = []
-    if os.environ.get('CARGO_HOME'):
-        candidates.append(Path(os.environ['CARGO_HOME']) / 'bin/cargo')
-    candidates.append(Path.home() / '.cargo/bin/cargo')
-    for candidate in candidates:
+    cargo_home = os.environ.get('CARGO_HOME')
+    if cargo_home:
+        candidate = Path(cargo_home) / 'bin/cargo'
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
+    try:
+        home_cargo = Path.home() / '.cargo/bin/cargo'
+    except RuntimeError:
+        home_cargo = None
+    if home_cargo is not None and home_cargo.is_file() and os.access(home_cargo, os.X_OK):
+        return str(home_cargo)
     raise SystemExit('cargo not found; set CARGO, CARGO_HOME, or add cargo to PATH')
 
 

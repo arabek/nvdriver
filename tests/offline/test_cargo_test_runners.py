@@ -40,8 +40,16 @@ class CargoTestRunnersTest(unittest.TestCase):
                 with (
                     mock.patch.dict(os.environ, {"CARGO_HOME": tmp}, clear=True),
                     mock.patch.object(shutil, "which", return_value=None),
+                    mock.patch.object(Path, "home", side_effect=RuntimeError("no home")),
                 ):
                     self.assertEqual(mod.find_cargo(), str(fake))
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(shutil, "which", return_value=None),
+                mock.patch.object(Path, "home", side_effect=RuntimeError("no home")),
+            ):
+                with self.assertRaises(SystemExit):
+                    mod.find_cargo()
 
 
 if __name__ == "__main__":
