@@ -107,6 +107,33 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(fail.returncode, 7, fail.stdout + fail.stderr)
             self.assertIn("exit=7", fail.stdout)
 
+            # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits,
+            # but must keep launch errors (126/127) and timeouts (124) fatal.
+            allow_env = {**os.environ, "NV_CAPTURE_ALLOW_WORKLOAD_FAIL": "1"}
+            allowed = subprocess.run(
+                ["sh", tmp_script, "run", "sub/allowed_fail", "--", "sh", "-c", "exit 7"],
+                env=allow_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+
+            missing = subprocess.run(
+                ["sh", tmp_script, "run", "sub/missing_bin", "--", "/nonexistent/capture_bin"],
+                env=allow_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(missing.returncode, 127, missing.stdout + missing.stderr)
+
+            timed = subprocess.run(
+                ["sh", tmp_script, "run", "sub/timeout_case", "--", "sleep", "5"],
+                env={**allow_env, "CAPTURE_TIMEOUT": "1"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
+
     def test_replay_live_rejects_unknown_flags_and_missing_golden(self) -> None:
         script = str(ROOT / "tools/ioctl_capture/replay_live.sh")
         res = subprocess.run(["sh", script, "--bogus"], capture_output=True, text=True)
