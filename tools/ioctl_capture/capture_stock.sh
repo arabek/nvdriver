@@ -77,6 +77,9 @@ run)
         > "captures/$name.stdout" 2> "captures/$name.stderr"
     rc=$?
     echo "exit=$rc records=$(wc -l < "$out")"
+    if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
+        exit 0
+    fi
     exit "$rc"
     ;;
 restore)
