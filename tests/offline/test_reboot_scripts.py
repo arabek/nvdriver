@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -35,6 +39,92 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
+
+    def test_emergency_reboot_confirm_abort_restores_sysrq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_sysrq = td / "sysrq"
+            fake_trigger = td / "sysrq-trigger"
+            fake_bin = td / "bin"
+            fake_bin.mkdir()
+            (td / "reports").mkdir()
+            fake_sysrq.write_text("176\n")
+            fake_trigger.write_text("")
+            # Fake `id` -> 0 and fake `dmesg` -> no-op so the script runs cleanly in a temp sandbox.
+            for name, body in (
+                ("id", "#!/bin/sh\necho 0\n"),
+                ("dmesg", "#!/bin/sh\necho mock-dmesg\n"),
+            ):
+                p = fake_bin / name
+                p.write_text(body)
+                p.chmod(0o755)
+            # Rewrite only the two /proc sysrq paths in a temp copy of the script.
+            script = (
+                EMERGENCY_REBOOT.read_text()
+                .replace("/proc/sys/kernel/sysrq", str(fake_sysrq))
+                .replace("/proc/sysrq-trigger", str(fake_trigger))
+                .replace('ROOT=$(cd "$(dirname "$0")/.." && pwd)', f'ROOT="{td}"')
+            )
+            copy = td / "emergency_reboot_copy.sh"
+            copy.write_text(script)
+            env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            with subprocess.Popen(
+                ["sh", str(copy), "--confirm"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    assert proc.stdout is not None
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
+                        if "Ctrl-C to abort" in line:
+                            os.killpg(proc.pid, signal.SIGINT)
+                            break
+                    rc = proc.wait(timeout=5.0)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5.0)
+            self.assertEqual(rc, 130)
+            self.assertEqual(fake_sysrq.read_text().strip(), "176")
+            self.assertNotIn("s", fake_trigger.read_text())
+            self.assertNotIn("b", fake_trigger.read_text())
+
+            # Also verify SIGINT while kernel.sysrq is temporarily set to 1 (during capture)
+            # triggers the trap and restores 176.
+            fake_sysrq.write_text("176\n")
+            marker = td / "in_dmesg"
+            (fake_bin / "dmesg").write_text(
+                f"#!/bin/sh\ntouch {marker}\nsleep 5\n"
+            )
+            with subprocess.Popen(
+                ["sh", str(copy), "--confirm"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not marker.exists():
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists())
+                    self.assertEqual(fake_sysrq.read_text().strip(), "1")
+                    os.killpg(proc.pid, signal.SIGINT)
+                    rc = proc.wait(timeout=5.0)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5.0)
+            self.assertEqual(rc, 130)
+            self.assertEqual(fake_sysrq.read_text().strip(), "176")
 
 
 if __name__ == "__main__":
