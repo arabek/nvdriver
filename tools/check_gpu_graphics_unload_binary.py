@@ -136,9 +136,9 @@ def main(check=False):
     # Wait for idle before the body: it runs whatever the wait returned.
     for current in ([0], [0x80000000, 0], [0x80000000] * 3 + [0x7fffffff], [0xffffffff] * 40):
         for pending, busy in (([0], []), ([1, 0], []), ([0], [1, 0]), ([1], [1])):
-            for check in ([], [0, 0x65], [0x65]):
+            for checks in ([], [0, 0x65], [0x65]):
                 unload(reads={0x409b00: list(current), 0x40060c: list(pending)},
-                       busy=list(busy), check=list(check) + [0x65] * 40)
+                       busy=list(busy), check=list(checks) + [0x65] * 40)
     for gpu in ({0x917: 1}, {0x918: 1}, {0x919: 1}, {0x926: 1}, {0x915: 0}):
         unload(reads={0x409b00: [0x80000000], 0x40060c: [1]}, gpu={0x911: 1, **gpu},
                check=[0x65] * 40)

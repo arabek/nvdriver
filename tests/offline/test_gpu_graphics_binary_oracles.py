@@ -34,6 +34,14 @@ class GpuGraphicsBinaryOraclesTests(unittest.TestCase):
             self.assertIn("write_or_check_text", src, f"{rel} missing write_or_check_text")
             self.assertIn("write_or_check_json", src, f"{rel} missing write_or_check_json")
             self.assertIn("finally:\n    sys.argv = _saved_argv", src, f"{rel} must restore sys.argv")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "main":
+                    stores = [
+                        n.lineno
+                        for n in ast.walk(node)
+                        if isinstance(n, ast.Name) and n.id == "check" and isinstance(n.ctx, ast.Store)
+                    ]
+                    self.assertEqual(stores, [], f"{rel}: main() must not shadow 'check' at {stores}")
 
     def test_require_enforced_under_optimize(self) -> None:
         helper.require(True, "ok")

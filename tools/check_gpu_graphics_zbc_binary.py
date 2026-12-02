@@ -207,9 +207,9 @@ def main(check=False):
     # Wait for idle inside the colour, depth and final steps.
     for current in ([0], [0x80000000, 0], [0x80000000] * 3 + [0x7fffffff], [0xffffffff] * 40):
         for pending, busy in (([0], []), ([1, 0], []), ([0], [1, 0]), ([1], [1])):
-            for check in ([], [0, 0x65], [0x65]):
+            for checks in ([], [0, 0x65], [0x65]):
                 service(reads={0x409b00: list(current), 0x40060c: list(pending)},
-                        busy=list(busy), check=list(check) + [0x65] * 40)
+                        busy=list(busy), check=list(checks) + [0x65] * 40)
     for position in range(1, 7):
         # The wait of one step never ends: the service stops there.
         service(reads={0x409b00: [0] * (position - 1) + [0x80000000] * 40, 0x40060c: [1]},
