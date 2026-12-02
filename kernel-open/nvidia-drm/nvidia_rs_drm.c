@@ -234,7 +234,7 @@ static int __init nv_rs_drm_init(void)
 
     /* Register a DRM GEM/PRIME render node (/dev/dri/renderD*) for every real
      * NVIDIA VGA or 3D-controller (including headless/mining P10x & CMP cards, #172). */
-    while ((pdev = pci_get_device(0x10de, PCI_ANY_ID, pdev)) != NULL) {
+    while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
         struct nv_rs_drm_slot *slot;
 
         if (!nv_rs_drm_is_nvidia_gpu(pdev))
