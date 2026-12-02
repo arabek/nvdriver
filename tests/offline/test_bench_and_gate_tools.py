@@ -65,6 +65,19 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                 out = mod.bench_llama_cpp()
                 self.assertIn("llama_skipped", out)
 
+    def test_perf_bench_resolves_relative_override_paths(self):
+        mod = _load_tool("perf_bench")
+        with mock.patch.dict(
+            os.environ,
+            {"LLAMA_BENCH": "./llama-bench", "LLAMA_MODEL": "./model.gguf"},
+            clear=False,
+        ):
+            bin_path, model_path, _ = mod.resolve_llama_paths()
+            self.assertTrue(bin_path.is_absolute())
+            self.assertTrue(model_path.is_absolute())
+            self.assertEqual(bin_path, Path("./llama-bench").resolve())
+            self.assertEqual(model_path, Path("./model.gguf").resolve())
+
     def test_llama_parity_emits_json_when_missing(self):
         with tempfile.TemporaryDirectory() as td:
             env = os.environ.copy()

@@ -32,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def _pick_path(env_var: str, rel_path: str) -> Path:
     override = os.environ.get(env_var)
     if override:
-        return Path(override)
+        return Path(override).resolve()
     local = REPO_ROOT / rel_path
     if local.exists():
         return local
