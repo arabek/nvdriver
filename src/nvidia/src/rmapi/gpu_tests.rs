@@ -3330,3 +3330,111 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         Some(gb203_id)
     );
 }
+
+#[test]
+fn oem_board_info_ctrl_returns_live_inforom_obd_when_present() {
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+    node.gpus.open(0).unwrap();
+    let who = caller(1, true, 1);
+
+    let alloc = |node: &mut Node, parent: u32, class: u32, p: &[u8]| -> (u32, u32) {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&parent.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut vec = p.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        (word(&top, 40), word(&top, 8))
+    };
+
+    let (res, h_client) = alloc(&mut node, 0, 0x41, &[]);
+    assert_eq!(res, 0);
+    let mut dev_p = [0u8; 0x28];
+    dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+    let (res, h_dev) = alloc(&mut node, h_client, CLASS_DEVICE, &dev_p);
+    assert_eq!(res, 0);
+    let mut sub_req = [0u8; 0x30];
+    sub_req[0..4].copy_from_slice(&h_client.to_le_bytes());
+    sub_req[4..8].copy_from_slice(&h_dev.to_le_bytes());
+    sub_req[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    sub_req[24..28].copy_from_slice(&4u32.to_le_bytes());
+    let sub_call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &sub_call, &sub_req, &mut Vec::from([0u8; 4]));
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let h_sub = word(&top, 8);
+
+    let ctrl = |node: &mut Node, cmd: u32, buf: &mut [u8]| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&h_client.to_le_bytes());
+        req[4..8].copy_from_slice(&h_sub.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut vec = buf.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        buf.copy_from_slice(&vec);
+        word(&top, 28)
+    };
+
+    // Without InfoROM OBD: returns NOT_SUPPORTED.
+    let mut oem = [0xaau8; 136];
+    let st = ctrl(&mut node, 0x2080_013f, &mut oem);
+    assert_eq!(st, status::NOT_SUPPORTED.0);
+    assert!(oem.iter().all(|&b| b == 0));
+
+    // Populate live InfoROM OBD and re-query: must return OK with OBD fields.
+    let mut ir = crate::gpu::inforom_spi::LiveInfoRom::empty();
+    ir.valid = true;
+    let mut obd = crate::gpu::vbios_devinit::InfoRomObd {
+        header: crate::gpu::vbios_devinit::InfoRomObjectHeader {
+            object_type: *b"OBD",
+            version: 1,
+            subversion: 1,
+            size: 128,
+            checksum: 0,
+        },
+        build_date: 0x2019_0102,
+        marketing_name: [0; 24],
+        serial_number: [0; 16],
+        part_number: [0; 20],
+    };
+    obd.marketing_name[..14].copy_from_slice(b"V100-SXM2-32GB");
+    obd.serial_number[..10].copy_from_slice(b"0322718017");
+    obd.part_number[..13].copy_from_slice(b"699-2G503-020");
+    ir.obd = Some(obd);
+    node.gpus
+        .facts_mut(0xb300)
+        .unwrap()
+        .props
+        .apply_inforom(&ir);
+
+    let mut oem_live = [0u8; 136];
+    let st_live = ctrl(&mut node, 0x2080_013f, &mut oem_live);
+    assert_eq!(st_live, status::OK.0);
+    assert_eq!(word(&oem_live, 0x00), 0x2019_0102);
+    assert_eq!(&oem_live[0x04..0x12], b"V100-SXM2-32GB");
+    assert_eq!(&oem_live[0x1c..0x26], b"0322718017");
+    assert_eq!(&oem_live[0x44..0x51], b"699-2G503-020");
+}
