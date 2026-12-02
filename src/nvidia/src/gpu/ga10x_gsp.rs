@@ -1754,6 +1754,12 @@ mod tests {
         for len in [0x206usize, 0x20f, 0x282, 0x305, 0x308] {
             assert!(find_fwsec(&rom[..len]).is_err(), "len {len:#x}");
         }
+        // Corrupt BIT falcon-table pointer near u32::MAX must return Err(Error::Truncated), not panic.
+        for bad_table in [u32::MAX, u32::MAX - 1, u32::MAX - 2] {
+            let mut bad_rom = rom.clone();
+            wr32(&mut bad_rom, 0x280, bad_table).unwrap();
+            assert_eq!(find_fwsec(&bad_rom), Err(Error::Truncated));
+        }
     }
 
     #[test]
