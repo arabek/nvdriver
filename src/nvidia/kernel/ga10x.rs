@@ -37,6 +37,9 @@ const FREE: u32 = 0;
 const BOOTING: u32 = 1;
 const ACTIVE: u32 = 2;
 const ENDING: u32 = 3;
+/// GSP-RM could not be confirmed stopped on teardown (its DMA buffers were retained).
+/// The slot stays reserved for `gpu_id` so no second GSP-RM instance can boot on top of it.
+const QUARANTINED: u32 = 4;
 
 struct Slot {
     state: AtomicU32,
@@ -238,6 +241,37 @@ impl Ga10xGpu {
         Ok(st)
     }
 
+    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS`, 28 bytes): the RM status.
+    #[inline(never)]
+    pub fn rm_dup_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        let b = self.scratch(28)?;
+        for (o, v) in [
+            (0usize, client),
+            (4, parent),
+            (8, object),
+            (12, src_client),
+            (16, src_object),
+            (20, flags),
+        ] {
+            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+        }
+        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, 28)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        Ok(if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 24).unwrap_or(0x40)
+        })
+    }
+
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
@@ -398,11 +432,19 @@ impl Ga10xGpu {
         }
         ga10x_gsp::note(
             self.pci,
-            b"runlists: GR0, CE2, CE3\0",
+            b"runlists: GR0, CE2, NVDEC0, NVENC0\0",
             u64::from(self.runlist[1]),
             u64::from(self.runlist[0xb]),
-            u64::from(self.runlist[0xc]),
-            0,
+            if self.runlist_valid[0x1d] {
+                u64::from(self.runlist[0x1d])
+            } else {
+                u64::MAX
+            },
+            if self.runlist_valid[0x25] {
+                u64::from(self.runlist[0x25])
+            } else {
+                u64::MAX
+            },
         );
         Ok(())
     }
@@ -655,8 +697,11 @@ impl Ga10xGpu {
     }
 
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
+    /// Returns `true` when GSP-RM and its falcons were confirmed stopped and all DMA memory was
+    /// released; returns `false` when DMA memory had to be retained and the slot must stay
+    /// `QUARANTINED` so no second GSP-RM instance can boot on this GPU.
     #[inline(never)]
-    fn teardown(&mut self) {
+    fn teardown(&mut self) -> bool {
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
@@ -664,6 +709,7 @@ impl Ga10xGpu {
             self.mem.free(pa, sz);
         }
         self.mem.fini();
+        let mut confirmed_stopped = true;
         if !self.gsp.is_null() {
             let gsp = unsafe { &mut *self.gsp };
             gsp.fini();
@@ -672,9 +718,10 @@ impl Ga10xGpu {
                 self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
             } else {
+                confirmed_stopped = false;
                 ga10x_gsp::error(
                     self.pci,
-                    b"GSP-RM not confirmed stopped: its system memory is kept\0",
+                    b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
                     0,
                     0,
                     0,
@@ -685,6 +732,7 @@ impl Ga10xGpu {
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
+        confirmed_stopped
     }
 }
 
@@ -732,6 +780,22 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
 }
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+    // Refuse to boot a second GSP-RM instance if an earlier instance on this GPU was not
+    // confirmed stopped (its slot stays QUARANTINED with retained DMA buffers).
+    if SLOTS.iter().any(|o| {
+        o.state.load(Ordering::Acquire) == QUARANTINED
+            && o.gpu_id.load(Ordering::Acquire) == gpu_id
+    }) {
+        ga10x_gsp::error(
+            pci,
+            b"GSP-RM slot quarantined after unconfirmed stop: refusing new boot (gpu_id)\0",
+            u64::from(gpu_id),
+            0,
+            0,
+            0,
+        );
+        return Err(EBUSY);
+    }
     // reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
     let slot = SLOTS
         .iter()
@@ -742,7 +806,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         })
         .ok_or(-28)?;
     // first opens are serialized per GPU; if two ever race anyway, at least one sees the other here and backs off
-    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads)
+    // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads).
+    // Also catches a concurrent transition to QUARANTINED (state != FREE).
     slot.gpu_id.store(gpu_id, Ordering::SeqCst);
     let twin = SLOTS.iter().any(|o| {
         !ptr::eq(o, slot)
@@ -753,15 +818,15 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         slot.state.store(FREE, Ordering::Release);
         return Err(EBUSY);
     }
-    let r = (|| -> Result<*mut Ga10xGpu, i32> {
+    let r = (|| -> Result<*mut Ga10xGpu, (i32, bool)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
-        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or(ENOMEM)?;
+        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false))?;
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
-            return Err(ENOMEM);
+            return Err((ENOMEM, false));
         }
         g.gsp = ga10x_gsp::boot(pci)
             .inspect_err(|_| ga10x_gsp::free(g.scratch))?
@@ -775,8 +840,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 0,
                 0,
             );
-            g.teardown();
-            return Err(e);
+            let confirmed_stopped = g.teardown();
+            return Err((e, !confirmed_stopped));
         }
         Ok(h.into_raw())
     })();
@@ -786,8 +851,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             slot.state.store(ACTIVE, Ordering::Release);
             Ok(())
         }
-        Err(e) => {
-            slot.state.store(FREE, Ordering::Release);
+        Err((e, quarantine)) => {
+            slot.state
+                .store(if quarantine { QUARANTINED } else { FREE }, Ordering::Release);
             Err(e)
         }
     }
@@ -821,7 +887,9 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(gpu_id: u32) {
 }
 
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
-/// runtime thread parks like nvdriver's GV100 one; GSP-RM stays up until the GPU is removed.
+/// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
+/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
+/// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
 #[inline(never)]
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
@@ -835,6 +903,13 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
         }
+        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+        // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
+        // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
+        unsafe { nv_rs_rmapi_node_lock() };
+        end(gpu_id);
+        crate::gsp_route::forget_gpu(gpu_id);
+        unsafe { nv_rs_rmapi_node_unlock() };
     }
     Ok(())
 }
@@ -851,11 +926,15 @@ pub(crate) fn end(gpu_id: u32) {
             continue;
         }
         let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+        let mut confirmed_stopped = true;
         if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-            h.get().teardown();
+            confirmed_stopped = h.get().teardown();
             drop(h);
         }
-        s.state.store(FREE, Ordering::Release);
+        s.state.store(
+            if confirmed_stopped { FREE } else { QUARANTINED },
+            Ordering::Release,
+        );
     }
 }
 
