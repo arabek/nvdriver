@@ -329,3 +329,120 @@ fn control_table_lookup() {
     assert!(control_info(0x101).is_none());
     assert!(is_null_command(0x20800000) && !is_null_command(0x101));
 }
+
+fn client_for<const C: usize, const R: usize>(
+    server: &mut Server<C, R>,
+    objects: &mut AnyClass,
+    caller: &Caller,
+) -> u32 {
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(caller, &mut request, false, &mut [], objects),
+        status::OK
+    );
+    request.new
+}
+
+fn escape_top(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[test]
+fn gsp_forwarding_needs_the_callers_own_client() {
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let other = Caller { owner: 8, ..CALLER };
+    let mine = client_for(&mut node.server, &mut objects, &CALLER);
+    let theirs = client_for(&mut node.server, &mut objects, &other);
+    // NV_ESC_RM_CONTROL: hClient, hObject, cmd, flags, params, params_size, status.
+    let control = |client: u32| escape_top(&[client, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &control(mine)));
+    assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &control(theirs)));
+    assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &control(0xdead_beef)));
+    // An administrator still has to come through the client's own file to skip execute_full.
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    assert!(!node.gsp_forward_allowed(&admin, 0x2a, &control(theirs)));
+    for escape in [0x29, 0x2b, 0x57] {
+        let top = escape_top(&[theirs, theirs, 0x1000, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!node.gsp_forward_allowed(&CALLER, escape, &top));
+    }
+    assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &[0u8; 3]));
+}
+
+#[test]
+fn gsp_dup_forwarding_follows_the_dup_share_policy() {
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let caller = Caller { pid: 100, ..CALLER };
+    let other = Caller {
+        owner: 8,
+        pid: 200,
+        ..CALLER
+    };
+    let mine = client_for(&mut node.server, &mut objects, &caller);
+    let theirs = client_for(&mut node.server, &mut objects, &other);
+    // NV_ESC_RM_DUP_OBJECT: hClient, hParent, hObject, hClientSrc, hObjectSrc, flags, status.
+    let dup = |src_client: u32, src_object: u32| {
+        escape_top(&[mine, mine, 0, src_client, src_object, 0, 0])
+    };
+    // Source in the caller's own client, or from the same process.
+    assert!(node.gsp_forward_allowed(&caller, 0x34, &dup(mine, 0x1234)));
+    let same_pid = Caller {
+        owner: 9,
+        pid: 200,
+        ..CALLER
+    };
+    let third = client_for(&mut node.server, &mut objects, &same_pid);
+    let mut top = dup(theirs, 0x1234);
+    top[..4].copy_from_slice(&third.to_le_bytes());
+    top[4..8].copy_from_slice(&third.to_le_bytes());
+    assert!(node.gsp_forward_allowed(&same_pid, 0x34, &top));
+    // Another process's client is refused unless the caller is an administrator or the
+    // object was shared with NV_ESC_RM_SHARE.
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, 0x1234)));
+    let admin = Caller {
+        admin: true,
+        ..caller
+    };
+    assert!(node.gsp_forward_allowed(&admin, 0x34, &dup(theirs, 0x1234)));
+    let shared = 0xcb33_0001;
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let size = resources::parameter_size(0xcb33, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    let mut request = Alloc {
+        root: theirs,
+        parent: theirs,
+        new: shared,
+        class: 0xcb33,
+        flags: 0,
+    };
+    assert_eq!(
+        node.server
+            .alloc(&other, &mut request, true, &mut params, &mut objects),
+        status::OK
+    );
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
+    assert_eq!(
+        node.server
+            .share_resource(&other, theirs, shared, 100, 5, 1),
+        status::OK
+    );
+    assert!(node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
+    // Too short to carry the source handles.
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)[..16]));
+}

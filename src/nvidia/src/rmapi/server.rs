@@ -336,6 +336,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// Whether `caller` came through the file that allocated `handle`.
+    pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
+        self.client_owner(handle) == Some(caller.owner)
+    }
+    /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
+    /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
+    /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the
+    /// source object when this table holds it; without it only the client-level rules apply.
+    fn may_share_from(&self, caller: &Caller, src_client: u32, src: Option<&Resource>) -> bool {
+        let src_pid = self
+            .client_slot(src_client)
+            .and_then(|s| self.clients[s])
+            .map_or(0, |c| c.pid);
+        self.client_owned_by(src_client, caller)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || src.is_some_and(|r| {
+                r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
+            })
+    }
+    /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
+    /// this table holds it.
+    pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+        let src = self
+            .resource_slot(src_client, src_handle)
+            .and_then(|slot| self.resources[slot]);
+        self.may_share_from(caller, src_client, src.as_ref())
+    }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;
@@ -384,20 +412,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        // Enforce cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
-        // `clientCanShareResource`): same owner, same non-zero PID, admin, or explicitly
-        // shared via `NV_ESC_RM_SHARE` (`_nv000663rm`).
-        let src_owner = self.client_owner(src_client);
-        let src_pid = self
-            .client_slot(src_client)
-            .and_then(|s| self.clients[s])
-            .map_or(0, |c| c.pid);
-        let allowed = src_owner == Some(caller.owner)
-            || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
-            || src.shared_all
-            || (src.shared_pid != 0 && caller.pid != 0 && src.shared_pid == caller.pid);
-        if !allowed {
+        if !self.may_share_from(caller, src_client, Some(&src)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         let handle = if *dst_handle == 0 {
