@@ -74,6 +74,9 @@ impl HdcpController {
         if idx >= self.heads.len() || !self.keys_decrypted {
             return NvStatus(0x40);
         }
+        if version == HdcpVersion::None {
+            return NvStatus(0x1f); // NV_ERR_INVALID_ARGUMENT
+        }
         if version == HdcpVersion::Hdcp22 && self.skip_hdcp22_init {
             return NvStatus(0x56);
         }
@@ -128,5 +131,10 @@ mod tests {
             hdcp.authenticate_head(1, HdcpVersion::Hdcp1x, [0xff; 5]),
             NvStatus(0x25)
         );
+        assert_eq!(
+            hdcp.authenticate_head(1, HdcpVersion::None, [0; 5]),
+            NvStatus(0x1f)
+        );
+        assert!(!hdcp.heads[1].authenticated);
     }
 }

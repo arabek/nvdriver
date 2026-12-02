@@ -65,16 +65,18 @@ pub fn parse_edid_preferred_mode(edid: &[u8; EDID_BLOCK_BYTES]) -> Result<EdidMo
     let hblank = (edid[57] as u16) | (((edid[58] as u16) & 0x0f) << 8);
     let vactive = (edid[59] as u16) | (((edid[61] as u16) & 0xf0) << 4);
     let vblank = (edid[60] as u16) | (((edid[61] as u16) & 0x0f) << 8);
+    if hactive == 0 || vactive == 0 {
+        return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+    }
 
     let htotal = (hactive as u32).saturating_add(hblank as u32);
     let vtotal = (vactive as u32).saturating_add(vblank as u32);
-    let pixels_per_frame = htotal.saturating_mul(vtotal);
-    let refresh_hz = pixel_clock_khz
+    let pixels_per_frame = u64::from(htotal).saturating_mul(u64::from(vtotal));
+    let refresh_hz = (u64::from(pixel_clock_khz)
         .saturating_mul(1000)
         .saturating_add(pixels_per_frame / 2)
-        .checked_div(pixels_per_frame)
-        .map(|v| v as u16)
-        .unwrap_or(60);
+        / pixels_per_frame)
+        .min(u64::from(u16::MAX)) as u16;
 
     Ok(EdidMode {
         manufacturer_id,
@@ -99,6 +101,9 @@ pub fn set_head_vblank_irq(
     }
     let reg = NV_PDISP_FE_EVT_EN_HEAD_TIMING_BASE + (head as u32) * 4;
     let cur = io.read32(reg)?;
+    if cur == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
     let next = if enable {
         cur | HEAD_TIMING_LAST_DATA_BIT
     } else {
@@ -114,6 +119,9 @@ pub fn service_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
     for head in 0u8..4 {
         let stat_reg = NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
         let stat = io.read32(stat_reg)?;
+        if stat == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
         if (stat & HEAD_TIMING_LAST_DATA_BIT) != 0 {
             io.write32(stat_reg, HEAD_TIMING_LAST_DATA_BIT)?;
             fired |= 1u8 << head;
@@ -202,5 +210,22 @@ mod tests {
         assert_eq!(regs.stat[0], 0);
         commit_core_flip(&mut regs, 0x40).unwrap();
         assert_eq!(regs.put, 0x40);
+
+        // Zero active dimensions in EDID DTD are rejected.
+        let mut bad_edid = [0u8; EDID_BLOCK_BYTES];
+        bad_edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        bad_edid[54..56].copy_from_slice(&14850u16.to_le_bytes());
+        let bad_sum: u8 = bad_edid[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        bad_edid[127] = 0u8.wrapping_sub(bad_sum);
+        assert_eq!(parse_edid_preferred_mode(&bad_edid), Err(NvStatus(0x25)));
+
+        // GPU-lost 0xffff_ffff readbacks fail closed instead of faking vblank IRQs.
+        let mut lost = MockDispRegs {
+            stat: [u32::MAX; 4],
+            en: [u32::MAX; 4],
+            put: 0,
+        };
+        assert_eq!(set_head_vblank_irq(&mut lost, 0, true), Err(NvStatus(0x0f)));
+        assert_eq!(service_vblank_irqs(&mut lost), Err(NvStatus(0x0f)));
     }
 }

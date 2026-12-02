@@ -77,14 +77,16 @@ impl FanCoolerState {
             return 0;
         }
 
+        let max_duty = self.max_duty_pct.min(100);
+        let min_duty = self.min_duty_pct.min(max_duty);
         if temp_c >= self.max_temp_c {
-            self.current_duty_pct = self.max_duty_pct;
-            return self.max_duty_pct;
+            self.current_duty_pct = max_duty;
+            return max_duty;
         }
         let span_t = u32::from(self.max_temp_c.saturating_sub(self.zero_rpm_start_temp_c)).max(1);
         let delta_t = u32::from(temp_c.saturating_sub(self.zero_rpm_start_temp_c));
-        let span_d = u32::from(self.max_duty_pct.saturating_sub(self.min_duty_pct));
-        let duty = (u32::from(self.min_duty_pct) + (delta_t * span_d) / span_t).min(100) as u8;
+        let span_d = u32::from(max_duty - min_duty);
+        let duty = (u32::from(min_duty) + (delta_t * span_d) / span_t).min(max_duty as u32) as u8;
         self.current_duty_pct = duty;
         duty
     }
@@ -96,7 +98,11 @@ impl FanCoolerState {
         duty_pct: u8,
     ) -> Result<(), NvStatus> {
         let pct = duty_pct.min(100);
-        let period = io.read32(NV_THERM_PWM0)? & 0x7fff_ffff;
+        let raw_pwm0 = io.read32(NV_THERM_PWM0)?;
+        if raw_pwm0 == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
+        let period = raw_pwm0 & 0x7fff_ffff;
         let effective_period = if period == 0 { 1000 } else { period };
         let hi = ((u64::from(effective_period) * u64::from(pct)) / 100) as u32;
         io.write32(NV_THERM_PWM1, PWM1_SETTING_NEW_BIT | (hi & 0x7fff_ffff))?;
@@ -108,6 +114,9 @@ impl FanCoolerState {
     /// Reads current fan tachometer RPM from `NV_PMGR_TACH0`.
     pub fn read_tach_rpm(&self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
         let raw = io.read32(NV_PMGR_TACH0)?;
+        if raw == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
         let period = raw & 0x00ff_ffff;
         if period == 0 {
             return Ok(0);
@@ -163,5 +172,17 @@ mod tests {
         fan.apply_pwm_duty(&mut regs, pct).unwrap();
         assert_eq!(regs.pwm1, PWM1_SETTING_NEW_BIT | 750);
         assert_eq!(fan.read_tach_rpm(&mut regs).unwrap(), 2000);
+
+        // Duty clamp and GPU-lost detection.
+        let mut clamped = FanCoolerState::new();
+        clamped.max_duty_pct = 150;
+        assert_eq!(clamped.evaluate_curve(90), 100);
+        let mut lost = MockFanRegs {
+            pwm0: u32::MAX,
+            pwm1: 0,
+            tach0: u32::MAX,
+        };
+        assert_eq!(clamped.apply_pwm_duty(&mut lost, 50), Err(NvStatus(0x0f)));
+        assert_eq!(clamped.read_tach_rpm(&mut lost), Err(NvStatus(0x0f)));
     }
 }
