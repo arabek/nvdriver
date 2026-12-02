@@ -82,7 +82,10 @@ static int nv_rs_hwmon_read(struct device *dev,
     switch (type) {
     case hwmon_temp:
         if (attr == hwmon_temp_input) {
-            *val = atomic_read(&slot->temp_mc);
+            int mc = atomic_read(&slot->temp_mc);
+            if (mc <= 0)
+                return -ENODATA;
+            *val = (long)mc;
             return 0;
         }
         if (attr == hwmon_temp_max) {
@@ -109,7 +112,10 @@ static int nv_rs_hwmon_read(struct device *dev,
         return -EOPNOTSUPP;
     case hwmon_in:
         if (attr == hwmon_in_input) {
-            *val = atomic_read(&slot->volt_mv);
+            int mv = atomic_read(&slot->volt_mv);
+            if (mv <= 0)
+                return -ENODATA;
+            *val = (long)mv;
             return 0;
         }
         return -EOPNOTSUPP;
@@ -209,11 +215,13 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
 
     slot->gpu_id = gpu_id;
     slot->pdev = pdev;
-    atomic_set(&slot->temp_mc, 35000);
-    atomic_set(&slot->power_uw, 39500000);
-    atomic_set(&slot->volt_mv, 800);
-    atomic_set(&slot->gpc_mhz, 555);
-    atomic_set(&slot->mem_mhz, 877);
+    /* Start at 0 (-ENODATA for temp/power/volt) until live telemetry arrives;
+     * never publish fabricated fixed 35 C / 39.5 W placeholder readings (#141). */
+    atomic_set(&slot->temp_mc, 0);
+    atomic_set(&slot->power_uw, 0);
+    atomic_set(&slot->volt_mv, 0);
+    atomic_set(&slot->gpc_mhz, 0);
+    atomic_set(&slot->mem_mhz, 0);
     atomic_set(&slot->gpu_util_pct, 0);
     atomic_set(&slot->mem_util_pct, 0);
 
@@ -229,7 +237,8 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     }
 
     slot->hwmon_dev = hwmon;
-    slot->in_use = true;
+    smp_wmb();
+    WRITE_ONCE(slot->in_use, true);
     mutex_unlock(&nv_rs_hwmon_lock);
     return 0;
 }
@@ -271,15 +280,21 @@ void nv_rs_hwmon_update(u32 gpu_id,
     int i;
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
-            atomic_set(&slot->temp_mc, (int)(temp_c * 1000u));
-            atomic_set(&slot->power_uw, (int)(power_mw * 1000u));
-            atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
-            atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
-            atomic_set(&slot->mem_mhz, (int)mem_mhz);
-            atomic_set(&slot->gpu_util_pct, (int)gpu_util_pct);
-            atomic_set(&slot->mem_util_pct, (int)mem_util_pct);
-            return;
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+                u32 clamped_temp_c = temp_c > (u32)(INT_MAX / 1000) ? (u32)(INT_MAX / 1000) : temp_c;
+                u32 clamped_power_mw = power_mw > (u32)(INT_MAX / 1000) ? (u32)(INT_MAX / 1000) : power_mw;
+                u32 clamped_volt_mv = (volt_uv / 1000u) > (u32)INT_MAX ? (u32)INT_MAX : (volt_uv / 1000u);
+                atomic_set(&slot->temp_mc, (int)(clamped_temp_c * 1000u));
+                atomic_set(&slot->power_uw, (int)(clamped_power_mw * 1000u));
+                atomic_set(&slot->volt_mv, (int)clamped_volt_mv);
+                atomic_set(&slot->gpc_mhz, (int)min_t(u32, gpc_mhz, (u32)INT_MAX));
+                atomic_set(&slot->mem_mhz, (int)min_t(u32, mem_mhz, (u32)INT_MAX));
+                atomic_set(&slot->gpu_util_pct, (int)min_t(u32, gpu_util_pct, 100u));
+                atomic_set(&slot->mem_util_pct, (int)min_t(u32, mem_util_pct, 100u));
+                return;
+            }
         }
     }
 }
