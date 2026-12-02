@@ -41,19 +41,21 @@ def main():
     ok("cuCtxCreate_v2", cuda.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev.value))
     ptr = ctypes.c_uint64()
     try:
-        ok("cuMemAlloc_v2", cuda.cuMemAlloc_v2(ctypes.byref(ptr), 1 << 20))
-        src = (ctypes.c_ubyte * 4096)(*[i & 0xFF for i in range(4096)])
-        dst = (ctypes.c_ubyte * 4096)()
-        ok("cuMemcpyHtoD_v2", cuda.cuMemcpyHtoD_v2(ptr.value, src, 4096))
-        ok("cuMemcpyDtoH_v2", cuda.cuMemcpyDtoH_v2(dst, ptr.value, 4096))
-        ok("cuCtxSynchronize", cuda.cuCtxSynchronize())
-        matched = bytes(src) == bytes(dst)
-        print("roundtrip_match", matched, flush=True)
-        if not matched:
-            sys.exit("roundtrip mismatch between H2D and D2H buffers")
+        try:
+            ok("cuMemAlloc_v2", cuda.cuMemAlloc_v2(ctypes.byref(ptr), 1 << 20))
+            src = (ctypes.c_ubyte * 4096)(*[i & 0xFF for i in range(4096)])
+            dst = (ctypes.c_ubyte * 4096)()
+            ok("cuMemcpyHtoD_v2", cuda.cuMemcpyHtoD_v2(ptr.value, src, 4096))
+            ok("cuMemcpyDtoH_v2", cuda.cuMemcpyDtoH_v2(dst, ptr.value, 4096))
+            ok("cuCtxSynchronize", cuda.cuCtxSynchronize())
+            matched = bytes(src) == bytes(dst)
+            print("roundtrip_match", matched, flush=True)
+            if not matched:
+                sys.exit("roundtrip mismatch between H2D and D2H buffers")
+        finally:
+            if ptr.value:
+                ok("cuMemFree_v2", cuda.cuMemFree_v2(ptr.value))
     finally:
-        if ptr.value:
-            ok("cuMemFree_v2", cuda.cuMemFree_v2(ptr.value))
         if ctx.value:
             ok("cuCtxDestroy_v2", cuda.cuCtxDestroy_v2(ctx))
 
