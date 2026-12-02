@@ -145,6 +145,7 @@ rustfmt = os.environ.get('RUSTFMT')
 if not rustfmt:
     rustup = shutil.which('rustup')
     if rustup:
+        rustup = os.path.abspath(rustup)
         res = subprocess.run([rustup, 'which', 'rustfmt'], cwd=str(r), capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip():
             rustfmt = res.stdout.strip()

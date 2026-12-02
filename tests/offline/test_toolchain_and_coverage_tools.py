@@ -71,30 +71,36 @@ class TestPortableToolchainTools(unittest.TestCase):
                 else:
                     os.environ["NV_RS_RM_OBJECT"] = old
 
-    def test_find_rustfmt_runs_rustup_in_repo_root(self) -> None:
+    def test_find_rustfmt_runs_rustup_in_repo_root_with_absolute_path(self) -> None:
         for rel in (
             "tools/gpu_generate_owned_clock_templates.py",
             "tools/gpu_generate_clock_cache_data.py",
         ):
             mod = load_module("gen_mod", rel)
             fake_res = subprocess.CompletedProcess(
-                args=["/usr/bin/rustup", "which", "rustfmt"],
+                args=[os.path.abspath("bin/rustup"), "which", "rustfmt"],
                 returncode=0,
                 stdout="/toolchains/pinned/bin/rustfmt\n",
                 stderr="",
             )
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("RUSTFMT", None)
-                with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/rustup"):
+                with mock.patch.object(mod.shutil, "which", return_value="bin/rustup"):
                     with mock.patch.object(mod.subprocess, "run", return_value=fake_res) as run_mock:
                         got = mod.find_rustfmt(ROOT)
             self.assertEqual(str(got), "/toolchains/pinned/bin/rustfmt")
             self.assertEqual(run_mock.call_args.kwargs.get("cwd"), str(ROOT))
+            self.assertEqual(run_mock.call_args.args[0][0], os.path.abspath("bin/rustup"))
 
-    def test_timer_state_load_prefers_clippy_beside_explicit_rustc(self) -> None:
+    def test_level_program_absolutizes_rustup_before_cwd(self) -> None:
+        text = (ROOT / "tools/gpu_generate_clock_level_program.py").read_text()
+        self.assertIn("rustup = os.path.abspath(rustup)", text)
+
+    def test_timer_state_load_resolves_actual_rustc_toolchain_for_clippy(self) -> None:
         script_text = (ROOT / "tools/timer-state-load-test.sh").read_text()
-        self.assertIn('RUSTC_DIR=$(dirname -- "$RUSTC")', script_text)
-        self.assertIn('if [ -x "$RUSTC_DIR/clippy-driver" ]; then', script_text)
+        self.assertIn('RUSTC_SYSROOT=$("$RUSTC" --print sysroot 2>/dev/null || true)', script_text)
+        self.assertIn('RUSTC_REAL=$(readlink -f -- "$RUSTC_PATH" 2>/dev/null || printf \'%s\' "$RUSTC_PATH")', script_text)
+        self.assertIn('if [ -n "$RUSTC_SYSROOT" ] && [ -x "$RUSTC_SYSROOT/bin/clippy-driver" ]; then', script_text)
 
 
 if __name__ == "__main__":
