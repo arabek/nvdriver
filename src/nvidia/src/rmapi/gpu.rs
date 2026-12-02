@@ -3239,6 +3239,35 @@ pub fn compute_gpu_uuid_from_fuses(
     ]
 }
 
+/// Reads the 9 silicon fuse + PMC boot registers through `read_word` and computes
+/// the hardware GPU UUID only if every read succeeds and returns neither a PRI
+/// `0xbad` error sentinel nor `u32::MAX` (bus loss).
+///
+/// Returning `None` leaves `GpuFacts::uuid` zeroed so `gpu_gid_info` and
+/// `gpu_uuid_from_gpu_id` fall back to their per-`gpu_id` deterministic UUID instead
+/// of publishing a colliding hash shared across GPUs with failed fuse reads.
+pub fn try_compute_gpu_uuid_from_fuses<F>(mut read_word: F) -> Option<[u8; 16]>
+where
+    F: FnMut(u64) -> Option<u32>,
+{
+    const REGS: [u64; 9] = [
+        0x2_125c, 0x2_1260, 0x2_1264, 0x2_1268, 0x2_126c, 0x2_1270, 0x2_1274, 0x0, 0xa00,
+    ];
+    let mut words = [core::hint::black_box(0u32); 9];
+    let mut i = 0usize;
+    while i < REGS.len() {
+        let v = read_word(REGS[i])?;
+        if (v >> 20) == 0xbad || v == u32::MAX {
+            return None;
+        }
+        words[i] = v;
+        i += 1;
+    }
+    Some(compute_gpu_uuid_from_fuses(
+        words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8],
+    ))
+}
+
 /// 0x2080014a `NV2080_CTRL_CMD_GPU_GET_GID_INFO` (`_nv057810rm` [D], 268 bytes).
 pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 4);

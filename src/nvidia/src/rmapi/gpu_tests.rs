@@ -1233,6 +1233,58 @@ fn hardware_fuse_sha1_uuid_matches_gv100_b3_silicon() {
 }
 
 #[test]
+fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
+    let healthy = |off: u64| -> Option<u32> {
+        Some(match off {
+            0x2_125c => 0x1,
+            0x2_1260 => 0x19,
+            0x2_1264 => 0x1172_1089,
+            0x2_1268 => 0x0,
+            0x2_126c => 0x12,
+            0x2_1270 => 0x1fd,
+            0x2_1274 => 0x3,
+            0x0 => 0x1400_00a1,
+            0xa00 => 0x140a_1000,
+            _ => return None,
+        })
+    };
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(healthy),
+        Some([
+            0xe0, 0x25, 0x06, 0xf1, 0x56, 0x52, 0x85, 0xf5, 0x99, 0x9e, 0x65, 0xc8, 0xe8, 0xde,
+            0xe0, 0x30
+        ])
+    );
+    // Any failed fuse read must return None so facts.uuid stays zeroed for fallback.
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(|off| if off == 0x2_1264 { None } else { healthy(off) }),
+        None
+    );
+    // Any 0xbad-prefixed PRI error word must be rejected.
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(|off| {
+            if off == 0x2_126c {
+                Some(0xbadf_5040)
+            } else {
+                healthy(off)
+            }
+        }),
+        None
+    );
+    // Bus-loss 0xffff_ffff must also be rejected.
+    assert_eq!(
+        try_compute_gpu_uuid_from_fuses(|off| {
+            if off == 0x0 {
+                Some(u32::MAX)
+            } else {
+                healthy(off)
+            }
+        }),
+        None
+    );
+}
+
+#[test]
 fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     use crate::rmapi::client::UserWrites;
     use crate::rmapi::escape;

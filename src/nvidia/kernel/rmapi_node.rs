@@ -934,22 +934,19 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
+            let try_rd = |off: u64| -> Option<u32> {
+                let mut v = 0u32;
+                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                    return None;
+                }
+                Some(v)
+            };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: user_top.saturating_sub(1),
             });
-            let uuid = nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
-                rd(0x2_125c),
-                rd(0x2_1260),
-                rd(0x2_1264),
-                rd(0x2_1268),
-                rd(0x2_126c),
-                rd(0x2_1270),
-                rd(0x2_1274),
-                rd(0x0),
-                rd(0xa00),
-            );
-            facts.uuid = uuid;
+            facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
+                .unwrap_or([core::hint::black_box(0u8); 16]);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
