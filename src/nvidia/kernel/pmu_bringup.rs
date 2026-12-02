@@ -83,8 +83,18 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_v100_hbm_ndiv() -> u32;
+    fn nv_rs_v100_hbm_ndiv_gen() -> u32;
+    fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_log(from_khz: u32, to_khz: u32, from_ndiv: u32, to_ndiv: u32, lock_us: u32);
+    fn nv_rs_hbm_clock_backoff_log(
+        from_khz: u32,
+        to_khz: u32,
+        from_ndiv: u32,
+        to_ndiv: u32,
+        lock_us: u32,
+        reason_mask: u32,
+    );
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
@@ -2586,7 +2596,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                 };
                                 let mut applied_gpc_ndiv = target_gpc;
-                                let init_hbm_ndiv =
+                                let (init_hbm_ndiv, _) =
                                     effective_v100_hbm_ndiv(io.registers.pci_token());
                                 let (mut hbm_session, init_hbm_st) =
                                     nv_rs_core::gpu::hbm_clock::HbmSession::begin(
@@ -2610,6 +2620,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                 }
+                                let mut seen_hbm_gen = unsafe { nv_rs_v100_hbm_ndiv_gen() };
+                                let mut seen_hbm_map_gen =
+                                    unsafe { nv_rs_v100_hbm_ndiv_map_gen() };
                                 let mut seen_instability_epoch =
                                     crate::rmapi_node::hbm_instability_epoch(unsafe {
                                         nv_rs_pci_gpu_id(io.registers.pci_token())
@@ -2689,26 +2702,59 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-                                    if ecc.total_sbe > prev_ecc_sbe || ecc.total_dbe > prev_ecc_dbe
-                                    {
-                                        prev_ecc_sbe = ecc.total_sbe;
+                                    if ecc.total_dbe > prev_ecc_dbe {
                                         prev_ecc_dbe = ecc.total_dbe;
-                                        crate::rmapi_node::signal_hbm_instability(this_gpu_id);
+                                        prev_ecc_sbe = prev_ecc_sbe.max(ecc.total_sbe);
+                                        crate::rmapi_node::signal_hbm_instability(
+                                            this_gpu_id,
+                                            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccDbe,
+                                        );
+                                    } else if ecc.total_sbe > prev_ecc_sbe {
+                                        prev_ecc_sbe = ecc.total_sbe;
+                                        crate::rmapi_node::signal_hbm_instability(
+                                            this_gpu_id,
+                                            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccSbe,
+                                        );
                                     }
-                                    // Adaptive HBM2 auto-backoff on instability (CE timeout / ECC / RC fault)
-                                    // plus bidirectional live sysfs tuning (up or down), guarded by HbmSession.
+                                    // Adaptive HBM2 auto-backoff on genuine memory-subsystem instability
+                                    // (FBPA DRAM ECC SBE/DBE, ECC poison Xid, CE scrub timeout) plus
+                                    // bidirectional live sysfs tuning — including explicit re-application
+                                    // of the same NDIV value after a backoff (#260).
                                     let cur_epoch =
                                         crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
-                                    let new_hbm = effective_v100_hbm_ndiv(regs.pci_token());
-                                    let step_status = if let Some(st) = hbm_session.on_user_request(
-                                        regs,
-                                        new_hbm,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    ) {
+                                    let cur_hbm_gen = unsafe { nv_rs_v100_hbm_ndiv_gen() };
+                                    let cur_hbm_map_gen = unsafe { nv_rs_v100_hbm_ndiv_map_gen() };
+                                    let (new_hbm, hbm_from_map) =
+                                        effective_v100_hbm_ndiv(regs.pci_token());
+                                    let user_wrote_hbm = if hbm_from_map {
+                                        cur_hbm_map_gen != seen_hbm_map_gen
+                                    } else {
+                                        cur_hbm_gen != seen_hbm_gen
+                                    };
+                                    seen_hbm_gen = cur_hbm_gen;
+                                    seen_hbm_map_gen = cur_hbm_map_gen;
+                                    let mut backoff_reason_mask = 0u32;
+                                    let user_step = if user_wrote_hbm {
+                                        hbm_session.on_user_write(regs, new_hbm, |us| unsafe {
+                                            nv_rs_os_busy_us(us)
+                                        })
+                                    } else {
+                                        hbm_session.on_user_request(regs, new_hbm, |us| unsafe {
+                                            nv_rs_os_busy_us(us)
+                                        })
+                                    };
+                                    let step_status = if let Some(st) = user_step {
                                         seen_instability_epoch = cur_epoch;
+                                        let _ = crate::rmapi_node::take_hbm_instability_reasons(
+                                            this_gpu_id,
+                                        );
                                         Some(st)
                                     } else if cur_epoch != seen_instability_epoch {
                                         seen_instability_epoch = cur_epoch;
+                                        backoff_reason_mask =
+                                            crate::rmapi_node::take_hbm_instability_reasons(
+                                                this_gpu_id,
+                                            );
                                         hbm_session.on_instability(regs, |us| unsafe {
                                             nv_rs_os_busy_us(us)
                                         })
@@ -2725,13 +2771,24 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     ) = step_status
                                     {
                                         unsafe {
-                                            nv_rs_hbm_clock_log(
-                                                from.khz(),
-                                                to.khz(),
-                                                u32::from(from.ndiv()),
-                                                u32::from(to.ndiv()),
-                                                lock_us,
-                                            );
+                                            if backoff_reason_mask != 0 {
+                                                nv_rs_hbm_clock_backoff_log(
+                                                    from.khz(),
+                                                    to.khz(),
+                                                    u32::from(from.ndiv()),
+                                                    u32::from(to.ndiv()),
+                                                    lock_us,
+                                                    backoff_reason_mask,
+                                                );
+                                            } else {
+                                                nv_rs_hbm_clock_log(
+                                                    from.khz(),
+                                                    to.khz(),
+                                                    u32::from(from.ndiv()),
+                                                    u32::from(to.ndiv()),
+                                                    lock_us,
+                                                );
+                                            }
                                         }
                                     }
                                     if let Some(ref mut st) = p0_restore {
@@ -3397,9 +3454,7 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-fn effective_v100_hbm_ndiv(pci: *mut c_void) -> u8 {
+fn effective_v100_hbm_ndiv(pci: *mut c_void) -> (u8, bool) {
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
@@ -3411,10 +3466,10 @@ fn effective_v100_hbm_ndiv(pci: *mut c_void) -> u8 {
         if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
             bytes, dom, bus, dev, func,
         ) {
-            return val.min(255) as u8;
+            return (val.min(255) as u8, true);
         }
     }
-    unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8
+    (unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8, false)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

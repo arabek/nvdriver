@@ -318,8 +318,42 @@ pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
     None
 }
 
-/// Adaptive HBM2 stability backoff controller: starts at flagship `82` (1107 MHz) and
-/// automatically steps down on CE timeout, ECC poison/error, or RC fault until stable.
+/// Memory-subsystem trigger reason for adaptive HBM2 stability backoff (#260).
+///
+/// Bitmask values are shared with `nv_rs_hbm_clock_backoff_log` in `gpu_owner.c` so each
+/// de-rate logs the exact hardware signal(s) that caused it at `pr_warn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HbmBackoffReason {
+    /// New FBPA DRAM single-bit ECC error (SEC counter incremented).
+    EccSbe = 1 << 0,
+    /// New FBPA DRAM double-bit ECC error (DED counter incremented).
+    EccDbe = 1 << 1,
+    /// Hardware CE VRAM scrub timed out waiting for completion semaphore.
+    CeTimeout = 1 << 2,
+    /// Live RC recovery for a DRAM/ECC Xid (48, 63, 64, 94, 95).
+    EccPoisonXid = 1 << 3,
+}
+
+impl HbmBackoffReason {
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Returns `true` only for NVIDIA Xid codes indicating genuine DRAM/ECC memory errors
+/// (Xid 48 DBE, Xid 63/64 ECC page retirement, Xid 94/95 contained/uncontained ECC poison).
+/// Non-ECC software/MMU/channel faults (e.g., Xid 31 MMU fault, Xid 13 GR exception) must
+/// not trigger HBM2 clock de-rating (#260).
+#[inline]
+pub const fn is_hbm_ecc_xid(xid_code: u32) -> bool {
+    matches!(xid_code, 48 | 63 | 64 | 94 | 95)
+}
+
+/// Adaptive HBM2 stability backoff controller: starts at the requested NDIV and
+/// automatically steps down on genuine memory-subsystem instability (FBPA ECC SBE/DBE,
+/// ECC poison Xids, or CE scrub timeout) until stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HbmAutoBackoff {
     pub user_ndiv: u8,
@@ -338,7 +372,8 @@ impl HbmAutoBackoff {
         }
     }
 
-    /// Called when an instability signal (CE scrub timeout, ECC error, or RC fault) occurs.
+    /// Called when a memory-subsystem instability signal (CE scrub timeout, FBPA ECC
+    /// SBE/DBE, or ECC poison Xid) occurs.
     /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
     pub fn on_instability(&mut self) -> Option<u8> {
         if self.active_ndiv <= STOCK_V100_NDIV {
@@ -351,12 +386,21 @@ impl HbmAutoBackoff {
         Some(next)
     }
 
-    /// Called when the user explicitly writes a new `v100_hbm_ndiv` via sysfs.
-    /// Returns `Some(target)` if the PLL should be reprogrammed.
+    /// Polls `v100_hbm_ndiv` when no explicit sysfs write event was observed.
+    /// Returns `Some(target)` only when the value differs from the last applied `user_ndiv`
+    /// so automatic backoffs are preserved across polling ticks.
     pub fn on_user_request(&mut self, requested_ndiv: u8) -> Option<u8> {
         if requested_ndiv == self.user_ndiv {
             return None;
         }
+        self.on_user_write(requested_ndiv)
+    }
+
+    /// Called on an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map` (#260).
+    /// Unlike value-polling [`Self::on_user_request`], re-writing the *same* `requested_ndiv`
+    /// after an adaptive backoff re-applies `target` and restores `ceiling_ndiv` whenever
+    /// `target != active_ndiv`.
+    pub fn on_user_write(&mut self, requested_ndiv: u8) -> Option<u8> {
         self.user_ndiv = requested_ndiv;
         let target = if requested_ndiv == 0 {
             STOCK_V100_NDIV
@@ -615,7 +659,7 @@ impl HbmSession {
         Some(self.step_to(io, next, delay_us))
     }
 
-    /// Applies an explicit sysfs `v100_hbm_ndiv` update if not write-inhibited.
+    /// Polls `v100_hbm_ndiv` when no explicit sysfs write generation change occurred.
     /// Writing `0` actively restores the surveyed hardware baseline NDIV.
     pub fn on_user_request(
         &mut self,
@@ -634,6 +678,33 @@ impl HbmSession {
                 self.backoff.active_ndiv = target;
             }
         }
+        Some(self.step_to(io, target, delay_us))
+    }
+
+    /// Applies an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map` (#260),
+    /// allowing the user to re-apply the *same* NDIV value after an adaptive backoff.
+    pub fn on_user_write(
+        &mut self,
+        io: &mut impl RegisterIo,
+        requested_ndiv: u8,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
+        if self.write_inhibited() {
+            return None;
+        }
+        if requested_ndiv == 0 {
+            if let Some(base) = self.baseline {
+                self.backoff.user_ndiv = 0;
+                let target = base.ndiv();
+                self.backoff.ceiling_ndiv = target;
+                if target == self.backoff.active_ndiv {
+                    return None;
+                }
+                self.backoff.active_ndiv = target;
+                return Some(self.step_to(io, target, delay_us));
+            }
+        }
+        let target = self.backoff.on_user_write(requested_ndiv)?;
         Some(self.step_to(io, target, delay_us))
     }
 
@@ -928,6 +999,29 @@ mod tests {
         assert_eq!(backoff.on_user_request(78), Some(78));
         assert_eq!(backoff.on_user_request(0), Some(65));
 
+        // Issue #260: after backing off from 81 -> 78, polling 81 must preserve backoff,
+        // while an explicit sysfs re-write of the *same* 81 must climb back to 81.
+        let mut b2 = HbmAutoBackoff::new(81);
+        assert_eq!(b2.on_instability(), Some(78));
+        assert_eq!(b2.on_user_request(81), None);
+        assert_eq!(b2.active_ndiv, 78);
+        assert_eq!(b2.on_user_write(81), Some(81));
+        assert_eq!(b2.active_ndiv, 81);
+        assert_eq!(b2.ceiling_ndiv, 81);
+        // Re-writing 81 when already running at 81 is a no-op.
+        assert_eq!(b2.on_user_write(81), None);
+
+        // Issue #260: only DRAM/ECC Xids qualify for HBM backoff, not generic MMU/GR Xids.
+        for ecc_xid in [48, 63, 64, 94, 95] {
+            assert!(is_hbm_ecc_xid(ecc_xid), "expected ECC Xid {ecc_xid}");
+        }
+        for non_ecc_xid in [0, 8, 13, 31, 32, 43, 45, 79] {
+            assert!(
+                !is_hbm_ecc_xid(non_ecc_xid),
+                "unexpected ECC Xid {non_ecc_xid}"
+            );
+        }
+
         // Bidirectional hardware PLL programming: 65 -> 82 -> 67 -> 65.
         let mut gpu = MockGv100::new(65);
         assert!(matches!(
@@ -955,6 +1049,16 @@ mod tests {
         let st2 = sess.on_instability(&mut gpu, |_| {});
         assert!(matches!(st2, Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 78));
         assert_eq!(sess.current_khz, 1_053_000);
+        // Polling the same requested NDIV preserves backoff; explicit sysfs re-write climbs back.
+        assert!(sess.on_user_request(&mut gpu, 82, |_| {}).is_none());
+        let st_reapply = sess.on_user_write(&mut gpu, 82, |_| {});
+        assert!(matches!(
+            st_reapply,
+            Some(HbmUnlockStatus::Unlocked { from, to, .. }) if from.ndiv() == 78 && to.ndiv() == 82
+        ));
+        assert_eq!(sess.current_khz, 1_107_000);
+        // Re-writing 82 while already at 82 is a no-op.
+        assert!(sess.on_user_write(&mut gpu, 82, |_| {}).is_none());
         assert!(sess.restore(&mut gpu, |_| {}));
         assert_eq!(sess.current_khz, 877_500);
 

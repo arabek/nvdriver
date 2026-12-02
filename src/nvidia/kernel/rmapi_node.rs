@@ -1257,12 +1257,13 @@ pub(crate) unsafe fn update_live_ecc(
     }
 }
 
-/// Per-GPU monotonic instability counters incremented on GPU instability events (CE scrub timeout,
-/// ECC poison, or RC fault) so GV100's adaptive HBM2 auto-backoff steps down only the affected GPU
-/// instead of cascading across all GPUs on a multi-GPU host (#160).
+/// Per-GPU monotonic instability counters incremented on genuine memory-subsystem instability
+/// events (FBPA DRAM ECC SBE/DBE, ECC poison Xids, or CE scrub timeout) so GV100's adaptive
+/// HBM2 auto-backoff steps down only the affected GPU and logs the exact trigger reason (#160, #260).
 struct HbmInstabilitySlot {
     gpu_id: AtomicU32,
     epoch: AtomicU32,
+    reason_mask: AtomicU32,
 }
 
 impl HbmInstabilitySlot {
@@ -1270,6 +1271,7 @@ impl HbmInstabilitySlot {
         Self {
             gpu_id: AtomicU32::new(0),
             epoch: AtomicU32::new(0),
+            reason_mask: AtomicU32::new(0),
         }
     }
 }
@@ -1302,8 +1304,12 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
 }
 
 #[inline]
-pub(crate) fn signal_hbm_instability(gpu_id: u32) {
+pub(crate) fn signal_hbm_instability(
+    gpu_id: u32,
+    reason: nv_rs_core::gpu::hbm_clock::HbmBackoffReason,
+) {
     if let Some(slot) = hbm_instability_slot(gpu_id, true) {
+        slot.reason_mask.fetch_or(reason.bit(), Ordering::AcqRel);
         slot.epoch.fetch_add(1, Ordering::Release);
     }
 }
@@ -1312,6 +1318,13 @@ pub(crate) fn signal_hbm_instability(gpu_id: u32) {
 pub(crate) fn hbm_instability_epoch(gpu_id: u32) -> u32 {
     hbm_instability_slot(gpu_id, false)
         .map(|slot| slot.epoch.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn take_hbm_instability_reasons(gpu_id: u32) -> u32 {
+    hbm_instability_slot(gpu_id, false)
+        .map(|slot| slot.reason_mask.swap(0, Ordering::AcqRel))
         .unwrap_or(0)
 }
 
@@ -1407,8 +1420,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             gpu.props.last_mmu_fault_info = 0x8012_0080;
         }
         let mut os = KernelOs;
-        // Signal adaptive HBM2 stability backoff on this GPU only on any live RC / ECC poison fault.
-        signal_hbm_instability(gpu_id);
+        // Signal adaptive HBM2 stability backoff only on genuine DRAM/ECC Xids (48/63/64/94/95),
+        // not on generic RM/UVM/MMU page faults like Xid 31 (#260).
+        if nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
+            signal_hbm_instability(
+                gpu_id,
+                nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccPoisonXid,
+            );
+        }
         // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
         if xid_code == 94 || xid_code == 95 {
             static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
