@@ -35,6 +35,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
+    atomic_t runtime_starting;
     bool runtime_started;
     bool runtime_parked;
     bool runtime_stop_req;
@@ -378,16 +379,34 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
+    struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
-    mutex_lock(&owner->runtime_lock);
-    if (owner->runtime_started) {
-        err = owner->runtime_error;
-        mutex_unlock(&owner->runtime_lock);
+    /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
+     * concurrent runtime suspend finishes first and no new runtime suspend can
+     * start while startup waits on runtime_ready (breaks the AB-BA deadlock
+     * between Linux PM runtime and runtime_lock). Inside a PM resume callback
+     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference. */
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    err = nv_rs_pci_power_get(pci);
+    if (err) {
+        nv_rs_pci_put(pci);
         return err;
     }
+    mutex_lock(&owner->runtime_lock);
+    if (READ_ONCE(owner->runtime_started)) {
+        err = owner->runtime_error;
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return err;
+    }
+    atomic_inc(&owner->runtime_starting);
+    smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
     init_completion(&owner->runtime_stop);
     init_completion(&owner->runtime_stopped);
@@ -410,7 +429,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     if (slot < 0) {
         mutex_unlock(&runtime_owner_lock);
+        atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
         return -ENOSPC;
     }
     nv_rs_runtime_owners[slot] = owner;
@@ -422,7 +444,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
             nv_rs_runtime_owners[slot] = NULL;
         mutex_unlock(&runtime_owner_lock);
         err = PTR_ERR(task);
+        atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
         return err;
     }
     wait_for_completion(&owner->runtime_ready);
@@ -430,21 +455,23 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
     } else {
-        WRITE_ONCE(owner->runtime_started, true);
+        smp_store_release(&owner->runtime_started, true);
     }
+    atomic_dec(&owner->runtime_starting);
     mutex_unlock(&owner->runtime_lock);
+    nv_rs_pci_power_put(pci);
+    nv_rs_pci_put(pci);
     return err;
 }
 
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
 {
-    bool active;
     if (!owner)
         return false;
-    mutex_lock(&owner->runtime_lock);
-    active = owner->runtime_started;
-    mutex_unlock(&owner->runtime_lock);
-    return active;
+    /* Lockless read so PM runtime suspend callbacks never block on runtime_lock
+     * while startup holds it waiting for the worker's power reference. */
+    return smp_load_acquire(&owner->runtime_started) ||
+           atomic_read(&owner->runtime_starting) > 0;
 }
 
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
@@ -452,7 +479,7 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     if (!owner)
         return;
     mutex_lock(&owner->runtime_lock);
-    if (owner->runtime_started) {
+    if (READ_ONCE(owner->runtime_started)) {
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
@@ -460,7 +487,7 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
             dev_warn(nv_rs_pci_device(owner->pci),
                      "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
         }
-        WRITE_ONCE(owner->runtime_started, false);
+        smp_store_release(&owner->runtime_started, false);
         owner->runtime_parked = false;
     }
     mutex_unlock(&owner->runtime_lock);
