@@ -1572,6 +1572,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Commands of the client object read the GPU table and no object state.
             self.server
                 .control(caller, request, params, &self.gpus, &mut NoObjects, writes)
+        } else if matches!(
+            request.cmd,
+            crate::rmapi::pid_info::CMD_GET_PIDS | crate::rmapi::pid_info::CMD_GET_PID_INFO
+        ) {
+            self.handle_pid_control(caller, request, params)
         } else {
             let mut bound = Bound {
                 classes: &mut self.classes,
@@ -1582,6 +1587,84 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             self.server
                 .control(caller, request, params, &NoSystem, &mut bound, writes)
+        }
+    }
+
+    /// `NV2080_CTRL_CMD_GPU_GET_PIDS` (`0x2080_018d`) and `NV2080_CTRL_CMD_GPU_GET_PID_INFO`
+    /// (`0x2080_018e`) on Pre-GSP GPUs (`#354`): answers `nvidia-smi` / NVML process queries
+    /// directly from `Server` client PIDs, `GpuClasses` entries, and `memory::Table::video_usage`.
+    #[inline(never)]
+    fn handle_pid_control(
+        &mut self,
+        caller: &Caller,
+        request: &Control,
+        params: &mut [u8],
+    ) -> NvStatus {
+        use crate::rmapi::pid_info as pi;
+        use crate::rmapi::server::ControlPlan;
+
+        match self.server.control_plan(caller, request) {
+            ControlPlan::Done(st) => return st,
+            ControlPlan::Copy(_) => {}
+        }
+        let Some(subdev) = self.classes.find(request.client, request.object) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        if subdev.kind != Kind::Subdevice {
+            return status::NOT_SUPPORTED;
+        }
+        let gpu = subdev.gpu_id;
+        match request.cmd {
+            pi::CMD_GET_PIDS => {
+                let query = match pi::pid_query(params) {
+                    Ok(q) => q,
+                    Err(st) => return st,
+                };
+                let mut count = 0usize;
+                for entry in self.classes.entries() {
+                    if entry.gpu_id != gpu {
+                        continue;
+                    }
+                    let holds = match query {
+                        pi::PidQuery::Subdevice => entry.kind == Kind::Subdevice,
+                        pi::PidQuery::ChannelObject(class) => {
+                            entry.kind == Kind::EngineObject
+                                && self
+                                    .server
+                                    .object(entry.client, entry.handle)
+                                    .is_some_and(|obj| obj.class == class)
+                        }
+                        pi::PidQuery::Nothing => false,
+                    };
+                    if holds {
+                        let pid = self.server.client_pid(entry.client).unwrap_or(0);
+                        count = pi::pids_add(params, count, pid);
+                        if count == pi::GET_PIDS_MAX {
+                            break;
+                        }
+                    }
+                }
+                pi::pids_finish(params, count);
+                status::OK
+            }
+            pi::CMD_GET_PID_INFO => {
+                let count = match pi::pid_info_begin(params) {
+                    Ok(n) => n,
+                    Err(st) => return st,
+                };
+                let server = &self.server;
+                match self
+                    .classes
+                    .memory
+                    .video_usage(gpu, |client, bytes, share| {
+                        let pid = server.client_pid(client).unwrap_or(0);
+                        pi::pid_info_add(params, count, pid, bytes, share);
+                    }) {
+                    Ok(()) => status::OK,
+                    Err(st) => st,
+                }
+            }
+            _ => status::NOT_SUPPORTED,
         }
     }
 

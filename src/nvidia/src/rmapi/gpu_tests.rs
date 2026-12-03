@@ -4371,3 +4371,149 @@ fn gv11b_volta_device_and_subdevice_controls_succeed_while_unidentified_is_rejec
     assert_eq!(st_va_other, status::NOT_SUPPORTED.0);
     assert_eq!(st_caps_other, status::NOT_SUPPORTED.0);
 }
+
+#[test]
+fn gv100_get_pids_and_get_pid_info_report_processes_and_vram() {
+    use crate::rmapi::pid_info as pi;
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    facts.video = Some(crate::rmapi::memory::VideoRegion {
+        base: 0,
+        last: (32u64 << 30) - 1,
+    });
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let c1 = Caller {
+        pid: 4100,
+        ..caller(1, false, 1)
+    };
+    let c2 = Caller {
+        pid: 4200,
+        ..caller(2, false, 1)
+    };
+
+    let mut alloc_subdev = |who: Caller| -> (u32, u32, u32) {
+        let client = root(&mut node, &who);
+        let mut dev_req = [0u8; 0x30];
+        dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+        dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+        dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut dev_params = device_block(client).to_vec();
+        let (rc, reply) = escape_call(
+            &mut node,
+            &Call {
+                caller: who,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &dev_req,
+            &mut dev_params,
+        );
+        assert_eq!((rc, word(&reply, 40)), (0, status::OK.0));
+        let dev = word(&reply, 8);
+
+        let mut sub_req = [0u8; 0x30];
+        sub_req[0..4].copy_from_slice(&client.to_le_bytes());
+        sub_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        sub_req[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+        sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut sub_params = std::vec![0u8; 4];
+        let (rc, reply) = escape_call(
+            &mut node,
+            &Call {
+                caller: who,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &sub_req,
+            &mut sub_params,
+        );
+        assert_eq!((rc, word(&reply, 40)), (0, status::OK.0));
+        let sub = word(&reply, 8);
+        (client, dev, sub)
+    };
+
+    let (client1, dev1, sub1) = alloc_subdev(c1);
+    let _ = alloc_subdev(c2);
+
+    // Allocate 4 MiB video memory (class 0x40) for client1 (PID 4100) via NV_ESC_RM_ALLOC.
+    let mut vid_req = [0u8; 0x30];
+    vid_req[0..4].copy_from_slice(&client1.to_le_bytes());
+    vid_req[4..8].copy_from_slice(&dev1.to_le_bytes());
+    vid_req[8..12].copy_from_slice(&0x300u32.to_le_bytes());
+    vid_req[12..16].copy_from_slice(&0x40u32.to_le_bytes());
+    vid_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut vid_params = std::vec![0u8; crate::rmapi::memory::PARAMS];
+    vid_params[0..4].copy_from_slice(&client1.to_le_bytes()); // owner
+    vid_params[64..72].copy_from_slice(&(4u64 << 20).to_le_bytes()); // size
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &vid_req,
+        &mut vid_params,
+    );
+    assert_eq!((rc, word(&reply, 40)), (0, status::OK.0));
+
+    // 1. NV2080_CTRL_CMD_GPU_GET_PIDS (0x2080_018d) for NV20_SUBDEVICE_0 (0x2080) lists both PIDs.
+    let mut pids_params = std::vec![0u8; pi::GET_PIDS_PARAMS];
+    pids_params[4..8].copy_from_slice(&0x2080u32.to_le_bytes());
+    let mut ctrl_top = [0u8; 32];
+    ctrl_top[0..4].copy_from_slice(&client1.to_le_bytes());
+    ctrl_top[4..8].copy_from_slice(&sub1.to_le_bytes());
+    ctrl_top[8..12].copy_from_slice(&pi::CMD_GET_PIDS.to_le_bytes());
+    ctrl_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&(pi::GET_PIDS_PARAMS as u32).to_le_bytes());
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &ctrl_top,
+        &mut pids_params,
+    );
+    assert_eq!((rc, word(&reply, 28)), (0, status::OK.0));
+    assert_eq!(word(&pids_params, 8), 2);
+    let mut got_pids = [word(&pids_params, 12), word(&pids_params, 16)];
+    got_pids.sort();
+    assert_eq!(got_pids, [4100, 4200]);
+
+    // 2. NV2080_CTRL_CMD_GPU_GET_PID_INFO (0x2080_018e) reports 4 MiB private VRAM for PID 4100.
+    let mut info_params = std::vec![0u8; pi::GET_PID_INFO_PARAMS];
+    info_params[0..4].copy_from_slice(&2u32.to_le_bytes());
+    info_params[8..12].copy_from_slice(&4100u32.to_le_bytes());
+    info_params[80..84].copy_from_slice(&4200u32.to_le_bytes());
+    ctrl_top[8..12].copy_from_slice(&pi::CMD_GET_PID_INFO.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&(pi::GET_PID_INFO_PARAMS as u32).to_le_bytes());
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &ctrl_top,
+        &mut info_params,
+    );
+    assert_eq!((rc, word(&reply, 28)), (0, status::OK.0));
+    assert_eq!(word(&info_params, 16), status::OK.0);
+    assert_eq!(
+        u64::from_le_bytes(info_params[24..32].try_into().unwrap()),
+        4u64 << 20
+    );
+    assert_eq!(word(&info_params, 88), status::OK.0);
+    assert_eq!(
+        u64::from_le_bytes(info_params[96..104].try_into().unwrap()),
+        0
+    );
+}
