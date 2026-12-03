@@ -162,23 +162,26 @@ KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 # KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 ```
 
-For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`.
+For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod` — make sure `KVER` matches your currently running kernel (`uname -r`), or reboot into the configured kernel first before loading the module.
 
-Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` and `boot.kernelModules` (required because `nvidia_rs` omits a PCI modalias table). Because Nix builds run in a network-isolated sandbox (so `rustup` cannot download toolchains at build time), supply the pinned Rust toolchain from `rust-toolchain.toml` (`1.100.0` with `x86_64-unknown-none`, or `aarch64-unknown-none` on ARM64 — e.g. via `rust-overlay` or `fenix`) in `nativeBuildInputs`.
+Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` and `boot.kernelModules` (required because `nvidia_rs` omits a PCI modalias table). Because Nix builds run in a network-isolated sandbox (so `rustup` cannot download toolchains at build time), add `oxalica/rust-overlay` to `nixpkgs.overlays` (e.g. via your flake's `rust-overlay` input) and supply the pinned Rust toolchain from `rust-toolchain.toml` (`1.100.0` with `x86_64-unknown-none`, or `aarch64-unknown-none` on ARM64) in `nativeBuildInputs`.
 
-For **pre-GSP GPUs (Maxwell / Pascal / Volta)**, extract the firmware packs (`gm20x.fw`, `gp100.fw`, `gp10x.fw`, `gv100.fw`) from the 580.178.04 driver first:
+For **pre-GSP GPUs (Maxwell / Pascal / Volta)**, extract the firmware packs (`gm20x.fw`, `gp100.fw`, `gp10x.fw`, `gv100.fw`) from the matching NVIDIA `580.178.04` `nv-kernel.o_binary` (which passes the script's built-in SHA-256 check). Because NixOS does not populate `/usr/src/nvidia-580.178.04/`, extract the official `580.178.04` `.run` installer (or point at your local extracted `580.178.04` tree) and pass `--rm-object`:
 
 ```sh
-python3 tools/extract_gv100_firmware.py --family all
-# Produces target/firmware/nvidia-rs/*.fw
+sh NVIDIA-Linux-x86_64-580.178.04.run --extract-only
+python3 tools/extract_gv100_firmware.py --family all \
+  --rm-object ./NVIDIA-Linux-x86_64-580.178.04/kernel/nvidia/nv-kernel.o_binary
+# Produces target/firmware/nvidia-rs/580.178.04/*.fw
 ```
 
-Then expose both the kernel module and the extracted firmware packs to the kernel via `boot.extraModulePackages` and `hardware.firmware` in `configuration.nix`:
+Then expose both the kernel module and the versioned firmware directory to the kernel via `boot.extraModulePackages` and `hardware.firmware` in `configuration.nix`:
 
 ```nix
+# In your NixOS module (with `rust-overlay` passed in via `specialArgs` / flake inputs):
+{ config, pkgs, rust-overlay, ... }:
 let
   kernel = config.boot.kernelPackages.kernel;
-  # Provide Rust 1.100.0 + bare-metal target (e.g. via oxalica/rust-overlay or fenix):
   rustTarget = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64-unknown-none" else "x86_64-unknown-none";
   rustToolchain = pkgs.rust-bin.stable."1.100.0".minimal.override {
     targets = [ rustTarget ];
@@ -196,12 +199,13 @@ let
       cp kernel-open/nvidia_rs*.ko $out/lib/modules/${kernel.modDirVersion}/extra/
     '';
   };
-  # Required for pre-GSP GPUs (Maxwell/Pascal/Volta); omit on GSP-RM-only hosts if unused:
+  # Required for pre-GSP GPUs (Maxwell/Pascal/Volta); preserves nvidia-rs/580.178.04/*.fw:
   nvdriverFirmware = pkgs.runCommand "nvdriver-firmware" {} ''
     mkdir -p $out/lib/firmware/nvidia-rs
-    cp ${/path/to/nvdriver/target/firmware/nvidia-rs}/*.fw $out/lib/firmware/nvidia-rs/
+    cp -r ${/path/to/nvdriver/target/firmware/nvidia-rs}/. $out/lib/firmware/nvidia-rs/
   '';
 in {
+  nixpkgs.overlays = [ rust-overlay.overlays.default ];
   boot.extraModulePackages = [ nvdriver ];
   boot.kernelModules = [ "nvidia_rs" ];
   hardware.firmware = [ nvdriverFirmware ];
