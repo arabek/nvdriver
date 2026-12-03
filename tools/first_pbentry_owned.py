@@ -48,9 +48,14 @@ def owned_vma(maps, nodes, start, size):
     return None
 
 
-def read_owned(address, size):
+def vma_covers(line, start, size):
+    low, high = (int(value, 16) for value in line.split()[0].split("-"))
+    return low <= start < start + size <= high
+
+
+def read_owned(address, size, node_paths=NODE_PATHS):
     nodes = {}
-    for path in NODE_PATHS:
+    for path in node_paths:
         try:
             info = os.stat(path)
         except FileNotFoundError:
@@ -60,7 +65,10 @@ def read_owned(address, size):
     maps = Path("/proc/self/maps")
     before = owned_vma(maps.read_text(), nodes, address, size)
     if before is None:
-        raise ValueError("range is outside an existing readable shared NVIDIA control VMA")
+        covering = next((line for line in maps.read_text().splitlines()
+                         if vma_covers(line, address, size)), None)
+        reason = "no same-VA CPU mapping" if covering is None else covering
+        raise ValueError(f"range is outside an eligible NVIDIA VMA: {reason}")
     fn = ctypes.CDLL(None, use_errno=True).process_vm_readv
     fn.argtypes = [ctypes.c_int, ctypes.POINTER(Iovec), ctypes.c_ulong,
                    ctypes.POINTER(Iovec), ctypes.c_ulong, ctypes.c_ulong]
