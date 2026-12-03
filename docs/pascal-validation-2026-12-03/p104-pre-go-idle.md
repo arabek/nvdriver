@@ -53,3 +53,7 @@ The prior probes added GR idle waits between records. Commit ffa1bb2 submits the
 Both P104-100 attempts logged 4c470329=0x1e100 after submitting GO_IDLE. Both then timed out at index 0x11 on GR status register 0x40060c, about two seconds after that write. Thus the GR stall persists with the full first group submitted. Neither attempt reached GOLDEN_SAVE. Both logged successful teardown (4c470316=1). cuInit returned 100, both cards returned to the NVIDIA driver, and Nextcloud was active.
 
 Four bundle-order fixture checks and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 85e6c2c9acb88a3d7a933df52cad4bfc650d7c3dc6862d7c22daed702e3f2c23. The [full-group patch](p104-full-bundle-group-diagnostic.patch) applies after the previous nine patches and reproduces tested tree 4e499077d84aa1d017c15c2a507c8953c963430d.
+
+## GPC and ROP status diagnostics
+
+The [unit-status diagnostic](p104-gr-unit-status-diagnostic.patch) records the validity and values of GPC_STATUS and ROP_STATUS immediately before the first GO_IDLE write and again if the existing idle wait fails. It applies after the previous ten patches and reproduces tree 44844c7ba8417ff6441b66cda858439c6eb86c08. Five fixture checks and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. No hardware observation is available for this diagnostic module.
