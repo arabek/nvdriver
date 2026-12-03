@@ -1700,6 +1700,7 @@ impl Ga10xGsp {
     }
 
     /// One RPC with the request in `buf[..tx_len]`; the reply payload replaces it (`(rpc_result, reply bytes)`).
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn rpc_inplace(
         &mut self,
@@ -1707,14 +1708,30 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), i32> {
+        self.rpc_inplace_staged(function, buf, tx_len)
+            .map_err(|(e, _)| e)
+    }
+
+    /// One RPC with the request in `buf[..tx_len]`, carrying `Err((errno, published))` so callers
+    /// distinguish pre-publication rejections (e.g. transport already stopped) from post-publication
+    /// receive/reply failures (including `ENODEV` if a malformed reply stops the transport).
+    #[inline(never)]
+    pub fn rpc_inplace_staged(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
         if !self.running {
-            return Err(ENODEV);
+            return Err((ENODEV, false));
         }
         let tx_len = tx_len.min(buf.len());
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, &buf[..tx_len], seq)?;
+        self.push(function, &buf[..tx_len], seq)
+            .map_err(|e| (e, false))?;
         self.wait(function, seq, buf, RPC_TIMEOUT_MS)
+            .map_err(|e| (e, true))
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.

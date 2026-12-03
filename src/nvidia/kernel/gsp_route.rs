@@ -27,6 +27,7 @@ unsafe extern "C" {
     );
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
+    fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
     #[cfg(not(test))]
@@ -163,7 +164,81 @@ fn scratch(len: usize) -> &'static mut [u8] {
     b
 }
 
-/// A mirrored object (not a client root).
+/// Returns `true` when a staged GSP-RM RPC result is ambiguous (post-publication transport/wait
+/// error or `NV_ERR_TIMEOUT` `0x65`), distinguishing pre-publication errors (`Err((_, false))`,
+/// such as an already-stopped transport returning `ENODEV` before push) from post-publication
+/// failures (`Err((_, true))`, including `ENODEV` if `drop_message` stops the transport in `wait`).
+#[inline]
+fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
+    matches!(r, Ok(0x65) | Err((_, true)))
+}
+
+#[inline]
+fn classify_ga10x_interleave_result(
+    r: Result<u32, (i32, bool)>,
+) -> (nv_rs_core::gpu_nice::SchedSyncOutcome, bool) {
+    use nv_rs_core::gpu_nice::SchedSyncOutcome;
+    match r {
+        Ok(0) => (SchedSyncOutcome::Applied, false),
+        Ok(0x65) => (SchedSyncOutcome::PartialUnknown, true),
+        Ok(_) => (SchedSyncOutcome::UnchangedFailed, false),
+        Err((e, published)) => {
+            if e == crate::ga10x_gsp::ETIMEDOUT {
+                (
+                    if published {
+                        SchedSyncOutcome::PartialUnknown
+                    } else {
+                        SchedSyncOutcome::UnchangedFailed
+                    },
+                    true,
+                )
+            } else if published {
+                (SchedSyncOutcome::PartialUnknown, false)
+            } else {
+                (SchedSyncOutcome::UnchangedFailed, false)
+            }
+        }
+    }
+}
+
+#[inline]
+fn classify_ga10x_preempt_result(
+    r: Result<u32, (i32, bool)>,
+) -> (nv_rs_core::gpu_nice::PreemptSyncOutcome, bool) {
+    use nv_rs_core::gpu_nice::PreemptSyncOutcome;
+    match r {
+        Ok(0) => (PreemptSyncOutcome::Applied, false),
+        Ok(0x65) | Err((_, true)) => (PreemptSyncOutcome::AmbiguousTimeout, true),
+        Ok(_) | Err((_, false)) => (PreemptSyncOutcome::Rejected, false),
+    }
+}
+
+#[inline]
+fn classify_ga10x_channel_mode_result<M: Copy>(
+    r: Result<u32, (i32, bool)>,
+    mode: M,
+) -> (nv_rs_core::gpu_nice::ChannelModeWriteResult<M>, bool) {
+    use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+    match r {
+        Ok(0) => (ChannelModeWriteResult::Applied(mode), false),
+        Ok(0x65) => (ChannelModeWriteResult::Unknown, true),
+        Ok(_) => (ChannelModeWriteResult::Rejected, false),
+        Err((e, published)) => {
+            let res = if published {
+                ChannelModeWriteResult::Unknown
+            } else {
+                ChannelModeWriteResult::Rejected
+            };
+            (res, e == crate::ga10x_gsp::ETIMEDOUT)
+        }
+    }
+}
+
+/// Returns `true` when `handle` is still a live `0x2080` subdevice mirror for `(client, gpu)`.
+pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
+    handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
+}
+
 fn find(client: u32, object: u32) -> Option<Mirror> {
     table()
         .iter()
@@ -201,7 +276,13 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
 /// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries); their kernel-side
 /// state goes too when `release` (GSP-RM confirmed the free).
 #[inline(never)]
-fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
+fn drop_subtree(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    gpu: u32,
+    client: u32,
+    object: u32,
+) {
     let t = table();
     let mut g = g;
     for e in t.iter_mut() {
@@ -212,6 +293,9 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
             && e.class != CLASS_ROOT
         {
             e.used = false;
+            if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
+                gpu_nice.remove_object(client, object);
+            }
             if let Some(g) = g.as_deref_mut() {
                 objs::obj_free(g, client, object);
             }
@@ -229,6 +313,9 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
                 .any(|p| p.used && p.gpu == gpu && p.client == client && p.object == e.parent);
             if !parent_present {
                 t[i].used = false;
+                if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
+                    gpu_nice.remove_object(client, e.object);
+                }
                 if let Some(g) = g.as_deref_mut() {
                     objs::obj_free(g, client, e.object);
                 }
@@ -250,11 +337,18 @@ fn drop_client(gpu: u32, client: u32) {
 }
 
 /// Forgets every mirror of `gpu` (its GSP-RM session ended).
-pub(crate) fn forget_gpu(gpu: u32) {
+///
+/// When called while holding `&mut Node`, pass `Some(&mut node.gpu_nice)` so `RMAPI_NODE_PTR`
+/// is not aliased; pass `None` only when no `Node` borrow is active.
+pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) {
     for e in table().iter_mut() {
         if e.used && e.gpu == gpu {
             e.used = false;
         }
+    }
+    match gpu_nice {
+        Some(tbl) => tbl.remove_gpu(gpu),
+        None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
     }
 }
 #[inline(never)]
@@ -296,7 +390,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
 #[inline(never)]
-fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
+fn validate(cmd: u32, params_len: usize, allow_nice_boost: bool) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
@@ -317,8 +411,8 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
     // (`rsAccessCheckRights`). The only right in 580.178.04's table is RS_ACCESS_NICE (mask 0x2), on five controls:
     // SET_INTERLEAVE_LEVEL of groups and channels and RUNLIST_SET_SCHED_POLICY (these carry 0x20), MAKE_REALTIME
     // and RESTART_RUNLIST. RM grants it to admin callers only (`g_rsAccessMetadata`: ALLOW_PRIVILEGED, checked at
-    // every use).
-    if m.access_right != 0 && !admin {
+    // every use) — except when `gpu_desktop_boost` permits an allowlisted compositor to request `HIGH` interleave.
+    if m.access_right != 0 && !admin && !allow_nice_boost {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     if m.flags & (RMCTRL_NON_PRIVILEGED | RMCTRL_PRIVILEGED | RMCTRL_INTERNAL) == 0 {
@@ -342,7 +436,7 @@ pub(crate) fn pre(
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, object) = (rd(top, 0), rd(top, 8));
         if object != client && find(client, object).is_none() {
-            if let Some(st) = free_memory_users(client, owner, object) {
+            if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
                 wr(top, 12, st);
                 return Some(0);
             }
@@ -366,7 +460,14 @@ pub(crate) fn pre(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
-    if let Err(st) = validate(cmd, params.len()) {
+    let has_nice_cap = unsafe { nv_rs_os_capable_admin() || nv_rs_os_capable_nice() };
+    let allow_nice_boost = matches!(cmd, 0xa06c_0107 | 0xa06f_0109)
+        && (has_nice_cap
+            || (node.gpu_nice.config().desktop_boost
+                && params.len() >= 4
+                && rd(params, 0) == 2
+                && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
+    if let Err(st) = validate(cmd, params.len(), allow_nice_boost) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -876,17 +977,145 @@ pub(crate) fn pre(
             }
             return Some(0);
         }
+        0xa06c_0103 if params.len() >= 8 => {
+            let written_us = u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32);
+            let p = scratch(8);
+            fw::copy(p, &params[..8]);
+            match g.rm_control_staged(client, object, cmd, p) {
+                Ok(ST_NOT_SUPPORTED) => return None,
+                r @ Err(_) => {
+                    if is_ga10x_ambiguous_staged(r) {
+                        node.gpu_nice.invalidate_tsg_timeslice_by_obj(
+                            client,
+                            object,
+                            Some(written_us),
+                        );
+                    }
+                    return None;
+                }
+                Ok(st) => {
+                    if st == 0 {
+                        node.gpu_nice
+                            .reconcile_direct_timeslice_write(client, object, written_us);
+                        crate::rmapi_node::drain_gpu_nice_sync_node(node);
+                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
+                        node.gpu_nice.invalidate_tsg_timeslice_by_obj(
+                            client,
+                            object,
+                            Some(written_us),
+                        );
+                    }
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+            }
+        }
+        0xa06c_0107 | 0xa06f_0109 if params.len() >= 4 => {
+            let req_level = rd(params, 0);
+            if req_level > 2 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let can_unpriv_high = crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice);
+            let eff_level = crate::rmapi_node::on_interleave_request(
+                &mut node.gpu_nice,
+                client,
+                object,
+                req_level,
+                has_nice_cap,
+            )
+            .unwrap_or(req_level);
+            if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                wr(top, 28, ST_INSUFFICIENT_PERMISSIONS);
+                return Some(0);
+            }
+            let p = scratch(4);
+            wr(p, 0, eff_level);
+            let eff_lvl = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(eff_level);
+            match g.rm_control_staged(client, object, cmd, p) {
+                Ok(ST_NOT_SUPPORTED) => return None,
+                r @ Err(_) => {
+                    if is_ga10x_ambiguous_staged(r) {
+                        node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
+                    }
+                    return None;
+                }
+                Ok(st) => {
+                    if st == 0 {
+                        if let Some(lvl) = eff_lvl {
+                            node.gpu_nice
+                                .reconcile_direct_interleave_write(client, object, lvl);
+                        }
+                        crate::rmapi_node::drain_gpu_nice_sync_node(node);
+                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
+                        node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
+                    }
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+            }
+        }
+        0x2080_1210 if params.len() >= 32 => {
+            let flags = rd(params, 0);
+            let h_channel = rd(params, 4);
+            let gfxp_mode = rd(params, 8);
+            let cilp_mode = rd(params, 12);
+            let p = scratch(32);
+            fw::copy(p, &params[..32]);
+            let r = g.rm_control_staged(client, object, cmd, p);
+            match r {
+                Ok(ST_NOT_SUPPORTED) => return None,
+                Err(_) => {
+                    if is_ga10x_ambiguous_staged(r) {
+                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
+                        let compute_res =
+                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
+                        node.gpu_nice.record_channel_preempt_result(
+                            client,
+                            h_channel,
+                            gfx_res,
+                            compute_res,
+                        );
+                    }
+                    return None;
+                }
+                Ok(st) => {
+                    if st == 0 {
+                        fw::copy(&mut params[..32], p);
+                        let (obs_gfx, obs_compute) =
+                            nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(
+                                flags, gfxp_mode, cilp_mode,
+                            );
+                        node.gpu_nice.observe_channel_preempt_ioctl(
+                            client,
+                            h_channel,
+                            obs_gfx,
+                            obs_compute,
+                        );
+                    } else if is_ga10x_ambiguous_staged(Ok(st)) {
+                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
+                        let compute_res =
+                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
+                        node.gpu_nice.record_channel_preempt_result(
+                            client,
+                            h_channel,
+                            gfx_res,
+                            compute_res,
+                        );
+                    }
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+            }
+        }
         _ => {}
     }
     if !nested.is_empty()
         || matches!(
             cmd,
-            0x0080_1102
-                | 0x0080_1301
-                | 0x0080_1401
-                | 0x0080_1701
-                | 0x0080_1801
-                | 0x2080_2a01
+            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
         )
     {
         trace(
@@ -1279,7 +1508,7 @@ pub(crate) fn post(
                 && objs::vas_dup(g, src_client, src_object, dst_client, dst_object).is_err()
             {
                 let _ = g.rm_free(dst_client, dst_parent, dst_object);
-                drop_subtree(None, src.gpu, dst_client, dst_object);
+                drop_subtree(&mut node.gpu_nice, None, src.gpu, dst_client, dst_object);
                 node.drop_failed_alloc(os, owner, dst_client, dst_object);
                 wr(top, 24, ST_NO_MEMORY);
             }
@@ -1324,7 +1553,7 @@ pub(crate) fn post(
             }
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
-                free_client(root);
+                free_client(&mut node.gpu_nice, root);
             } else if let Some(m) = find(root, object) {
                 match ga10x::get(m.gpu) {
                     Some(g) => {
@@ -1338,9 +1567,15 @@ pub(crate) fn post(
                         );
                         // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure
                         // GSP-RM may still use it, so that stays (a leak, not a reuse)
-                        drop_subtree(if r == Ok(0) { Some(g) } else { None }, m.gpu, root, object);
+                        drop_subtree(
+                            &mut node.gpu_nice,
+                            if r == Ok(0) { Some(g) } else { None },
+                            m.gpu,
+                            root,
+                            object,
+                        );
                     }
-                    None => drop_subtree(None, m.gpu, root, object),
+                    None => drop_subtree(&mut node.gpu_nice, None, m.gpu, root, object),
                 }
             }
         }
@@ -1417,9 +1652,7 @@ fn post_alloc(
                 wr(p, 4, 0);
             }
             let (h_tgt_cli, h_tgt_dev) = (rd(p, 8), rd(p, 12));
-            if h_tgt_cli != 0
-                && !find(h_tgt_cli, h_tgt_dev).is_some_and(|m| m.gpu == gpu)
-            {
+            if h_tgt_cli != 0 && !find(h_tgt_cli, h_tgt_dev).is_some_and(|m| m.gpu == gpu) {
                 wr(p, 8, 0);
                 wr(p, 12, 0);
             }
@@ -1496,7 +1729,7 @@ fn post_alloc(
                 if k.map(|(st, _)| st) != Ok(0) {
                     // both go: GSP-RM's object and the mirror
                     let _ = g.rm_free(client, parent, object);
-                    drop_subtree(Some(g), par.gpu, client, object);
+                    drop_subtree(&mut node.gpu_nice, Some(g), par.gpu, client, object);
                     return Some(status(k.map(|(st, _)| st)).max(ST_INVALID_STATE));
                 }
             }
@@ -1557,7 +1790,87 @@ fn post_alloc(
             } else if class == 0x9067 {
                 wr(params, 8, rd(p, 8));
             }
-            Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
+            if let Err(st) = record(g, mirror(par.gpu)) {
+                return Some(st);
+            }
+            if class == 0xa06c {
+                let eng_type = if params.len() >= 16 {
+                    rd(params, 12)
+                } else {
+                    1
+                };
+                if let Some(policy) =
+                    crate::rmapi_node::on_tsg_alloc(node, par.gpu, client, object, eng_type)
+                {
+                    let (sched_outcome, _, _) =
+                        apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
+                    if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied {
+                        node.gpu_nice.confirm_tsg_applied(client, object, policy);
+                    } else if sched_outcome
+                        == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
+                    {
+                        node.gpu_nice
+                            .mark_tsg_partial_unknown(client, object, policy);
+                    } else {
+                        node.gpu_nice.mark_tsg_needs_sync(client, object);
+                    }
+                }
+            } else if is_gsp_channel_class(class) && par.class == 0xa06c {
+                let _ = crate::rmapi_node::on_channel_alloc(
+                    &mut node.gpu_nice,
+                    client,
+                    parent,
+                    object,
+                    false,
+                );
+            } else if is_gsp_gr_class(class) {
+                if let Some(tsg) = g.objs.channel_tsg(client, parent) {
+                    if tsg != 0 {
+                        let is_compute = (class & 0xff) == 0xc0;
+                        if let Some((mut subdev, chan, pol)) = node
+                            .gpu_nice
+                            .attach_gr_object(client, tsg, parent, is_compute)
+                        {
+                            if subdev == 0
+                                || (!node.classes.find(client, subdev).is_some_and(|e| {
+                                    e.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice
+                                        && e.gpu_id == par.gpu
+                                }) && !is_live_subdevice(client, par.gpu, subdev))
+                            {
+                                let resolved = node
+                                    .classes
+                                    .first_subdevice_for_gpu(client, Some(par.gpu))
+                                    .or_else(|| subdevice_of(client, par.gpu))
+                                    .filter(|&s| s != 0)
+                                    .unwrap_or(0);
+                                node.gpu_nice.set_tsg_subdevice(client, tsg, resolved);
+                                subdev = resolved;
+                            }
+                            if subdev != 0 && chan == parent {
+                                let cur = node.gpu_nice.channel_preempt_state(client, chan);
+                                let (gfx_res, compute_res, _) = apply_channel_preempt_mode_ga10x(
+                                    g,
+                                    client,
+                                    subdev,
+                                    chan,
+                                    cur.and_then(|c| c.applied_gfx),
+                                    cur.and_then(|c| c.applied_compute),
+                                    cur.is_some_and(|c| c.gfx_unknown),
+                                    cur.is_some_and(|c| c.compute_unknown),
+                                    &pol,
+                                );
+                                node.gpu_nice.record_channel_preempt_result(
+                                    client,
+                                    chan,
+                                    gfx_res,
+                                    compute_res,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Some(0)
         }
         // Events (NV01_EVENT / NV01_EVENT_OS_EVENT) and the debugger (GT200_DEBUGGER) below GSP-RM objects:
         // forwarded as NVIDIA's kernel side does (an event's OS-event pointer stays kernel-side: data 0).
@@ -1639,7 +1952,12 @@ fn post_alloc(
 /// the caller (`owner`, the file) owns `client`: this runs before nvdriver's own checks, so another file's client is
 /// left to them.
 #[inline(never)]
-fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
+fn free_memory_users(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    client: u32,
+    owner: u64,
+    object: u32,
+) -> Option<u32> {
     let mut gpus = [u32::MAX; 8];
     let mut n = 0;
     for m in table().iter() {
@@ -1667,7 +1985,7 @@ fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
             if r != Ok(0) {
                 return Some(status(r));
             }
-            drop_subtree(Some(&mut *g), gpu, client, chan);
+            drop_subtree(gpu_nice, Some(&mut *g), gpu, client, chan);
             objs::obj_free(g, client, chan);
         }
     }
@@ -1991,8 +2309,12 @@ fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
         .find(|m| m.used && m.client == client && m.class == 0x2080 && m.gpu == gpu)
         .map(|m| m.object)
 }
+
+pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
+    subdevice_of(client, gpu)
+}
 #[inline(never)]
-fn free_client(client: u32) {
+fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
     let roots: [Option<u32>; 8] = {
         let mut r = [None; 8];
         let mut n = 0;
@@ -2020,17 +2342,346 @@ fn free_client(client: u32) {
         }
         drop_client(gpu, client);
     }
+    gpu_nice.remove_client(client);
+}
+
+#[inline(never)]
+fn apply_tsg_policy_ga10x(
+    g: &mut Ga10xGpu,
+    client: u32,
+    tsg_handle: u32,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    sched_now: bool,
+    preempt_now: bool,
+    preempt_wait: bool,
+) -> (
+    nv_rs_core::gpu_nice::SchedSyncOutcome,
+    nv_rs_core::gpu_nice::PreemptSyncOutcome,
+    bool,
+) {
+    use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+    let is_timeout = |r: Result<u32, i32>| matches!(r, Err(crate::ga10x_gsp::ETIMEDOUT) | Ok(0x65));
+    let mut sched_outcome = SchedSyncOutcome::Applied;
+    if sched_now {
+        let mut il = (policy.interleave as u32).to_le_bytes();
+        let r_il = g.rm_control_staged(
+            client,
+            tsg_handle,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+            &mut il,
+        );
+        if r_il != Ok(0) {
+            trace(
+                b"gpu_nice SET_INTERLEAVE err (tsg, status)\0",
+                tsg_handle,
+                err(r_il.map_err(|(e, _)| e)),
+                0,
+                0,
+            );
+            let (outcome, timed_out) = classify_ga10x_interleave_result(r_il);
+            if timed_out {
+                return (
+                    outcome,
+                    if preempt_now {
+                        PreemptSyncOutcome::Rejected
+                    } else {
+                        PreemptSyncOutcome::Applied
+                    },
+                    true,
+                );
+            }
+            sched_outcome = outcome;
+        } else {
+            let mut ts = policy.timeslice_us.to_le_bytes();
+            let r_ts = g.rm_control(
+                client,
+                tsg_handle,
+                nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+                &mut ts,
+            );
+            if r_ts != Ok(0) {
+                trace(
+                    b"gpu_nice SET_TIMESLICE err (tsg, status)\0",
+                    tsg_handle,
+                    err(r_ts),
+                    0,
+                    0,
+                );
+                if is_timeout(r_ts) {
+                    return (
+                        SchedSyncOutcome::PartialUnknown,
+                        if preempt_now {
+                            PreemptSyncOutcome::Rejected
+                        } else {
+                            PreemptSyncOutcome::Applied
+                        },
+                        true,
+                    );
+                }
+                sched_outcome = SchedSyncOutcome::PartialUnknown;
+            }
+        }
+    }
+
+    let mut preempt_outcome = PreemptSyncOutcome::Applied;
+    if preempt_now {
+        if sched_outcome != SchedSyncOutcome::Applied {
+            preempt_outcome = PreemptSyncOutcome::Rejected;
+        } else {
+            let mut pr = [0u8; 8];
+            if preempt_wait {
+                pr[0] = 1; // bWait = NV_TRUE
+                pr[1] = 1; // bManualTimeout = NV_TRUE
+                wr(&mut pr, 4, 5_000);
+            }
+            let r_pr = g.rm_control_staged(
+                client,
+                tsg_handle,
+                nv_rs_core::gpu_nice::CMD_TSG_PREEMPT,
+                &mut pr,
+            );
+            if r_pr != Ok(0) {
+                trace(
+                    b"gpu_nice PREEMPT err (tsg, status)\0",
+                    tsg_handle,
+                    err(r_pr.map_err(|(e, _)| e)),
+                    0,
+                    0,
+                );
+                let (po, ambiguous) = classify_ga10x_preempt_result(r_pr);
+                if ambiguous {
+                    return (sched_outcome, po, true);
+                }
+                preempt_outcome = po;
+            }
+        }
+    }
+    (sched_outcome, preempt_outcome, false)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_channel_preempt_mode_ga10x(
+    g: &mut Ga10xGpu,
+    client: u32,
+    subdevice_handle: u32,
+    channel_handle: u32,
+    applied_gfx: Option<nv_rs_core::gpu_nice::GfxPreemptMode>,
+    applied_compute: Option<nv_rs_core::gpu_nice::ComputePreemptMode>,
+    applied_gfx_unknown: bool,
+    applied_compute_unknown: bool,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) -> (
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::GfxPreemptMode>>,
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::ComputePreemptMode>>,
+    bool,
+) {
+    use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+    if subdevice_handle == 0 || channel_handle == 0 {
+        return (None, None, false);
+    }
+    let mut compute_res = None;
+    if applied_compute_unknown
+        || nv_rs_core::gpu_nice::needs_compute_preempt_write(
+            applied_compute,
+            policy.compute_preempt_mode,
+        )
+    {
+        let mut p = [0u8; 32];
+        wr(&mut p, 0, 1); // CILP_SET
+        wr(&mut p, 4, channel_handle);
+        wr(&mut p, 12, policy.compute_preempt_mode as u32);
+        let r = g.rm_control_staged(
+            client,
+            subdevice_handle,
+            nv_rs_core::gpu_nice::CMD_GR_SET_CTXSW_PREEMPTION_MODE,
+            &mut p,
+        );
+        if r != Ok(0) {
+            trace(
+                b"gpu_nice CILP_SET err (chan, status)\0",
+                channel_handle,
+                err(r.map_err(|(e, _)| e)),
+                0,
+                0,
+            );
+        }
+        let (res, timed_out) = classify_ga10x_channel_mode_result(r, policy.compute_preempt_mode);
+        compute_res = Some(res);
+        if timed_out {
+            return (None, compute_res, true);
+        }
+    } else if applied_compute.is_none() {
+        compute_res = Some(ChannelModeWriteResult::Applied(
+            nv_rs_core::gpu_nice::ComputePreemptMode::Wfi,
+        ));
+    }
+
+    let mut gfx_res = None;
+    if applied_gfx_unknown
+        || nv_rs_core::gpu_nice::needs_gfx_preempt_write(applied_gfx, policy.gfx_preempt_mode)
+    {
+        let mut p = [0u8; 32];
+        wr(&mut p, 0, 2); // GFXP_SET
+        wr(&mut p, 4, channel_handle);
+        wr(&mut p, 8, policy.gfx_preempt_mode as u32);
+        let r = g.rm_control_staged(
+            client,
+            subdevice_handle,
+            nv_rs_core::gpu_nice::CMD_GR_SET_CTXSW_PREEMPTION_MODE,
+            &mut p,
+        );
+        if r != Ok(0) {
+            trace(
+                b"gpu_nice GFXP_SET err (chan, status)\0",
+                channel_handle,
+                err(r.map_err(|(e, _)| e)),
+                0,
+                0,
+            );
+        }
+        let (res, timed_out) = classify_ga10x_channel_mode_result(r, policy.gfx_preempt_mode);
+        gfx_res = Some(res);
+        if timed_out {
+            return (gfx_res, compute_res, true);
+        }
+    } else if applied_gfx.is_none() {
+        gfx_res = Some(ChannelModeWriteResult::Applied(
+            nv_rs_core::gpu_nice::GfxPreemptMode::Wfi,
+        ));
+    }
+
+    (gfx_res, compute_res, false)
+}
+
+/// Applies a pending `gpu_nice` TSG scheduling update onto an active GA10x+ GSP-RM session.
+/// Caller holds `nv_rs_rmapi_lock`. Returns `(sched_outcome, preempt_outcome, channels_ok, timed_out)`.
+#[inline(never)]
+pub(crate) fn apply_gpu_nice_sync(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    action: &nv_rs_core::gpu_nice::TsgSyncAction,
+) -> (
+    nv_rs_core::gpu_nice::SchedSyncOutcome,
+    nv_rs_core::gpu_nice::PreemptSyncOutcome,
+    bool,
+    bool,
+) {
+    use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+    let Some(g) = ga10x::get(action.gpu_id) else {
+        return (
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::Applied,
+            true,
+            false,
+        );
+    };
+    if find(action.client, action.handle).is_none() {
+        return (
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::Applied,
+            true,
+            false,
+        );
+    }
+    let (sched_outcome, preempt_outcome, timed_out) = if action.sched_now || action.preempt_now {
+        apply_tsg_policy_ga10x(
+            g,
+            action.client,
+            action.handle,
+            &action.policy,
+            action.sched_now,
+            action.preempt_now,
+            action.preempt_wait,
+        )
+    } else {
+        (
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::Applied,
+            false,
+        )
+    };
+    if timed_out {
+        return (
+            sched_outcome,
+            preempt_outcome,
+            !action.channel_preempt_now,
+            true,
+        );
+    }
+    let mut channels_ok = true;
+    if action.channel_preempt_now {
+        if action.subdevice_handle == 0 {
+            channels_ok = false;
+        } else {
+            let mut chans = [nv_rs_core::gpu_nice::ChannelPreemptState::empty(); 16];
+            let mut ch_cursor = 0usize;
+            loop {
+                let (n, next_cursor) = gpu_nice.tsg_channel_states_from(
+                    action.client,
+                    action.handle,
+                    ch_cursor,
+                    &mut chans,
+                );
+                if n == 0 {
+                    break;
+                }
+                ch_cursor = next_cursor;
+                for ch in &chans[..n] {
+                    let needs_ch = ch.preempt_needs_sync
+                        || ch.gfx_unknown
+                        || ch.compute_unknown
+                        || ((action.engine_kind == nv_rs_core::gpu_nice::EngineKind::Graphics
+                            || ch.has_gr_object)
+                            && (nv_rs_core::gpu_nice::needs_gfx_preempt_write(
+                                ch.applied_gfx,
+                                action.policy.gfx_preempt_mode,
+                            ) || nv_rs_core::gpu_nice::needs_compute_preempt_write(
+                                ch.applied_compute,
+                                action.policy.compute_preempt_mode,
+                            )));
+                    if needs_ch && find(action.client, ch.channel_handle).is_some() {
+                        let (gfx_res, compute_res, ch_timed_out) = apply_channel_preempt_mode_ga10x(
+                            g,
+                            action.client,
+                            action.subdevice_handle,
+                            ch.channel_handle,
+                            ch.applied_gfx,
+                            ch.applied_compute,
+                            ch.gfx_unknown,
+                            ch.compute_unknown,
+                            &action.policy,
+                        );
+                        gpu_nice.record_channel_preempt_result(
+                            action.client,
+                            ch.channel_handle,
+                            gfx_res,
+                            compute_res,
+                        );
+                        if gfx_res.is_some_and(|r| r.is_failed())
+                            || compute_res.is_some_and(|r| r.is_failed())
+                        {
+                            channels_ok = false;
+                        }
+                        if ch_timed_out {
+                            return (sched_outcome, preempt_outcome, false, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (sched_outcome, preempt_outcome, channels_ok, false)
 }
 
 /// A file was released: its clients go, in GSP-RM too.
 #[inline(never)]
-pub(crate) fn close(owner: u64) {
+pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
     while let Some(c) = table()
         .iter()
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
     {
-        free_client(c);
+        free_client(gpu_nice, c);
     }
 }
 
@@ -2059,6 +2710,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             0,
         );
         drop_subtree(
+            &mut node.gpu_nice,
             if r == Ok(0) { Some(&mut *g) } else { None },
             gpu,
             m.client,
@@ -2311,4 +2963,57 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
         return None;
     }
     unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
+    use nv_rs_core::gpu_nice::{
+        ChannelModeWriteResult, ComputePreemptMode, PreemptSyncOutcome, SchedSyncOutcome,
+    };
+
+    #[test]
+    fn staged_error_distinguishes_stopped_transport_from_post_publish_enodev() {
+        // Pre-publication ENODEV (transport already stopped) -> confirmed rejection.
+        assert!(!is_ga10x_ambiguous_staged(Err((ENODEV, false))));
+        assert_eq!(
+            classify_ga10x_interleave_result(Err((ENODEV, false))),
+            (SchedSyncOutcome::UnchangedFailed, false)
+        );
+        assert_eq!(
+            classify_ga10x_preempt_result(Err((ENODEV, false))),
+            (PreemptSyncOutcome::Rejected, false)
+        );
+        assert_eq!(
+            classify_ga10x_channel_mode_result(Err((ENODEV, false)), ComputePreemptMode::Cilp),
+            (ChannelModeWriteResult::Rejected, false)
+        );
+
+        // Post-publication ENODEV (e.g. drop_message stopped transport in wait()) -> potentially applied.
+        assert!(is_ga10x_ambiguous_staged(Err((ENODEV, true))));
+        assert_eq!(
+            classify_ga10x_interleave_result(Err((ENODEV, true))),
+            (SchedSyncOutcome::PartialUnknown, false)
+        );
+        assert_eq!(
+            classify_ga10x_preempt_result(Err((ENODEV, true))),
+            (PreemptSyncOutcome::AmbiguousTimeout, true)
+        );
+        assert_eq!(
+            classify_ga10x_channel_mode_result(Err((ENODEV, true)), ComputePreemptMode::Cilp),
+            (ChannelModeWriteResult::Unknown, false)
+        );
+
+        // Timeout (0x65 or post-publish ETIMEDOUT) -> ambiguous + timed_out = true.
+        assert!(is_ga10x_ambiguous_staged(Ok(0x65)));
+        assert_eq!(
+            classify_ga10x_interleave_result(Err((ETIMEDOUT, true))),
+            (SchedSyncOutcome::PartialUnknown, true)
+        );
+        assert_eq!(
+            classify_ga10x_channel_mode_result(Err((ETIMEDOUT, true)), ComputePreemptMode::Wfi),
+            (ChannelModeWriteResult::Unknown, true)
+        );
+    }
 }
