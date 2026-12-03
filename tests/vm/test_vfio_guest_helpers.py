@@ -43,11 +43,25 @@ class TestVfioGuestHelpers(unittest.TestCase):
             self.assertIsNone(vfio.resolve_host_kmod(kbase, "kernel/fs/fscache/fscache.ko"))
 
     def test_clean_unload_supports_gsp_rm_and_gv100(self) -> None:
-        # Stock driver always passes clean_unload check.
+        # Stock driver always passes clean_unload check (unless kernel Oops/BUG/panic).
         self.assertTrue(vfio.check_clean_unload("", "stock"))
-        # GV100 pre-GSP path requires 4752001a 00000000.
-        self.assertTrue(vfio.check_clean_unload("4752001a 00000000\nNV_RS_VFIO_RMMOD_OK", "rust"))
-        self.assertFalse(vfio.check_clean_unload("NV_RS_VFIO_RMMOD_OK", "rust"))
+        self.assertFalse(vfio.check_clean_unload("Oops: 0000 [#1]\n", "stock"))
+        # Clean Rust run without GV100 GR bring-up notes passes when RMMOD_OK is present.
+        self.assertTrue(vfio.check_clean_unload("NV_RS_VFIO_RMMOD_OK", "rust"))
+        self.assertFalse(vfio.check_clean_unload("", "rust"))
+        # GV100 GR bring-up path requires teardown sentinel `4752001a 00000000`.
+        self.assertTrue(
+            vfio.check_clean_unload(
+                "bringup note 47520001 00000000\n4752001a 00000000\nNV_RS_VFIO_RMMOD_OK",
+                "rust",
+            )
+        )
+        self.assertFalse(
+            vfio.check_clean_unload(
+                "bringup note 47520001 00000000\nNV_RS_VFIO_RMMOD_OK",
+                "rust",
+            )
+        )
         # GA10x / GA107M GSP-RM path passes with GSP-RM up + RMMOD_OK and no errors.
         gsp_ok = "ga10x: GSP-RM up: ms after booter-load, result 42 0 0 0\nga10x: booter-unload: result, WPR2 lo, hi 0 0 0 0\nNV_RS_VFIO_RMMOD_OK\n"
         self.assertTrue(vfio.check_clean_unload(gsp_ok, "rust"))
