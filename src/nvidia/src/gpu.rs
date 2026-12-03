@@ -54,6 +54,8 @@ pub mod engine_construct;
 mod engine_live_support;
 pub mod engine_set;
 pub mod engine_set_tables;
+#[cfg(test)]
+mod fake_gsp;
 pub mod falcon_boot;
 pub mod falcon_imem;
 pub mod falcon_ls_start;
