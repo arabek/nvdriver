@@ -61,6 +61,7 @@ pub(super) struct RecordingEngine {
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
+    ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     instances: u64,
 }
@@ -88,6 +89,7 @@ impl Default for RecordingEngine {
             timeslice: None,
             dummy: None,
             pascal_pool: None,
+            ce2_runlist: None,
             unavailable_userd_block: None,
             instances: 0,
         }
@@ -117,7 +119,9 @@ impl Engine for RecordingEngine {
         self.kernel
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
-        test_runlist(engine)
+        self.ce2_runlist
+            .filter(|_| engine == channel::ENGINE_COPY0 + 2)
+            .or_else(|| test_runlist(engine))
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
@@ -3574,6 +3578,47 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
         world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info).0,
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, SPACE, 0xb)).0,
+        0
+    );
+    let mut params = ChannelParams::workload(0, 0, 0);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes()).0,
+        0
+    );
+    assert_eq!(
+        world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE_PASCAL_A, &[]).0,
+        0
+    );
+
+    let mut ce_params = [0; 8];
+    put(&mut ce_params, 4, 2);
+    world.engine.ce2_runlist = Some(6);
+    assert_eq!(
+        world.alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params).0,
+        status::INVALID_STATE.0
+    );
+
+    world.engine.ce2_runlist = Some(0);
+    assert_eq!(
+        world.alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params).0,
+        0
+    );
+    let channel = world.node.classes.channels.channel(world.client, CH0).unwrap();
+    assert!(channel.runlist_set);
+    assert_eq!(channel.runlist, 0);
 }
 
 #[test]

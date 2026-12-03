@@ -3738,6 +3738,24 @@ impl Engine for LiveEngine {
         // - Runlist 5: NVENC2 (0x1d)
         // - Runlists 6..=12: CE2..CE8 (0x0b..=0x11)
         match engine {
+            9..=17
+                if matches!(
+                    self.arch_mode,
+                    EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)
+                ) =>
+            {
+                let words = (0..64).map(|index| {
+                    let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
+                    let mut word = 0;
+                    // Preserve BAR0 read failures instead of treating them as empty PTOP slots.
+                    if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
+                        word
+                    } else {
+                        u32::MAX
+                    }
+                });
+                legacy_fifo::pascal_copy_runlists(words)?[(engine - 9) as usize].map(u32::from)
+            }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),

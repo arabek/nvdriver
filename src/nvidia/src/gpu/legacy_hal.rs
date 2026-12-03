@@ -1643,6 +1643,56 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    /// Decode the copy-engine records in the Pascal PTOP device-info table.
+    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
+        let mut copy = [None; 9];
+        let mut fields = 0u8;
+        let mut instance = None;
+        let mut runlist = None;
+        let mut engine_type = None;
+
+        for word in words {
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return None;
+            }
+            let tag = word & 3;
+            if word == 0 && fields == 0 {
+                continue;
+            }
+            if tag == 0 || fields & (1 << tag) != 0 {
+                return None;
+            }
+            fields |= 1 << tag;
+            match tag {
+                1 => instance = Some(((word >> 26) & 15) as usize),
+                2 if word & 16 != 0 => runlist = Some(((word >> 21) & 15) as u8),
+                3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
+                _ => {}
+            }
+            if word >> 31 != 0 {
+                continue;
+            }
+
+            let ce = match engine_type? {
+                ty @ 1..=3 => Some((ty - 1) as usize),
+                0x13 => Some(instance?),
+                _ => None,
+            };
+            if let Some(ce) = ce {
+                let slot = copy.get_mut(ce)?;
+                if slot.replace(runlist?).is_some() {
+                    return None;
+                }
+            }
+            fields = 0;
+            instance = None;
+            runlist = None;
+            engine_type = None;
+        }
+
+        (fields == 0).then_some(copy)
+    }
+
     /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
@@ -1808,6 +1858,72 @@ mod tests {
             self.bytes[start..start + length].copy_from_slice(&value.to_le_bytes()[..length]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn pascal_copy_runlists_match_next_p100_and_p104() {
+        // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
+        let gp100 = [
+            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e,
+            0x8000004f, 0x41040b5, 0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043,
+            0x84015, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e,
+            0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5, 0xa525ae3e, 0x8000004f,
+            0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
+            0x800b320e, 0x8000004b, 0xa00001,
+        ];
+        let gp104 = [
+            0x8006183e, 0x80000003, 0x400005, 0x9c028c3e, 0x8000004f, 0x1040ad, 0xa0030e3e,
+            0x8000004f, 0x41040b5, 0x94a3aa3e, 0x8000004f, 0x81040dd, 0x8c679c3e, 0x80000037,
+            0x87095, 0x98c52c3e, 0x8000004f, 0xc1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(gp100),
+            Some([
+                Some(6),
+                Some(7),
+                Some(0),
+                Some(8),
+                Some(9),
+                Some(10),
+                None,
+                None,
+                None,
+            ])
+        );
+        assert_eq!(
+            fifo::pascal_copy_runlists(gp104),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ])
+        );
+
+        // A data word with runlist 5 followed by each direct CE type.
+        for ty in 1..=3 {
+            let copy = fifo::pascal_copy_runlists([0x80a0_0012, (ty << 2) | 3]).unwrap();
+            assert_eq!(copy[(ty - 1) as usize], Some(5));
+        }
+        let ce2 = [0x80a0_0012, 0x0f];
+        assert_eq!(fifo::pascal_copy_runlists(ce2.into_iter().chain(ce2)), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], ce2[0], ce2[1]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], 0, ce2[1]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], 0x4f]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0x0f]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0x80a0_0002, 0x0f]), None);
+        assert_eq!(
+            fifo::pascal_copy_runlists([ce2[0], 0x8000_004f, 0x2400_0001]),
+            None
+        );
+        assert_eq!(fifo::pascal_copy_runlists([u32::MAX]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0xbad0_0000]), None);
     }
 
     #[test]
