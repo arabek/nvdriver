@@ -7,18 +7,15 @@
  * Binds to real NVIDIA PCI GPUs when present (falling back to a platform device on headless/VM).
  */
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/dma-buf.h>
-#include <linux/dma-fence.h>
-#include <linux/dma-resv.h>
-#include <linux/file.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
-#include <linux/spinlock.h>
-#include <linux/sync_file.h>
-#include <linux/uaccess.h>
 #include <linux/version.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -76,27 +73,21 @@ enum nv_rs_gem_kind {
     NV_RS_GEM_KIND_NVKMS_MEMORY = 0,
     NV_RS_GEM_KIND_USER_MEMORY = 1,
     NV_RS_GEM_KIND_DMABUF = 2,
-    NV_RS_GEM_KIND_SEMSURF = 3,
-    NV_RS_GEM_KIND_PRIME_FENCE_CTX = 4,
 };
 
 struct nv_rs_drm_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
-    /* USER_MEMORY backing pages */
+    /* USER_MEMORY backing pages + RLIMIT_MEMLOCK accounting */
     struct page **pages;
     unsigned long pages_count;
+    struct mm_struct *pinned_mm;
     /* DMABUF imported scatter-gather table */
     struct sg_table *sgt;
     /* NVKMS_MEMORY metadata */
     u8 block_linear;
     u8 compressible;
     u32 alloc_flags;
-    /* PRIME_FENCE_CTX / SEMSURF fence state */
-    spinlock_t fence_lock;
-    u64 fence_ctx;
-    u64 seqno;
-    u64 semsurf_value;
 };
 
 static inline struct nv_rs_drm_gem_object *
@@ -104,25 +95,6 @@ to_nv_rs_gem(struct drm_gem_object *obj)
 {
     return container_of(obj, struct nv_rs_drm_gem_object, base);
 }
-
-static const char *nv_rs_drm_fence_driver_name(struct dma_fence *fence)
-{
-    (void)fence;
-    return "nvidia-drm";
-}
-
-static const char *nv_rs_drm_fence_timeline_name(struct dma_fence *fence)
-{
-    (void)fence;
-    return "nv-rs-drm-fence";
-}
-
-static DEFINE_SPINLOCK(nv_rs_drm_fence_global_lock);
-
-static const struct dma_fence_ops nv_rs_drm_fence_ops = {
-    .get_driver_name = nv_rs_drm_fence_driver_name,
-    .get_timeline_name = nv_rs_drm_fence_timeline_name,
-};
 
 static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
 {
@@ -132,6 +104,11 @@ static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
         unpin_user_pages(nv_gem->pages, nv_gem->pages_count);
         kvfree(nv_gem->pages);
         nv_gem->pages = NULL;
+        if (nv_gem->pinned_mm) {
+            atomic64_sub(nv_gem->pages_count, &nv_gem->pinned_mm->pinned_vm);
+            mmdrop(nv_gem->pinned_mm);
+            nv_gem->pinned_mm = NULL;
+        }
         nv_gem->pages_count = 0;
     } else if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF && nv_gem->sgt) {
         drm_prime_gem_destroy(&nv_gem->base, nv_gem->sgt);
@@ -144,52 +121,6 @@ static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
 static const struct drm_gem_object_funcs nv_rs_drm_gem_funcs = {
     .free = nv_rs_drm_gem_free_object,
 };
-
-static struct nv_rs_drm_gem_object *
-nv_rs_drm_gem_lookup_typed(struct drm_file *file_priv, u32 handle,
-                           enum nv_rs_gem_kind expected_kind)
-{
-    struct drm_gem_object *obj;
-    struct nv_rs_drm_gem_object *nv_gem;
-
-    obj = drm_gem_object_lookup(file_priv, handle);
-    if (!obj)
-        return NULL;
-    if (obj->funcs != &nv_rs_drm_gem_funcs) {
-        drm_gem_object_put(obj);
-        return NULL;
-    }
-    nv_gem = to_nv_rs_gem(obj);
-    if (nv_gem->kind != expected_kind) {
-        drm_gem_object_put(obj);
-        return NULL;
-    }
-    return nv_gem;
-}
-
-static int nv_rs_drm_attach_fence(struct drm_gem_object *obj,
-                                  struct dma_fence *fence,
-                                  bool shared)
-{
-    struct dma_resv *resv = obj->resv;
-    int ret;
-
-    dma_resv_lock(resv, NULL);
-    ret = dma_resv_reserve_fences(resv, 1);
-    if (ret == 0) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
-        dma_resv_add_fence(resv, fence,
-                           shared ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE);
-#else
-        if (shared)
-            dma_resv_add_shared_fence(resv, fence);
-        else
-            dma_resv_add_excl_fence(resv, fence);
-#endif
-    }
-    dma_resv_unlock(resv);
-    return ret;
-}
 
 static struct drm_gem_object *
 nv_rs_drm_prime_import_sg_table(struct drm_device *dev,
@@ -488,7 +419,7 @@ static int nv_rs_drm_get_dev_info(struct drm_device *dev, void *data,
     params->primary_index = dev && dev->primary ? (u32)dev->primary->index : 0;
     params->supports_alloc = modeset ? 1 : 0;
     params->supports_sync_fd = 1;
-    params->supports_semsurf = modeset ? 1 : 0;
+    params->supports_semsurf = 0;
     return 0;
 }
 
@@ -525,9 +456,11 @@ static int nv_rs_drm_gem_map_offset(struct drm_device *dev, void *data,
 static int nv_rs_drm_fence_supported(struct drm_device *dev, void *data,
                                      struct drm_file *file_priv)
 {
+    /* Hardware semaphore-threshold PRIME fence callbacks are not wired yet. */
+    (void)dev;
     (void)data;
     (void)file_priv;
-    return drm_core_check_feature(dev, DRIVER_MODESET) ? 0 : -EOPNOTSUPP;
+    return -EOPNOTSUPP;
 }
 
 static int nv_rs_drm_dmabuf_supported(struct drm_device *dev, void *data,
@@ -576,9 +509,6 @@ static int nv_rs_drm_gem_identify_object(struct drm_device *dev, void *data,
             break;
         case NV_RS_GEM_KIND_DMABUF:
             params->object_type = NV_RS_GEM_OBJECT_DMABUF;
-            break;
-        case NV_RS_GEM_KIND_SEMSURF:
-            params->object_type = NV_RS_GEM_OBJECT_SEMSURF;
             break;
         default:
             params->object_type = NV_RS_GEM_OBJECT_UNKNOWN;
@@ -699,99 +629,21 @@ static int nv_rs_drm_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
     return ret;
 }
 
-static int nv_rs_drm_gem_import_nvkms_memory(struct drm_device *dev, void *data,
-                                             struct drm_file *file_priv)
-{
-    struct drm_nvidia_gem_import_nvkms_memory_params *p = data;
-    struct nv_rs_drm_gem_object *nv_gem;
-    u64 aligned_size;
-    u8 probe;
-    int ret;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-    if (p->mem_size == 0 || p->mem_size > NV_RS_DRM_MAX_GEM_ALLOC_BYTES)
-        return -EINVAL;
-    if (!p->nvkms_params_ptr || p->nvkms_params_size == 0 || p->nvkms_params_size > 65536u)
-        return -EINVAL;
-    if (copy_from_user(&probe, (const void __user *)(uintptr_t)p->nvkms_params_ptr, 1))
-        return -EFAULT;
-    if (p->mem_size > U64_MAX - (PAGE_SIZE - 1))
-        return -EINVAL;
-    aligned_size = PAGE_ALIGN(p->mem_size);
-
-    nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
-    if (!nv_gem)
-        return -ENOMEM;
-    nv_gem->kind = NV_RS_GEM_KIND_NVKMS_MEMORY;
-    nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
-
-    ret = drm_gem_object_init(dev, &nv_gem->base, aligned_size);
-    if (ret) {
-        kfree(nv_gem);
-        return ret;
-    }
-    ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
-    drm_gem_object_put(&nv_gem->base);
-    return ret;
-}
-
-static int nv_rs_drm_gem_export_nvkms_memory(struct drm_device *dev, void *data,
-                                             struct drm_file *file_priv)
-{
-    struct drm_nvidia_gem_export_nvkms_memory_params *p = data;
-    struct nv_rs_drm_gem_object *nv_gem;
-    u8 probe;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-    if (p->pad != 0)
-        return -EINVAL;
-    if (!p->nvkms_params_ptr || p->nvkms_params_size == 0 || p->nvkms_params_size > 65536u)
-        return -EINVAL;
-    if (copy_from_user(&probe, (const void __user *)(uintptr_t)p->nvkms_params_ptr, 1))
-        return -EFAULT;
-
-    nv_gem = nv_rs_drm_gem_lookup_typed(file_priv, p->handle, NV_RS_GEM_KIND_NVKMS_MEMORY);
-    if (!nv_gem)
-        return -EINVAL;
-    drm_gem_object_put(&nv_gem->base);
-    return 0;
-}
-
-static int nv_rs_drm_gem_export_dmabuf_memory(struct drm_device *dev, void *data,
-                                              struct drm_file *file_priv)
-{
-    struct drm_nvidia_gem_export_dmabuf_memory_params *p = data;
-    struct nv_rs_drm_gem_object *nv_gem;
-    u8 probe;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EINVAL;
-    if (p->pad != 0)
-        return -EINVAL;
-    if (!p->nvkms_params_ptr || p->nvkms_params_size == 0 || p->nvkms_params_size > 65536u)
-        return -EINVAL;
-    if (copy_from_user(&probe, (const void __user *)(uintptr_t)p->nvkms_params_ptr, 1))
-        return -EFAULT;
-
-    nv_gem = nv_rs_drm_gem_lookup_typed(file_priv, p->handle, NV_RS_GEM_KIND_DMABUF);
-    if (!nv_gem)
-        return -EINVAL;
-    drm_gem_object_put(&nv_gem->base);
-    return 0;
-}
-
 static int nv_rs_drm_gem_import_userspace_memory(struct drm_device *dev, void *data,
                                                  struct drm_file *file_priv)
 {
     struct drm_nvidia_gem_import_userspace_memory_params *p = data;
     struct nv_rs_drm_gem_object *nv_gem;
+    struct mm_struct *mm = current->mm;
     struct page **pages;
     unsigned long pages_count;
+    unsigned long lock_limit;
+    s64 new_pinned;
     long pinned;
     int ret;
 
+    if (!mm)
+        return -EINVAL;
     if ((p->address & (PAGE_SIZE - 1)) != 0)
         return -EINVAL;
     if (p->size == 0 || (p->size & (PAGE_SIZE - 1)) != 0 ||
@@ -801,15 +653,26 @@ static int nv_rs_drm_gem_import_userspace_memory(struct drm_device *dev, void *d
         return -EINVAL;
 
     pages_count = (unsigned long)(p->size >> PAGE_SHIFT);
-    pages = kvcalloc(pages_count, sizeof(*pages), GFP_KERNEL);
-    if (!pages)
+    lock_limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
+    new_pinned = atomic64_add_return(pages_count, &mm->pinned_vm);
+    if (new_pinned > (s64)lock_limit && !capable(CAP_IPC_LOCK)) {
+        atomic64_sub(pages_count, &mm->pinned_vm);
         return -ENOMEM;
+    }
 
-    pinned = pin_user_pages_fast((unsigned long)p->address, pages_count, FOLL_WRITE, pages);
+    pages = kvcalloc(pages_count, sizeof(*pages), GFP_KERNEL);
+    if (!pages) {
+        atomic64_sub(pages_count, &mm->pinned_vm);
+        return -ENOMEM;
+    }
+
+    pinned = pin_user_pages_fast((unsigned long)p->address, pages_count,
+                                 FOLL_WRITE | FOLL_LONGTERM, pages);
     if (pinned != (long)pages_count) {
         if (pinned > 0)
             unpin_user_pages(pages, (unsigned long)pinned);
         kvfree(pages);
+        atomic64_sub(pages_count, &mm->pinned_vm);
         return pinned < 0 ? (int)pinned : -EFAULT;
     }
 
@@ -817,11 +680,14 @@ static int nv_rs_drm_gem_import_userspace_memory(struct drm_device *dev, void *d
     if (!nv_gem) {
         unpin_user_pages(pages, pages_count);
         kvfree(pages);
+        atomic64_sub(pages_count, &mm->pinned_vm);
         return -ENOMEM;
     }
+    mmgrab(mm);
     nv_gem->kind = NV_RS_GEM_KIND_USER_MEMORY;
     nv_gem->pages = pages;
     nv_gem->pages_count = pages_count;
+    nv_gem->pinned_mm = mm;
     nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
     drm_gem_private_object_init(dev, &nv_gem->base, (size_t)p->size);
 
@@ -830,242 +696,19 @@ static int nv_rs_drm_gem_import_userspace_memory(struct drm_device *dev, void *d
     return ret;
 }
 
-static int nv_rs_drm_prime_fence_context_create(struct drm_device *dev, void *data,
-                                                struct drm_file *file_priv)
+static int nv_rs_drm_eopnotsupp(struct drm_device *dev, void *data,
+                                struct drm_file *file_priv)
 {
-    struct drm_nvidia_prime_fence_context_create_params *p = data;
-    struct nv_rs_drm_gem_object *nv_gem;
-    int ret;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-    if (p->size == 0 || !p->import_mem_nvkms_params_ptr || p->import_mem_nvkms_params_size == 0 ||
-        !p->event_nvkms_params_ptr || p->event_nvkms_params_size == 0)
-        return -EINVAL;
-
-    nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
-    if (!nv_gem)
-        return -ENOMEM;
-    nv_gem->kind = NV_RS_GEM_KIND_PRIME_FENCE_CTX;
-    spin_lock_init(&nv_gem->fence_lock);
-    nv_gem->fence_ctx = dma_fence_context_alloc(1);
-    nv_gem->seqno = 0;
-    nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
-    drm_gem_private_object_init(dev, &nv_gem->base, PAGE_SIZE);
-
-    ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
-    drm_gem_object_put(&nv_gem->base);
-    return ret;
-}
-
-static int nv_rs_drm_gem_prime_fence_attach(struct drm_device *dev, void *data,
-                                            struct drm_file *file_priv)
-{
-    struct drm_nvidia_gem_prime_fence_attach_params *p = data;
-    struct drm_gem_object *target;
-    struct nv_rs_drm_gem_object *ctx;
-    struct dma_fence *fence;
-    u64 seqno;
-    int ret;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-    if (p->pad != 0)
-        return -EINVAL;
-
-    target = drm_gem_object_lookup(file_priv, p->handle);
-    if (!target)
-        return -EINVAL;
-    ctx = nv_rs_drm_gem_lookup_typed(file_priv, p->fence_context_handle,
-                                     NV_RS_GEM_KIND_PRIME_FENCE_CTX);
-    if (!ctx) {
-        drm_gem_object_put(target);
-        return -EINVAL;
-    }
-
-    fence = kzalloc(sizeof(*fence), GFP_KERNEL);
-    if (!fence) {
-        drm_gem_object_put(&ctx->base);
-        drm_gem_object_put(target);
-        return -ENOMEM;
-    }
-    spin_lock(&ctx->fence_lock);
-    seqno = ++ctx->seqno;
-    spin_unlock(&ctx->fence_lock);
-    dma_fence_init(fence, &nv_rs_drm_fence_ops, &nv_rs_drm_fence_global_lock,
-                   ctx->fence_ctx, seqno);
-    dma_fence_signal(fence);
-
-    ret = nv_rs_drm_attach_fence(target, fence, false);
-    dma_fence_put(fence);
-    drm_gem_object_put(&ctx->base);
-    drm_gem_object_put(target);
-    return ret;
-}
-
-static int nv_rs_drm_semsurf_fence_ctx_create(struct drm_device *dev, void *data,
-                                              struct drm_file *file_priv)
-{
-    struct drm_nvidia_semsurf_fence_ctx_create_params *p = data;
-    struct nv_rs_drm_gem_object *nv_gem;
-    int ret;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-    if (!p->nvkms_params_ptr || p->nvkms_params_size == 0 || p->nvkms_params_size > 65536u)
-        return -EINVAL;
-
-    nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
-    if (!nv_gem)
-        return -ENOMEM;
-    nv_gem->kind = NV_RS_GEM_KIND_SEMSURF;
-    spin_lock_init(&nv_gem->fence_lock);
-    nv_gem->fence_ctx = dma_fence_context_alloc(1);
-    nv_gem->seqno = 0;
-    nv_gem->semsurf_value = 0;
-    nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
-    drm_gem_private_object_init(dev, &nv_gem->base, PAGE_SIZE);
-
-    ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
-    drm_gem_object_put(&nv_gem->base);
-    return ret;
-}
-
-static int nv_rs_drm_semsurf_fence_create(struct drm_device *dev, void *data,
-                                          struct drm_file *file_priv)
-{
-    struct drm_nvidia_semsurf_fence_create_params *p = data;
-    struct nv_rs_drm_gem_object *ctx;
-    struct dma_fence *fence;
-    struct sync_file *sync_file;
-    int fd;
-    u64 seqno;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-    if (p->pad != 0)
-        return -EINVAL;
-
-    ctx = nv_rs_drm_gem_lookup_typed(file_priv, p->fence_context_handle,
-                                     NV_RS_GEM_KIND_SEMSURF);
-    if (!ctx)
-        return -EINVAL;
-
-    fence = kzalloc(sizeof(*fence), GFP_KERNEL);
-    if (!fence) {
-        drm_gem_object_put(&ctx->base);
-        return -ENOMEM;
-    }
-    spin_lock(&ctx->fence_lock);
-    seqno = ++ctx->seqno;
-    spin_unlock(&ctx->fence_lock);
-    dma_fence_init(fence, &nv_rs_drm_fence_ops, &nv_rs_drm_fence_global_lock,
-                   ctx->fence_ctx, seqno);
-    dma_fence_signal(fence);
-
-    fd = get_unused_fd_flags(O_CLOEXEC);
-    if (fd < 0) {
-        dma_fence_put(fence);
-        drm_gem_object_put(&ctx->base);
-        return fd;
-    }
-    sync_file = sync_file_create(fence);
-    dma_fence_put(fence);
-    if (!sync_file) {
-        put_unused_fd(fd);
-        drm_gem_object_put(&ctx->base);
-        return -ENOMEM;
-    }
-    fd_install(fd, sync_file->file);
-    p->fd = fd;
-    drm_gem_object_put(&ctx->base);
-    return 0;
-}
-
-static int nv_rs_drm_semsurf_fence_wait(struct drm_device *dev, void *data,
-                                        struct drm_file *file_priv)
-{
-    struct drm_nvidia_semsurf_fence_wait_params *p = data;
-    struct nv_rs_drm_gem_object *ctx;
-    struct dma_fence *fence;
-    long wait_ret;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-    if (p->fd < 0)
-        return -EINVAL;
-
-    ctx = nv_rs_drm_gem_lookup_typed(file_priv, p->fence_context_handle,
-                                     NV_RS_GEM_KIND_SEMSURF);
-    if (!ctx)
-        return -EINVAL;
-
-    fence = sync_file_get_fence(p->fd);
-    if (!fence) {
-        drm_gem_object_put(&ctx->base);
-        return -EINVAL;
-    }
-    wait_ret = dma_fence_wait_timeout(fence, true, msecs_to_jiffies(1000));
-    dma_fence_put(fence);
-    if (wait_ret > 0) {
-        spin_lock(&ctx->fence_lock);
-        if (p->post_wait_value > ctx->semsurf_value)
-            ctx->semsurf_value = p->post_wait_value;
-        spin_unlock(&ctx->fence_lock);
-    }
-    drm_gem_object_put(&ctx->base);
-    if (wait_ret < 0)
-        return (int)wait_ret;
-    return wait_ret == 0 ? -ETIMEDOUT : 0;
-}
-
-static int nv_rs_drm_semsurf_fence_attach(struct drm_device *dev, void *data,
-                                          struct drm_file *file_priv)
-{
-    struct drm_nvidia_semsurf_fence_attach_params *p = data;
-    struct drm_gem_object *target;
-    struct nv_rs_drm_gem_object *ctx;
-    struct dma_fence *fence;
-    u64 seqno;
-    int ret;
-
-    if (!drm_core_check_feature(dev, DRIVER_MODESET))
-        return -EOPNOTSUPP;
-
-    target = drm_gem_object_lookup(file_priv, p->handle);
-    if (!target)
-        return -EINVAL;
-    ctx = nv_rs_drm_gem_lookup_typed(file_priv, p->fence_context_handle,
-                                     NV_RS_GEM_KIND_SEMSURF);
-    if (!ctx) {
-        drm_gem_object_put(target);
-        return -EINVAL;
-    }
-
-    fence = kzalloc(sizeof(*fence), GFP_KERNEL);
-    if (!fence) {
-        drm_gem_object_put(&ctx->base);
-        drm_gem_object_put(target);
-        return -ENOMEM;
-    }
-    spin_lock(&ctx->fence_lock);
-    seqno = ++ctx->seqno;
-    spin_unlock(&ctx->fence_lock);
-    dma_fence_init(fence, &nv_rs_drm_fence_ops, &nv_rs_drm_fence_global_lock,
-                   ctx->fence_ctx, seqno);
-    dma_fence_signal(fence);
-
-    ret = nv_rs_drm_attach_fence(target, fence, p->shared != 0);
-    dma_fence_put(fence);
-    drm_gem_object_put(&ctx->base);
-    drm_gem_object_put(target);
-    return ret;
+    (void)dev;
+    (void)data;
+    (void)file_priv;
+    return -EOPNOTSUPP;
 }
 
 static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32, nv_rs_drm_get_crtc_crc32,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_NVKMS_MEMORY, nv_rs_drm_gem_import_nvkms_memory,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_NVKMS_MEMORY, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_USERSPACE_MEMORY, nv_rs_drm_gem_import_userspace_memory,
                       DRM_RENDER_ALLOW),
@@ -1073,13 +716,13 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_FENCE_SUPPORTED, nv_rs_drm_fence_supported,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_PRIME_FENCE_CONTEXT_CREATE, nv_rs_drm_prime_fence_context_create,
+    DRM_IOCTL_DEF_DRV(NVIDIA_PRIME_FENCE_CONTEXT_CREATE, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_PRIME_FENCE_ATTACH, nv_rs_drm_gem_prime_fence_attach,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_PRIME_FENCE_ATTACH, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CLIENT_CAPABILITY, nv_rs_drm_get_client_capability,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_NVKMS_MEMORY, nv_rs_drm_gem_export_nvkms_memory,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_NVKMS_MEMORY, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_MAP_OFFSET, nv_rs_drm_gem_map_offset,
                       DRM_RENDER_ALLOW),
@@ -1087,7 +730,7 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32_V2, nv_rs_drm_get_crtc_crc32_v2,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_DMABUF_MEMORY, nv_rs_drm_gem_export_dmabuf_memory,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_DMABUF_MEMORY, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IDENTIFY_OBJECT, nv_rs_drm_gem_identify_object,
                       DRM_RENDER_ALLOW),
@@ -1101,13 +744,13 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
                       DRM_MASTER),
     DRM_IOCTL_DEF_DRV(NVIDIA_REVOKE_PERMISSIONS, nv_rs_drm_revoke_permissions,
                       DRM_MASTER),
-    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_CTX_CREATE, nv_rs_drm_semsurf_fence_ctx_create,
+    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_CTX_CREATE, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_CREATE, nv_rs_drm_semsurf_fence_create,
+    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_CREATE, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_WAIT, nv_rs_drm_semsurf_fence_wait,
+    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_WAIT, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_ATTACH, nv_rs_drm_semsurf_fence_attach,
+    DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_FENCE_ATTACH, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_DRM_FILE_UNIQUE_ID, nv_rs_drm_get_file_unique_id,
                       DRM_RENDER_ALLOW),
