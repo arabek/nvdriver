@@ -546,6 +546,94 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  if(e)pr_err("NV_RS_VM_FAIL rmapi pinned mapping (cache type %u): %d\n",cache,e);
  return e;
 }
+/* CodeRabbit on #388: a pinned record holds each allocation once, however many areas of the range map it. An uncached
+ * source allocation of 16 pages is mapped over pages 0-15 of a 32-page area of the insmod process, and that mapping is
+ * split in two at page 8 into the areas mprotect of its second half leaves (no module can call mprotect): a second
+ * context of the source from its page 8 is mapped over pages 8-15 (MAP_FIXED), so two adjacent areas map the source's
+ * pages 0-7 and 8-15 as before.
+ * - the range over both areas is pinned (record 1) and holds the source once;
+ * - record 1 is mapped over pages 16-31 and split at page 24 the same way, and the range over both of its areas is
+ *   pinned (record 2): it holds the source once, the allocation record 1 holds, once;
+ * - all 32 pages, two areas of the source and two of record 1, are pinned (record 3): the source once.
+ * Counting every area held it 2, 4 and 6 times. A byte written through record 3 reads back through both mappings.
+ * With records 2 and 3 gone, the source's RM object freed, the mappings removed and their files released, record 1
+ * alone keeps the source (its pages stay UC-); when record 1 goes the last use is dropped and they are write-back. */
+u64 nv_rs_rmapi_os_pinned_sources(u64 token,u64 source,u64 *of_source);
+/* Maps the mapping context of `node` at `address` for `pages` pages, over what is there. */
+static int rmapi_map_fixed(struct file *node,unsigned long address,unsigned long pages)
+{
+ unsigned long mapped=vm_mmap(node,address,pages*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);
+ if(mapped==address)return 0;
+ return IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;
+}
+/* Two areas of the insmod process meet at `address` and map the same allocation of the RM API node. */
+static bool rmapi_split_at(unsigned long address)
+{
+ struct vm_area_struct *low,*high;bool split=false;
+ mmap_read_lock(current->mm);
+ low=find_vma(current->mm,address-1);
+ high=find_vma(current->mm,address);
+ if(low&&high&&low!=high&&low->vm_end==address&&high->vm_start==address)
+  split=low->vm_ops==high->vm_ops&&low->vm_private_data&&low->vm_private_data==high->vm_private_data;
+ mmap_read_unlock(current->mm);
+ return split;
+}
+/* The pinned record `pin` (record `number`) holds one entry, the allocation `source`. */
+static int rmapi_holds_once(u64 pin,u64 source,unsigned int number)
+{
+ u64 of=0,held=nv_rs_rmapi_os_pinned_sources(pin,source,&of);
+ if(held==1&&of==1)return 0;
+ pr_err("NV_RS_VM_FAIL rmapi pinned split mapping: record %u holds %llu entries, %llu of them the source\n",number,held,of);
+ return -EBADE;
+}
+static int rmapi_user_pages_split_check(void)
+{
+ struct file *node[4]={NULL,NULL,NULL,NULL};int fd[4]={-1,-1,-1,-1};
+ unsigned long base=0;u64 source=0,pin[3]={0,0,0},phys[16]={0};
+ int e=0;unsigned int i;u8 byte=0x6b;
+ for(i=0;i<4&&!e;i++)e=rmapi_ctl_open(&node[i],&fd[i]);
+ if(!e&&nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,1,&source))e=-ENOMEM;
+ for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i]))e=-EPROTO;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,1)||nv_rs_rmapi_os_add_context(fd[1],3,source,8,1)))e=-EINVAL;
+ if(!e){base=vm_mmap(NULL,0,32*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
+ if(!e)e=rmapi_map_fixed(node[0],base,16);
+ if(!e)e=rmapi_map_fixed(node[1],base+8*PAGE_SIZE,8);
+ if(!e&&!rmapi_split_at(base+8*PAGE_SIZE))e=-ENOTUNIQ;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base,16,true,&pin[0]))e=-ENOMEM;
+ if(!e)e=rmapi_holds_once(pin[0],source,1);
+ /* record 1's mapping, split the same way, pinned across both of its areas */
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[2],3,pin[0],0,1)||nv_rs_rmapi_os_add_context(fd[3],3,pin[0],8,1)))e=-EINVAL;
+ if(!e)e=rmapi_map_fixed(node[2],base+16*PAGE_SIZE,16);
+ if(!e)e=rmapi_map_fixed(node[3],base+24*PAGE_SIZE,8);
+ if(!e&&!rmapi_split_at(base+24*PAGE_SIZE))e=-ENOTUNIQ;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+16*PAGE_SIZE,16,true,&pin[1]))e=-ENOMEM;
+ if(!e)e=rmapi_holds_once(pin[1],source,2);
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base,32,true,&pin[2]))e=-ENOMEM;
+ if(!e)e=rmapi_holds_once(pin[2],source,3);
+ /* page 20 of the range is record 1's page 4, the source's page 4 */
+ if(!e&&nv_rs_rmapi_os_kernel_write(pin[2],20*PAGE_SIZE+3,&byte,1))e=-EIO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(base+4*PAGE_SIZE+3),1)||byte!=0x6b))e=-EPROTO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(base+20*PAGE_SIZE+3),1)||byte!=0x6b))e=-EPROTO;
+ for(i=2;i>0;i--)if(pin[i])nv_rs_rmapi_os_unlock_user_pages(pin[i]);
+ if(source)nv_rs_rmapi_os_free_pages(source);
+ if(base)vm_munmap(base,32*PAGE_SIZE);
+ for(i=0;i<4;i++)if(fd[i]>=0)close_fd(fd[i]);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+ for(i=0;i<4;i++)if(node[i])__fput_sync(node[i]);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],true))e=-ESTALE;
+ if(pin[0])nv_rs_rmapi_os_unlock_user_pages(pin[0]);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EUCLEAN;
+#else
+ /* as in rmapi_user_pages_memtype_check: the files' last release comes after this check before 6.6 */
+ for(i=0;i<4;i++)if(node[i])fput(node[i]);
+ if(pin[0])nv_rs_rmapi_os_unlock_user_pages(pin[0]);
+ if(!e)pr_info("NV_RS_VM_NOTE rmapi pinned split mapping: lifetime half skipped before 6.6\n");
+#endif
+ if(e)pr_err("NV_RS_VM_FAIL rmapi pinned split mapping: %d\n",e);
+ return e;
+}
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -560,6 +648,7 @@ static int rmapi_start(void)
  if(!e)e=rmapi_user_pages_check();
  if(!e)e=rmapi_user_pages_memtype_check(1);
  if(!e)e=rmapi_user_pages_memtype_check(2);
+ if(!e)e=rmapi_user_pages_split_check();
  if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }

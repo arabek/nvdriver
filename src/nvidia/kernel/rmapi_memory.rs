@@ -15,8 +15,8 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
     pinned_area_bytes, sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord,
     DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, GpuSlotLedger,
-    PinnedRangeCache, SysmemPageAttrs, SysmemPagePool, SysmemUncached, UvmCpuDmaLedger,
-    UvmCpuDmaRecord, UvmCpuDmaSlot,
+    PinnedRangeCache, PinnedSources, SysmemPageAttrs, SysmemPagePool, SysmemUncached,
+    UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
@@ -838,6 +838,65 @@ pub extern "C" fn nv_rs_pinned_range_cache(
     PinnedRangeCache::of(range_bytes, uncached_bytes, write_combined_bytes)
         .memory_type()
         .unwrap_or(u32::MAX)
+}
+
+/// One user area of a range being pinned for class 0x71, which maps the allocation `owner` (`nv_rs_rmapi_pin_scan`):
+/// adds it, and what a record pinned through it holds for it (`held[..held_count]`: `owner` itself, or the allocations
+/// a pinned record holds), to the sorted sets `owners[..*owner_count]` and `sources[..*source_count]`, each with room
+/// for `capacity` (`PinnedSources::add_area`), so the record holds each allocation once. `false`: the range would
+/// exceed that room and is refused (NV_ERR_INSUFFICIENT_RESOURCES).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nv_rs_pinned_sources_add(
+    owners: *mut *mut c_void,
+    owner_count: *mut u64,
+    sources: *mut *mut c_void,
+    source_count: *mut u64,
+    capacity: u64,
+    owner: *mut c_void,
+    held: *const *mut c_void,
+    held_count: u64,
+) -> bool {
+    if owners.is_null()
+        || owner_count.is_null()
+        || sources.is_null()
+        || source_count.is_null()
+        || (held.is_null() && held_count != 0)
+    {
+        return false;
+    }
+    let (Ok(capacity), Ok(held_count)) = (usize::try_from(capacity), usize::try_from(held_count))
+    else {
+        return false;
+    };
+    // SAFETY: the caller gives two arrays of `capacity` pointers (pointer-sized, as `usize` is), the counts it keeps
+    // for them, and `held_count` pointers at `held`, all its own for the call; the sets and `held` do not overlap.
+    let (owners, sources, held, owner_count, source_count) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(owners.cast::<usize>(), capacity),
+            core::slice::from_raw_parts_mut(sources.cast::<usize>(), capacity),
+            if held_count == 0 {
+                &[][..]
+            } else {
+                core::slice::from_raw_parts(held.cast::<usize>(), held_count)
+            },
+            &mut *owner_count,
+            &mut *source_count,
+        )
+    };
+    let (Ok(owners_now), Ok(sources_now)) = (
+        usize::try_from(*owner_count),
+        usize::try_from(*source_count),
+    ) else {
+        return false;
+    };
+    let Some(mut set) = PinnedSources::new(owners, owners_now, sources, sources_now) else {
+        return false;
+    };
+    let added = set.add_area(owner as usize, held).is_ok();
+    *owner_count = set.owner_count() as u64;
+    *source_count = set.sources().len() as u64;
+    added
 }
 
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();

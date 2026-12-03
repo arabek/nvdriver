@@ -578,6 +578,7 @@ static u64 nv_rs_rmapi_total_max_pages(void)
     u64 ram = (u64)totalram_pages();
     return ram - ram / 8;
 }
+#define NV_RS_STATUS_INSUFFICIENT_RESOURCES 0x1a
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
 #define NV_RS_STATUS_NO_MEMORY 0x51
@@ -596,6 +597,11 @@ bool nv_rs_alloc_reg_retain_ptr(void *alloc_ptr);
 #define NV_RS_PINNED_RANGE_REFUSED 0xffffffffu
 u64 nv_rs_pinned_area_bytes(u64 start, u64 end, u64 vm_start, u64 vm_end);
 u32 nv_rs_pinned_range_cache(u64 range_bytes, u64 uncached_bytes, u64 write_combined_bytes);
+/* The most allocations a range pinned for class 0x71 may lie in user mappings of, and the most it holds
+ * (PinnedSources in alloc_registry.rs); past it the range is refused with NV_ERR_INSUFFICIENT_RESOURCES. */
+#define NV_RS_PINNED_SOURCES_MAX 1024u
+bool nv_rs_pinned_sources_add(void **owners, u64 *owner_count, void **sources, u64 *source_count, u64 capacity,
+                              void *owner, void *const *held, u64 held_count);
 bool nv_rs_alloc_reg_mark_freed_and_put(u64 token, void **out_ptr);
 bool nv_rs_alloc_reg_put_ptr(void *alloc_ptr);
 void nv_rs_alloc_reg_for_each(void (*cb)(void *alloc_ptr, void *ctx), void *ctx);
@@ -630,9 +636,10 @@ struct nv_rs_rmapi_alloc {
      * a user mapping of such allocations, all of one type, which is `cache`; kernel and user mappings follow it and
      * the pages' attribute stays their allocation's. */
     bool kernel_uc;
-    /* Pinned user pages: the allocations of this node whose user mappings the range was pinned through, each
-     * holding a use until this record is destroyed, so none restores write-back, pools or frees its pages while
-     * this record still pins and maps them. Never another pinned record (nv_rs_rmapi_pin_scan). */
+    /* Pinned user pages: the allocations of this node whose user mappings the range was pinned through, each once
+     * however many areas of the range map it and holding one use until this record is destroyed, so none restores
+     * write-back, pools or frees its pages while this record still pins and maps them. Never another pinned record
+     * (nv_rs_rmapi_pin_scan). */
     struct nv_rs_rmapi_alloc **sources;
     u64 source_count;
     void *kernel;
@@ -1842,19 +1849,26 @@ static u32 nv_rs_rmapi_user_cache(const struct nv_rs_rmapi_alloc *alloc)
 /* The areas of [start, end) of `mm`, under the mmap lock the range was pinned under: they are the areas the pages were
  * pinned through, and each area this node mapped holds its file, whose mapping context holds the allocation.
  * `uncached` / `write_combined`: the bytes of the range inside uncached / write-combined user mappings of this node
- * (nv_rs_rmapi_user_cache). `sources`: how many allocations a record pinned through these areas holds. A mapping of
- * pinned user pages counts for the allocations that record holds, so a record never holds another record and
- * teardown never recurses past one level. false if the count overflows. */
-static bool nv_rs_rmapi_pin_scan(struct mm_struct *mm, unsigned long start, unsigned long end, u64 *uncached,
-                                 u64 *write_combined, u64 *sources)
+ * (nv_rs_rmapi_user_cache), summed over every area. `set`: NULL when no area maps an allocation of this node; else room
+ * for 2 * NV_RS_PINNED_SOURCES_MAX entries whose first `source_count` are the allocations a record pinned through these
+ * areas holds, each once (nv_rs_pinned_sources_add; the second half keeps the allocations seen). An allocation counts
+ * once however many of its areas the range covers (a mapping split by mprotect, a second mmap next to it), and a
+ * mapping of pinned user pages counts for the allocations that record holds, so a record never holds another record
+ * and teardown never recurses past one level. Returns 0, NV_RS_STATUS_INSUFFICIENT_RESOURCES when the range lies in
+ * mappings of more than NV_RS_PINNED_SOURCES_MAX allocations or would hold more, or NV_RS_STATUS_NO_MEMORY. */
+static u32 nv_rs_rmapi_pin_scan(struct mm_struct *mm, unsigned long start, unsigned long end, u64 *uncached,
+                                u64 *write_combined, void ***set, u64 *source_count)
 {
     struct vm_area_struct *vma;
+    u64 owner_count = 0;
+    u32 status = 0;
 
     *uncached = 0;
     *write_combined = 0;
-    *sources = 0;
+    *set = NULL;
+    *source_count = 0;
     for (vma = find_vma(mm, start); vma && vma->vm_start < end; vma = find_vma(mm, vma->vm_end)) {
-        const struct nv_rs_rmapi_alloc *owner = nv_rs_rmapi_area_alloc(vma);
+        struct nv_rs_rmapi_alloc *owner = nv_rs_rmapi_area_alloc(vma);
         u32 type;
         if (!owner)
             continue;
@@ -1864,35 +1878,34 @@ static bool nv_rs_rmapi_pin_scan(struct mm_struct *mm, unsigned long start, unsi
             *write_combined += nv_rs_pinned_area_bytes(start, end, vma->vm_start, vma->vm_end);
         else if (type == 1)
             *uncached += nv_rs_pinned_area_bytes(start, end, vma->vm_start, vma->vm_end);
-        if (check_add_overflow(*sources, owner->user_pinned ? owner->source_count : 1, sources))
-            return false;
+        if (status)
+            continue;
+        if (!*set) {
+            *set = kvcalloc(2 * NV_RS_PINNED_SOURCES_MAX, sizeof(**set), GFP_KERNEL);
+            if (!*set) {
+                status = NV_RS_STATUS_NO_MEMORY;
+                continue;
+            }
+        }
+        if (!nv_rs_pinned_sources_add(*set + NV_RS_PINNED_SOURCES_MAX, &owner_count, *set, source_count,
+                                      NV_RS_PINNED_SOURCES_MAX, owner,
+                                      owner->user_pinned ? (void *const *)owner->sources : (void *const *)&owner,
+                                      owner->user_pinned ? owner->source_count : 1))
+            status = NV_RS_STATUS_INSUFFICIENT_RESOURCES;
     }
-    return true;
+    return status;
 }
 
-/* Takes a use of each allocation nv_rs_rmapi_pin_scan counted, into `sources` (room for `count`), under the same mmap
- * lock. Returns how many it took; fewer than `count` only if a use count is saturated. */
-static u64 nv_rs_rmapi_pin_retain(struct mm_struct *mm, unsigned long start, unsigned long end,
-                                  struct nv_rs_rmapi_alloc **sources, u64 count)
+/* Takes one use of each of the `count` allocations nv_rs_rmapi_pin_scan gathered in `set`, into `sources` (room for
+ * `count`), under the same mmap lock, whose areas keep them alive until then. Returns how many it took; fewer than
+ * `count` only if a use count is saturated. */
+static u64 nv_rs_rmapi_pin_retain(void *const *set, struct nv_rs_rmapi_alloc **sources, u64 count)
 {
-    struct vm_area_struct *vma;
-    u64 taken = 0, index;
+    u64 taken;
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    for (vma = find_vma(mm, start); vma && vma->vm_start < end; vma = find_vma(mm, vma->vm_end)) {
-        struct nv_rs_rmapi_alloc *owner = nv_rs_rmapi_area_alloc(vma);
-        u64 held;
-        if (!owner)
-            continue;
-        held = owner->user_pinned ? owner->source_count : 1;
-        for (index = 0; index < held; index++) {
-            struct nv_rs_rmapi_alloc *source = owner->user_pinned ? owner->sources[index] : owner;
-            if (taken == count || !nv_rs_alloc_reg_retain_ptr(source))
-                goto out;
-            sources[taken++] = source;
-        }
-    }
-out:
+    for (taken = 0; taken < count && nv_rs_alloc_reg_retain_ptr(set[taken]); taken++)
+        sources[taken] = set[taken];
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return taken;
 }
@@ -1915,11 +1928,15 @@ out:
  * - a range that lies partly in such mappings and partly in other memory, or in both uncached and write-combined
  *   ones, is refused with NV_ERR_INVALID_ADDRESS: no one mapping type fits all its pages;
  * - the record holds every allocation of this node it was pinned through until it is destroyed, so none restores
- *   write-back, pools or frees its pages first. */
+ *   write-back, pools or frees its pages first. It holds each of them once, however many areas of the range map it
+ *   and through however many mappings of pinned records, and takes one use of each; a range that lies in user
+ *   mappings of more than NV_RS_PINNED_SOURCES_MAX allocations, or would hold more, is refused with
+ *   NV_ERR_INSUFFICIENT_RESOURCES (0x1a; the original has no such list, so no such refusal). */
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_alloc **sources = NULL;
+    void **set = NULL;
     struct mm_struct *mm = current->mm;
     unsigned long start = (unsigned long)address, end;
     u64 pinned = 0, uncached = 0, write_combined = 0, source_count = 0, taken = 0;
@@ -1961,18 +1978,21 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     if (pinned == count) {
         /* every page is mapped, so [start, end) is a valid user range */
         end = start + (unsigned long)(count << PAGE_SHIFT);
-        if (nv_rs_rmapi_pin_scan(mm, start, end, &uncached, &write_combined, &source_count))
-            cache = nv_rs_pinned_range_cache(count << PAGE_SHIFT, uncached, write_combined);
-        if (cache != NV_RS_PINNED_RANGE_REFUSED && source_count) {
+        status = nv_rs_rmapi_pin_scan(mm, start, end, &uncached, &write_combined, &set, &source_count);
+        cache = nv_rs_pinned_range_cache(count << PAGE_SHIFT, uncached, write_combined);
+        if (cache == NV_RS_PINNED_RANGE_REFUSED)
+            status = NV_RS_STATUS_INVALID_ADDRESS;
+        if (!status && source_count) {
             sources = kvmalloc_array(source_count, sizeof(*sources), GFP_KERNEL);
-            if (sources)
-                taken = nv_rs_rmapi_pin_retain(mm, start, end, sources, source_count);
-            else
+            if (!sources)
                 status = NV_RS_STATUS_NO_MEMORY;
+            else if ((taken = nv_rs_rmapi_pin_retain(set, sources, source_count)) != source_count)
+                status = NV_RS_STATUS_INVALID_ADDRESS;
         }
     }
     mmap_read_unlock(mm);
-    if (pinned < count || cache == NV_RS_PINNED_RANGE_REFUSED || taken != source_count) {
+    kvfree(set);
+    if (status) {
         if (pinned > 0)
             unpin_user_pages(alloc->pages, pinned);
         nv_rs_rmapi_put_sources(sources, taken);
@@ -2154,6 +2174,29 @@ void *nv_rs_rmapi_os_kernel_address(u64 token)
         kernel = alloc->kernel;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return kernel;
+}
+
+/* EDU guest test only: how many entries the list of allocations the pinned record `token` holds has (`sources`,
+ * nv_rs_rmapi_pin_scan), and in `*of_source` how many of them are the allocation `source`. U64_MAX for a token that
+ * is no pinned record. */
+u64 nv_rs_rmapi_os_pinned_sources(u64 token, u64 source, u64 *of_source);
+u64 nv_rs_rmapi_os_pinned_sources(u64 token, u64 source, u64 *of_source)
+{
+    struct nv_rs_rmapi_alloc *alloc, *held;
+    u64 count = U64_MAX, index;
+
+    *of_source = 0;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    held = nv_rs_rmapi_alloc_find(source);
+    if (alloc && alloc->user_pinned) {
+        count = alloc->source_count;
+        for (index = 0; index < count; index++)
+            if (held && alloc->sources[index] == held)
+                (*of_source)++;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return count;
 }
 #endif
 

@@ -1322,6 +1322,111 @@ pub const fn pinned_area_bytes(start: u64, end: u64, vm_start: u64, vm_end: u64)
     high.saturating_sub(low)
 }
 
+/// The allocations of this driver a range of user memory pinned for class 0x71 holds (`nv_rs_rmapi_os_lock_user_pages`),
+/// gathered from the user areas of the range that map one (`nv_rs_rmapi_pin_scan`). The record takes one use of each
+/// and drops it when it is destroyed.
+///
+/// The original keeps no such list: its record holds only the page references (os_lock_user_pages, 580.178.04
+/// os-mlock.c:216-309; 620.73.04 os-mlock.c:231-322). Here the record holds the allocations it was pinned through, so
+/// none restores write-back, pools or frees its pages while the record maps them, and it holds each of them once:
+///
+/// - an allocation whose user mapping is split into several areas (`mprotect` of part of it, a second `mmap` of it
+///   next to it) counts once, however many of its areas the range covers;
+/// - a user mapping of pinned user pages counts for the allocations that record holds, never for the record itself, so
+///   a record never holds another record and teardown never recurses. An allocation reached through several such
+///   mappings, or through one of them and a mapping of its own, counts once.
+///
+/// Counting every area of every mapping instead held an allocation once per area: a range across two areas of one
+/// mapping held it twice, and a record pinned through two areas of a mapping of that record held it four times, the
+/// list doubling with every level while the pinned pages stayed few.
+///
+/// Both sets are sorted and live in the caller's storage, whose length is the bound: a range that lies in user mappings
+/// of more allocations than that, or would hold more than that, is refused ([`PinnedSourcesFull`]). The list a record
+/// keeps, the uses it takes and the work to gather them stay bounded by it.
+pub struct PinnedSources<'a> {
+    /// The allocations whose user mappings the range lies in, pinned records included: an allocation seen again is
+    /// not looked at twice.
+    owners: &'a mut [usize],
+    owner_count: usize,
+    /// What the record holds: allocations, never pinned records.
+    sources: &'a mut [usize],
+    source_count: usize,
+}
+
+/// A pinned range would lie in user mappings of more allocations, or hold more, than [`PinnedSources`] has room for.
+/// `nv_rs_rmapi_os_lock_user_pages` refuses it with NV_ERR_INSUFFICIENT_RESOURCES (0x1a, "Ran out of a critical
+/// resource, other than memory", nvstatuscodes.h:55 in 580.178.04 and 620.73.04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedSourcesFull;
+
+impl<'a> PinnedSources<'a> {
+    /// The sets `owners[..owner_count]` and `sources[..source_count]` as earlier calls left them (both empty at
+    /// first). `None` if a count exceeds its storage.
+    pub fn new(
+        owners: &'a mut [usize],
+        owner_count: usize,
+        sources: &'a mut [usize],
+        source_count: usize,
+    ) -> Option<Self> {
+        if owner_count > owners.len() || source_count > sources.len() {
+            return None;
+        }
+        Some(Self {
+            owners,
+            owner_count,
+            sources,
+            source_count,
+        })
+    }
+
+    /// One user area of the range, which maps the allocation `owner`. `held`: what a record pinned through the area
+    /// holds for it, `[owner]` for an allocation, or the allocations a pinned record holds for a mapping of that
+    /// record. An owner already seen adds nothing.
+    pub fn add_area(&mut self, owner: usize, held: &[usize]) -> Result<(), PinnedSourcesFull> {
+        if !sorted_insert(self.owners, &mut self.owner_count, owner)? {
+            return Ok(());
+        }
+        for &source in held {
+            sorted_insert(self.sources, &mut self.source_count, source)?;
+        }
+        Ok(())
+    }
+
+    /// How many allocations the range lies in user mappings of.
+    pub fn owner_count(&self) -> usize {
+        self.owner_count
+    }
+
+    /// What the record holds, each allocation once.
+    pub fn sources(&self) -> &[usize] {
+        &self.sources[..self.source_count]
+    }
+}
+
+/// Inserts `value` into the sorted set `set[..*len]`: `Ok(true)` if it was added, `Ok(false)` if it was there already.
+fn sorted_insert(
+    set: &mut [usize],
+    len: &mut usize,
+    value: usize,
+) -> Result<bool, PinnedSourcesFull> {
+    let position = match set[..*len].binary_search(&value) {
+        Ok(_) => return Ok(false),
+        Err(position) => position,
+    };
+    if *len == set.len() {
+        return Err(PinnedSourcesFull);
+    }
+    let mut index = *len;
+    while index > position {
+        // `black_box` keeps LLVM from turning the shift into a `memmove` call (tools/check_kernel_module.py).
+        set[index] = core::hint::black_box(set[index - 1]);
+        index -= 1;
+    }
+    set[position] = value;
+    *len += 1;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod pinned_range_tests {
     use super::*;
@@ -1484,6 +1589,124 @@ mod pinned_range_tests {
         assert_eq!(PinnedRangeCache::Uncached.memory_type(), Some(1));
         assert_eq!(PinnedRangeCache::WriteCombined.memory_type(), Some(2));
         assert_eq!(PinnedRangeCache::Mixed.memory_type(), None);
+    }
+}
+
+#[cfg(test)]
+mod pinned_sources_tests {
+    use super::*;
+    extern crate std;
+    use std::vec::Vec;
+
+    /// What `nv_rs_rmapi_pin_scan` gathers for a range over `areas`, each (the allocation the area maps, what a record
+    /// pinned through it holds), with one `nv_rs_pinned_sources_add` call per area as the C side makes them: a new
+    /// [`PinnedSources`] over the same storage each time. Room for `ROOM` allocations in each set. Returns the sources
+    /// storage, how many it holds and how many allocations the range lies in mappings of.
+    fn gather<const ROOM: usize>(
+        areas: &[(usize, &[usize])],
+    ) -> Result<([usize; ROOM], usize, usize), PinnedSourcesFull> {
+        let (mut owners, mut sources) = ([0usize; ROOM], [0usize; ROOM]);
+        let (mut owner_count, mut source_count) = (0, 0);
+        for &(owner, held) in areas {
+            let mut set =
+                PinnedSources::new(&mut owners, owner_count, &mut sources, source_count).unwrap();
+            set.add_area(owner, held)?;
+            owner_count = set.owner_count();
+            source_count = set.sources().len();
+        }
+        Ok((sources, source_count, owner_count))
+    }
+
+    /// CodeRabbit on #388: an allocation whose user mapping was split in two areas (mprotect of half of it), pinned
+    /// across both, is held once; a user mapping of that record split the same way and pinned across both areas again
+    /// holds it once, at any depth. Counting every area held it 2, 4, ... 2^depth times.
+    #[test]
+    fn split_mapping_pinned_twice_holds_each_allocation_once() {
+        const A: usize = 0xffff_8880_0001_0000;
+        let (sources, count, owners) = gather::<4>(&[(A, &[A]), (A, &[A])]).unwrap();
+        assert_eq!((&sources[..count], owners), (&[A][..], 1));
+        // each level: a record pinned through two areas of a mapping of the record before it
+        let mut held = [A];
+        for depth in 1..=40usize {
+            let record = 0xffff_8880_1000_0000 + depth * 0x1000;
+            let (sources, count, owners) =
+                gather::<4>(&[(record, &held[..]), (record, &held[..])]).unwrap();
+            assert_eq!((&sources[..count], owners), (&[A][..], 1), "depth {depth}");
+            held = [sources[0]];
+        }
+    }
+
+    /// Two records holding the same allocation, mapped side by side, and the allocation's own mapping between their
+    /// areas: each allocation once, whatever the order of the areas.
+    #[test]
+    fn allocation_reached_through_several_mappings_is_held_once() {
+        const A: usize = 0x1000;
+        const B: usize = 0x2000;
+        const C: usize = 0x3000;
+        const R1: usize = 0x10_0000;
+        const R2: usize = 0x20_0000;
+        let (sources, count, owners) = gather::<8>(&[
+            (R1, &[A, C]),
+            (B, &[B]),
+            (R2, &[C, A, B]),
+            (A, &[A]),
+            (R1, &[A, C]),
+            (B, &[B]),
+        ])
+        .unwrap();
+        // sorted, each once; four allocations mapped (A, B, R1, R2)
+        assert_eq!((&sources[..count], owners), (&[A, B, C][..], 4));
+    }
+
+    /// A record pinned through anonymous memory holds nothing; a range pinned through a mapping of it holds nothing
+    /// either, as before.
+    #[test]
+    fn mapping_of_record_holding_nothing_adds_nothing() {
+        let (_, count, owners) = gather::<4>(&[(0x10_0000, &[]), (0x10_0000, &[])]).unwrap();
+        assert_eq!((count, owners), (0, 1));
+    }
+
+    /// The bound: a range that would hold more allocations than there is room for, or lies in mappings of more
+    /// allocations than that, is refused; one that fills the room exactly is not, and an allocation already held
+    /// still fits a full set.
+    #[test]
+    fn range_past_the_bound_is_refused() {
+        let four: [(usize, &[usize]); 4] = [
+            (0x1000, &[0x1000]),
+            (0x2000, &[0x2000]),
+            (0x3000, &[0x3000]),
+            (0x4000, &[0x4000]),
+        ];
+        let (sources, count, _) = gather::<4>(&four).unwrap();
+        assert_eq!(&sources[..count], &[0x1000, 0x2000, 0x3000, 0x4000]);
+        let mut again: Vec<(usize, &[usize])> = four.to_vec();
+        again.push((0x2000, &[0x2000]));
+        assert!(gather::<4>(&again).is_ok());
+        again.push((0x5000, &[0x5000]));
+        assert_eq!(gather::<4>(&again), Err(PinnedSourcesFull));
+        // one record holding more than the room
+        assert_eq!(
+            gather::<4>(&[(0x10_0000, &[1, 2, 3, 4, 5])]),
+            Err(PinnedSourcesFull)
+        );
+        // mappings of more records than the room, all holding the same allocation
+        let records: [(usize, &[usize]); 5] = [
+            (0x10_0000, &[0x1000]),
+            (0x20_0000, &[0x1000]),
+            (0x30_0000, &[0x1000]),
+            (0x40_0000, &[0x1000]),
+            (0x50_0000, &[0x1000]),
+        ];
+        assert!(gather::<4>(&records[..4]).is_ok());
+        assert_eq!(gather::<4>(&records), Err(PinnedSourcesFull));
+    }
+
+    #[test]
+    fn counts_past_the_storage_are_rejected() {
+        let (mut owners, mut sources) = ([0usize; 2], [0usize; 2]);
+        assert!(PinnedSources::new(&mut owners, 3, &mut sources, 0).is_none());
+        assert!(PinnedSources::new(&mut owners, 0, &mut sources, 3).is_none());
+        assert!(PinnedSources::new(&mut owners, 2, &mut sources, 2).is_some());
     }
 }
 
