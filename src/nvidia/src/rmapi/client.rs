@@ -80,7 +80,7 @@ pub const IMPLEMENTED: [u32; 20] = [
     CMD_SET_INHERITED_SHARE_POLICY,
 ];
 
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 /// Strings the original returns for 0x13e and 0x101 (read from its replies under emulation).
 /// A driver that presents the 580.178.04 interface has to report this identity: the
@@ -96,46 +96,395 @@ pub const VERSION_Z: &[u8] = b"rel/gpu_drv/r580/r582_73-627\0";
 pub const TITLE_Z: &[u8] = b"Private r582_73 rel/gpu_drv/r580/r582_73-627 unknown\0";
 
 const MAX_DRIVER_VERSION_LEN: usize = 63;
-static DRIVER_VERSION_OVERRIDE: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
-static DRIVER_VERSION_OVERRIDE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` when `version` is a non-empty ASCII version string of digits and dots
+/// (e.g. `"620.73.04"`, `"580.178.04"`, `"570.124.06"`), starting and ending with a digit
+/// and without consecutive dots, within the 63-byte wire field limit.
+pub fn is_valid_version_bytes(version: &[u8]) -> bool {
+    if version.is_empty() || version.len() > MAX_DRIVER_VERSION_LEN {
+        return false;
+    }
+    if !version[0].is_ascii_digit() || !version[version.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &b in version {
+        if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+        } else if b.is_ascii_digit() {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates a NUL-terminated 64-byte version string field (`NV_ESC_CHECK_VERSION_STR`)
+/// and returns its byte length excluding the NUL terminator.
+pub fn parse_cstr_version(field: &[u8; 64]) -> Option<usize> {
+    let len = field.iter().position(|&b| b == 0)?;
+    is_valid_version_bytes(&field[..len]).then_some(len)
+}
+
+/// Thread-safe driver version configuration and auto-negotiation policy store.
+///
+/// Uses a writer spinlock (`write_lock`) paired with an even/odd seqlock (`seq`) so
+/// readers (`copy_version`, `copy_configured`) and writers (`set_override`,
+/// `set_configured`) observe a complete, tear-free `(bytes, len)` snapshot in unit tests.
+/// In kernel builds (`nvidia_rs.ko`, `nv_rs_edu_test.ko`), every read/write of
+/// `GLOBAL_VERSION_STORE` is additionally serialized by the leaf `nv_rs_version_lock`
+/// mutex (`kernel-open/nvidia/rmapi_node.c`) so a preempted writer cannot livelock a
+/// same-CPU reader under `CONFIG_PREEMPT` / `PREEMPT_RT`.
+pub struct VersionStore {
+    seq: AtomicUsize,
+    write_lock: AtomicBool,
+    configured_buf: [AtomicU8; 64],
+    configured_len: AtomicUsize,
+    override_buf: [AtomicU8; 64],
+    override_len: AtomicUsize,
+    auto_mode: AtomicBool,
+    strict_check: AtomicBool,
+}
+
+impl Default for VersionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VersionStore {
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicUsize::new(0),
+            write_lock: AtomicBool::new(false),
+            configured_buf: [const { AtomicU8::new(0) }; 64],
+            configured_len: AtomicUsize::new(0),
+            override_buf: [const { AtomicU8::new(0) }; 64],
+            override_len: AtomicUsize::new(0),
+            auto_mode: AtomicBool::new(false),
+            strict_check: AtomicBool::new(false),
+        }
+    }
+
+    fn write_slot(&self, buf: &[AtomicU8; 64], len_atom: &AtomicUsize, version: &[u8]) {
+        while self
+            .write_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let mut len = 0usize;
+        for &b in version.iter().take(MAX_DRIVER_VERSION_LEN) {
+            if b == 0 {
+                break;
+            }
+            len += 1;
+        }
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let mut i = 0usize;
+        while i < len {
+            buf[i].store(version[i], Ordering::Relaxed);
+            i += 1;
+        }
+        buf[len].store(0, Ordering::Relaxed);
+        len_atom.store(len, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        self.write_lock.store(false, Ordering::Release);
+    }
+
+    fn copy_slot(&self, buf: &[AtomicU8; 64], len_atom: &AtomicUsize, out: &mut [u8; 64]) -> usize {
+        let mut tmp = [0u8; 64];
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let len = len_atom.load(Ordering::Relaxed).min(MAX_DRIVER_VERSION_LEN);
+            let mut i = 0usize;
+            while i < len {
+                tmp[i] = buf[i].load(Ordering::Relaxed);
+                i += 1;
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                if len == 0 {
+                    let mut j = 0usize;
+                    while j < DRIVER_VERSION.len() {
+                        out[j] = core::hint::black_box(DRIVER_VERSION[j]);
+                        j += 1;
+                    }
+                    out[DRIVER_VERSION.len()] = 0;
+                    return DRIVER_VERSION.len();
+                }
+                let mut j = 0usize;
+                while j < len {
+                    out[j] = core::hint::black_box(tmp[j]);
+                    j += 1;
+                }
+                out[len] = 0;
+                return len;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Sets the configured driver version (module-init `driver_version=` or `auto`
+    /// default derived from `gsp_abi`) used for GSP firmware selection.
+    pub fn set_configured(&self, version: &[u8]) {
+        self.write_slot(&self.configured_buf, &self.configured_len, version);
+    }
+
+    /// Copies the configured driver version string (with trailing NUL) into `out` and
+    /// returns its byte length excluding the NUL terminator.
+    pub fn copy_configured(&self, out: &mut [u8; 64]) -> usize {
+        self.copy_slot(&self.configured_buf, &self.configured_len, out)
+    }
+
+    pub fn set_override(&self, version: &[u8]) {
+        self.write_slot(&self.override_buf, &self.override_len, version);
+    }
+
+    pub fn copy_version(&self, out: &mut [u8; 64]) -> usize {
+        self.copy_slot(&self.override_buf, &self.override_len, out)
+    }
+
+    pub fn set_auto_mode(&self, auto: bool) {
+        self.auto_mode.store(auto, Ordering::Release);
+    }
+
+    pub fn is_auto_mode(&self) -> bool {
+        self.auto_mode.load(Ordering::Acquire)
+    }
+
+    pub fn set_strict_check(&self, strict: bool) {
+        self.strict_check.store(strict, Ordering::Release);
+    }
+
+    pub fn is_strict_check(&self) -> bool {
+        self.strict_check.load(Ordering::Acquire)
+    }
+
+    fn copy_effective_with_strict(
+        &self,
+        out: &mut [u8; 64],
+        negotiated: Option<&[u8]>,
+        strict: bool,
+    ) -> usize {
+        if !strict {
+            if let Some(neg) = negotiated {
+                let len = neg
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(neg.len())
+                    .min(MAX_DRIVER_VERSION_LEN);
+                if len > 0 {
+                    let mut i = 0usize;
+                    while i < len {
+                        out[i] = core::hint::black_box(neg[i]);
+                        i += 1;
+                    }
+                    out[len] = 0;
+                    return len;
+                }
+            }
+        }
+        self.copy_version(out)
+    }
+
+    /// Copies `negotiated` (if present and non-empty when not in strict mode) or falls
+    /// back to [`Self::copy_version`]. Returns the byte length excluding NUL.
+    pub fn copy_effective(&self, out: &mut [u8; 64], negotiated: Option<&[u8]>) -> usize {
+        self.copy_effective_with_strict(out, negotiated, self.is_strict_check())
+    }
+
+    fn rewrite_mismatch_reply(version_string: &mut [u8; 64], active_ver: &[u8]) {
+        version_string[63] = 0;
+        for byte in version_string.iter_mut() {
+            if *byte == 0 {
+                break;
+            }
+            if *byte < 0x20 || *byte == 0x7f {
+                *byte = b'?';
+            }
+        }
+        let mut i = 0usize;
+        while i < active_ver.len() {
+            version_string[i] = core::hint::black_box(active_ver[i]);
+            i += 1;
+        }
+        version_string[active_ver.len()] = 0;
+    }
+
+    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) against `bytes`.
+    ///
+    /// `record_negotiated` stores the per-file negotiated version before any global
+    /// auto-mode fallback update or reply encoding occurs; returning `false` aborts
+    /// the request with `-ENOMEM` (`-12`) leaving both the global fallback and
+    /// `bytes` unchanged.
+    pub fn perform_version_check(
+        &self,
+        bytes: &mut [u8],
+        per_file_negotiated: Option<&[u8]>,
+        record_negotiated: impl FnOnce(&[u8]) -> bool,
+    ) -> i32 {
+        let Ok(mut request) = <nv_rs_abi::RmApiVersion as nv_rs_abi::Wire>::decode(bytes) else {
+            return -22; // EINVAL
+        };
+        request.reply = 1;
+        let exact = request.cmd == 0;
+        let relaxed = request.cmd == u32::from(b'1');
+        let query = request.cmd == u32::from(b'2');
+        let strict = self.is_strict_check();
+        let mut ver_buf = [0u8; 64];
+        let ver_len = self.copy_effective_with_strict(&mut ver_buf, per_file_negotiated, strict);
+        let active_ver = &ver_buf[..ver_len];
+
+        if query {
+            let mut i = 0usize;
+            while i < ver_len {
+                request.version_string[i] = core::hint::black_box(active_ver[i]);
+                i += 1;
+            }
+            request.version_string[ver_len] = 0;
+            if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
+                return -22;
+            }
+            return 0;
+        }
+
+        if !strict && (exact || relaxed) {
+            if let Some(in_len) = parse_cstr_version(&request.version_string) {
+                let mut neg = [0u8; 64];
+                let mut i = 0usize;
+                while i < in_len {
+                    neg[i] = core::hint::black_box(request.version_string[i]);
+                    i += 1;
+                }
+                let neg_slice = &neg[..in_len];
+                if !record_negotiated(neg_slice) {
+                    return -12; // ENOMEM
+                }
+                if self.is_auto_mode() {
+                    self.set_override(neg_slice);
+                }
+                if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
+                    return -22;
+                }
+                return 0;
+            }
+            let matches_cstr = |expected: &[u8]| -> bool {
+                let mut idx = 0usize;
+                while idx < expected.len() {
+                    if request.version_string[idx] != expected[idx] {
+                        return false;
+                    }
+                    idx += 1;
+                }
+                request.version_string[expected.len()] == 0
+            };
+            let mut echoed_match = matches_cstr(active_ver);
+            if !echoed_match && !self.is_auto_mode() {
+                let mut cfg_buf = [0u8; 64];
+                let cfg_len = self.copy_configured(&mut cfg_buf);
+                echoed_match = matches_cstr(&cfg_buf[..cfg_len]);
+            }
+            if echoed_match {
+                if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
+                    return -22;
+                }
+                return 0;
+            }
+            Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
+            if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
+                return -22;
+            }
+            return -22;
+        }
+
+        let mut matched = false;
+        // Stock NVIDIA `RmPerformVersionCheck` semantics (used when `strict_version_check=1`):
+        // - `cmd == 0` (`NV_RM_API_VERSION_CMD_STRICT`): exact full-string match through `\0`.
+        // - `cmd == '1'` (`NV_RM_API_VERSION_CMD_RELAXED`): major-version prefix match up to the
+        //   first `'.'` (so e.g. `580.999.99` matches `580.178.04` while `570.178.04` fails).
+        // - `cmd == '2'` (`NV_RM_API_VERSION_CMD_QUERY`): handled above, returns active version.
+        for (i, &expected) in active_ver.iter().chain(core::iter::once(&0)).enumerate() {
+            let actual = request.version_string[i];
+            if actual != expected {
+                break;
+            }
+            if expected == 0 || (relaxed && expected == b'.') {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
+        }
+        if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
+            return -22;
+        }
+        if matched {
+            0
+        } else {
+            -22
+        }
+    }
+}
+
+static GLOBAL_VERSION_STORE: VersionStore = VersionStore::new();
+
+pub fn global_version_store() -> &'static VersionStore {
+    &GLOBAL_VERSION_STORE
+}
+
+/// Sets the module-configured driver version string (from `driver_version=` or `gsp_abi`
+/// auto default), kept separate from runtime `0xd2` userspace negotiations.
+pub fn set_configured_driver_version(version: &[u8]) {
+    GLOBAL_VERSION_STORE.set_configured(version);
+}
+
+/// Copies the module-configured driver version string (with trailing NUL) into `out` and
+/// returns its byte length excluding the NUL terminator.
+pub fn copy_configured_driver_version(out: &mut [u8; 64]) -> usize {
+    GLOBAL_VERSION_STORE.copy_configured(out)
+}
 
 /// Sets an optional runtime override for the reported driver version string (e.g.
 /// `driver_version=580.196.07` for hosts running newer 580.x userspace). Pass an empty
 /// slice to revert to the default `580.178.04`.
 pub fn set_driver_version_override(version: &[u8]) {
-    let mut len = 0usize;
-    for &b in version.iter().take(MAX_DRIVER_VERSION_LEN) {
-        if b == 0 {
-            break;
-        }
-        DRIVER_VERSION_OVERRIDE[len].store(b, Ordering::Relaxed);
-        len += 1;
-    }
-    DRIVER_VERSION_OVERRIDE[len].store(0, Ordering::Relaxed);
-    DRIVER_VERSION_OVERRIDE_LEN.store(len, Ordering::Release);
+    GLOBAL_VERSION_STORE.set_override(version);
 }
 
 /// Copies the active driver version string (with trailing NUL) into `out` and returns
 /// its byte length excluding the NUL terminator.
 pub fn copy_driver_version(out: &mut [u8; 64]) -> usize {
-    let len = DRIVER_VERSION_OVERRIDE_LEN.load(Ordering::Acquire);
-    if len == 0 {
-        let mut i = 0usize;
-        while i < DRIVER_VERSION.len() {
-            out[i] = core::hint::black_box(DRIVER_VERSION[i]);
-            i += 1;
-        }
-        out[DRIVER_VERSION.len()] = 0;
-        return DRIVER_VERSION.len();
-    }
-    let clamped = len.min(MAX_DRIVER_VERSION_LEN);
-    let mut i = 0usize;
-    while i < clamped {
-        out[i] = core::hint::black_box(DRIVER_VERSION_OVERRIDE[i].load(Ordering::Relaxed));
-        i += 1;
-    }
-    out[clamped] = 0;
-    clamped
+    GLOBAL_VERSION_STORE.copy_version(out)
+}
+
+pub fn set_strict_version_check(strict: bool) {
+    GLOBAL_VERSION_STORE.set_strict_check(strict);
+}
+
+pub fn strict_version_check() -> bool {
+    GLOBAL_VERSION_STORE.is_strict_check()
+}
+
+pub fn set_auto_driver_version(auto: bool) {
+    GLOBAL_VERSION_STORE.set_auto_mode(auto);
+}
+
+pub fn is_auto_driver_version() -> bool {
+    GLOBAL_VERSION_STORE.is_auto_mode()
 }
 
 /// One entry of the GPU manager's probed table (`gpumgr+0x48`, 0x48 bytes each, 32 slots).
@@ -270,6 +619,9 @@ pub trait SystemView {
 /// 0x21b `NV0000_CTRL_CMD_GPU_GET_PCI_INFO` (`_nv019632rm` -> `_nv031429rm`, 12 bytes):
 /// input `gpuId` (+0), outputs `domain` (+4, u32), `bus` (+8, u16), `slot` (+10, u16).
 pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let gpu_id = get(params, 0);
     let Some((domain, bus, slot)) = system.pci_info(gpu_id) else {
         return status::OBJECT_NOT_FOUND;
@@ -284,6 +636,9 @@ pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// input `gpuId` (+0), outputs `drainState` (+4, u32) and `flags` (+8, u32) from the probed
 /// GPU table (`gpumgr+0x48`, +0x59 / +0x5a). Returns `OBJECT_NOT_FOUND` (0x57) for an unknown id.
 pub fn query_drain_state<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let gpu_id = get(params, 0);
     let found = (0..MAX_GPUS)
         .map_while(|index| system.probed(index))
@@ -300,6 +655,9 @@ pub fn query_drain_state<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
 /// validates that `gpuId` (+0) is present in the non-excluded probed GPU list; returns
 /// `OK` if found or `INVALID_ARGUMENT` (0x1f) otherwise.
 pub fn wait_attach_nodes<S: SystemView>(system: &S, params: &[u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let gpu_id = get(params, 0);
     if is_listed(system, gpu_id) {
         status::OK
@@ -310,6 +668,9 @@ pub fn wait_attach_nodes<S: SystemView>(system: &S, params: &[u8]) -> NvStatus {
 
 /// 0x27b `NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE` (4 bytes): the system property +0x67.
 pub fn memop_enable<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     put(params, 0, u32::from(system.memop()));
     status::OK
 }
@@ -317,6 +678,9 @@ pub fn memop_enable<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x136 `NV0000_CTRL_CMD_SYSTEM_GET_FABRIC_STATUS` (4 bytes). Without property +0x6c the
 /// answer is 1; with it 4 when +0x6d is set, otherwise 3 or 2 by +0x6e.
 pub fn fabric_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let [manager, d, e] = system.fabric();
     let value = match (manager, d, e) {
         (false, _, _) => 1,
@@ -333,6 +697,9 @@ pub fn fabric_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// terminator pass, any other value has to be an attached GPU. Nothing is detached: on
 /// Linux a GPU leaves the attached table when its device node is closed for the last time.
 pub fn detach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let first = get(params, 0);
     if first == ATTACH_ALL_PROBED || first == INVALID_ID || find_attached(system, first).is_some() {
         status::OK
@@ -352,6 +719,9 @@ fn get(params: &[u8], offset: usize) -> u32 {
 /// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed
 /// handler; bit 3 needs IMEX channels; bit 4 the test-only-code property.
 pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let mut mask = 1;
     if system.imex_channel_count() != 0 {
         mask |= 8;
@@ -366,6 +736,9 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
 /// and a third array at 0x100 that is written only for the listed GPUs.
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 384 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let (mut listed, mut excluded) = (0, 0);
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -398,6 +771,9 @@ fn is_listed<S: SystemView>(system: &S, gpu_id: u32) -> bool {
 /// 0x215 `NV0000_CTRL_CMD_GPU_ATTACH_IDS` (132 bytes). On Linux this only validates the
 /// ids against the probed list; the adapter is initialized by opening its device node.
 pub fn attach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 * MAX_GPUS {
+        return status::INVALID_PARAM_STRUCT;
+    }
     if get(params, 0) == ATTACH_ALL_PROBED {
         return status::OK;
     }
@@ -503,6 +879,9 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
 
 /// 0x201 `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (128 bytes).
 pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 * MAX_GPUS {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let mut count = 0;
     while count < MAX_GPUS {
         let Some(gpu) = system.attached(count) else {
@@ -547,6 +926,9 @@ fn id_words<S: SystemView>(system: &S, gpu_id: u32) -> Result<[u32; 7], NvStatus
 /// 0x205 `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` (32 bytes). A GPU that is not attached is an
 /// invalid argument and leaves the block untouched.
 pub fn id_info_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 32 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     match id_words(system, get(params, 0)) {
         Ok(words) => {
             for (index, word) in words.iter().enumerate() {
@@ -561,6 +943,9 @@ pub fn id_info_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x202 `NV0000_CTRL_CMD_GPU_GET_ID_INFO` (40 bytes): the V2 answer around the unused
 /// `szName` pointer at 0x10, which is left as the caller sent it.
 pub fn id_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 40 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     match id_words(system, get(params, 0)) {
         Ok(words) => {
             put(params, 4, words[0]);
@@ -581,6 +966,9 @@ pub fn id_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// instances gets one record with both instance ids invalid. GV100 has no MIG, so only that
 /// record is produced here.
 pub fn active_device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 + 12 * MAX_GPUS {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let mut count = 0;
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -603,6 +991,9 @@ pub fn active_device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
 /// by one record per defined group. This driver defines no boost groups, so only the count
 /// is written, as the original does for an empty manager.
 pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     put(params, 0, 0);
     status::OK
 }
@@ -612,34 +1003,43 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
 /// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100).
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
+    if params.len() < 1352 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let count_a = get(params, 0) as usize;
     let count_b = get(params, 4) as usize;
     if count_a == 0 || count_a > 8 || count_b > 8 {
         return status::INVALID_ARGUMENT;
-    }
-    for byte in &mut params[72..1352] {
-        *byte = core::hint::black_box(0);
     }
     let is_attached = |id: u32| {
         (0..MAX_GPUS)
             .filter_map(|i| system.attached(i))
             .any(|g| g.gpu_id == id)
     };
+    // Validate all requested GPU IDs before clearing or mutating the output arrays so
+    // an invalid group leaves the caller's parameter block untouched.
+    for a in 0..count_a {
+        if !is_attached(get(params, 8 + 4 * a)) {
+            return status::INVALID_ARGUMENT;
+        }
+    }
+    for b in 0..count_b {
+        if !is_attached(get(params, 40 + 4 * b)) {
+            return status::INVALID_ARGUMENT;
+        }
+    }
+    for byte in &mut params[72..1352] {
+        *byte = core::hint::black_box(0);
+    }
     let effective_b = if count_b == 0 { count_a } else { count_b };
     for a in 0..count_a {
         let id_a = get(params, 8 + 4 * a);
-        if !is_attached(id_a) {
-            return status::INVALID_ARGUMENT;
-        }
         for b in 0..effective_b {
             let id_b = if count_b == 0 {
                 get(params, 8 + 4 * b)
             } else {
                 get(params, 40 + 4 * b)
             };
-            if !is_attached(id_b) {
-                return status::INVALID_ARGUMENT;
-            }
             let idx = a * 8 + b;
             if id_a == id_b {
                 put(params, 72 + 4 * idx, 0x67);
@@ -699,11 +1099,24 @@ fn put_string(params: &mut [u8], offset: usize, text: &[u8]) {
 /// 0x13e `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2` (1032 bytes). The original clears
 /// the block before filling the four 256-byte strings and the two changelist numbers.
 pub fn build_version_v2(params: &mut [u8]) -> NvStatus {
+    build_version_v2_with_version(params, &GLOBAL_VERSION_STORE, None)
+}
+
+/// [`build_version_v2`] using an explicit [`VersionStore`] and optional per-file negotiated
+/// driver version override.
+pub fn build_version_v2_with_version(
+    params: &mut [u8],
+    store: &VersionStore,
+    negotiated: Option<&[u8]>,
+) -> NvStatus {
+    if params.len() < 1032 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     for byte in params.iter_mut() {
         *byte = core::hint::black_box(0);
     }
     let mut ver = [0u8; 64];
-    let ver_len = copy_driver_version(&mut ver);
+    let ver_len = store.copy_effective(&mut ver, negotiated);
     put_string(params, 0, &ver[..ver_len]);
     put_string(params, 256, VERSION);
     put_string(params, 512, DRIVER_BRANCH);
@@ -718,13 +1131,46 @@ pub fn build_version_v2(params: &mut [u8]) -> NvStatus {
 pub struct UserWrite {
     pub address: u64,
     pub text: &'static [u8],
+    pub is_driver_version: bool,
 }
 
 /// The three string copies of 0x101. Each `text` ends with its terminator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserWrites {
     pub writes: [UserWrite; 3],
     pub count: usize,
+    pub driver_version: [u8; 64],
+    pub driver_version_len: usize,
+}
+
+impl UserWrites {
+    pub const fn new() -> Self {
+        Self {
+            writes: [UserWrite {
+                address: 0,
+                text: &[],
+                is_driver_version: false,
+            }; 3],
+            count: 0,
+            driver_version: [0; 64],
+            driver_version_len: 0,
+        }
+    }
+
+    pub fn text(&self, index: usize) -> &[u8] {
+        if self.writes[index].is_driver_version && self.driver_version_len != 0 {
+            let len = self.driver_version_len.min(MAX_DRIVER_VERSION_LEN);
+            &self.driver_version[..=len]
+        } else {
+            self.writes[index].text
+        }
+    }
+}
+
+impl Default for UserWrites {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// 0x101 `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION` (40 bytes, deprecated): `sizeOfStrings`,
@@ -733,28 +1179,61 @@ pub struct UserWrites {
 /// smaller `sizeOfStrings` is INVALID_PARAM_STRUCT and nothing is written. Otherwise the
 /// three strings are copied and the changelist numbers stored.
 pub fn build_version(params: &mut [u8], writes: &mut UserWrites) -> NvStatus {
+    build_version_with_version(params, writes, &GLOBAL_VERSION_STORE, None)
+}
+
+/// [`build_version`] using an explicit [`VersionStore`] and optional per-file negotiated
+/// driver version override.
+pub fn build_version_with_version(
+    params: &mut [u8],
+    writes: &mut UserWrites,
+    store: &VersionStore,
+    negotiated: Option<&[u8]>,
+) -> NvStatus {
     writes.count = 0;
+    writes.driver_version_len = 0;
+    if params.len() < 40 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mut ver = [0u8; 64];
+    let ver_len = store.copy_effective(&mut ver, negotiated);
+    let mut i = 0usize;
+    while i < ver_len {
+        writes.driver_version[i] = core::hint::black_box(ver[i]);
+        i += 1;
+    }
+    writes.driver_version[ver_len] = 0;
+    writes.driver_version_len = ver_len;
     let texts = [DRIVER_VERSION_Z, VERSION_Z, TITLE_Z];
-    let required = TITLE_Z
-        .len()
-        .max(VERSION_Z.len())
-        .max(DRIVER_VERSION_Z.len());
+    let required = TITLE_Z.len().max(VERSION_Z.len()).max(ver_len + 1);
     let mut addresses = [0u64; 3];
     for (index, address) in addresses.iter_mut().enumerate() {
         let field = 8 + 8 * index;
         *address = u64::from_le_bytes(params[field..field + 8].try_into().unwrap());
     }
     if addresses.contains(&0) {
-        put(params, 0, required as u32);
+        writes.driver_version_len = 0;
+        // In permissive mode (`!strict_check`), any caller (auto-mode or fixed-permissive,
+        // whether unnegotiated or already negotiated) may later negotiate or renegotiate a
+        // longer (up to 63-byte + NUL) version before its write call. Report the 64-byte
+        // upper bound so callers allocate enough space across renegotiations.
+        let query_size = if !store.is_strict_check() {
+            required.max(MAX_DRIVER_VERSION_LEN + 1)
+        } else {
+            required
+        };
+        put(params, 0, query_size as u32);
         return status::OK;
     }
     if (get(params, 0) as usize) < required {
+        writes.driver_version_len = 0;
         return status::INVALID_PARAM_STRUCT;
     }
     for (index, text) in texts.into_iter().enumerate() {
         writes.writes[index] = UserWrite {
             address: addresses[index],
             text,
+            is_driver_version: index == 0,
         };
     }
     writes.count = 3;
@@ -851,6 +1330,9 @@ impl ShareList {
         params: &[u8],
         client_exists: impl Fn(u32) -> bool,
     ) -> NvStatus {
+        if params.len() < 12 {
+            return status::INVALID_PARAM_STRUCT;
+        }
         let policy = SharePolicy::decode(params);
         if policy.kind >= SHARE_TYPE_MAX {
             return status::INVALID_ARGUMENT;
@@ -979,7 +1461,22 @@ pub(crate) mod tests {
         put(&mut query, 0, 4);
         put(&mut query, 32, 0);
         assert_eq!(build_version(&mut query, &mut writes), status::OK);
-        assert_eq!((get(&query, 0), get(&query, 32), writes.count), (53, 0, 0));
+        assert_eq!((get(&query, 0), get(&query, 32), writes.count), (64, 0, 0));
+
+        let strict = VersionStore::new();
+        strict.set_strict_check(true);
+        let mut strict_query = block;
+        strict_query[16..24].fill(0);
+        put(&mut strict_query, 0, 4);
+        put(&mut strict_query, 32, 0);
+        assert_eq!(
+            build_version_with_version(&mut strict_query, &mut writes, &strict, None),
+            status::OK
+        );
+        assert_eq!(
+            (get(&strict_query, 0), get(&strict_query, 32), writes.count),
+            (53, 0, 0)
+        );
     }
     #[test]
     fn share_policy_statuses() {
@@ -1164,5 +1661,426 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 8), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+    }
+
+    #[test]
+    fn short_param_buffers_return_invalid_param_struct() {
+        let mut short = [0u8; 3];
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            get_pci_info(&ONE, &mut [0u8; 11]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            query_drain_state(&ONE, &mut [0u8; 11]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            wait_attach_nodes(&ONE, &short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(memop_enable(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            fabric_status(&ONE, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(detach_ids(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(features(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            probed_ids(&ONE, &mut [0u8; 383]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            attach_ids(&ONE, &mut [0u8; 127]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            attached_ids(&ONE, &mut [0u8; 127]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            id_info_v2(&ONE, &mut [0u8; 31]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(id_info(&ONE, &mut [0u8; 39]), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            active_device_ids(&ONE, &mut [0u8; 387]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(boost_group_info(&mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(
+            p2p_caps_matrix(&ONE, &mut [0u8; 1351]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            build_version_v2(&mut [0u8; 1031]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            build_version(&mut [0u8; 39], &mut writes),
+            status::INVALID_PARAM_STRUCT
+        );
+        let mut shares = ShareList::new();
+        assert_eq!(
+            shares.set_inherited(1, &[0u8; 11], |_| true),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    #[test]
+    fn p2p_caps_matrix_leaves_output_untouched_on_invalid_gpu_id() {
+        struct OneAttached;
+        impl SystemView for OneAttached {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i == 0).then_some(AttachedGpu {
+                    gpu_id: 0x0100,
+                    gpu_instance: 0,
+                    device_instance: 0,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+        }
+        let mut mat = [0xa5u8; 1352];
+        put(&mut mat, 0, 1);
+        put(&mut mat, 4, 2);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 40, 0x0100);
+        put(&mut mat, 44, 0x9999); // unattached GPU in grpB
+        assert_eq!(
+            p2p_caps_matrix(&OneAttached, &mut mat),
+            status::INVALID_ARGUMENT
+        );
+        assert!(
+            mat[72..1352].iter().all(|&b| b == 0xa5),
+            "failed p2p_caps_matrix must not clobber output arrays"
+        );
+    }
+
+    fn make_version_ioctl(cmd: u32, text: &[u8]) -> [u8; 72] {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        let mut version_string = [0u8; 64];
+        let copy_len = text.len().min(64);
+        version_string[..copy_len].copy_from_slice(&text[..copy_len]);
+        let req = RmApiVersion {
+            cmd,
+            reply: 0,
+            version_string,
+        };
+        let mut buf = [0u8; 72];
+        req.encode(&mut buf).unwrap();
+        buf
+    }
+
+    fn read_cstr(bytes: &[u8]) -> &[u8] {
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        &bytes[..len]
+    }
+
+    #[test]
+    fn version_validation_accepts_valid_and_rejects_garbage() {
+        for valid in [
+            &b"620.73.04"[..],
+            b"580.178.04",
+            b"570.124.06",
+            b"550.54.14",
+            b"620.73",
+        ] {
+            assert!(is_valid_version_bytes(valid), "expected valid: {:?}", valid);
+        }
+        for invalid in [
+            &b""[..],
+            b"XXXX",
+            b"bad\x01",
+            b"580.178.04 ",
+            b".580",
+            b"580.",
+            b"580..1",
+            b"...",
+            b"v580.178.04",
+        ] {
+            assert!(
+                !is_valid_version_bytes(invalid),
+                "expected invalid: {:?}",
+                invalid
+            );
+        }
+        let unterminated = [b'5'; 64];
+        assert_eq!(parse_cstr_version(&unterminated), None);
+    }
+
+    #[test]
+    fn permissive_auto_negotiation_and_strict_mode_behave_correctly() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        let store = VersionStore::new();
+        store.set_strict_check(false);
+        store.set_auto_mode(true);
+        store.set_override(b"620.73.04");
+
+        for ver in [
+            &b"620.73.04"[..],
+            b"580.178.04",
+            b"570.124.06",
+            b"550.54.14",
+        ] {
+            for cmd in [0u32, u32::from(b'1')] {
+                let mut buf = make_version_ioctl(cmd, ver);
+                let mut recorded = [0u8; 64];
+                let mut recorded_len = 0usize;
+                let rc = store.perform_version_check(&mut buf, None, |neg| {
+                    recorded[..neg.len()].copy_from_slice(neg);
+                    recorded_len = neg.len();
+                    true
+                });
+                assert_eq!(rc, 0);
+                let dec = RmApiVersion::decode(&buf).unwrap();
+                assert_eq!(dec.reply, 1);
+                assert_eq!(read_cstr(&dec.version_string), ver);
+                assert_eq!(&recorded[..recorded_len], ver);
+
+                let mut qbuf = make_version_ioctl(u32::from(b'2'), b"");
+                assert_eq!(
+                    store.perform_version_check(&mut qbuf, Some(ver), |_| true),
+                    0
+                );
+                let qdec = RmApiVersion::decode(&qbuf).unwrap();
+                assert_eq!(qdec.reply, 1);
+                assert_eq!(read_cstr(&qdec.version_string), ver);
+
+                let mut v2 = [0u8; 1032];
+                assert_eq!(
+                    build_version_v2_with_version(&mut v2, &store, Some(ver)),
+                    status::OK
+                );
+                assert_eq!(read_cstr(&v2[..256]), ver);
+            }
+        }
+
+        for bad in [&b""[..], b"XXXX", b"bad\x01"] {
+            let mut buf = make_version_ioctl(0, bad);
+            let rc = store.perform_version_check(&mut buf, None, |_| {
+                panic!("invalid version must not negotiate");
+            });
+            assert_eq!(rc, -22);
+            let dec = RmApiVersion::decode(&buf).unwrap();
+            assert_eq!(dec.reply, 1);
+            assert_eq!(read_cstr(&dec.version_string), b"550.54.14");
+        }
+
+        let strict_store = VersionStore::new();
+        strict_store.set_strict_check(true);
+        strict_store.set_auto_mode(false);
+        strict_store.set_override(b"580.178.04");
+
+        let mut mismatch = make_version_ioctl(0, b"620.73.04");
+        assert_eq!(
+            strict_store.perform_version_check(&mut mismatch, None, |_| true),
+            -22
+        );
+        let dec = RmApiVersion::decode(&mismatch).unwrap();
+        assert_eq!(dec.reply, 1);
+        assert_eq!(read_cstr(&dec.version_string), b"580.178.04");
+
+        let mut exact_ok = make_version_ioctl(0, b"580.178.04");
+        assert_eq!(
+            strict_store.perform_version_check(&mut exact_ok, None, |_| true),
+            0
+        );
+        // Stock `NV_RM_API_VERSION_CMD_RELAXED` ('1') compares only up to the first '.',
+        // so strict mode accepts a matching major version with a different minor/patch,
+        // and rejects a mismatched major version.
+        let mut relaxed_ok = make_version_ioctl(u32::from(b'1'), b"580.999.99");
+        assert_eq!(
+            strict_store.perform_version_check(&mut relaxed_ok, None, |_| true),
+            0
+        );
+        let mut relaxed_bad = make_version_ioctl(u32::from(b'1'), b"570.178.04");
+        assert_eq!(
+            strict_store.perform_version_check(&mut relaxed_bad, None, |_| true),
+            -22
+        );
+        let rdec = RmApiVersion::decode(&relaxed_bad).unwrap();
+        assert_eq!(rdec.reply, 1);
+        assert_eq!(read_cstr(&rdec.version_string), b"580.178.04");
+
+        // Verify `UserWrite::is_driver_version` marks slot 0 explicitly without relying on
+        // constant pointer identity.
+        let mut writes = UserWrites::default();
+        let mut bver = [0u8; 40];
+        put(&mut bver, 0, 0x50);
+        for index in 0..3 {
+            bver[8 + 8 * index..16 + 8 * index]
+                .copy_from_slice(&(0x1000u64 * (index as u64 + 1)).to_le_bytes());
+        }
+        assert_eq!(
+            build_version_with_version(&mut bver, &mut writes, &store, Some(b"620.73.04")),
+            status::OK
+        );
+        assert!(writes.writes[0].is_driver_version);
+        assert!(!writes.writes[1].is_driver_version);
+        assert!(!writes.writes[2].is_driver_version);
+        assert_eq!(read_cstr(writes.text(0)), b"620.73.04");
+    }
+
+    #[test]
+    fn version_store_seqlock_snapshot_and_empty_fallback() {
+        extern crate std;
+        let store = VersionStore::new();
+        let mut buf = [0u8; 64];
+        let len = store.copy_version(&mut buf);
+        assert_eq!(&buf[..len], DRIVER_VERSION);
+
+        store.set_override(b"620.73.04");
+        let len = store.copy_version(&mut buf);
+        assert_eq!(&buf[..len], b"620.73.04");
+
+        // Clearing the override restores the stock fallback.
+        store.set_override(b"");
+        let len = store.copy_version(&mut buf);
+        assert_eq!(&buf[..len], DRIVER_VERSION);
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..2000 {
+                    let v = match i % 3 {
+                        0 => &b"580.178.04"[..],
+                        1 => b"620.73.04",
+                        _ => b"",
+                    };
+                    store.set_override(v);
+                }
+            });
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let mut out = [0u8; 64];
+                    for _ in 0..4000 {
+                        let n = store.copy_version(&mut out);
+                        assert_eq!(out[n], 0);
+                        let got = &out[..n];
+                        assert!(
+                            got == b"580.178.04" || got == b"620.73.04",
+                            "torn version observed: {:?}",
+                            got
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn configured_version_is_isolated_from_negotiated_overrides() {
+        let store = VersionStore::new();
+        let mut buf = [0u8; 64];
+        let n = store.copy_configured(&mut buf);
+        assert_eq!(&buf[..n], DRIVER_VERSION);
+
+        // Auto mode configured with 620.73.04; userspace 0xd2 negotiates 580.196.07.
+        store.set_strict_check(false);
+        store.set_auto_mode(true);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"620.73.04");
+
+        let mut req = make_version_ioctl(0, b"580.196.07");
+        assert_eq!(store.perform_version_check(&mut req, None, |_| true), 0);
+        let n = store.copy_version(&mut buf);
+        assert_eq!(&buf[..n], b"580.196.07");
+        let n = store.copy_configured(&mut buf);
+        assert_eq!(&buf[..n], b"620.73.04");
+
+        // Direct set_override also leaves configured untouched.
+        store.set_override(b"570.124.06");
+        let n = store.copy_version(&mut buf);
+        assert_eq!(&buf[..n], b"570.124.06");
+        let n = store.copy_configured(&mut buf);
+        assert_eq!(&buf[..n], b"620.73.04");
+
+        // Explicit configured version (e.g. driver_version=580.196.07) is preserved.
+        store.set_configured(b"580.196.07");
+        let n = store.copy_configured(&mut buf);
+        assert_eq!(&buf[..n], b"580.196.07");
+    }
+
+    #[test]
+    fn mismatch_reply_sanitizes_control_bytes_past_active_version() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        for strict in [false, true] {
+            let store = VersionStore::new();
+            store.set_strict_check(strict);
+            store.set_auto_mode(false);
+            store.set_override(b"580.178.04");
+            let mut input = [0u8; 64];
+            input[..23].copy_from_slice(b"bad_version_01234567\x01ab");
+            let mut buf = [0u8; 72];
+            RmApiVersion {
+                cmd: 0,
+                reply: 0,
+                version_string: input,
+            }
+            .encode(&mut buf)
+            .unwrap();
+            assert_eq!(store.perform_version_check(&mut buf, None, |_| true), -22);
+            let dec = RmApiVersion::decode(&buf).unwrap();
+            assert_eq!(read_cstr(&dec.version_string), b"580.178.04");
+            // Control byte 0x01 at index 20 (past active_ver NUL at 10) must be sanitized to '?'.
+            assert_eq!(dec.version_string[20], b'?');
+        }
+    }
+
+    #[test]
+    fn permissive_accepts_exact_echo_of_custom_configured_version() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        let store = VersionStore::new();
+        store.set_strict_check(false);
+        store.set_auto_mode(false);
+        store.set_configured(b"580.178.04-custom");
+        store.set_override(b"580.178.04-custom");
+
+        // Exact echo of the non-grammar configured version succeeds without recording.
+        let mut req = make_version_ioctl(0, b"580.178.04-custom");
+        let mut recorded = false;
+        assert_eq!(
+            store.perform_version_check(&mut req, None, |_| {
+                recorded = true;
+                true
+            }),
+            0
+        );
+        assert!(!recorded);
+        let dec = RmApiVersion::decode(&req).unwrap();
+        assert_eq!(dec.reply, 1);
+        assert_eq!(read_cstr(&dec.version_string), b"580.178.04-custom");
+
+        // Exact echo of the configured custom version still succeeds even after the
+        // file has already negotiated a numeric version, leaving the per-file record intact.
+        let mut req_after_neg = make_version_ioctl(0, b"580.178.04-custom");
+        let mut recorded_after_neg = false;
+        assert_eq!(
+            store.perform_version_check(&mut req_after_neg, Some(b"580.999.99"), |_| {
+                recorded_after_neg = true;
+                true
+            }),
+            0
+        );
+        assert!(!recorded_after_neg);
+        let dec_after = RmApiVersion::decode(&req_after_neg).unwrap();
+        assert_eq!(dec_after.reply, 1);
+        assert_eq!(read_cstr(&dec_after.version_string), b"580.178.04-custom");
+
+        // Malformed non-matching string still returns -EINVAL.
+        let mut bad = make_version_ioctl(0, b"580.178.04-other");
+        assert_eq!(
+            store.perform_version_check(&mut bad, Some(b"580.999.99"), |_| true),
+            -22
+        );
     }
 }

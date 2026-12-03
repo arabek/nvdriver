@@ -256,13 +256,21 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
 }
 
 /// Static synthetic descriptors for controls handled outside the 580 class export table
-/// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
+/// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
-    class: 0,
+    class: CLIENT_CLASS_ID,
     id: 0x0000_3d0f,
     flags: 0x48,
     access_right: 0,
     param_size: 4,
+    handler: 0,
+};
+const SYNTH_CMD_2080_0802: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_0802,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
     handler: 0,
 };
 const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
@@ -287,6 +295,7 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     }
     match cmd {
         0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
+        0x2080_0802 => Some(&SYNTH_CMD_2080_0802),
         0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
         _ => None,
     }
@@ -336,6 +345,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
+    pub fn client_pid(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].map(|client| client.pid)
+    }
+    /// Whether `caller` came through the file that allocated `handle`.
+    pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
+        self.client_owner(handle) == Some(caller.owner)
+    }
+    /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
+    /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
+    /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the
+    /// source object when this table holds it; without it only the client-level rules apply.
+    fn may_share_from(&self, caller: &Caller, src_client: u32, src: Option<&Resource>) -> bool {
+        let src_pid = self.client_pid(src_client).unwrap_or(0);
+        self.client_owned_by(src_client, caller)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || src.is_some_and(|r| {
+                r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
+            })
+    }
+    /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
+    /// this table holds it.
+    pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+        let src = self
+            .resource_slot(src_client, src_handle)
+            .and_then(|slot| self.resources[slot]);
+        self.may_share_from(caller, src_client, src.as_ref())
+    }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;
@@ -358,6 +397,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.clients[slot].as_ref().map(|entry| &entry.share)
     }
 
+    /// Cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
+    /// `clientCanShareResource`): `caller` may take a reference to `(client, handle)` when it
+    /// owns the client, has the same non-zero PID, is admin, or the resource was shared with
+    /// it through `NV_ESC_RM_SHARE` (`_nv000663rm`). Returns the resource slot.
+    fn share_check(&self, caller: &Caller, client: u32, handle: u32) -> Result<usize, NvStatus> {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let Some(res) = self.resources[slot] else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let src_owner = self.client_owner(client);
+        let src_pid = self
+            .client_slot(client)
+            .and_then(|s| self.clients[s])
+            .map_or(0, |c| c.pid);
+        let allowed = src_owner == Some(caller.owner)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || res.shared_all
+            || (res.shared_pid != 0 && caller.pid != 0 && res.shared_pid == caller.pid);
+        if !allowed {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
+        Ok(slot)
+    }
+
+    /// The share policy of [`Self::dup_resource`] for kernel paths that take a reference to
+    /// a user's object without an RM dup of their own (the integrated UVM node's
+    /// `uvm_rm_user_object_t` arguments, which the original dups through RM).
+    pub fn may_share(&self, caller: &Caller, client: u32, handle: u32) -> Result<(), NvStatus> {
+        self.share_check(caller, client, handle).map(|_| ())
+    }
+
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
     /// into `(dst_client, dst_parent, *dst_handle)`.
     pub fn dup_resource(
@@ -378,28 +451,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let Some(src_slot) = self.resource_slot(src_client, src_handle) else {
-            return Err(status::OBJECT_NOT_FOUND);
-        };
+        let src_slot = self.share_check(caller, src_client, src_handle)?;
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        // Enforce cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
-        // `clientCanShareResource`): same owner, same non-zero PID, admin, or explicitly
-        // shared via `NV_ESC_RM_SHARE` (`_nv000663rm`).
-        let src_owner = self.client_owner(src_client);
-        let src_pid = self
-            .client_slot(src_client)
-            .and_then(|s| self.clients[s])
-            .map_or(0, |c| c.pid);
-        let allowed = src_owner == Some(caller.owner)
-            || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
-            || src.shared_all
-            || (src.shared_pid != 0 && caller.pid != 0 && src.shared_pid == caller.pid);
-        if !allowed {
-            return Err(status::INSUFFICIENT_PERMISSIONS);
-        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -1175,7 +1230,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &mut O,
         writes: &mut UserWrites,
     ) -> NvStatus {
+        self.control_with_version(
+            caller,
+            request,
+            params,
+            system,
+            objects,
+            writes,
+            client::global_version_store(),
+            None,
+        )
+    }
+
+    /// [`Self::control`] with an explicit [`client::VersionStore`] and optional per-file
+    /// negotiated driver version string for `0x101` and `0x13e`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn control_with_version<O: Objects, S: SystemView>(
+        &mut self,
+        caller: &Caller,
+        request: &Control,
+        params: &mut [u8],
+        system: &S,
+        objects: &mut O,
+        writes: &mut UserWrites,
+        version_store: &client::VersionStore,
+        negotiated_version: Option<&[u8]>,
+    ) -> NvStatus {
         writes.count = 0;
+        writes.driver_version_len = 0;
         let expected = match self.control_plan(caller, request) {
             ControlPlan::Done(status) => return status,
             ControlPlan::Copy(size) => size,
@@ -1189,7 +1271,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !self.client_exists(request.client) {
                 return status::INVALID_CLIENT;
             }
-            return client::build_version(params, writes);
+            return client::build_version_with_version(
+                params,
+                writes,
+                version_store,
+                negotiated_version,
+            );
         }
         let Some(object) = self.object(request.client, request.object) else {
             return status::OBJECT_NOT_FOUND;
@@ -1200,6 +1287,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let synth;
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
             method
+        } else if request.cmd == 0x0000_3d0f
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 4
+        {
+            &SYNTH_CMD_3D0F
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO)
             && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
@@ -1229,7 +1321,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return objects.control(&object, method, params);
         }
         match request.cmd {
-            client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
+            client::CMD_BUILD_VERSION_V2 => {
+                client::build_version_v2_with_version(params, version_store, negotiated_version)
+            }
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
             client::CMD_ID_INFO => client::id_info(system, params),
@@ -1262,6 +1356,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || left.iter().flatten().any(|c| c.handle == handle)
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
+            }
+            // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
+            // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).
+            0x0000_3d0f => {
+                if params.len() < 4 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                status::OK
             }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.

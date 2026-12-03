@@ -86,7 +86,7 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ```
 
 ### Install & Useful Module Options
-Use `./install.sh` (zero-friction defaults: `runtime_engines=1`, `pci_target=*`, `BIND_DEV_NODES=1`, auto-extracts pre-GSP firmware packs + copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, supports Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out). Or override defaults in `/etc/modprobe.d/nvdriver.conf`:
+Use `./install.sh` (zero-friction defaults: `runtime_engines=1`, `pci_target=*`, `BIND_DEV_NODES=1`, auto-extracts pre-GSP firmware packs + copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, supports Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out). `MODPROBE_ARGS` is written to `/etc/modprobe.d/nvdriver.conf`, so the same options apply after a reboot. `./uninstall.sh` reverses the install: it unloads the modules and removes them along with the modprobe.d, modules-load.d, udev and systemd files the installer wrote (`REMOVE_FIRMWARE=1` also removes `/lib/firmware/nvidia-rs`). Or override defaults in `/etc/modprobe.d/nvdriver.conf`:
 
 ```text
 options nvidia_rs pci_target=* runtime_engines=1
@@ -106,7 +106,7 @@ Key tunable parameters:
 - `enable_resizable_bar=1` *(default)* — Automatically expands BAR1 to the largest supported ReBAR aperture.
 - `force_p2p=0x11` *(default)* — Enables PCIe P2P Read+Write (`0x211` opts into PCIe P2P Atomics).
 - `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat); independent of `driver_version=580.178.04` (which sets the userspace NVML/`libcuda` version string — pass e.g. `driver_version=620.73.04` on 620 userspace hosts).
-- `ga10x_gsp=1` *(default)* — Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` (pinned to `580.178.04` regardless of `gsp_abi`) and run the kernel side of split RM in `ga10x*.rs`; `0` leaves them to `gsp_bringup`'s path.
+- `ga10x_gsp=1` *(default)* — Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07` (userspace 580.196.07), TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead and run the kernel side of split RM in `ga10x*.rs`; `0` leaves them to `gsp_bringup`'s path.
 - `ga10x_events=1` *(default)* — RM events from the GR / copy-engine non-stall interrupts on GA10x and GV100, so blocking-sync waits wake at once instead of on libcuda's 100 ms timer.
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
 
@@ -160,6 +160,40 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ---
 
+## Field Reports
+
+Independent installs on real hardware: environment, measurements, and the rough edges hit
+along the way. Host identifiers redacted.
+
+### V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](docs/FIELD-REPORT-v100-sxm2.md)
+
+Single card, bare metal, a 251B-class MoE (`IQ3_S`, 84 GiB, ~45 GiB of experts streamed) at
+256k context, `--kv k8v4`, 4k-token prompt, warm cache, two to three runs per arm:
+
+| Arm | decode tok/s | prefill tok/s |
+|---|---|---|
+| stock `580.178.04`, experts resident | 44.42 | 798.5 |
+| `nvidia_rs`, resident, HBM 1107 | 43.72 / 41.98 | 815.3 / 818.4 |
+| stock, paging | 23.74 / 22.68 | 133.3 / 264.7 |
+| `nvidia_rs`, paging | 21.93 / 22.67 / 22.50 | 266.6 / 274.0 / 275.2 |
+
+**The workload's memory strategy dominates the driver.** Paging versus resident is worth
+~1.9x decode and ~3x prefill; the driver stays inside the noise band in both strategies, and
+the only lever with a consistent sign is the HBM unlock (~5%, resident arm).
+
+**Clock behaviour.** Under load stock holds **1530 MHz at 100% utilisation** and `nvidia_rs`
+holds **1290 MHz** — the driver is 19% lower and still lands within noise, so SM clock is not
+the binding constraint here. 1290 is a ceiling, not a choice: above `v100_p0_gpc_ndiv=172` the
+divider needs `v100_p0_volt_uv`, and every `RM_PMU_UNIT_VOLT` RPC answers
+`NV_ERR_NOT_SUPPORTED` because the PMU task stack (`VFE -> THERM -> VOLT -> ...`) is never
+executed. `PMGR_LOAD` on the same path returns `0x0`, so the transport is fine and this is a
+missing-prerequisite problem, not a payload one.
+
+The report also covers the two installer gaps this install exposed (both since fixed upstream),
+the flaky first start after boot, `power.draw` reading `N/A`, and the empty process table
+(`utilization.gpu` does work — it tracks load correctly; an earlier note claiming otherwise was
+sampled during model load).
+
 ## Documentation & Deep Dives
 
 - **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)** — Full 43-GPU architecture matrix, verified workload & digest parity table, and complete NVIDIA artificial-restrictions unlock reference.
@@ -188,7 +222,8 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 ├── docs/                     # Parity/unlock tables & technical write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
 ├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
-└── install.sh                # Installer with Secure Boot MOK signing support
+├── install.sh                # Installer with Secure Boot MOK signing support
+└── uninstall.sh              # Reverses install.sh
 ```
 
 ---

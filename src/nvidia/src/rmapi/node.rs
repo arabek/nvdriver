@@ -7,6 +7,7 @@
 //! is `-EINVAL` when the dispatcher refuses the request and 0 otherwise, with the NV status
 //! inside the escape block; the block is copied back in both cases.
 use crate::inventory;
+use crate::mmu::ramin::Aperture;
 use crate::resources;
 use crate::rmapi::cache::{self, ControlCache, SYSTEM_INSTANCE};
 use crate::rmapi::channel::{self, Engine, NoEngine};
@@ -208,6 +209,13 @@ impl<A: RmAlloc> ExportFdTable<A> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct NegotiatedVersion {
+    owner: u64,
+    len: u8,
+    version: [u8; 64],
+}
+
 pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     pub server: Server<C, R, A>,
     pub gpus: GpuTable,
@@ -219,6 +227,11 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
     memblock_size: u64,
     /// POSIX FD export/import state (`NV_ESC_ATTACH_GPUS_TO_FD`, `0x3d05..0x3d0c`).
     exports: ExportFdTable<A>,
+    /// Per-file (`owner`) negotiated driver version from `NV_ESC_CHECK_VERSION_STR` (`0xd2`).
+    negotiated_versions: Slab<NegotiatedVersion, 0, A>,
+    /// Optional isolated policy store for unit tests.
+    #[cfg(test)]
+    test_version_store: Option<client::VersionStore>,
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -303,6 +316,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             cache: ControlCache::new(),
             memblock_size: 0,
             exports: ExportFdTable::new(),
+            negotiated_versions: Slab::new(),
+            #[cfg(test)]
+            test_version_store: None,
         }
     }
 
@@ -314,6 +330,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let client = word(top, 0);
+        let known_gpu = |gid: u32| (gid != 0).then_some(gid);
         match escape {
             // NV_ESC_RM_ALLOC (0x2b): [0]=hRoot, [4]=hParent, [8]=hObjectNew, [12]=hClass.
             0x2b if top.len() >= 16 => {
@@ -326,7 +343,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         .gpu_id_of_instance(instance)
                         .or_else(|| self.gpus.gpu_id_of_minor(instance));
                 }
-                self.classes.find(client, parent).map(|e| e.gpu_id)
+                self.classes
+                    .find(client, parent)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_FREE (0x29): [0]=hRoot, [4]=hParent, [8]=hObjectOld.
             0x29 => {
@@ -335,12 +354,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .find(client, obj)
                     .or_else(|| self.classes.find(client, parent))
-                    .map(|e| e.gpu_id)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_CONTROL (0x2a): [0]=hClient, [4]=hObject.
             0x2a => {
                 let obj = word(top, 4);
-                self.classes.find(client, obj).map(|e| e.gpu_id)
+                self.classes
+                    .find(client, obj)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_DUP_OBJECT (0x34): [0]=hClient, [4]=hParent, [12]=hClientSrc, [16]=hObjectSrc.
             0x34 if top.len() >= 20 => {
@@ -350,15 +371,136 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .find(client, parent)
                     .or_else(|| self.classes.find(src_client, src_obj))
-                    .map(|e| e.gpu_id)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             // NV_ESC_RM_MAP_MEMORY_DMA (0x57): [0]=hClient, [4]=hDevice.
             0x57 => {
                 let dev = word(top, 4);
-                self.classes.find(client, dev).map(|e| e.gpu_id)
+                self.classes
+                    .find(client, dev)
+                    .and_then(|e| known_gpu(e.gpu_id))
             }
             _ => None,
         }
+    }
+
+    /// Whether an escape that `escape_target_gpu_id` routes to a GSP-RM session may be
+    /// forwarded for `caller`. The forwarding path sends the caller's handles to GSP-RM
+    /// as-is and skips `execute_full`, so the client checks that `execute_full` makes come
+    /// first: the caller must own `hClient` (word 0), and for `NV_ESC_RM_DUP_OBJECT` the
+    /// source client must pass the share policy of `Server::dup_resource`. A refused escape
+    /// goes through `execute_full`, which returns the status for it.
+    pub fn gsp_forward_allowed(&self, caller: &Caller, escape: u32, top: &[u8]) -> bool {
+        if top.len() < 4 || !self.server.client_owned_by(word(top, 0), caller) {
+            return false;
+        }
+        match escape {
+            0x34 => {
+                top.len() >= 20
+                    && self
+                        .server
+                        .may_dup_from(caller, word(top, 12), word(top, 16))
+            }
+            _ => true,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn version_store(&self) -> &client::VersionStore {
+        if let Some(ref store) = self.test_version_store {
+            return store;
+        }
+        client::global_version_store()
+    }
+
+    /// Configures an isolated [`client::VersionStore`] on this node for unit tests.
+    #[cfg(test)]
+    pub fn configure_version_for_test(&mut self, strict: bool, auto_mode: bool, fallback: &[u8]) {
+        let store = client::VersionStore::new();
+        store.set_strict_check(strict);
+        store.set_auto_mode(auto_mode);
+        store.set_override(fallback);
+        self.test_version_store = Some(store);
+    }
+
+    #[cfg(test)]
+    pub fn active_version_for_test(&self, out: &mut [u8; 64]) -> usize {
+        self.version_store().copy_version(out)
+    }
+
+    fn copy_negotiated_version(&self, owner: u64, out: &mut [u8; 64]) -> usize {
+        for entry in self.negotiated_versions.iter().flatten() {
+            if entry.owner == owner {
+                let len = usize::from(entry.len).min(63);
+                let mut i = 0usize;
+                while i < len {
+                    out[i] = core::hint::black_box(entry.version[i]);
+                    i += 1;
+                }
+                out[len] = 0;
+                return len;
+            }
+        }
+        0
+    }
+
+    #[inline(never)]
+    fn set_negotiated_version_in(
+        slots: &mut Slab<NegotiatedVersion, 0, A>,
+        owner: u64,
+        version: &[u8],
+    ) -> bool {
+        let len = version.len().min(63);
+        if len == 0 {
+            return false;
+        }
+        for entry in slots.iter_mut().flatten() {
+            if entry.owner == owner {
+                entry.len = len as u8;
+                let mut i = 0usize;
+                while i < len {
+                    entry.version[i] = core::hint::black_box(version[i]);
+                    i += 1;
+                }
+                entry.version[len] = 0;
+                return true;
+            }
+        }
+        if let Some(slot) = slots.ensure_slot() {
+            let mut entry = NegotiatedVersion {
+                owner,
+                len: len as u8,
+                version: [0; 64],
+            };
+            let mut i = 0usize;
+            while i < len {
+                entry.version[i] = core::hint::black_box(version[i]);
+                i += 1;
+            }
+            *slot = Some(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner`.
+    pub fn check_version_str(&mut self, owner: u64, bytes: &mut [u8]) -> i32 {
+        let mut cur_buf = [0u8; 64];
+        let cur_len = self.copy_negotiated_version(owner, &mut cur_buf);
+        let cur_slice = (cur_len > 0).then_some(&cur_buf[..cur_len]);
+        #[cfg(test)]
+        let store = self
+            .test_version_store
+            .as_ref()
+            .unwrap_or_else(|| client::global_version_store());
+        #[cfg(not(test))]
+        let store = client::global_version_store();
+        let slots = &mut self.negotiated_versions;
+        store.perform_version_check(bytes, cur_slice, |negotiated| {
+            Self::set_negotiated_version_in(slots, owner, negotiated)
+        })
     }
 
     /// The cache key of a request the cache may answer or keep: the command is cacheable
@@ -654,7 +796,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Maxwell (`0xb06f`) / Pascal (`0xc06f`) pre-Volta CUDA maps the channel handle
             // directly via NV_ESC_RM_MAP_MEMORY to get its BAR1 USERD doorbell page.
             Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
-                Some((gpu, userd)) if userd != 0 => memory::Object {
+                Some((gpu, userd, Aperture::Video)) if userd != 0 => memory::Object {
                     client,
                     handle,
                     gpu,
@@ -664,6 +806,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         bytes: 0x1000,
                         page: 0x1000,
                         pte_kind: 0,
+                        scatter_id: 0,
                     },
                     p2p: 0,
                     duped: false,
@@ -739,8 +882,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 });
                 status::OK
             }
-            Backing::Video { offset: base, .. } => {
-                let address = match os.map_video(object.gpu, base + offset, length, descriptor) {
+            Backing::Video { .. } => {
+                let Some((phys, seg_avail)) = self.classes.memory.video_phys_at(&object, offset)
+                else {
+                    return status::INVALID_BASE;
+                };
+                if seg_avail < length {
+                    return status::NOT_SUPPORTED;
+                }
+                let address = match os.map_video(object.gpu, phys, length, descriptor) {
                     Ok(address) => address,
                     Err(status) => return status,
                 };
@@ -886,16 +1036,51 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         map_len.div_ceil(0x1000),
                     );
                 }
-                Backing::Video {
-                    offset, pte_kind, ..
-                } => {
-                    return engine.map_default_vram(
-                        gpu,
-                        va,
-                        offset.saturating_add(mem_offset),
+                Backing::Video { pte_kind, .. } => {
+                    if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || (map_len & 0xfff) != 0 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    if map_len != 0 && va.checked_add(map_len - 1).is_none() {
+                        return status::NO_MEMORY;
+                    }
+                    if let Err(st) = self.classes.memory.visit_video_range(
+                        &mem,
+                        mem_offset,
                         map_len,
-                        pte_kind,
-                    );
+                        |cur, phys, chunk| {
+                            if (cur & 0xfff) != 0 || (phys & 0xfff) != 0 || (chunk & 0xfff) != 0 {
+                                Err(status::INVALID_ARGUMENT)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    ) {
+                        return st;
+                    }
+                    let mut mapped_bytes = 0u64;
+                    return match self.classes.memory.visit_video_range(
+                        &mem,
+                        mem_offset,
+                        map_len,
+                        |cur, phys, chunk| {
+                            let dst_va = va.checked_add(cur).ok_or(status::NO_MEMORY)?;
+                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, pte_kind);
+                            if st == status::OK {
+                                mapped_bytes = mapped_bytes.saturating_add(chunk);
+                                Ok(())
+                            } else {
+                                Err(st)
+                            }
+                        },
+                    ) {
+                        Ok(()) => status::OK,
+                        Err(st) => {
+                            if mapped_bytes > 0 {
+                                engine.unmap_default_vram(gpu, va, mapped_bytes);
+                            }
+                            st
+                        }
+                    };
                 }
                 _ => {}
             }
@@ -1146,6 +1331,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.execute_full(os, &mut NoEngine, call, top, params, &mut [], writes)
     }
 
+    /// [`Self::execute`] with an explicit physical issuing file `file_owner` (distinct from
+    /// `call.caller.owner` when `NV_ESC_REGISTER_FD` redirects RM handle checks).
+    pub fn execute_with_file_owner(
+        &mut self,
+        call: &Call,
+        file_owner: u64,
+        top: &mut [u8],
+        params: &mut [u8],
+        writes: &mut UserWrites,
+    ) -> i32 {
+        self.execute_full_with_file_owner(
+            &mut NoOs,
+            &mut NoEngine,
+            call,
+            file_owner,
+            top,
+            params,
+            &mut [],
+            writes,
+        )
+    }
+
     /// [`Self::execute_with`] with the hardware side of the channel classes and the
     /// nested buffer [`Self::nested_plan`] asked for (empty when it asked for none).
     #[allow(clippy::too_many_arguments)]
@@ -1154,6 +1361,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
         call: &Call,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+    ) -> i32 {
+        self.execute_full_with_file_owner(
+            os,
+            engine,
+            call,
+            call.caller.owner,
+            top,
+            params,
+            nested,
+            writes,
+        )
+    }
+
+    /// [`Self::execute_full`] using `file_owner` (the physical open file) for per-file
+    /// version negotiation (`0xd2`) and build-version (`0x101`/`0x13e`) lookups while keeping
+    /// `call.caller.owner` (which may be a `NV_ESC_REGISTER_FD` target) for RM handle checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_full_with_file_owner(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        file_owner: u64,
         top: &mut [u8],
         params: &mut [u8],
         nested: &mut [u8],
@@ -1183,10 +1417,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             system::ESC_WAIT_OPEN_COMPLETE => {
                 return system::wait_open_complete(top);
             }
+            system::ESC_CHECK_VERSION_STR if control_node => {
+                return self.check_version_str(file_owner, top);
+            }
             system::ESC_CARD_INFO
             | system::ESC_ATTACH_GPUS_TO_FD
             | system::ESC_SYS_PARAMS
-            | system::ESC_NUMA_INFO => {
+            | system::ESC_NUMA_INFO
+            | system::ESC_CHECK_VERSION_STR => {
                 return EINVAL;
             }
             // rm_ioctl handles the OS event escapes itself, on either node kind; the
@@ -1291,7 +1529,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL => {
                 let request = control_request(top);
-                let result = self.control(os, engine, caller, &request, params, nested, writes);
+                let result = self.control(
+                    os, engine, caller, file_owner, &request, params, nested, writes,
+                );
                 if result == status::OK {
                     // The key is taken after the handler, as the original stores at
                     // copy-out; an object without a GPU attribute stores nothing.
@@ -1477,11 +1717,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
         caller: &Caller,
+        file_owner: u64,
         request: &Control,
         params: &mut [u8],
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> NvStatus {
+        let mut neg_buf = [0u8; 64];
+        let neg_slice = if request.cmd == client::CMD_BUILD_VERSION
+            || request.cmd == client::CMD_BUILD_VERSION_V2
+        {
+            // Select the negotiated version from `file_owner` (the physical issuing file)
+            // rather than `caller.owner` (which may be a registered control file) or
+            // `request.client`'s owner, while preserving `Server::control_with_version`'s
+            // RM handle ownership check on `caller.owner`.
+            let len = self.copy_negotiated_version(file_owner, &mut neg_buf);
+            (len > 0).then_some(&neg_buf[..len])
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let store = self
+            .test_version_store
+            .as_ref()
+            .unwrap_or(client::global_version_store());
+        #[cfg(not(test))]
+        let store = client::global_version_store();
         if request.object == request.client
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
             && request.cmd != 0x275
@@ -1498,8 +1759,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return self.handle_os_unix_fd_control(os, caller, request, params);
             }
             // Commands of the client object read the GPU table and no object state.
-            self.server
-                .control(caller, request, params, &self.gpus, &mut NoObjects, writes)
+            self.server.control_with_version(
+                caller,
+                request,
+                params,
+                &self.gpus,
+                &mut NoObjects,
+                writes,
+                store,
+                neg_slice,
+            )
+        } else if matches!(
+            request.cmd,
+            crate::rmapi::pid_info::CMD_GET_PIDS | crate::rmapi::pid_info::CMD_GET_PID_INFO
+        ) {
+            self.handle_pid_control(caller, request, params)
         } else {
             let mut bound = Bound {
                 classes: &mut self.classes,
@@ -1508,8 +1782,87 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 engine,
                 nested,
             };
-            self.server
-                .control(caller, request, params, &NoSystem, &mut bound, writes)
+            self.server.control_with_version(
+                caller, request, params, &NoSystem, &mut bound, writes, store, neg_slice,
+            )
+        }
+    }
+
+    /// `NV2080_CTRL_CMD_GPU_GET_PIDS` (`0x2080_018d`) and `NV2080_CTRL_CMD_GPU_GET_PID_INFO`
+    /// (`0x2080_018e`) on Pre-GSP GPUs (`#354`): answers `nvidia-smi` / NVML process queries
+    /// directly from `Server` client PIDs, `GpuClasses` entries, and `memory::Table::video_usage`.
+    #[inline(never)]
+    fn handle_pid_control(
+        &mut self,
+        caller: &Caller,
+        request: &Control,
+        params: &mut [u8],
+    ) -> NvStatus {
+        use crate::rmapi::pid_info as pi;
+        use crate::rmapi::server::ControlPlan;
+
+        match self.server.control_plan(caller, request) {
+            ControlPlan::Done(st) => return st,
+            ControlPlan::Copy(_) => {}
+        }
+        let Some(subdev) = self.classes.find(request.client, request.object) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        if subdev.kind != Kind::Subdevice {
+            return status::NOT_SUPPORTED;
+        }
+        let gpu = subdev.gpu_id;
+        match request.cmd {
+            pi::CMD_GET_PIDS => {
+                let query = match pi::pid_query(params) {
+                    Ok(q) => q,
+                    Err(st) => return st,
+                };
+                let mut count = 0usize;
+                for entry in self.classes.entries() {
+                    if entry.gpu_id != gpu {
+                        continue;
+                    }
+                    let holds = match query {
+                        pi::PidQuery::Subdevice => entry.kind == Kind::Subdevice,
+                        pi::PidQuery::ChannelObject(class) => {
+                            entry.kind == Kind::EngineObject
+                                && self
+                                    .server
+                                    .object(entry.client, entry.handle)
+                                    .is_some_and(|obj| obj.class == class)
+                        }
+                        pi::PidQuery::Nothing => false,
+                    };
+                    if holds {
+                        let pid = self.server.client_pid(entry.client).unwrap_or(0);
+                        count = pi::pids_add(params, count, pid);
+                        if count == pi::GET_PIDS_MAX {
+                            break;
+                        }
+                    }
+                }
+                pi::pids_finish(params, count);
+                status::OK
+            }
+            pi::CMD_GET_PID_INFO => {
+                let count = match pi::pid_info_begin(params) {
+                    Ok(n) => n,
+                    Err(st) => return st,
+                };
+                let server = &self.server;
+                match self
+                    .classes
+                    .memory
+                    .video_usage(gpu, |client, bytes, share| {
+                        let pid = server.client_pid(client).unwrap_or(0);
+                        pi::pid_info_add(params, count, pid, bytes, share);
+                    }) {
+                    Ok(()) => status::OK,
+                    Err(st) => st,
+                }
+            }
+            _ => status::NOT_SUPPORTED,
         }
     }
 
@@ -1629,6 +1982,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .memory
                     .unpin_export(old_mem.gpu, old_mem.backing);
+                if !self
+                    .classes
+                    .memory
+                    .has_backing_ref(old_mem.gpu, old_mem.backing)
+                {
+                    self.classes.memory.release_video_scatter(old_mem.backing);
+                }
             }
         }
         self.exports.slots[slot_idx] = Some(ExportedObject {
@@ -1946,6 +2306,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if let Some(mem) = exp.mem {
                         self.classes.memory.unpin_export(mem.gpu, mem.backing);
                         if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                            self.classes.memory.release_video_scatter(mem.backing);
                             memory::release(&mem, os);
                         }
                     }
@@ -1953,6 +2314,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.exports.purge_owner(owner);
+        for slot in self.negotiated_versions.iter_mut() {
+            if slot.is_some_and(|entry| entry.owner == owner) {
+                *slot = None;
+            }
+        }
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
@@ -2009,7 +2375,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         });
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
-        facts.ce = match CeMapping::from_registers(&words) {
+        let arch = facts.arch();
+        facts.ce = match CeMapping::from_registers_for_arch(arch, &words) {
             Some(mapping) => CeState::Loaded(mapping),
             None => CeState::Unknown,
         };
@@ -2108,5 +2475,541 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             freed += 1;
         }
         freed
+    }
+}
+
+#[cfg(test)]
+mod version_negotiation_tests {
+    use super::*;
+    use nv_rs_abi::{RmApiVersion, Wire};
+
+    fn caller_for(owner: u64) -> Caller {
+        Caller {
+            owner,
+            pid: 0,
+            admin: false,
+            gpu_access: 0,
+            pinned: false,
+        }
+    }
+
+    fn read_cstr(bytes: &[u8]) -> &[u8] {
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        &bytes[..len]
+    }
+
+    fn run_version_ioctl(
+        node: &mut ControlNode<0, 0>,
+        owner: u64,
+        control_node: bool,
+        cmd: u32,
+        text: &[u8],
+    ) -> (i32, RmApiVersion) {
+        let mut version_string = [0u8; 64];
+        let copy_len = text.len().min(64);
+        version_string[..copy_len].copy_from_slice(&text[..copy_len]);
+        let req = RmApiVersion {
+            cmd,
+            reply: 0,
+            version_string,
+        };
+        let mut buf = [0u8; 72];
+        req.encode(&mut buf).unwrap();
+        let call = Call {
+            caller: caller_for(owner),
+            escape: system::ESC_CHECK_VERSION_STR,
+            control_node,
+        };
+        let mut writes = UserWrites::default();
+        let rc = node.execute(&call, &mut buf, &mut [], &mut writes);
+        let decoded = RmApiVersion::decode(&buf).unwrap();
+        (rc, decoded)
+    }
+
+    fn alloc_root(node: &mut ControlNode<0, 0>, owner: u64, client: u32) {
+        let mut top = [0u8; 48];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, 0);
+        set_word(&mut top, 8, client);
+        set_word(&mut top, 12, 0x41);
+        let call = Call {
+            caller: caller_for(owner),
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(node.execute(&call, &mut top, &mut [], &mut writes), 0);
+        assert_eq!(word(&top, 40), 0);
+    }
+
+    fn query_build_version_v2(node: &mut ControlNode<0, 0>, owner: u64, client: u32) -> [u8; 1032] {
+        let mut top = [0u8; 32];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, client);
+        set_word(&mut top, 8, client::CMD_BUILD_VERSION_V2);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top, 24, 1032);
+        let mut params = [0u8; 1032];
+        let call = Call {
+            caller: caller_for(owner),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+        assert_eq!(word(&top, 28), 0);
+        params
+    }
+
+    fn query_build_version_v1(node: &mut ControlNode<0, 0>, owner: u64, client: u32) -> [u8; 64] {
+        let mut top = [0u8; 32];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, client);
+        set_word(&mut top, 8, client::CMD_BUILD_VERSION);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top, 24, 40);
+        let mut params = [0u8; 40];
+        set_word(&mut params, 0, 0x50);
+        for index in 0..3 {
+            params[8 + 8 * index..16 + 8 * index]
+                .copy_from_slice(&(0x2000u64 * (index as u64 + 1)).to_le_bytes());
+        }
+        let call = Call {
+            caller: caller_for(owner),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+        assert_eq!(word(&top, 28), 0);
+        assert_eq!(writes.count, 3);
+        let mut out = [0u8; 64];
+        let text = writes.text(0);
+        let copy_len = text.len().min(64);
+        out[..copy_len].copy_from_slice(&text[..copy_len]);
+        out
+    }
+
+    #[test]
+    fn mixed_concurrent_clients_negotiate_without_colliding() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.73.04");
+
+        let owner_580 = 0x1001u64;
+        let owner_620 = 0x1002u64;
+        let owner_570 = 0x1003u64;
+
+        // 580.178.04 client negotiates first, then 620.73.04 client, then 570.124.06 client.
+        let (rc, dec) = run_version_ioctl(&mut node, owner_580, true, 0, b"580.178.04");
+        assert_eq!(rc, 0);
+        assert_eq!(dec.reply, 1);
+        assert_eq!(read_cstr(&dec.version_string), b"580.178.04");
+
+        let (rc, dec) = run_version_ioctl(&mut node, owner_620, true, 0, b"620.73.04");
+        assert_eq!(rc, 0);
+        assert_eq!(dec.reply, 1);
+        assert_eq!(read_cstr(&dec.version_string), b"620.73.04");
+
+        let (rc, dec) =
+            run_version_ioctl(&mut node, owner_570, true, u32::from(b'1'), b"570.124.06");
+        assert_eq!(rc, 0);
+        assert_eq!(dec.reply, 1);
+        assert_eq!(read_cstr(&dec.version_string), b"570.124.06");
+
+        // Auto fallback tracks the most recently negotiated valid version.
+        let mut global_ver = [0u8; 64];
+        let global_len = node.active_version_for_test(&mut global_ver);
+        assert_eq!(&global_ver[..global_len], b"570.124.06");
+
+        // Each concurrent client still sees its own negotiated version across 0xd2 cmd='2', 0x13e, and 0x101.
+        alloc_root(&mut node, owner_580, 0xc100_0001);
+        alloc_root(&mut node, owner_620, 0xc200_0001);
+        alloc_root(&mut node, owner_570, 0xc300_0001);
+
+        for (owner, client, expected) in [
+            (owner_580, 0xc100_0001u32, &b"580.178.04"[..]),
+            (owner_620, 0xc200_0001u32, &b"620.73.04"[..]),
+            (owner_570, 0xc300_0001u32, &b"570.124.06"[..]),
+        ] {
+            let (rc, qdec) = run_version_ioctl(&mut node, owner, true, u32::from(b'2'), b"");
+            assert_eq!(rc, 0);
+            assert_eq!(qdec.reply, 1);
+            assert_eq!(read_cstr(&qdec.version_string), expected);
+
+            let v2 = query_build_version_v2(&mut node, owner, client);
+            assert_eq!(read_cstr(&v2[..256]), expected);
+
+            let v1 = query_build_version_v1(&mut node, owner, client);
+            assert_eq!(read_cstr(&v1), expected);
+        }
+
+        // Device-node 0xd2 is still rejected with EINVAL.
+        let (rc, _) = run_version_ioctl(&mut node, owner_580, false, 0, b"580.178.04");
+        assert_eq!(rc, EINVAL);
+
+        // Closing one file removes only its per-file state.
+        node.close(owner_580);
+        let (rc, qdec) = run_version_ioctl(&mut node, owner_580, true, u32::from(b'2'), b"");
+        assert_eq!(rc, 0);
+        assert_eq!(read_cstr(&qdec.version_string), b"570.124.06");
+        let v2_620 = query_build_version_v2(&mut node, owner_620, 0xc200_0001);
+        assert_eq!(read_cstr(&v2_620[..256]), b"620.73.04");
+    }
+
+    #[test]
+    fn control_node_rejects_garbage_and_enforces_strict_mode() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.73.04");
+        let owner = 0x2001u64;
+
+        for bad in [&b""[..], b"XXXX", b"bad\x01"] {
+            let (rc, dec) = run_version_ioctl(&mut node, owner, true, 0, bad);
+            assert_eq!(rc, EINVAL);
+            assert_eq!(dec.reply, 1);
+            assert_eq!(read_cstr(&dec.version_string), b"620.73.04");
+        }
+
+        node.configure_version_for_test(true, false, b"580.178.04");
+        let (rc, dec) = run_version_ioctl(&mut node, owner, true, 0, b"620.73.04");
+        assert_eq!(rc, EINVAL);
+        assert_eq!(dec.reply, 1);
+        assert_eq!(read_cstr(&dec.version_string), b"580.178.04");
+
+        let (rc, dec) = run_version_ioctl(&mut node, owner, true, 0, b"580.178.04");
+        assert_eq!(rc, 0);
+        assert_eq!(dec.reply, 1);
+    }
+
+    #[test]
+    fn cross_file_0x101_uses_caller_owner_negotiated_version() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, false, b"550.54.14");
+
+        let owner_a = 0x3001u64;
+        let owner_b = 0x3002u64;
+        let owner_c = 0x3003u64;
+        let client_a = 0xc100_0001u32;
+
+        let (rc, _) = run_version_ioctl(&mut node, owner_a, true, 0, b"580.178.04");
+        assert_eq!(rc, 0);
+        let (rc, _) = run_version_ioctl(&mut node, owner_b, true, 0, b"620.73.04");
+        assert_eq!(rc, 0);
+        alloc_root(&mut node, owner_a, client_a);
+
+        // File B querying 0x101 with File A's live client handle receives B's negotiated version.
+        let v1_b = query_build_version_v1(&mut node, owner_b, client_a);
+        assert_eq!(read_cstr(&v1_b), b"620.73.04");
+
+        // Unnegotiated File C querying 0x101 with File A's handle falls back to the store default.
+        let v1_c = query_build_version_v1(&mut node, owner_c, client_a);
+        assert_eq!(read_cstr(&v1_c), b"550.54.14");
+
+        // Legacy converter's client-handle existence check still rejects unknown handles.
+        let mut top = [0u8; 32];
+        set_word(&mut top, 0, 0xdead_beef);
+        set_word(&mut top, 4, 0xdead_beef);
+        set_word(&mut top, 8, client::CMD_BUILD_VERSION);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top, 24, 40);
+        let mut params = [0u8; 40];
+        set_word(&mut params, 0, 0x50);
+        let call = Call {
+            caller: caller_for(owner_b),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+        assert_eq!(word(&top, 28), status::INVALID_CLIENT.0);
+    }
+
+    #[test]
+    fn negotiated_version_slot_alloc_failure_returns_enomem() {
+        extern crate std;
+        use crate::rmapi::slab::{RmAlloc, SlotStorage};
+
+        struct CappedSlots<T, const N: usize>(std::vec::Vec<Option<T>>);
+        impl<T, const N: usize> SlotStorage<T> for CappedSlots<T, N> {
+            const EMPTY: Self = Self(std::vec::Vec::new());
+            fn as_slice(&self) -> &[Option<T>] {
+                self.0.as_slice()
+            }
+            fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+                self.0.as_mut_slice()
+            }
+            fn push_none(&mut self) -> Option<usize> {
+                if self.0.len() >= N {
+                    return None;
+                }
+                let idx = self.0.len();
+                self.0.push(None);
+                Some(idx)
+            }
+        }
+        struct CappedAlloc<const N: usize>;
+        impl<const N: usize> RmAlloc for CappedAlloc<N> {
+            type Slots<T> = CappedSlots<T, N>;
+            type Vec<T> = std::vec::Vec<T>;
+        }
+
+        let make_req = |cmd: u32, text: &[u8]| {
+            let mut version_string = [0u8; 64];
+            version_string[..text.len()].copy_from_slice(text);
+            let mut buf = [0u8; 72];
+            RmApiVersion {
+                cmd,
+                reply: 0,
+                version_string,
+            }
+            .encode(&mut buf)
+            .unwrap();
+            buf
+        };
+
+        let mut node: ControlNode<0, 0, CappedAlloc<2>> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.73.04");
+
+        let mut req1 = make_req(0, b"580.178.04");
+        assert_eq!(node.check_version_str(0x4001, &mut req1), 0);
+
+        let mut req2 = make_req(0, b"620.73.04");
+        assert_eq!(node.check_version_str(0x4002, &mut req2), 0);
+
+        // Updating an existing owner when the table is full must not allocate and must succeed.
+        let mut req1_upd = make_req(0, b"570.124.06");
+        assert_eq!(node.check_version_str(0x4001, &mut req1_upd), 0);
+
+        // A new owner when no slot can be allocated fails with -ENOMEM (-12) WITHOUT
+        // publishing the rejected version to the global auto fallback or modifying the buffer.
+        let mut req3 = make_req(0, b"550.54.14");
+        let req3_before = req3;
+        assert_eq!(node.check_version_str(0x4003, &mut req3), -12);
+        assert_eq!(req3, req3_before);
+
+        // Unnegotiated owner still observes the previous auto fallback (`570.124.06`), not `550.54.14`.
+        let mut q_unneg = make_req(u32::from(b'2'), b"");
+        assert_eq!(node.check_version_str(0x4099, &mut q_unneg), 0);
+        assert_eq!(
+            read_cstr(&RmApiVersion::decode(&q_unneg).unwrap().version_string),
+            b"570.124.06"
+        );
+
+        // Freeing one owner allows the retry to succeed and publish `550.54.14` to the auto fallback.
+        node.close(0x4002);
+        let mut req3_retry = make_req(0, b"550.54.14");
+        assert_eq!(node.check_version_str(0x4003, &mut req3_retry), 0);
+        let mut q_after = make_req(u32::from(b'2'), b"");
+        assert_eq!(node.check_version_str(0x4099, &mut q_after), 0);
+        assert_eq!(
+            read_cstr(&RmApiVersion::decode(&q_after).unwrap().version_string),
+            b"550.54.14"
+        );
+
+        // Existing owner retained its version.
+        let mut q1 = make_req(u32::from(b'2'), b"");
+        assert_eq!(node.check_version_str(0x4001, &mut q1), 0);
+        assert_eq!(
+            read_cstr(&RmApiVersion::decode(&q1).unwrap().version_string),
+            b"570.124.06"
+        );
+    }
+
+    #[test]
+    fn build_version_0x101_size_query_survives_auto_version_growth() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        let owner_a = 0x5001u64;
+        let owner_b = 0x5002u64;
+        let client_a = 0xc100_0001u32;
+        alloc_root(&mut node, owner_a, client_a);
+
+        // Unnegotiated owner_a queries 0x101 buffer size in auto mode -> gets 64-byte upper bound.
+        let mut top = [0u8; 32];
+        set_word(&mut top, 0, client_a);
+        set_word(&mut top, 4, client_a);
+        set_word(&mut top, 8, client::CMD_BUILD_VERSION);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top, 24, 40);
+        let mut size_params = [0u8; 40];
+        let call = Call {
+            caller: caller_for(owner_a),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute(&call, &mut top, &mut size_params, &mut writes),
+            0
+        );
+        assert_eq!(word(&top, 28), status::OK.0);
+        let reported_size = word(&size_params, 0);
+        assert_eq!(reported_size, 64);
+
+        // Another file negotiates a maximum-length 63-byte version string.
+        let long_ver = b"620.73.04.12345678901234567890123456789012345678901234567890123";
+        assert_eq!(long_ver.len(), 63);
+        let (rc, _) = run_version_ioctl(&mut node, owner_b, true, 0, long_ver);
+        assert_eq!(rc, 0);
+
+        // owner_a's write call using `reported_size` succeeds with the new 63-byte auto fallback.
+        let mut write_params = [0u8; 40];
+        set_word(&mut write_params, 0, reported_size);
+        for index in 0..3 {
+            write_params[8 + 8 * index..16 + 8 * index]
+                .copy_from_slice(&(0x1000u64 * (index as u64 + 1)).to_le_bytes());
+        }
+        assert_eq!(
+            node.execute(&call, &mut top, &mut write_params, &mut writes),
+            0
+        );
+        assert_eq!(word(&top, 28), status::OK.0);
+        assert_eq!(read_cstr(writes.text(0)), long_ver);
+    }
+
+    #[test]
+    fn build_version_0x101_size_query_survives_fixed_permissive_renegotiation() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, false, b"580.178.04");
+        let owner = 0x5101u64;
+        let client = 0xc100_0001u32;
+        alloc_root(&mut node, owner, client);
+
+        // Negotiate short version first, then query 0x101 size in fixed-permissive mode.
+        let (rc, _) = run_version_ioctl(&mut node, owner, true, 0, b"580.178.04");
+        assert_eq!(rc, 0);
+
+        let mut top = [0u8; 32];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, client);
+        set_word(&mut top, 8, client::CMD_BUILD_VERSION);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top, 24, 40);
+        let mut size_params = [0u8; 40];
+        let call = Call {
+            caller: caller_for(owner),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute(&call, &mut top, &mut size_params, &mut writes),
+            0
+        );
+        assert_eq!(word(&top, 28), status::OK.0);
+        let reported_size = word(&size_params, 0);
+        assert_eq!(reported_size, 64);
+
+        // Same file renegotiates to a 63-byte version; size from earlier query must still fit.
+        let long_ver = b"580.178.04.1234567890123456789012345678901234567890123456789012";
+        assert_eq!(long_ver.len(), 63);
+        let (rc, _) = run_version_ioctl(&mut node, owner, true, 0, long_ver);
+        assert_eq!(rc, 0);
+
+        let mut write_params = [0u8; 40];
+        set_word(&mut write_params, 0, reported_size);
+        for index in 0..3 {
+            write_params[8 + 8 * index..16 + 8 * index]
+                .copy_from_slice(&(0x1000u64 * (index as u64 + 1)).to_le_bytes());
+        }
+        assert_eq!(
+            node.execute(&call, &mut top, &mut write_params, &mut writes),
+            0
+        );
+        assert_eq!(word(&top, 28), status::OK.0);
+        assert_eq!(read_cstr(writes.text(0)), long_ver);
+    }
+
+    #[test]
+    fn registered_file_negotiation_and_close_do_not_clobber_target() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, false, b"550.54.14");
+
+        let owner_a = 0x6001u64;
+        let owner_b = 0x6002u64;
+        let client_a = 0xc100_0001u32;
+
+        // Control file A negotiates 580.178.04 and allocates client_a.
+        let (rc, _) = run_version_ioctl(&mut node, owner_a, true, 0, b"580.178.04");
+        assert_eq!(rc, 0);
+        alloc_root(&mut node, owner_a, client_a);
+
+        // Control file B registered to control file A (caller.owner = owner_a, file_owner = owner_b)
+        // negotiates 620.73.04 via 0xd2.
+        let mut ver_req = [0u8; 72];
+        let mut version_string = [0u8; 64];
+        version_string[..b"620.73.04".len()].copy_from_slice(b"620.73.04");
+        RmApiVersion {
+            cmd: 0,
+            reply: 0,
+            version_string,
+        }
+        .encode(&mut ver_req)
+        .unwrap();
+        let reg_ver_call = Call {
+            caller: caller_for(owner_a),
+            escape: system::ESC_CHECK_VERSION_STR,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute_with_file_owner(
+                &reg_ver_call,
+                owner_b,
+                &mut ver_req,
+                &mut [],
+                &mut writes
+            ),
+            0
+        );
+
+        // File A still retains 580.178.04 across 0xd2 query, 0x13e, and 0x101.
+        let (rc, q_a) = run_version_ioctl(&mut node, owner_a, true, u32::from(b'2'), b"");
+        assert_eq!(rc, 0);
+        assert_eq!(read_cstr(&q_a.version_string), b"580.178.04");
+        assert_eq!(
+            read_cstr(&query_build_version_v2(&mut node, owner_a, client_a)[..256]),
+            b"580.178.04"
+        );
+        assert_eq!(
+            read_cstr(&query_build_version_v1(&mut node, owner_a, client_a)),
+            b"580.178.04"
+        );
+
+        // File B querying 0x13e on A's client handle (using registered owner_a for handle
+        // ownership and physical owner_b for version lookup) sees B's 620.73.04.
+        let mut top_v2 = [0u8; 32];
+        set_word(&mut top_v2, 0, client_a);
+        set_word(&mut top_v2, 4, client_a);
+        set_word(&mut top_v2, 8, client::CMD_BUILD_VERSION_V2);
+        top_v2[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top_v2, 24, 1032);
+        let mut params_v2 = [0u8; 1032];
+        let reg_ctrl_call = Call {
+            caller: caller_for(owner_a),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_with_file_owner(
+                &reg_ctrl_call,
+                owner_b,
+                &mut top_v2,
+                &mut params_v2,
+                &mut writes
+            ),
+            0
+        );
+        assert_eq!(word(&top_v2, 28), status::OK.0);
+        assert_eq!(read_cstr(&params_v2[..256]), b"620.73.04");
+
+        // Closing file B (physical owner_b) leaves file A's negotiated version and client intact.
+        assert_eq!(node.close(owner_b), 0);
+        let (rc, q_a_after) = run_version_ioctl(&mut node, owner_a, true, u32::from(b'2'), b"");
+        assert_eq!(rc, 0);
+        assert_eq!(read_cstr(&q_a_after.version_string), b"580.178.04");
+        assert_eq!(
+            read_cstr(&query_build_version_v2(&mut node, owner_a, client_a)[..256]),
+            b"580.178.04"
+        );
     }
 }
