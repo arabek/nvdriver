@@ -13,9 +13,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
-    sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord,
-    FileMappingLedger, FileMappingRecord, GpuSlotLedger, SysmemPageAttrs, SysmemPagePool,
-    SysmemUncached, UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
+    pinned_area_bytes, sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord,
+    DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, GpuSlotLedger,
+    PinnedRangeCache, SysmemPageAttrs, SysmemPagePool, SysmemUncached, UvmCpuDmaLedger,
+    UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
@@ -380,6 +381,15 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_retain(token: u64) -> *mut c_void {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
     ledger.retain_live(slots.as_mut_slice(), token) as *mut c_void
+}
+
+/// A use of the allocation at `alloc_ptr`, freed by its RM object or not, for the pinned range (class 0x71) that was
+/// pinned through a user mapping of it (`AllocLedger::retain_ptr`); dropped with `nv_rs_alloc_reg_put_ptr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_retain_ptr(alloc_ptr: *mut c_void) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.retain_ptr(slots.as_mut_slice(), alloc_ptr as usize)
 }
 
 #[unsafe(no_mangle)]
@@ -807,6 +817,24 @@ pub unsafe extern "C" fn nv_rs_sysmem_may_release(
     kernel_uc: bool,
 ) -> bool {
     sysmem_may_release(kernel_uc, &mut OsPages { pages, count })
+}
+
+/// The bytes of the range `[start, end)` being pinned for class 0x71 inside the user area `[vm_start, vm_end)`
+/// (`pinned_area_bytes`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_pinned_area_bytes(start: u64, end: u64, vm_start: u64, vm_end: u64) -> u64 {
+    pinned_area_bytes(start, end, vm_start, vm_end)
+}
+
+/// The mappings of a range pinned for class 0x71 from its length and the bytes of it inside user mappings of
+/// uncached allocations (`PinnedRangeCache::of`): 0 cached, 1 uncached, 2 refused (NV_ERR_INVALID_ADDRESS).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_pinned_range_cache(range_bytes: u64, uncached_bytes: u64) -> u32 {
+    match PinnedRangeCache::of(range_bytes, uncached_bytes) {
+        PinnedRangeCache::Cached => 0,
+        PinnedRangeCache::Uncached => 1,
+        PinnedRangeCache::Mixed => 2,
+    }
 }
 
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();

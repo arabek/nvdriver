@@ -12,6 +12,8 @@
 #include <linux/slab.h>
 #include <linux/kthread.h>
 #include <linux/fs.h>
+#include <linux/file.h>
+#include <linux/fdtable.h>
 #include <linux/interrupt.h>
 #include "rmapi_node.h"
 #include "pci_adapter.h"
@@ -425,6 +427,55 @@ static int rmapi_user_pages_check(void)
  if(e)pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %d\n",e);
  return e;
 }
+/* Pinned user pages through a user mapping of this node's system memory. An uncached allocation is mapped from the
+ * control node into the insmod process, as a client maps one (mapping context, then mmap), over the upper half of an
+ * anonymous mapping:
+ * - a range across the anonymous memory and the uncached mapping is refused with NV_ERR_INVALID_ADDRESS (0x1e): one
+ *   mapping of it would alias write-back pages uncached or uncached pages write-back;
+ * - a range inside the uncached mapping is pinned and written through the record's kernel mapping. With the
+ *   allocation's RM object freed, the mapping removed and its file released, the pinned record still holds the
+ *   allocation: its pages stay uncached, and become write-back only when the pinned record goes. */
+u32 nv_rs_rmapi_os_add_context(s32 descriptor,u32 protection,u64 token,u64 page_index,u32 caching);
+static int rmapi_user_pages_uncached_check(void)
+{
+ struct file *node=filp_open("/dev/nvidia-rs-rmapi-ctl",O_RDWR,0);
+ unsigned long base=0,mapped;u64 source=0,pin=0,phys[16]={0};int fd=-1,e=0;unsigned int i;u8 byte=0xa5;
+ if(IS_ERR(node)){pr_err("NV_RS_VM_FAIL rmapi pinned uncached mapping: open %ld\n",PTR_ERR(node));return (int)PTR_ERR(node);}
+ if(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,1,&source))e=-ENOMEM;
+ for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i])||!rmapi_page_cache_is(phys[i],true))e=-EPROTO;
+ if(!e){fd=get_unused_fd_flags(O_CLOEXEC);if(fd<0)e=fd;else fd_install(fd,get_file(node));}
+ /* read-write context of the whole allocation, uncached (as RmMapMemory hands it to the control file) */
+ if(!e&&nv_rs_rmapi_os_add_context(fd,3,source,0,1))e=-EINVAL;
+ if(!e){base=vm_mmap(NULL,0,32*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
+ if(!e){mapped=vm_mmap(node,base+16*PAGE_SIZE,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);if(mapped!=base+16*PAGE_SIZE)e=IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;}
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base,32,true,&pin)!=0x1e)e=-EBADE;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+15*PAGE_SIZE,2,true,&pin)!=0x1e)e=-EBADE;
+ if(pin){nv_rs_rmapi_os_unlock_user_pages(pin);pin=0;}
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+16*PAGE_SIZE,16,true,&pin))e=-ENOMEM;
+ if(!e&&nv_rs_rmapi_os_kernel_write(pin,3*PAGE_SIZE+5,&byte,1))e=-EIO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(base+19*PAGE_SIZE+5),1)||byte!=0xa5))e=-EPROTO;
+ /* the allocation's RM object, its mapping and the last reference to its file go first */
+ if(source)nv_rs_rmapi_os_free_pages(source);
+ source=0;
+ if(base)vm_munmap(base,32*PAGE_SIZE);
+ if(fd>=0)close_fd(fd);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+ __fput_sync(node);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],true))e=-ESTALE;
+ if(!e&&nv_rs_rmapi_os_kernel_write(pin,15*PAGE_SIZE,&byte,1))e=-EIO;
+ if(pin)nv_rs_rmapi_os_unlock_user_pages(pin);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
+#else
+ /* Before 6.6, __fput_sync() BUG()s outside a kthread, and fput() from insmod defers the final release to the return
+  * to user space, after this check. Only the mixed-range half runs there. */
+ fput(node);
+ if(pin)nv_rs_rmapi_os_unlock_user_pages(pin);
+ if(!e)pr_info("NV_RS_VM_NOTE rmapi pinned uncached mapping: lifetime half skipped before 6.6\n");
+#endif
+ if(e)pr_err("NV_RS_VM_FAIL rmapi pinned uncached mapping: %d\n",e);
+ return e;
+}
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -437,6 +488,7 @@ static int rmapi_start(void)
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
  if(!e)e=rmapi_user_pages_check();
+ if(!e)e=rmapi_user_pages_uncached_check();
  if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }

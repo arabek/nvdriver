@@ -163,6 +163,27 @@ impl AllocLedger {
         0
     }
 
+    /// Retains a use of the allocation whose C pointer is `ptr`, freed by its RM object or not, for a range of user
+    /// memory pinned (class 0x71) through a user mapping of it: the pinned record keeps the allocation, and with it
+    /// the pages' cache attribute and their place outside the page pool, until the record is destroyed
+    /// ([`AllocLedger::put_ptr`]). The caller knows the record exists because the user mapping holds its file, whose
+    /// mapping context holds a use. `false` if no record has `ptr` or its count is saturated.
+    pub fn retain_ptr(&self, slots: &mut [Option<AllocRecord>], ptr: usize) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        for rec in slots.iter_mut().flatten() {
+            if rec.ptr == ptr {
+                let Some(next) = rec.users.checked_add(1) else {
+                    return false;
+                };
+                rec.users = next;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Marks the live allocation named by `token` as `freed` and drops the RM-object
     /// reference. A second call for the same `token` is a safe no-op (`ptr = 0, destroy = false`).
     pub fn mark_freed_and_put(
@@ -377,6 +398,59 @@ mod tests {
         assert!(!ledger.put_ptr(&mut slots, 0x1000)); // second put_ptr is a safe no-op
         assert_eq!(ledger.total_pages(), 0);
         assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    /// CodeRabbit on #388: a range pinned (class 0x71) through a user mapping of an allocation holds a use of it, so
+    /// releasing the allocation's RM object and then its mapping file does not destroy it (restore write-back, pool or
+    /// free its pages) while the pinned record still maps and pins them. It goes when the pinned record does.
+    #[test]
+    fn pinned_record_keeps_the_allocation_it_was_pinned_through() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        let (source, pinned) = (0x1000, 0x2000);
+
+        // class 0x3e allocation (RM object), mapped through a file context
+        let source_token = ledger.insert(&mut slots, source, 16, false).unwrap();
+        assert_eq!(ledger.retain_live(&mut slots, source_token), source);
+        // class 0x71 record pinned through that mapping: it holds the allocation
+        let pinned_token = ledger.insert(&mut slots, pinned, 16, true).unwrap();
+        assert!(ledger.retain_ptr(&mut slots, source));
+
+        // RM object freed, then the mapping's file released: the allocation stays
+        assert!(!ledger.mark_freed_and_put(&mut slots, source_token).destroy);
+        assert!(!ledger.put_ptr(&mut slots, source));
+        assert_eq!(ledger.total_pages(), 32);
+        assert_eq!(ledger.find_live(&slots, source_token), 0);
+
+        // the pinned record goes (unpin first), then it drops its use: the allocation is destroyed now
+        let released = ledger.mark_freed_and_put(&mut slots, pinned_token);
+        assert_eq!(
+            released,
+            ReleaseResult {
+                ptr: pinned,
+                destroy: true
+            }
+        );
+        assert!(ledger.put_ptr(&mut slots, source));
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
+    fn retain_ptr_needs_a_record_and_a_free_count() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        assert!(!ledger.retain_ptr(&mut slots, 0));
+        assert!(!ledger.retain_ptr(&mut slots, 0x1000));
+        ledger.insert(&mut slots, 0x1000, 1, false).unwrap();
+        if let Some(rec) = slots.iter_mut().flatten().next() {
+            rec.users = u32::MAX;
+        }
+        assert!(!ledger.retain_ptr(&mut slots, 0x1000));
+        assert_eq!(
+            slots.iter().flatten().next().map(|rec| rec.users),
+            Some(u32::MAX)
+        );
     }
 
     #[test]
@@ -1186,6 +1260,139 @@ pub fn sysmem_make_uncached(attrs: &mut impl SysmemPageAttrs) -> SysmemUncached 
 /// are leaked.
 pub fn sysmem_may_release(kernel_uc: bool, attrs: &mut impl SysmemPageAttrs) -> bool {
     !kernel_uc || attrs.set_write_back()
+}
+
+/// The cache type of the kernel and user mappings of a range of user memory pinned for class 0x71
+/// (`nv_rs_rmapi_os_lock_user_pages`), from the user mappings of this driver's system memory the range lies in.
+///
+/// The original pins the range (os_lock_user_pages, 580.178.04 os-mlock.c:216-309) without looking at what maps it,
+/// and gives every pinned range `NV_MEMORY_UNCACHED` (nv_register_user_pages, nv.c:3390), so its kernel mapping is
+/// `PAGE_KERNEL_NOCACHE` (nv_alloc_kernel_mapping, nv.c:3762-3763) even over write-back pages. Here a range is mapped
+/// with the attribute its pages already have in the kernel's linear mapping, and a range whose pages do not share one
+/// is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedRangeCache {
+    /// No byte lies in a user mapping of an allocation whose kernel mapping was made uncached: cached mappings.
+    Cached,
+    /// Every byte does: uncached kernel and user mappings.
+    Uncached,
+    /// Both: one mapping of the range would alias either uncached pages write-back or write-back pages uncached. The
+    /// import is refused with NV_ERR_INVALID_ADDRESS, the status of a range os_lock_user_pages cannot pin
+    /// (os-mlock.c:298-304).
+    Mixed,
+}
+
+impl PinnedRangeCache {
+    /// From the length of the pinned range and the bytes of it inside user mappings of uncached allocations
+    /// ([`pinned_area_bytes`] summed over the areas of the range, which do not overlap).
+    pub const fn of(range_bytes: u64, uncached_bytes: u64) -> Self {
+        if uncached_bytes == 0 {
+            Self::Cached
+        } else if uncached_bytes == range_bytes {
+            Self::Uncached
+        } else {
+            Self::Mixed
+        }
+    }
+}
+
+/// The bytes of the pinned range `[start, end)` inside the user area `[vm_start, vm_end)`.
+pub const fn pinned_area_bytes(start: u64, end: u64, vm_start: u64, vm_end: u64) -> u64 {
+    let low = if start > vm_start { start } else { vm_start };
+    let high = if end < vm_end { end } else { vm_end };
+    high.saturating_sub(low)
+}
+
+#[cfg(test)]
+mod pinned_range_tests {
+    use super::*;
+
+    const PAGE: u64 = 4096;
+
+    /// A range of `areas` laid end to end from `start`; each area is (pages, maps an uncached allocation of this node).
+    fn uncached_bytes(start: u64, pages: u64, areas: &[(u64, bool)]) -> u64 {
+        let end = start + pages * PAGE;
+        let mut vm_start = start;
+        let mut total = 0;
+        for &(area_pages, uncached) in areas {
+            let vm_end = vm_start + area_pages * PAGE;
+            if uncached {
+                total += pinned_area_bytes(start, end, vm_start, vm_end);
+            }
+            vm_start = vm_end;
+        }
+        total
+    }
+
+    #[test]
+    fn range_inside_one_uncached_mapping_is_mapped_uncached() {
+        let bytes = uncached_bytes(0x10_0000, 16, &[(16, true)]);
+        assert_eq!(
+            PinnedRangeCache::of(16 * PAGE, bytes),
+            PinnedRangeCache::Uncached
+        );
+        // a range inside a larger mapping counts only its own pages
+        assert_eq!(
+            pinned_area_bytes(
+                0x10_0000 + PAGE,
+                0x10_0000 + 3 * PAGE,
+                0x10_0000,
+                0x10_0000 + 16 * PAGE
+            ),
+            2 * PAGE
+        );
+    }
+
+    #[test]
+    fn range_of_write_back_memory_stays_cached() {
+        let bytes = uncached_bytes(0x10_0000, 16, &[(8, false), (8, false)]);
+        assert_eq!(
+            PinnedRangeCache::of(16 * PAGE, bytes),
+            PinnedRangeCache::Cached
+        );
+    }
+
+    /// CodeRabbit on #388: a range across an uncached mapping and ordinary write-back memory must not get one
+    /// mapping type for the whole range. Either order, one page of overlap or many.
+    #[test]
+    fn range_across_uncached_and_write_back_memory_is_refused() {
+        for areas in [
+            &[(16, false), (16, true)][..],
+            &[(16, true), (16, false)][..],
+            &[(31, false), (1, true)][..],
+            &[(1, true), (30, false), (1, true)][..],
+        ] {
+            let bytes = uncached_bytes(0x10_0000, 32, areas);
+            assert_eq!(
+                PinnedRangeCache::of(32 * PAGE, bytes),
+                PinnedRangeCache::Mixed,
+                "{areas:?}"
+            );
+        }
+        // two uncached allocations side by side (uncached and write-combined: both have an uncached linear map)
+        let bytes = uncached_bytes(0x10_0000, 32, &[(16, true), (16, true)]);
+        assert_eq!(
+            PinnedRangeCache::of(32 * PAGE, bytes),
+            PinnedRangeCache::Uncached
+        );
+    }
+
+    #[test]
+    fn areas_outside_the_range_do_not_count() {
+        let (start, end) = (0x10_0000, 0x10_0000 + 4 * PAGE);
+        assert_eq!(pinned_area_bytes(start, end, 0, start), 0);
+        assert_eq!(pinned_area_bytes(start, end, end, end + PAGE), 0);
+        assert_eq!(
+            pinned_area_bytes(start, end, start - PAGE, start + PAGE),
+            PAGE
+        );
+        assert_eq!(pinned_area_bytes(start, end, end - PAGE, u64::MAX), PAGE);
+        // more uncached bytes than the range has cannot be mapped consistently either
+        assert_eq!(
+            PinnedRangeCache::of(4 * PAGE, 5 * PAGE),
+            PinnedRangeCache::Mixed
+        );
+    }
 }
 
 #[cfg(test)]
