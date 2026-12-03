@@ -466,6 +466,7 @@ struct nv_rs_rmapi_file {
     struct file *file;
     struct file *userd_control;
     unsigned long userd_pgoff;
+    bool userd_file;
     u32 userd_gpu_id;
     u32 userd_block;
     /* One reference per successful RM map, protected by the USERD lock. */
@@ -481,6 +482,8 @@ struct nv_rs_rmapi_gpu_node {
     char bdf[32];
     bool live;
     bool pascal_userd_gpu;
+    bool userd_runtime_live;
+    bool userd_pm_lost;
     unsigned int generation;
     /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
@@ -506,7 +509,9 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
-/* Order: RM lock (if held) -> USERD lock -> allocation lock. Faults never take the RM lock. */
+/* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
+ * mmap/fault take only USERD then allocation lock, never the revoke or RM lock. */
+static DEFINE_MUTEX(nv_rs_rmapi_userd_revoke_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_userd_lock);
 static LIST_HEAD(nv_rs_rmapi_userd_files);
 static unsigned long nv_rs_rmapi_userd_last_pgoff;
@@ -2149,7 +2154,8 @@ static bool nv_rs_userd_block_available_locked(u32 gpu_id, u32 block, u64 owner)
 
     list_for_each_entry(context, &nv_rs_rmapi_userd_files, userd_link) {
         if (context->userd_gpu_id == gpu_id && context->userd_block == block &&
-            (u64)(unsigned long)context->userd_control->private_data != owner)
+            (!context->userd_map_refs ||
+             (u64)(unsigned long)context->userd_control->private_data != owner))
             return false;
     }
     return true;
@@ -2163,6 +2169,19 @@ bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner)
     available = nv_rs_userd_block_available_locked(gpu_id, block, owner);
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     return available;
+}
+
+static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, u32 gpu_id)
+{
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
+    unsigned long flags;
+    bool live;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    live = node->live && node->generation == context->generation &&
+        node->gpu_id == gpu_id && node->userd_runtime_live;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return live;
 }
 
 u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
@@ -2195,10 +2214,12 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
         goto put;
 
     mutex_lock(&nv_rs_rmapi_userd_lock);
+    if (!nv_rs_rmapi_userd_admitted_locked(context, gpu_id))
+        goto unlock;
     if (context->userd_pgoff) {
         /* The same file and live generation were validated above. The whole
          * page is shared, so the pinned owner and block must also match.
-         * A fully revoked file stays retired for any old, faultable VMAs. */
+         * A cookie undergoing a zap cannot be reused. */
         if (!context->userd_map_refs || context->userd_map_refs == U32_MAX ||
             context->userd_control != source->file ||
             context->userd_gpu_id != gpu_id || context->userd_block != block) {
@@ -2222,6 +2243,7 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
             context->userd_gpu_id = gpu_id;
             context->userd_block = block;
             context->userd_map_refs = 1;
+            context->userd_file = true;
             context->userd_pgoff = ++nv_rs_rmapi_userd_last_pgoff;
             list_add_tail(&context->userd_link, &nv_rs_rmapi_userd_files);
             *address = user_addr;
@@ -2237,23 +2259,33 @@ put:
     return status;
 }
 
-/* PFNs are faulted in only after VMA insertion. Holding the same lock here
- * prevents a fault from reinstalling a PFN after the zap. The internal page
- * offset is unique even when GPU files share the same inode. */
+/* Mark dead before releasing the fault lock, but keep the cookie and block
+ * reserved until the zap completes. The revoke mutex pins the context against
+ * file release and excludes parallel zaps. Entry and exit hold USERD lock. */
 static void nv_rs_rmapi_revoke_userd_locked(struct nv_rs_rmapi_file *context)
 {
-    unmap_mapping_range(context->file->f_mapping,
-                        (loff_t)context->userd_pgoff << PAGE_SHIFT, PAGE_SIZE, 1);
-    list_del_init(&context->userd_link);
+    struct file *control = context->userd_control;
+    loff_t start = (loff_t)context->userd_pgoff << PAGE_SHIFT;
+
     context->userd_map_refs = 0;
-    fput(context->userd_control);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    unmap_mapping_range(context->file->f_mapping, start, PAGE_SIZE, 1);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_file_map_remove(context->owner); /* USERD entries are IO-only. */
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    list_del_init(&context->userd_link);
+    context->userd_pgoff = 0;
     context->userd_control = NULL;
+    fput(control);
 }
 
 void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie)
 {
     struct nv_rs_rmapi_file *context;
 
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);
     list_for_each_entry(context, &nv_rs_rmapi_userd_files, userd_link) {
         if (context->userd_pgoff == cookie) {
@@ -2263,31 +2295,74 @@ void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie)
         }
     }
     mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
 }
 
 static void nv_rs_rmapi_revoke_gpu_userd(int minor, u32 generation)
 {
     struct nv_rs_rmapi_file *context, *next;
 
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);
     list_for_each_entry_safe(context, next, &nv_rs_rmapi_userd_files, userd_link) {
         if (context->gpu == minor && context->generation == generation)
             nv_rs_rmapi_revoke_userd_locked(context);
     }
     mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
 }
 
-/* Runtime stop can leave the PCI node registered (for example during suspend). */
-void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id)
+/* Runtime stop can leave the PCI node registered. Close admission before
+ * dropping the fault lock for any zaps, including on the lost PM path. */
+void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
 {
     struct nv_rs_rmapi_file *context, *next;
+    unsigned long flags;
+    int i;
 
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->gpu_id == gpu_id) {
+            node->userd_runtime_live = false;
+            node->userd_pm_lost |= pm_lost;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     list_for_each_entry_safe(context, next, &nv_rs_rmapi_userd_files, userd_link) {
         if (context->userd_gpu_id == gpu_id)
             nv_rs_rmapi_revoke_userd_locked(context);
     }
     mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+}
+
+/* Only a successful runtime activation opens admission. PM resume clears the
+ * lost latch after BAR0 verification, but does not publish an old runtime. */
+void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
+{
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (!node->live || node->gpu_id != gpu_id || !node->pascal_userd_gpu)
+            continue;
+        if (verified_pm_resume)
+            node->userd_pm_lost = false;
+        else if (!node->userd_pm_lost)
+            node->userd_runtime_live = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
 }
 
 /* Returns the init-namespace TGID (stable across PID namespaces) for TSG nice tracking. */
@@ -2494,10 +2569,12 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
-    /* No mapping of this file is left (a mapping holds the file): its context goes. */
+    /* The final file reference implies no VMA, but a revoker may still be zapping. */
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);
     list_del_init(&context->userd_link);
     mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     mapped_alloc = nv_rs_file_map_remove(context->owner);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -2921,18 +2998,8 @@ static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f
 
 static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
 {
-    struct nv_rs_rmapi_gpu_node *node;
-    unsigned long flags;
-    bool live;
-
-    if (list_empty(&context->userd_link))
-        return false;
-    node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    live = node->live && node->generation == context->generation &&
-        node->gpu_id == context->userd_gpu_id && (node->owner || node->pdev);
-    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-    return live;
+    return context->userd_map_refs &&
+        nv_rs_rmapi_userd_admitted_locked(context, context->userd_gpu_id);
 }
 
 static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
@@ -2943,10 +3010,8 @@ static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
     vm_fault_t result = VM_FAULT_SIGBUS;
     bool found;
 
-    /* A revoker holds this mutex while waiting for mmap_lock. Faults already
-     * hold mmap_lock, so fail closed on contention instead of deadlocking. */
-    if (!mutex_trylock(&nv_rs_rmapi_userd_lock))
-        return VM_FAULT_SIGBUS;
+    /* Revocation marks the cookie dead under this lock, then zaps unlocked. */
+    mutex_lock(&nv_rs_rmapi_userd_lock);
     if (vmf->pgoff == context->userd_pgoff && nv_rs_rmapi_userd_live_locked(context)) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         found = nv_rs_file_map_get(context->owner, &mapping);
@@ -2971,17 +3036,35 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     unsigned long address = vma->vm_start;
     u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT, index;
     bool has_map;
+
+    if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
+        return -EINVAL;
+
+    /* Take the mode and cookie together. A previously authorized mmap may
+     * publish its VMA after a zap; its immutable old key then faults closed. */
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    if (context->userd_file) {
+        if (!nv_rs_rmapi_userd_live_locked(context)) {
+            mutex_unlock(&nv_rs_rmapi_userd_lock);
+            return -ENODEV;
+        }
+        if (pages != 1) {
+            mutex_unlock(&nv_rs_rmapi_userd_lock);
+            return -ERANGE;
+        }
+        vma->vm_pgoff = context->userd_pgoff;
+        mutex_unlock(&nv_rs_rmapi_userd_lock);
+        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+        nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+        vma->vm_ops = &nv_rs_rmapi_userd_vm_operations;
+        return 0;
+    }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     has_map = nv_rs_file_map_get(context->owner, &mapping);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!has_map) {
-
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    if (!has_map)
         return -EINVAL;
-    }
-    if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED)) {
-
-        return -EINVAL;
-    }
     if (mapping.is_io) {
         unsigned long size = vma->vm_end - vma->vm_start;
         struct nv_rs_pci *pci = NULL;
@@ -2991,21 +3074,6 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         if (!size || size > mapping.io_bytes) {
 
             return -ERANGE;
-        }
-        /* The USERD key is immutable once published with the allocation record. */
-        if (READ_ONCE(context->userd_pgoff)) {
-            mutex_lock(&nv_rs_rmapi_userd_lock);
-            if (!nv_rs_rmapi_userd_live_locked(context)) {
-                mutex_unlock(&nv_rs_rmapi_userd_lock);
-
-                return -ENODEV;
-            }
-            vma->vm_pgoff = context->userd_pgoff;
-            mutex_unlock(&nv_rs_rmapi_userd_lock);
-            vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-            nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-            vma->vm_ops = &nv_rs_rmapi_userd_vm_operations;
-            return 0;
         }
         if (context->gpu < 0 || context->gpu >= NV_RS_RMAPI_MAX_GPUS)
             return -ENODEV;
@@ -3201,6 +3269,8 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (boot0 >> 20 & 0x1ff) == 0x134;
+        node->userd_runtime_live = false;
+        node->userd_pm_lost = false;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }

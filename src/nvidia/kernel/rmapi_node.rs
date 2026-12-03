@@ -2047,6 +2047,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             0,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
+        if (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+        {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
+            }
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+        }
     }
     Ok(())
 }
@@ -2071,9 +2080,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
             unsafe extern "C" {
-                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32);
+                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
             }
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id);
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
