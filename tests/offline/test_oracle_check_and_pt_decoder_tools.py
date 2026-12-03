@@ -141,6 +141,10 @@ class TestOracleCheckAndPtDecoderTools(unittest.TestCase):
                     self.stdout = io.StringIO("sample line\n")
                     self.waits = 0
                     self.killed = False
+                    self.signaled = False
+
+                def send_signal(self, _sig):
+                    self.signaled = True
 
                 def wait(self, timeout=None):
                     self.waits += 1
@@ -151,14 +155,15 @@ class TestOracleCheckAndPtDecoderTools(unittest.TestCase):
                 def kill(self):
                     self.killed = True
 
-            fake = FakeProc()
-            with mock.patch.object(mod.subprocess, "Popen", return_value=fake):
-                with self.assertRaises(SystemExit) as ctx:
-                    mod.main(["--input", str(inp), "--kallsyms", str(syms), "--output", str(out)])
-            self.assertEqual(ctx.exception.code, 1)
-            self.assertTrue(fake.killed)
-            report = json.loads(out.with_suffix(".json").read_text())
-            self.assertEqual(report["stop"], "decoder_shutdown_timeout")
+            for extra_args in ([], ["--max-lines", "1"]):
+                fake = FakeProc()
+                with mock.patch.object(mod.subprocess, "Popen", return_value=fake):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod.main(["--input", str(inp), "--kallsyms", str(syms), "--output", str(out), *extra_args])
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertTrue(fake.killed)
+                report = json.loads(out.with_suffix(".json").read_text())
+                self.assertEqual(report["stop"], "decoder_shutdown_timeout")
 
 
 if __name__ == "__main__":

@@ -89,7 +89,7 @@ def main(argv=None):
             except subprocess.TimeoutExpired:
                 child.kill()
                 status = child.wait()
-                stop = stop or "decoder_shutdown_timeout"
+                stop = "decoder_shutdown_timeout"
 
     report = {
         "command": command,
