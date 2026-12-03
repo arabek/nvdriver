@@ -3613,6 +3613,7 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
 
     let mut node = Box::new(Node::new());
     let mut gpu = v100(0);
+    let gpu_id = gpu.card.gpu_id;
     let f = gpu.facts.as_mut().unwrap();
     f.bars = Some(PciBars {
         bar0: 0,
@@ -3690,6 +3691,74 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     assert_eq!(
         u32::from_le_bytes(fb[24..28].try_into().unwrap()),
         expected_heap_kib
+    );
+
+    // 3. Sub-1 GiB GV100 cap (e.g. 512 MiB total, 352 MiB user heap) must report exact
+    //    effective RAM_SIZE / HEAP_SIZE / HEAP_FREE rather than falling back to BAR1/32 GiB.
+    let small_total = 512u64 << 20;
+    let small_heap = 352u64 << 20;
+    let f2 = node.gpus.facts_mut(gpu_id).expect("gpu facts");
+    f2.vram_total_bytes = small_total;
+    f2.video = Some(VideoRegion {
+        base: 0,
+        last: small_heap - 1,
+    });
+    let mut fb_small = std::vec![0u8; 1028];
+    fb_small[0..4].copy_from_slice(&3u32.to_le_bytes());
+    for (i, idx) in [0x08u32, 0x09, 0x16].into_iter().enumerate() {
+        fb_small[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    let (rc, out) = escape_call(&mut node, &ctrl_call, &ctrl, &mut fb_small);
+    assert_eq!((rc, word(&out, 28)), (0, status::OK.0));
+    assert_eq!(
+        u32::from_le_bytes(fb_small[8..12].try_into().unwrap()),
+        (small_total >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb_small[16..20].try_into().unwrap()),
+        (small_heap >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb_small[24..28].try_into().unwrap()),
+        (small_heap >> 10) as u32
+    );
+
+    // 4. GSP-RM 0x2080_1303 reply patching caps RAM_SIZE (0x08) as well as HEAP_SIZE (0x09),
+    //    LARGEST_FREE (0x12), and HEAP_FREE (0x16) on a 64 GiB card capped to 40 GiB.
+    let mut gsp_fb = std::vec![0u8; 64];
+    gsp_fb[0..4].copy_from_slice(&4u32.to_le_bytes());
+    let gsp_phys_kib = ((64u64 << 30) >> 10) as u32;
+    for (i, (idx, val)) in [
+        (0x08u32, gsp_phys_kib),
+        (0x09, gsp_phys_kib - 0x4_0000),
+        (0x12, gsp_phys_kib - 0x4_0000),
+        (0x16, gsp_phys_kib - 0x4_0000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        gsp_fb[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+        gsp_fb[8 + i * 8..12 + i * 8].copy_from_slice(&val.to_le_bytes());
+    }
+    let gsp_heap = (40u64 << 30) - (512u64 << 20);
+    let gsp_free = gsp_heap - (1u64 << 30);
+    let gsp_largest = gsp_free - (256u64 << 20);
+    patch_fb_info_v2_gsp_reply(&mut gsp_fb, 40u64 << 30, gsp_heap, gsp_free, gsp_largest);
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[8..12].try_into().unwrap()),
+        ((40u64 << 30) >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[16..20].try_into().unwrap()),
+        (gsp_heap >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[24..28].try_into().unwrap()),
+        (gsp_largest >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_fb[32..36].try_into().unwrap()),
+        (gsp_free >> 10) as u32
     );
 }
 
