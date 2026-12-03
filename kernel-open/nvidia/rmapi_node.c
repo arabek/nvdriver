@@ -2145,16 +2145,17 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
             proc_create_single_data("registry", 0444, node->proc_dir,
                                     nv_rs_proc_gpu_registry_show, node);
         }
-        /* Stock creates capabilities/gpu<minor>/mig for every GPU; the gi/ci files appear only
-         * once MIG is enabled, which no Volta can do. */
-        if (nv_rs_proc_caps) {
-            char caps_name[16];
+    }
+    /* Stock creates capabilities/gpu<minor>/mig for every GPU; the gi/ci files appear only
+     * once MIG is enabled, which no Volta can do. Its own tree, so a failed gpus/ directory
+     * must not skip it. */
+    if (nv_rs_proc_caps) {
+        char caps_name[16];
 
-            snprintf(caps_name, sizeof(caps_name), "gpu%d", node->minor_index);
-            node->caps_dir = proc_mkdir(caps_name, nv_rs_proc_caps);
-            if (node->caps_dir)
-                proc_mkdir("mig", node->caps_dir);
-        }
+        snprintf(caps_name, sizeof(caps_name), "gpu%d", node->minor_index);
+        node->caps_dir = proc_mkdir(caps_name, nv_rs_proc_caps);
+        if (node->caps_dir)
+            proc_mkdir("mig", node->caps_dir);
     }
 #endif
     return minor;
@@ -2267,6 +2268,9 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
     struct nv_rs_gpu_owner *owner = NULL;
+#ifdef CONFIG_PROC_FS
+    struct proc_dir_entry *caps_dir = NULL;
+#endif
     int minor;
     if (!nv_rs_rmapi_state)
         return;
@@ -2289,6 +2293,12 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
         nv_rs_rmapi_gpu_nodes[minor].release = NULL;
         nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
+#ifdef CONFIG_PROC_FS
+        /* Taken with the lock: a replacement GPU may already own this minor by the time the
+         * proc entry goes away, so never read the slot back after dropping the lock. */
+        caps_dir = nv_rs_rmapi_gpu_nodes[minor].caps_dir;
+        nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
+#endif
     } else {
         minor = -1;
     }
@@ -2305,10 +2315,8 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
             proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);
             nv_rs_rmapi_gpu_nodes[minor].proc_dir = NULL;
         }
-        if (nv_rs_rmapi_gpu_nodes[minor].caps_dir) {
-            proc_remove(nv_rs_rmapi_gpu_nodes[minor].caps_dir);
-            nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
-        }
+        if (caps_dir)
+            proc_remove(caps_dir);
 #endif
         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
     }

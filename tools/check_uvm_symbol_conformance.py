@@ -104,12 +104,19 @@ def read_reference_driver_version(path: Path = VERSION_MK) -> str:
 _SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 
 
+# struct modversion_info { unsigned long crc; char name[MODULE_NAME_LEN - sizeof(unsigned long)]; }
+_MODULE_NAME_LEN = 64
+_ULONG_SIZE = struct.calcsize("N")
+# GNU readelf pads the bracketed index ("[ 5]"), so match the row instead of splitting it.
+_SECTION_ROW_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+\S+\s+(\S+)\s+(\S+)")
+
+
 def read_section_bytes(ko: Path, section: str) -> bytes | None:
     """Raw bytes of an ELF section, or None when the section is absent."""
     for line in run("readelf", "-SW", str(ko)).splitlines():
-        parts = line.split()
-        if len(parts) >= 7 and parts[1] == section:
-            offset, size = int(parts[4], 16), int(parts[5], 16)
+        match = _SECTION_ROW_RE.match(line)
+        if match and match.group(1) == section:
+            offset, size = int(match.group(2), 16), int(match.group(3), 16)
             return ko.read_bytes()[offset : offset + size]
     return None
 
@@ -137,18 +144,20 @@ def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
 def parse_versions_section(data: bytes) -> dict[str, str]:
     """symbol -> CRC from a __versions section.
 
-    `modprobe --dump-modversions` only understands the fixed 72-byte
-    {unsigned long crc; char name[64]} records older kernels emit. Kernels that moved to
-    compact records store variable-length entries and kmod rejects the whole section with
-    EINVAL, so read both layouts here.
+    `modprobe --dump-modversions` only understands the fixed-layout records older kernels
+    emit: struct modversion_info is MODULE_NAME_LEN bytes, an unsigned long CRC followed by
+    the name padded to the rest. Kernels that moved to compact records store variable-length
+    {u32 len; u32 crc; char name[]} entries and kmod rejects the whole section with EINVAL,
+    so read both layouts here.
     """
     compact = _parse_compact_versions(data)
     if compact is not None:
         return compact
     out: dict[str, str] = {}
-    for index in range(0, len(data) - len(data) % 72, 72):
-        crc = int.from_bytes(data[index : index + 8], "little") & 0xFFFFFFFF
-        name = data[index + 8 : index + 72].split(b"\0")[0].decode("ascii", "replace")
+    for index in range(0, len(data) - len(data) % _MODULE_NAME_LEN, _MODULE_NAME_LEN):
+        crc = int.from_bytes(data[index : index + _ULONG_SIZE], "little") & 0xFFFFFFFF
+        name = data[index + _ULONG_SIZE : index + _MODULE_NAME_LEN]
+        name = name.split(b"\0")[0].decode("ascii", "replace")
         if name:
             out[name] = f"0x{crc:08x}"
     return out
@@ -168,8 +177,9 @@ def parse_modversions(path: Path) -> dict[str, str] | None:
             if not has_modversions_section(ko):
                 return None
             section = read_section_bytes(ko, "__versions")
-            if section:
-                return parse_versions_section(section)
+            parsed = parse_versions_section(section) if section else {}
+            if parsed:
+                return parsed
             if proc.stderr:
                 print(proc.stderr, file=sys.stderr, end="")
             raise subprocess.CalledProcessError(
