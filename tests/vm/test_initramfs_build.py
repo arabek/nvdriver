@@ -121,7 +121,7 @@ class ArchiveBuildTests(unittest.TestCase):
         # Build a clean PATH without ldd so stage_elf_deps must reject the build.
         minimal_bin = self.root / "minimal_bin"
         minimal_bin.mkdir()
-        for tool in ("sh", "mkdir", "cp", "cat", "chmod", "mktemp", "rm", "rmdir", "find", "gzip", "mv", "uname"):
+        for tool in ("sh", "dirname", "mkdir", "cp", "cat", "chmod", "mktemp", "rm", "rmdir", "find", "gzip", "mv", "uname"):
             p = shutil.which(tool)
             if p:
                 os.symlink(p, minimal_bin / tool)
