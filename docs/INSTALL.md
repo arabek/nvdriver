@@ -13,7 +13,7 @@ This step-by-step guide walks through building, installing, verifying, and (if n
 ```sh
 sudo apt update
 sudo apt install -y \
-  build-essential git curl python3 binutils kmod zstd \
+  build-essential git curl python3 binutils kmod zstd mokutil \
   linux-headers-"$(uname -r)"
 ```
 
@@ -23,7 +23,7 @@ sudo apt install -y \
 
 ```sh
 sudo pacman -Syu --needed \
-  base-devel git curl python binutils kmod zstd \
+  base-devel git curl python binutils kmod zstd mokutil \
   linux-headers
 ```
 
@@ -33,17 +33,26 @@ sudo pacman -Syu --needed \
 
 ```sh
 sudo dnf install -y \
-  gcc make git curl python3 binutils kmod zstd \
+  gcc make git curl python3 binutils kmod zstd mokutil openssl \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
 ### NixOS
 
-Enter a development shell with the required tools (or wait for the Nix flake integration):
+NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
 
 ```sh
-nix-shell -p gnumake gcc binutils kmod zstd python3 git curl rustup
+nix-shell -p gnumake gcc binutils kmod zstd python3 git curl rustup linuxPackages.kernel.dev
 ```
+
+Inside that shell, build the modules against the Nix kernel dev tree using `KERNEL_SOURCES`:
+
+```sh
+KDEV="$(nix-build '<nixpkgs>' -A linuxPackages.kernel.dev --no-out-link)"
+KERNEL_SOURCES="$KDEV/lib/modules/$(uname -r)/build" make modules
+```
+
+Because `./install.sh` assumes conventional writable FHS paths (`/lib/modules`, `/etc/modprobe.d`, `/etc/udev/rules.d`), do **not** run `./install.sh` on NixOS. Instead, either test the built `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`, or declare it persistently in `configuration.nix` via `boot.extraModulePackages` together with `boot.blacklistedKernelModules = [ "nouveau" "nvidia" "nvidia_uvm" "nvidia_modeset" "nvidia_drm" ];`.
 
 ---
 
@@ -71,18 +80,36 @@ You should see `x86_64-unknown-none` listed (if not, run `rustup target add x86_
 
 ## Step 3 — Check Secure Boot (If Enabled)
 
-Check whether UEFI Secure Boot is turned on:
+Make sure `mokutil` is installed (Step 1), then check whether UEFI Secure Boot is turned on:
 
 ```sh
-mokutil --sb-state 2>/dev/null || echo "mokutil not installed"
+mokutil --sb-state
 ```
+
+> **Important:** If `mokutil` is missing or fails to report the Secure Boot state, **stop and install `mokutil` first** (or verify Secure Boot in your UEFI firmware settings). `./install.sh` uses `mokutil` to decide whether to sign modules; if `mokutil` is unavailable on a Secure Boot host, signing is skipped and the kernel will reject the unsigned modules.
 
 - **If Secure Boot is disabled:** skip to Step 4.
 - **If Secure Boot is enabled:** Linux refuses to load unsigned kernel modules. `./install.sh` automatically signs `nvidia_rs.ko` using your Machine Owner Key (MOK) at `/var/lib/shim-signed/mok/MOK.{priv,der}` (or custom `MOK_PRIV` / `MOK_DER` paths). If you do not have an enrolled MOK yet:
-  ```sh
-  sudo update-secureboot-policy --new-key
-  sudo mokutil --import /var/lib/shim-signed/mok/MOK.der
-  ```
+  - **Ubuntu / Debian:**
+    ```sh
+    sudo update-secureboot-policy --new-key
+    sudo mokutil --import /var/lib/shim-signed/mok/MOK.der
+    ```
+  - **Fedora / RHEL / Arch / other distros (portable OpenSSL key):**
+    ```sh
+    sudo mkdir -p /root/mok
+    sudo openssl req -new -x509 -newkey rsa:2048 \
+      -keyout /root/mok/MOK.priv -outform DER -out /root/mok/MOK.der \
+      -nodes -days 36500 -subj "/CN=nvdriver MOK/"
+    sudo chmod 600 /root/mok/MOK.priv
+    sudo mokutil --import /root/mok/MOK.der
+    ```
+    Then pass those key paths when installing in Step 4:
+    ```sh
+    MOK_PRIV=/root/mok/MOK.priv MOK_DER=/root/mok/MOK.der ./install.sh
+    ```
+  - **NixOS:** sign modules through your NixOS Secure Boot setup (for example Lanzaboote / `sbctl`) or configure kernel module signing in your NixOS kernel build.
+
   Reboot, choose **Enroll MOK** in the blue MokManager screen, and then continue to Step 4.
 
 ---
@@ -115,15 +142,33 @@ What `./install.sh` does automatically:
 If you want to verify the build first without loading anything on your host:
 
 ```sh
-cargo test --workspace
+cargo test --workspace --lib
 make modules
 ```
 
+*(Use `--lib` on a fresh clone — some integration tests under `src/nvidia/tests/` read untracked local 580.178.04 analysis files.)*
+
 ---
 
-## Step 5 — Reboot & Verify
+## Step 5 — Rebuild Initramfs, Reboot & Verify
 
-If stock `nvidia.ko` previously initialized your GPU during the current boot, **reboot once** so `nvidia_rs.ko` claims the GPU cleanly from cold boot (stock `nvidia.ko` leaves some GPUs in a state that prevents clean handoff without a reboot).
+If your distribution embeds `nvidia.ko` (or `nouveau`) in the initramfs, **rebuild the initramfs before rebooting** so `/etc/modprobe.d/nvdriver.conf` takes effect during early boot and stock `nvidia` cannot claim the GPU first:
+
+- **Ubuntu / Debian / Pop!\_OS / Linux Mint:**
+  ```sh
+  sudo update-initramfs -u
+  ```
+- **Fedora / Nobara / RHEL-family** (see also `contrib/rhel-5.14-boot/` for RHEL-specific notes):
+  ```sh
+  sudo dracut --force --regenerate-all
+  ```
+- **Arch Linux / CachyOS / EndeavourOS / Manjaro:**
+  ```sh
+  sudo mkinitcpio -P
+  # (Or `sudo dracut-rebuild` / `sudo booster build` if your install uses dracut or booster.)
+  ```
+
+If stock `nvidia.ko` previously initialized your GPU during the current boot, **reboot once** after rebuilding the initramfs so `nvidia_rs.ko` claims the GPU cleanly from cold boot (stock `nvidia.ko` leaves some GPUs in a state that prevents clean handoff without a reboot).
 
 After reboot, verify the driver is loaded and bound:
 
@@ -203,5 +248,6 @@ sudo rm -f \
 sudo rm -rf "/lib/modules/$(uname -r)/updates/nvdriver"
 sudo depmod -a
 sudo systemctl daemon-reload
+# Rebuild your distro's initramfs (update-initramfs -u / dracut --force --regenerate-all / mkinitcpio -P)
 sudo reboot
 ```
