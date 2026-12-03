@@ -107,7 +107,7 @@ def main(argv=None):
     }
     reportpath.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
-    if stop is None and status != 0:
+    if stop not in ("line_limit", "error_limit") and status != 0:
         raise SystemExit(status if status > 0 else 1)
 
 

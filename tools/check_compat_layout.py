@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 R = Path(__file__).resolve().parent.parent
-DEFAULT_ANALYSIS = Path("/home/geodd/nvidia-driver/analysis-580.178.04")
+DEFAULT_ANALYSIS = Path.home() / "nvidia-driver/analysis-580.178.04"
 
 
 def resolve_include_dirs():
