@@ -1493,7 +1493,10 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     };
     let mut node = attach(GP100, P100_PCIE, [BAD; 6], BAD, BAD);
     let fallback = CeMapping::from_present_mask(0x07, 0);
-    assert_eq!(node.gpus.facts(0xb300).unwrap().ce, CeState::Loaded(fallback));
+    assert_eq!(
+        node.gpus.facts(0xb300).unwrap().ce,
+        CeState::Loaded(fallback)
+    );
     let who = caller(0, false, 1);
     let client = root(&mut node, &who);
     let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
@@ -1529,11 +1532,23 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
 
     let default = CeMapping::default_for_arch([0x130, 0, 0xa1]).unwrap();
     let cases = [
-        (GP100, P100_PCIE, [3, BAD, BAD, BAD, BAD, BAD], BAD, BAD,
-         CeMapping::from_present_mask(0x08, 0)),
+        (
+            GP100,
+            P100_PCIE,
+            [3, BAD, BAD, BAD, BAD, BAD],
+            BAD,
+            BAD,
+            CeMapping::from_present_mask(0x08, 0),
+        ),
         (GP100, P100_PCIE, [0xf; 6], BAD, BAD, default),
-        (GP100, P100_PCIE, [BAD; 6], 1 << 30, BAD,
-         CeMapping::from_present_mask(0x01, 0x01)),
+        (
+            GP100,
+            P100_PCIE,
+            [BAD; 6],
+            1 << 30,
+            BAD,
+            CeMapping::from_present_mask(0x01, 0x01),
+        ),
         (GP100, P100_PCIE, [BAD; 6], BAD, 3, default),
         (GP100, 0x15f9_10de, [BAD; 6], BAD, BAD, default),
         (0x1340_00a1, 0x1b87_10de, [BAD; 6], BAD, BAD, default),
@@ -1541,7 +1556,11 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     for (boot, pci, pce, grce, link, expected) in cases {
         let node = attach(boot, pci, pce, grce, link);
         let facts = node.gpus.facts(0xb300).unwrap();
-        assert_eq!(facts.ce, CeState::Loaded(expected), "PCI {pci:#x}, PCE {pce:x?}");
+        assert_eq!(
+            facts.ce,
+            CeState::Loaded(expected),
+            "PCI {pci:#x}, PCE {pce:x?}"
+        );
         assert_eq!(facts.active_nvlink_mask, u32::from(link == 3));
     }
 }

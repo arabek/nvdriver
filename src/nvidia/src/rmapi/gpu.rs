@@ -5023,7 +5023,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return status::INVALID_STATE;
                 };
                 if aperture != Aperture::Video
-                    || !self.gpus.facts(gpu).is_some_and(|facts| facts.arch()[0] == 0x130)
+                    || !self
+                        .gpus
+                        .facts(gpu)
+                        .is_some_and(|facts| facts.arch()[0] == 0x130)
                 {
                     return status::NOT_SUPPORTED;
                 }

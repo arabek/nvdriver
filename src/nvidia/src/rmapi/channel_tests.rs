@@ -4135,14 +4135,20 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
     params.userd = 0;
     params.userd_offset = 0;
     assert_eq!(
-        world.alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes()).0,
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
         0
     );
     let mut info = [0u8; 12];
     put(&mut info, 0, CH0);
     let (result, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info);
     assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_FBMEM));
-    world.node.gpus.set_facts(GPU, v100().facts.unwrap()).unwrap();
+    world
+        .node
+        .gpus
+        .set_facts(GPU, v100().facts.unwrap())
+        .unwrap();
     assert_eq!(
         world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info).0,
         status::NOT_SUPPORTED.0
@@ -4162,16 +4168,28 @@ fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     params.userd_offset = 0;
     let params = params.bytes();
     for index in 0..63 {
-        assert_eq!(world.alloc(TSG, CH0 + index, channel::CLASS_CHANNEL_PASCAL, &params).0, 0);
+        assert_eq!(
+            world
+                .alloc(TSG, CH0 + index, channel::CLASS_CHANNEL_PASCAL, &params)
+                .0,
+            0
+        );
     }
     world.engine.take();
     assert_eq!(
-        world.alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params).0,
+        world
+            .alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params)
+            .0,
         status::INSUFFICIENT_RESOURCES.0
     );
     assert!(world.engine.take().is_empty());
     assert_eq!(world.free(CH0), 0);
-    assert_eq!(world.alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params).0, 0);
+    assert_eq!(
+        world
+            .alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params)
+            .0,
+        0
+    );
 }
 
 #[test]
@@ -4182,18 +4200,29 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     world.node.gpus.set_facts(GPU, facts).unwrap();
     world.populate(world.client);
     assert_eq!(
-        world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, SPACE, 0xb)).0,
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
         0
     );
     let mut params = ChannelParams::workload(0, 0, 0);
     params.userd = 0;
     params.userd_offset = 0;
     assert_eq!(
-        world.alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes()).0,
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
         0
     );
     assert_eq!(
-        world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE_PASCAL_A, &[]).0,
+        world
+            .alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE_PASCAL_A, &[])
+            .0,
         0
     );
 
@@ -4201,16 +4230,25 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     put(&mut ce_params, 4, 2);
     world.engine.ce2_runlist = Some(6);
     assert_eq!(
-        world.alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params).0,
+        world
+            .alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params)
+            .0,
         status::INVALID_STATE.0
     );
 
     world.engine.ce2_runlist = Some(0);
     assert_eq!(
-        world.alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params).0,
+        world
+            .alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params)
+            .0,
         0
     );
-    let channel = world.node.classes.channels.channel(world.client, CH0).unwrap();
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
     assert!(channel.runlist_set);
     assert_eq!(channel.runlist, 0);
 }
@@ -4293,7 +4331,9 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
             let handle = CH0 + slot;
             if slot != 0 {
                 assert_eq!(
-                    world.alloc(TSG, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes()).0,
+                    world
+                        .alloc(TSG, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                        .0,
                     0
                 );
             }
