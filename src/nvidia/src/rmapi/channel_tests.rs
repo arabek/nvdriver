@@ -4782,8 +4782,8 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
         0
     );
     assert_eq!(
-        world.alloc(CH0, obj_bad, channel::CLASS_3D_PASCAL_A, &[]).0,
-        status::INVALID_CLASS.0
+        world.alloc(CH0, obj_bad, 0xc097, &[]).0,
+        status::NOT_SUPPORTED.0
     );
 
     let gr_allocs: Vec<bool> = world
