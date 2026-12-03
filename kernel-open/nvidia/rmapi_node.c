@@ -2089,7 +2089,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = 0;
         goto copy_top;
     }
-    iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
+    /* Only NV_ESC_RM_ALLOC (0x2b) for class 0x80 (NV01_DEVICE_0) consults gpu_access
+     * (deviceConstruct_IMPL -> osIsGpuAccessible). Skip iterate_fd over current->files
+     * on all other RM escapes to avoid taking files->file_lock on every ioctl. */
+    if (request.command == 0x2b && request.size >= 16 && *(u32 *)(top + 12) == 0x80u)
+        iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
     if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
         kfree(top);
         return -ERESTARTSYS;

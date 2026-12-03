@@ -71,7 +71,7 @@ use crate::rmapi::providers::kernel_bus::{self, Chipset};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::providers::kernel_rc::{self, Requests, Watchdog};
 use crate::rmapi::server::{ObjectRef, Objects, Scope};
-use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
+use crate::rmapi::slab::{DefaultAlloc, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::GpuTable;
 use crate::rmapi::vaspace::{self, Constructed, P2p, VaSpace};
@@ -3992,6 +3992,8 @@ pub struct FiredSemWaiter {
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
+    /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
+    entry_index: HandleIndex<A>,
     spaces: Slab<SpaceEntry, 0, A>,
     p2p: Slab<P2pEntry, 0, A>,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
@@ -4019,6 +4021,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub const fn new() -> Self {
         Self {
             entries: Slab::new(),
+            entry_index: HandleIndex::new(),
             spaces: Slab::new(),
             p2p: Slab::new(),
             p2p_links: Slab::new(),
@@ -4409,17 +4412,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         emitted
     }
-    pub fn find(&self, client: u32, handle: u32) -> Option<Entry> {
+    fn entry_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        if self.entry_index.is_active() {
+            return self.entry_index.find(client, handle, |slot| {
+                self.entries[slot]
+                    .is_some_and(|entry| entry.client == client && entry.handle == handle)
+            });
+        }
         self.entries
             .iter()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
-            .copied()
+            .position(|slot| slot.is_some_and(|entry| entry.client == client && entry.handle == handle))
+    }
+    pub fn find(&self, client: u32, handle: u32) -> Option<Entry> {
+        let slot = self.entry_slot(client, handle)?;
+        self.entries[slot]
     }
     pub fn insert_entry(&mut self, entry: Entry) -> Result<(), NvStatus> {
-        self.entries
+        let slot = self
+            .entries
             .insert(entry)
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.entry_index.insert(entry.client, entry.handle, slot);
         Ok(())
     }
     /// The first device bound to `gpu_id`, in table order.
@@ -4438,15 +4451,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     fn insert(&mut self, entry: Entry) -> NvStatus {
         match self.entries.insert(entry) {
-            Some(_) => status::OK,
+            Some(slot) => {
+                self.entry_index.insert(entry.client, entry.handle, slot);
+                status::OK
+            }
             None => status::INSUFFICIENT_RESOURCES,
         }
     }
     fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Entry> {
-        self.entries
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
+        let slot = self.entry_slot(client, handle)?;
+        self.entries[slot].as_mut()
     }
     /// The control cache's GPU attribute of an object.
     pub fn cache_instance(&self, client: u32, handle: u32) -> Option<u8> {
@@ -4525,25 +4539,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
-        for slot in self.spaces.iter_mut() {
-            if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
-                *slot = None;
+        let slot = self.entry_slot(client, handle)?;
+        let entry = self.entries.clear_slot(slot)?;
+        self.entry_index.remove(client, handle, slot);
+        if entry.kind != Kind::Memory {
+            for s in self.spaces.iter_mut() {
+                if s.is_some_and(|e| e.client == client && e.handle == handle) {
+                    *s = None;
+                }
+            }
+            for s in self.p2p.iter_mut() {
+                if s.is_some_and(|e| e.client == client && e.handle == handle) {
+                    *s = None;
+                }
+            }
+            for s in self.p2p_links.iter_mut() {
+                if s.is_some_and(|e| e.client == client && e.handle == handle) {
+                    *s = None;
+                }
             }
         }
-        for slot in self.p2p.iter_mut() {
-            if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
-                *slot = None;
-            }
-        }
-        for slot in self.p2p_links.iter_mut() {
-            if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
-                *slot = None;
-            }
-        }
-        self.entries
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|entry| entry.client == client && entry.handle == handle))
-            .and_then(Option::take)
+        Some(entry)
     }
 
     /// Duplicates a `SpaceEntry` (`0x90f1` `FERMI_VASPACE_A`) when `NV_ESC_RM_DUP_OBJECT`

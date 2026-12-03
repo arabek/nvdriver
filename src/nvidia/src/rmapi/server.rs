@@ -14,7 +14,7 @@
 use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
-use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
+use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, status};
 use nv_rs_abi::NvStatus;
 
@@ -228,6 +228,8 @@ struct Resource {
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
     resources: Slab<Resource, R, A>,
+    /// O(1) chained hash index over `resources` keyed by `(client, handle)`.
+    res_index: HandleIndex<A>,
     /// RsServer `clientCurrentHandleIndex`.
     client_index: u32,
     /// Pending-free list of the request being served (slot numbers).
@@ -534,6 +536,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         Self {
             clients: Slab::new(),
             resources: Slab::new(),
+            res_index: HandleIndex::new(),
             client_index: 0,
             order: DynVec::new(),
         }
@@ -660,8 +663,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_pid: 0,
             child_count: 0,
         };
-        self.resources[slot] = Some(dup);
-        self.inc_parent_children(dst_client, dst_parent);
+        self.insert_resource_at(slot, dup);
         Ok(dup.object())
     }
 
@@ -710,8 +712,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_pid: 0,
             child_count: 0,
         };
-        self.resources[slot] = Some(res);
-        self.inc_parent_children(dst_client, dst_parent);
+        self.insert_resource_at(slot, res);
         Ok(res.object())
     }
 
@@ -805,9 +806,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_pid: 0,
             child_count: 0,
         };
-        self.resources[slot] = Some(dup);
-        self.inc_parent_children(dst_client, dst_parent);
+        self.insert_resource_at(slot, dup);
         Ok(dup.object())
+    }
+
+    fn insert_resource_at(&mut self, slot: usize, res: Resource) {
+        self.resources[slot] = Some(res);
+        self.res_index.insert(res.client, res.handle, slot);
+        self.inc_parent_children(res.client, res.parent);
+    }
+
+    fn remove_resource_at(&mut self, slot: usize) -> Option<Resource> {
+        let res = self.resources.clear_slot(slot)?;
+        self.res_index.remove(res.client, res.handle, slot);
+        self.dec_parent_children(res.client, res.parent);
+        Some(res)
     }
 
     fn inc_parent_children(&mut self, client: u32, parent: u32) {
@@ -838,6 +851,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .position(|entry| entry.is_some_and(|client| client.handle == handle))
     }
     fn resource_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        if self.res_index.is_active() {
+            return self.res_index.find(client, handle, |slot| {
+                self.resources[slot]
+                    .is_some_and(|resource| resource.client == client && resource.handle == handle)
+            });
+        }
         self.resources.iter().position(|entry| {
             entry.is_some_and(|resource| resource.client == client && resource.handle == handle)
         })
@@ -1019,14 +1038,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_CLASS;
         }
         if let Some(parent) = parent {
-            if !descriptor.multi_instance
-                && self.resources.iter().flatten().any(|resource| {
-                    resource.client == request.root
-                        && resource.parent == parent.handle
-                        && resource.internal_class == descriptor.internal_class
-                })
-            {
-                return status::STATE_IN_USE;
+            if !descriptor.multi_instance {
+                let parent_has_children = parent.handle == request.root
+                    || self
+                        .resource_slot(request.root, parent.handle)
+                        .and_then(|s| self.resources[s])
+                        .is_none_or(|r| r.child_count > 0);
+                if parent_has_children
+                    && self.resources.iter().flatten().any(|resource| {
+                        resource.client == request.root
+                            && resource.parent == parent.handle
+                            && resource.internal_class == descriptor.internal_class
+                    })
+                {
+                    return status::STATE_IN_USE;
+                }
             }
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
@@ -1094,6 +1120,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let pending = core::cell::Cell::new([(0u32, 0u32, 0u32); INTERNAL_PER_REQUEST]);
         let count = core::cell::Cell::new(0usize);
         let resources = &self.resources;
+        let res_index = &self.res_index;
         let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
         let internal = |parent: u32, class: u32| {
@@ -1105,9 +1132,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
                 generator.set(generator.get().wrapping_add(1));
                 let used = candidate == handle
-                    || resources.iter().flatten().any(|resource| {
-                        resource.client == request.root && resource.handle == candidate
-                    });
+                    || if res_index.is_active() {
+                        res_index
+                            .find(request.root, candidate, |s| {
+                                resources[s].is_some_and(|resource| {
+                                    resource.client == request.root
+                                        && resource.handle == candidate
+                                })
+                            })
+                            .is_some()
+                    } else {
+                        resources.iter().flatten().any(|resource| {
+                            resource.client == request.root && resource.handle == candidate
+                        })
+                    };
                 if !used {
                     break candidate;
                 }
@@ -1136,29 +1174,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if constructed != status::OK {
             return constructed;
         }
-        self.resources[slot] = Some(resource);
-        self.inc_parent_children(resource.client, resource.parent);
+        self.insert_resource_at(slot, resource);
         for (handle, parent, class) in pending.iter().take(count) {
             let Some(descriptor) = resources::lookup(*class) else {
                 continue;
             };
-            if self
-                .resources
-                .insert(Resource {
-                    client: request.root,
-                    handle: *handle,
-                    parent: *parent,
-                    class: *class,
-                    internal_class: descriptor.internal_class,
-                    high_priority: descriptor.free_priority != 0,
-                    invalidated: false,
-                    shared_all: false,
-                    shared_pid: 0,
-                    child_count: 0,
-                })
-                .is_some()
-            {
-                self.inc_parent_children(request.root, *parent);
+            if let Some(child_slot) = self.resources.alloc_slot() {
+                self.insert_resource_at(
+                    child_slot,
+                    Resource {
+                        client: request.root,
+                        handle: *handle,
+                        parent: *parent,
+                        class: *class,
+                        internal_class: descriptor.internal_class,
+                        high_priority: descriptor.free_priority != 0,
+                        invalidated: false,
+                        shared_all: false,
+                        shared_pid: 0,
+                        child_count: 0,
+                    },
+                );
             }
         }
         status::OK
@@ -1400,8 +1436,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let nested = objects.nested_free(&object);
             if real_free {
-                self.resources[slot] = None;
-                self.dec_parent_children(resource.client, resource.parent);
+                let _ = self.remove_resource_at(slot);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -1413,8 +1448,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
-                        if let Some(nested_res) = self.resources[nested_slot].take() {
-                            self.dec_parent_children(nested_res.client, nested_res.parent);
+                        if let Some(nested_res) = self.remove_resource_at(nested_slot) {
                             objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some() {

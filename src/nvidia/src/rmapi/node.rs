@@ -1053,6 +1053,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle,
                 resolved & !0xfff,
                 map_len_for_va,
+                false,
             );
             resolved
         } else if (flags & FLAG_DMA_OFFSET_FIXED) != 0 && in_va != 0 {
@@ -1063,6 +1064,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle,
                 in_va & !0xfff,
                 map_len_for_va,
+                true,
             );
             in_va
         } else {
