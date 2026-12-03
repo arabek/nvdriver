@@ -23,11 +23,14 @@ SCRIPTS = (
 
 class GpuBar1EngineBinaryOraclesTests(unittest.TestCase):
     def test_no_elidable_asserts_and_check_wired(self) -> None:
-        for rel in SCRIPTS:
+        for rel in ("tools/check_rmapi_binary.py", *SCRIPTS):
             src = (ROOT / rel).read_text()
             tree = ast.parse(src, filename=rel)
             asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
             self.assertEqual(asserts, [], f"{rel} still contains assert at lines {asserts}")
+        for rel in SCRIPTS:
+            src = (ROOT / rel).read_text()
+            tree = ast.parse(src, filename=rel)
             self.assertIn("--check", src, f"{rel} missing --check flag")
             self.assertIn("write_or_check_text", src, f"{rel} missing write_or_check_text")
         for rel in (
