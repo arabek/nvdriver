@@ -1616,6 +1616,8 @@ static int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t 
     struct nv_rs_rmapi_file *context = file->private_data;
     s32 st = 0;
 
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
     if (context->gpu < 0 || size != 4)
         return -EINVAL;
     memcpy(&st, top, sizeof(st));

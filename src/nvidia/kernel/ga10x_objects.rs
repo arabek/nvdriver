@@ -43,7 +43,8 @@ pub(crate) const fn channel_class_for_family(
         ArchFamily::Turing => 0xc46f,
         ArchFamily::Ampere | ArchFamily::Ada => 0xc56f,
         ArchFamily::Hopper => 0xc86f,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => 0xc96f,
+        ArchFamily::Blackwell1 => 0xc96f,
+        ArchFamily::Blackwell2 | ArchFamily::Rubin => 0xca6f,
         _ => 0xc56f,
     }
 }

@@ -878,7 +878,17 @@ pub(crate) fn pre(
         }
         _ => {}
     }
-    if !nested.is_empty() {
+    if !nested.is_empty()
+        || matches!(
+            cmd,
+            0x0080_1102
+                | 0x0080_1301
+                | 0x0080_1401
+                | 0x0080_1701
+                | 0x0080_1801
+                | 0x2080_2a01
+        )
+    {
         trace(
             b"control with user pointers: nvdriver's (object, command)\0",
             object,
@@ -1785,6 +1795,9 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
     };
     let (mem_h, ctx_off) = node.classes.resolve_memory_with_offset(client, handle);
     let mem = node.classes.memory.find(client, mem_h)?;
+    if mem.gpu != 0 && mem.gpu != dev.gpu {
+        return Some(ST_INVALID_ARGUMENT);
+    }
     let (size, backing) = (mem.size, mem.backing);
     let Some(mem_offset) = rd64(top, 0x10).checked_add(ctx_off) else {
         return Some(ST_INVALID_ARGUMENT);
@@ -1824,15 +1837,7 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
     let pages_count = map_len.div_ceil(0x1000);
     let mut mapped = 0u64;
     let res: Result<(), i32> = match backing {
-        nv_rs_core::rmapi::memory::Backing::Video {
-            offset, pte_kind, ..
-        } => {
-            let Some(phys_base) = offset.checked_add(mem_offset) else {
-                return Some(ST_INVALID_ARGUMENT);
-            };
-            if phys_base.checked_add(map_len).is_none() {
-                return Some(ST_INVALID_ARGUMENT);
-            }
+        nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
             // Translate Volta PTE kinds to Ampere/Ada kinds (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
             // SMSKED_MESSAGE 0xca -> 0x0f; matches `ga10x_kind`).
             let hw_kind = match pte_kind {
@@ -1841,13 +1846,35 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
                 k => k,
             };
             let mut r = Ok(());
-            while mapped < pages_count {
-                let off = mapped << 12;
-                if let Err(e) = g.mem.map4k_kind(root, va + off, phys_base + off, false, hw_kind) {
-                    r = Err(e);
-                    break;
-                }
-                mapped += 1;
+            let visit_res = node.classes.memory.visit_video_range(
+                &mem,
+                mem_offset,
+                map_len,
+                |seg_delta, seg_phys, seg_len| {
+                    if (seg_delta & 0xfff) != 0 || (seg_phys & 0xfff) != 0 {
+                        r = Err(crate::ga10x_gsp::EINVAL);
+                        return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+                    }
+                    let seg_pages = seg_len.div_ceil(0x1000);
+                    let mut j = 0u64;
+                    while j < seg_pages {
+                        let off = seg_delta + (j << 12);
+                        let Some(pa) = seg_phys.checked_add(j << 12) else {
+                            r = Err(crate::ga10x_gsp::EINVAL);
+                            return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+                        };
+                        if let Err(e) = g.mem.map4k_kind(root, va + off, pa, false, hw_kind) {
+                            r = Err(e);
+                            return Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES);
+                        }
+                        mapped += 1;
+                        j += 1;
+                    }
+                    Ok(())
+                },
+            );
+            if r.is_ok() && visit_res.is_err() {
+                r = Err(crate::ga10x_gsp::EINVAL);
             }
             r
         }
