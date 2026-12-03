@@ -49,6 +49,7 @@ u32 nv_rs_v100_p0_volt_uv(void);
 u32 nv_rs_force_pcie_gen(void);
 bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
+u32 nv_rs_idle_pstate_gpc_khz(void);
 u32 nv_rs_vram_limit_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
