@@ -7,6 +7,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -44,8 +45,32 @@ class DualGpuParityTests(unittest.TestCase):
         # Pre-existing oops bit does not falsely count as a new oops.
         self.assertFalse(dual_gpu_parity.has_new_oops_taint(1 << 7, 1 << 7))
 
+    def test_teardown_nvidia_rs_attempts_all_steps_and_reports_failures(self) -> None:
+        calls: list[str] = []
+
+        def fake_run(cmd: str, check: bool = True):
+            calls.append(cmd)
+            rc = 1 if "unbind" in cmd or "rmmod" in cmd else 0
+            return subprocess.CompletedProcess(cmd, rc, "", "")
+
+        errors = dual_gpu_parity.teardown_nvidia_rs(
+            "0000:b3:00.0",
+            insmod_done=True,
+            run_cmd=fake_run,
+            path_exists=lambda _p: True,
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(any("unbind" in e for e in errors))
+        self.assertTrue(any("rmmod" in e for e in errors))
+
 
 class GpuBindingTests(unittest.TestCase):
+    def test_check_no_d_state_fails_closed_when_ps_fails(self) -> None:
+        failed = subprocess.CompletedProcess(["ps", "-eo", "stat,comm"], 1, "", "permission denied")
+        with mock.patch.object(gpu_binding.subprocess, "run", return_value=failed):
+            with self.assertRaises(SystemExit) as ctx:
+                gpu_binding.check_no_d_state()
+        self.assertIn("ps", str(ctx.exception))
     def test_normalize_bdf_and_domain_isolation(self) -> None:
         self.assertEqual(gpu_binding.normalize_bdf("00000000:1A:00.0"), "0000:1a:00.0")
         self.assertEqual(gpu_binding.normalize_bdf("0000:b3:00.0"), "0000:b3:00.0")

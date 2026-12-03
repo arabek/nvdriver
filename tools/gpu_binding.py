@@ -53,6 +53,9 @@ def normalize_bdf(text):
 
 def check_no_d_state():
     result = subprocess.run(["ps", "-eo", "stat,comm"], capture_output=True, text=True, timeout=15)
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"exit status {result.returncode}"
+        raise SystemExit(f"failed to inspect process list via ps ({detail}); refusing to touch /dev/nvidia*")
     for line in result.stdout.splitlines():
         parts = line.split(None, 1)
         if len(parts) == 2 and parts[0].startswith("D") and ("nv_open_q" in parts[1] or "nvidia" in parts[1]):

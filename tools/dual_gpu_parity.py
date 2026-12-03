@@ -102,6 +102,35 @@ def diff_dicts(a: dict, b: dict, prefix: str = "") -> list[dict]:
     return diffs
 
 
+def teardown_nvidia_rs(
+    bdf: str,
+    insmod_done: bool,
+    run_cmd=sh,
+    path_exists=lambda p: Path(p).exists(),
+) -> list[str]:
+    """Attempt every nvidia_rs teardown step and return any failure descriptions."""
+    errors: list[str] = []
+    driver_link = f"/sys/bus/pci/drivers/nvidia_rs/{bdf}"
+    if path_exists(driver_link):
+        proc = run_cmd(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null", check=False)
+        if proc.returncode != 0:
+            errors.append(f"unbind {bdf} failed (rc={proc.returncode})")
+        elif path_exists(driver_link):
+            errors.append(f"unbind {bdf} left {driver_link} present")
+    override_path = f"/sys/bus/pci/devices/{bdf}/driver_override"
+    if path_exists(override_path):
+        proc = run_cmd(f"echo '' | sudo tee {override_path} >/dev/null", check=False)
+        if proc.returncode != 0:
+            errors.append(f"clearing {override_path} failed (rc={proc.returncode})")
+    if insmod_done and path_exists("/sys/module/nvidia_rs"):
+        proc = run_cmd("sudo rmmod nvidia_rs", check=False)
+        if proc.returncode != 0:
+            errors.append(f"rmmod nvidia_rs failed (rc={proc.returncode})")
+        elif path_exists("/sys/module/nvidia_rs"):
+            errors.append("rmmod nvidia_rs left /sys/module/nvidia_rs loaded")
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Dual-GPU parity harness (stock 1a:00.0 vs Rust b3:00.0)")
     ap.add_argument(
@@ -145,6 +174,7 @@ def main() -> int:
     insmod_done = False
     rust_proc = None
     rust_ms = 0.0
+    cleanup_errors: list[str] = []
     try:
         sh(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={RUST_BDF} runtime_engines=1")
         insmod_done = True
@@ -162,15 +192,11 @@ def main() -> int:
         )
         rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
     finally:
-        # Always unbind before rmmod even if bind or the workload raised.
-        if Path(f"/sys/bus/pci/drivers/nvidia_rs/{RUST_BDF}").exists():
-            sh(f"echo {RUST_BDF} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null", check=False)
-        override_path = Path(f"/sys/bus/pci/devices/{RUST_BDF}/driver_override")
-        if override_path.exists():
-            sh(f"echo '' | sudo tee {override_path} >/dev/null", check=False)
-        if insmod_done and Path("/sys/module/nvidia_rs").exists():
-            sh("sudo rmmod nvidia_rs", check=False)
+        # Always attempt every cleanup step even if bind or the workload raised,
+        # and record any failures so cleanup regressions cannot report passed=True.
+        cleanup_errors = teardown_nvidia_rs(RUST_BDF, insmod_done)
 
+    cleanup_ok = len(cleanup_errors) == 0
     dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, RUST_BDF)
     dmesg_out.write_text(dmesg_text)
 
@@ -180,10 +206,15 @@ def main() -> int:
         if not clean_unload:
             DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
             print(f"NOTE: clean GR unload marker not seen (marked {DIRTY_SENTINEL}); keeping {RUST_BDF} unbound from stock nvidia.")
+        if not cleanup_ok:
+            print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
     else:
-        if not clean_unload:
+        if not clean_unload or not cleanup_ok:
             DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
-            print("UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) NOT observed!")
+            if not clean_unload:
+                print("UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) NOT observed!")
+            if not cleanup_ok:
+                print(f"UNSAFE TO REBIND STOCK NVIDIA: teardown failed: {'; '.join(cleanup_errors)}")
             print(f"Marked {DIRTY_SENTINEL}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
         sh(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {RUST_BDF}")
@@ -206,6 +237,7 @@ def main() -> int:
             and rust_proc.returncode == 0
             and len(diffs) == 0
             and clean_unload
+            and cleanup_ok
             and healthy_after
             and no_new_oops
         ),
@@ -215,6 +247,8 @@ def main() -> int:
         "stock_ms": stock_ms,
         "rust_ms": rust_ms,
         "clean_unload": clean_unload,
+        "cleanup_ok": cleanup_ok,
+        "cleanup_errors": cleanup_errors,
         "taint_before": taint_before,
         "taint_after": taint_after,
         "no_new_oops": no_new_oops,
