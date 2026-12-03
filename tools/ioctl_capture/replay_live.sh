@@ -35,9 +35,21 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
     name=${w%%:*}
     cmd=${w#*:}
     # Allow baselined failing workloads to be judged solely by replay_diff.py while
-    # skipping diff/baseline updates if capture_stock.sh fails (sudo/launch/timeout/empty).
+    # skipping diff/baseline updates if capture_stock.sh fails or records zero ioctls,
+    # and stopping the loop immediately on timeout (exit 124).
     # shellcheck disable=SC2086
-    if ! CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null; then
+    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null
+    cap_rc=$?
+    if [ "$cap_rc" -eq 124 ]; then
+        echo "capture timed out on $name (exit=124); stopping replay loop" >&2
+        exit 124
+    fi
+    if [ "$cap_rc" -ne 0 ]; then
+        rc=1
+        continue
+    fi
+    if [ ! -s "captures/ours/$name.jsonl" ]; then
+        echo "empty capture for $name despite exit=0; refusing to diff or update baseline" >&2
         rc=1
         continue
     fi

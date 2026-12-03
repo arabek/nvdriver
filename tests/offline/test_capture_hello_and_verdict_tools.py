@@ -160,6 +160,15 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
 
+            for bad_timeout in ("--help", "0", "-5", "abc"):
+                bad_to = subprocess.run(
+                    ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
+                    env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
+
     def test_replay_live_rejects_unknown_flags_and_missing_golden(self) -> None:
         script = str(ROOT / "tools/ioctl_capture/replay_live.sh")
         res = subprocess.run(["sh", script, "--bogus"], capture_output=True, text=True)
