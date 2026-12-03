@@ -2403,13 +2403,12 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
     }
 }
 
-/// Executes one decoded `MemMapperNode`.
+/// Executes one decoded `MemMapperNode` non-blockingly.
 /// Returns `Ok(true)` if executed, `Ok(false)` if blocked on an unsatisfied `SEMAPHORE_WAIT`,
 /// or `Err(status)` on a mapping/argument error. Sets `*signaled = true` on `SEMAPHORE_SIGNAL`.
-/// When `*spin_budget_ns > 0` (inline `0x00fe_0101` submission), an initially unsatisfied
-/// `SEMAPHORE_WAIT` performs a short bounded spin up to `*spin_budget_ns` ns before falling back
-/// to the async `MM_POOL` queue, avoiding a 1–2 ms delayed-workqueue wakeup when the GPU writes
-/// its ordering semaphore a few microseconds after the ioctl enters.
+/// On an unsatisfied `SEMAPHORE_WAIT`, lowers `monitoredFenceThreshold` (`+0x10`) to `wait_val`
+/// (matching 580.196.07 `memoryMapperWorker` -> `semsurfCtrlCmdRegisterWaiter_IMPL`) and re-checks
+/// `cur` so the GPU immediately fires a non-stall IRQ when it releases the semaphore.
 #[inline(never)]
 fn exec_mm_op(
     node: &mut Node,
@@ -2418,7 +2417,6 @@ fn exec_mm_op(
     op: MemMapperNode,
     dirty_root: &mut Option<u64>,
     signaled: &mut bool,
-    spin_budget_ns: &mut u64,
 ) -> Result<bool, u32> {
     match op.op_type {
         // 1: MAP
@@ -2484,7 +2482,7 @@ fn exec_mm_op(
             }
             Ok(true)
         }
-        // 3: SEMAPHORE_WAIT (short bounded spin if budget > 0, else non-blocking check)
+        // 3: SEMAPHORE_WAIT (non-blocking check; lowers monitoredFenceThreshold on block)
         3 => {
             flush_dirty_vas(g, dirty_root);
             let sem_idx = u64::from(op.h_virt);
@@ -2499,36 +2497,27 @@ fn exec_mm_op(
                 .classes
                 .read_semsurf_value(&rec, sem_idx, &mut crate::rmapi_node::memory_os::KernelOs)
                 .unwrap_or(0);
-            if cur < wait_val && *spin_budget_ns > 0 {
-                unsafe extern "C" {
-                    fn nv_rs_os_cpu_clock(which: u32) -> u64;
-                }
-                let start = unsafe { nv_rs_os_cpu_clock(3) };
-                let budget = *spin_budget_ns;
-                loop {
-                    for _ in 0..64 {
-                        core::hint::spin_loop();
-                    }
-                    cur = node
-                        .classes
-                        .read_semsurf_value(
-                            &rec,
-                            sem_idx,
-                            &mut crate::rmapi_node::memory_os::KernelOs,
-                        )
-                        .unwrap_or(0);
-                    let elapsed = unsafe { nv_rs_os_cpu_clock(3) }.saturating_sub(start);
-                    if cur >= wait_val {
-                        *spin_budget_ns = budget.saturating_sub(elapsed);
-                        break;
-                    }
-                    if elapsed >= budget {
-                        *spin_budget_ns = 0;
-                        break;
-                    }
-                }
+            if cur < wait_val {
+                // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
+                // a non-stall IRQ when it writes >= wait_val, then re-read cur to close any race.
+                node.classes.lower_semsurf_threshold(
+                    &rec,
+                    sem_idx,
+                    wait_val,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                );
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                cur = node
+                    .classes
+                    .read_semsurf_value(&rec, sem_idx, &mut crate::rmapi_node::memory_os::KernelOs)
+                    .unwrap_or(0);
             }
             if cur >= wait_val {
+                node.classes.update_semsurf_threshold(
+                    &rec,
+                    sem_idx,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                );
                 Ok(true)
             } else {
                 crate::ga10x_events::arm(g);
@@ -2575,8 +2564,7 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     while mem_mappers()[idx].q_head != 0 {
         let head_i = (mem_mappers()[idx].q_head - 1) as usize;
         let op = mm_pool()[head_i];
-        let mut no_spin = 0u64;
-        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled, &mut no_spin) {
+        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled) {
             Ok(true) => {
                 let _ = mm_pop(idx);
             }
@@ -2663,7 +2651,6 @@ fn handle_mem_mapper_ctrl(
     let mut dirty_root: Option<u64> = None;
     let mut processed: u32 = 0;
     let mut ret_st: u32 = 0;
-    let mut spin_budget_ns: u64 = 50_000;
     for i in 0..(ops_count as usize) {
         let off = 8 + i * 56;
         let op = decode_mm_op(params, off);
@@ -2679,15 +2666,7 @@ fn handle_mem_mapper_ctrl(
             processed += 1;
             continue;
         }
-        match exec_mm_op(
-            node,
-            g,
-            mm,
-            op,
-            &mut dirty_root,
-            &mut signaled_any,
-            &mut spin_budget_ns,
-        ) {
+        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled_any) {
             Ok(true) => {
                 processed += 1;
             }
@@ -4085,6 +4064,29 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
         }
         if !mm_sig && !pass_fired {
             break;
+        }
+    }
+    // Re-apply monitoredFenceThreshold for any pending MemMapper SEMAPHORE_WAIT in case
+    // `poll_semsurf_waiters` raised the slot's threshold after another waiter completed.
+    if mm_pending {
+        for i in 0..MAX_MEM_MAPPERS {
+            let mm = mem_mappers()[i];
+            if mm.used && mm.q_head != 0 {
+                let op = mm_pool()[(mm.q_head - 1) as usize];
+                if op.op_type == 3 {
+                    if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
+                        let sem_idx = u64::from(op.h_virt);
+                        if sem_idx < slots {
+                            node.classes.lower_semsurf_threshold(
+                                &rec,
+                                sem_idx,
+                                op.virt_off,
+                                &mut crate::rmapi_node::memory_os::KernelOs,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     (fired_any, node.classes.has_semsurf_waiters() || mm_pending)

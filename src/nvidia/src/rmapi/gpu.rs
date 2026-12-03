@@ -4283,6 +4283,44 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &min_wait.to_le_bytes());
     }
 
+    /// Lowers `monitoredFenceThreshold` (`slot * 0x20 + 0x10`) to at most `wait_val` so
+    /// Ampere+ GPU semaphore releases reaching `wait_val` immediately fire a non-stall
+    /// interrupt (matching 580.196.07 `memoryMapperWorker` -> `semsurfCtrlCmdRegisterWaiter_IMPL`).
+    #[inline(never)]
+    pub fn lower_semsurf_threshold(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        wait_val: u64,
+        os: &mut dyn OsMemory,
+    ) {
+        if !rec.monitored_fence {
+            return;
+        }
+        let Some(off) = index
+            .checked_mul(SEMSURF_STRIDE)
+            .and_then(|o| o.checked_add(SEMSURF_MONITORED_FENCE_OFF))
+        else {
+            return;
+        };
+        let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
+            return;
+        };
+        let memory::Backing::System {
+            pages: sem_pages, ..
+        } = sem_mem.backing
+        else {
+            return;
+        };
+        if off.checked_add(8).is_none_or(|end| end > sem_mem.size) {
+            return;
+        }
+        let cur_thresh = os.kernel_read_u64(sem_pages, off).unwrap_or(u64::MAX);
+        if wait_val < cur_thresh {
+            let _ = os.kernel_write(sem_mem.gpu, sem_pages, off, &wait_val.to_le_bytes());
+        }
+    }
+
     /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
     /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when

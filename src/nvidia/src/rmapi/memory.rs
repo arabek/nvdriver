@@ -1991,6 +1991,14 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     video_cache_aliased: bool,
     video_cache_len: usize,
     video_cache: DynVec<Extent, A>,
+    /// Cached sorted, disjoint, maximally-merged occupied virtual extents for
+    /// `(virt_cache_client, virt_cache_space)` covering `Backing::Virtual` + `dma_mappings`.
+    virt_cache_client: u32,
+    virt_cache_space: u32,
+    virt_cache_valid: bool,
+    virt_cache_aliased: bool,
+    virt_cache_len: usize,
+    virt_cache: DynVec<Extent, A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -2043,6 +2051,12 @@ impl<A: RmAlloc> Table<A> {
             video_cache_aliased: false,
             video_cache_len: 0,
             video_cache: DynVec::new(),
+            virt_cache_client: 0,
+            virt_cache_space: 0,
+            virt_cache_valid: false,
+            virt_cache_aliased: false,
+            virt_cache_len: 0,
+            virt_cache: DynVec::new(),
         }
     }
 
@@ -2428,22 +2442,48 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<Extent>, NvStatus> {
         self.virtual_alloc_reserved(client, space, block, heap, None)
     }
-    /// Allocates a virtual-memory extent in O(N log N) while excluding an optional reserved
-    /// range (such as GSP-RM's split-VAS server-managed `[0x1_0000_0000, 0x1_2000_0000)`).
-    pub fn virtual_alloc_reserved(
-        &mut self,
-        client: u32,
-        space: u32,
-        block: &mut [u8],
-        heap: &Heap,
-        reserved: Option<Extent>,
-    ) -> Result<Option<Extent>, NvStatus> {
-        self.scratch.clear();
-        if let Some(res) = reserved {
-            if !self.scratch.try_push(res) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
+    fn virt_cache_on_add(&mut self, client: u32, space: u32, ext: Extent) {
+        if !self.virt_cache_valid
+            || self.virt_cache_client != client
+            || self.virt_cache_space != space
+        {
+            return;
         }
+        video_cache_insert_extent(
+            &mut self.virt_cache,
+            &mut self.virt_cache_len,
+            &mut self.virt_cache_valid,
+            &mut self.virt_cache_aliased,
+            ext,
+        );
+    }
+
+    fn virt_cache_on_remove(&mut self, client: u32, space: u32, ext: Extent) {
+        if !self.virt_cache_valid
+            || self.virt_cache_client != client
+            || self.virt_cache_space != space
+        {
+            return;
+        }
+        video_cache_remove_extent(
+            &mut self.virt_cache,
+            &mut self.virt_cache_len,
+            &mut self.virt_cache_valid,
+            self.virt_cache_aliased,
+            ext,
+        );
+    }
+
+    /// Ensures `self.virt_cache[..self.virt_cache_len]` holds the exact sorted, disjoint,
+    /// maximally-merged occupied virtual extents for `(client, space)`.
+    fn ensure_virt_cache(&mut self, client: u32, space: u32) -> Result<(), NvStatus> {
+        if self.virt_cache_valid
+            && self.virt_cache_client == client
+            && self.virt_cache_space == space
+        {
+            return Ok(());
+        }
+        self.scratch.clear();
         for object in self.objects.iter().flatten() {
             if let Backing::Virtual {
                 space: owner,
@@ -2468,8 +2508,70 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
+        let mut aliased = false;
+        let mut max_last = 0u64;
+        for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
+            if i > 0 && ext.base <= max_last {
+                aliased = true;
+            }
+            if i == 0 || ext.last > max_last {
+                max_last = ext.last;
+            }
+        }
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted(block, heap, &self.scratch.as_slice()[..merged_len])
+        while self.virt_cache.len() < merged_len {
+            if !self.virt_cache.try_push(Extent { base: 0, last: 0 }) {
+                self.virt_cache_valid = false;
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        let src = self.scratch.as_slice();
+        let dst = self.virt_cache.as_mut_slice();
+        for i in 0..merged_len {
+            dst[i] = core::hint::black_box(src[i]);
+        }
+        self.virt_cache_len = merged_len;
+        self.virt_cache_client = client;
+        self.virt_cache_space = space;
+        self.virt_cache_valid = true;
+        self.virt_cache_aliased = aliased;
+        Ok(())
+    }
+
+    /// Allocates a virtual-memory extent using the cached merged extents for `(client, space)`
+    /// while excluding an optional reserved range (such as GSP-RM's split-VAS server-managed
+    /// `[0x1_0000_0000, 0x1_2000_0000)`).
+    pub fn virtual_alloc_reserved(
+        &mut self,
+        client: u32,
+        space: u32,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.ensure_virt_cache(client, space)?;
+        let Some(res) = reserved else {
+            return virtual_memory_sorted(
+                block,
+                heap,
+                &self.virt_cache.as_slice()[..self.virt_cache_len],
+            );
+        };
+        self.scratch.clear();
+        for i in 0..self.virt_cache_len {
+            let ext = core::hint::black_box(self.virt_cache.as_slice()[i]);
+            if !self.scratch.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        let mut slen = self.virt_cache_len;
+        let mut svalid = true;
+        let mut saliased = false;
+        video_cache_insert_extent(&mut self.scratch, &mut slen, &mut svalid, &mut saliased, res);
+        if !svalid {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        virtual_memory_sorted(block, heap, &self.scratch.as_slice()[..slen])
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
@@ -2490,36 +2592,11 @@ impl<A: RmAlloc> Table<A> {
             0x1_0000
         };
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Virtual {
-                space: owner,
-                range: Some(ext),
-                ..
-            } = object.backing
-            {
-                if object.client == client && owner == space && !self.scratch.try_push(ext) {
-                    return None;
-                }
-            }
-        }
-        for mapping in self.dma_mappings.iter().flatten() {
-            if mapping.client == client && mapping.space == space {
-                let ext = Extent {
-                    base: mapping.base,
-                    last: mapping.last,
-                };
-                if !self.scratch.try_push(ext) {
-                    return None;
-                }
-            }
-        }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        self.ensure_virt_cache(client, space).ok()?;
         let base = free_blocks_sorted(
             DYN_VA_BASE,
             DYN_VA_LIMIT,
-            &self.scratch.as_slice()[..merged_len],
+            &self.virt_cache.as_slice()[..self.virt_cache_len],
             false,
             |gap_lo, gap_hi| {
                 let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
@@ -2531,14 +2608,16 @@ impl<A: RmAlloc> Table<A> {
                 }
             },
         )?;
+        let last = base + span - 1;
         self.dma_mappings.insert(DmaMapping {
             client,
             space,
             dma,
             memory,
             base,
-            last: base + span - 1,
+            last,
         })?;
+        self.virt_cache_on_add(client, space, Extent { base, last });
         Some(base)
     }
     /// Records an explicit `in_va != 0` dynamic DMA mapping so subsequent allocations avoid it.
@@ -2555,19 +2634,35 @@ impl<A: RmAlloc> Table<A> {
         let Some(last) = base.checked_add(span - 1) else {
             return;
         };
-        for slot in self.dma_mappings.iter_mut() {
-            if slot.is_some_and(|m| m.client == client && m.space == space && m.base == base) {
-                *slot = None;
+        for i in 0..self.dma_mappings.len() {
+            if let Some(m) = self.dma_mappings[i] {
+                if m.client == client && m.space == space && m.base == base {
+                    self.dma_mappings[i] = None;
+                    self.virt_cache_on_remove(
+                        m.client,
+                        m.space,
+                        Extent {
+                            base: m.base,
+                            last: m.last,
+                        },
+                    );
+                }
             }
         }
-        let _ = self.dma_mappings.insert(DmaMapping {
-            client,
-            space,
-            dma,
-            memory,
-            base,
-            last,
-        });
+        if self
+            .dma_mappings
+            .insert(DmaMapping {
+                client,
+                space,
+                dma,
+                memory,
+                base,
+                last,
+            })
+            .is_some()
+        {
+            self.virt_cache_on_add(client, space, Extent { base, last });
+        }
     }
     /// Removes a dynamic DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`), recording its
     /// exact span in `last_unmap_dma_size` for `post_unmap_memory_dma`.
@@ -2582,6 +2677,14 @@ impl<A: RmAlloc> Table<A> {
                 })
             })
             .and_then(Option::take)?;
+        self.virt_cache_on_remove(
+            removed.client,
+            removed.space,
+            Extent {
+                base: removed.base,
+                last: removed.last,
+            },
+        );
         let size = removed.last.saturating_sub(removed.base).saturating_add(1);
         self.last_unmap_dma_size = size;
         Some(size)
@@ -2604,15 +2707,33 @@ impl<A: RmAlloc> Table<A> {
             .insert(object)
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         self.video_cache_on_add(object.gpu, object.backing);
+        if let Backing::Virtual {
+            space,
+            range: Some(ext),
+            ..
+        } = object.backing
+        {
+            self.virt_cache_on_add(object.client, space, ext);
+        }
         Ok(())
     }
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
-        for slot in self.dma_mappings.iter_mut() {
-            if slot.is_some_and(|m| m.client == client && (m.dma == handle || m.memory == handle)) {
-                *slot = None;
+        for i in 0..self.dma_mappings.len() {
+            if let Some(m) = self.dma_mappings[i] {
+                if m.client == client && (m.dma == handle || m.memory == handle) {
+                    self.dma_mappings[i] = None;
+                    self.virt_cache_on_remove(
+                        m.client,
+                        m.space,
+                        Extent {
+                            base: m.base,
+                            last: m.last,
+                        },
+                    );
+                }
             }
         }
         let removed = self
@@ -2623,6 +2744,14 @@ impl<A: RmAlloc> Table<A> {
             })
             .and_then(Option::take)?;
         self.video_cache_on_remove(removed.gpu, removed.backing);
+        if let Backing::Virtual {
+            space,
+            range: Some(ext),
+            ..
+        } = removed.backing
+        {
+            self.virt_cache_on_remove(removed.client, space, ext);
+        }
         Some(removed)
     }
     /// Returns `true` if any remaining live memory handle or FD export slot still references
@@ -2642,6 +2771,7 @@ impl<A: RmAlloc> Table<A> {
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
     pub fn drop_orphans(&mut self, client: u32, space: u32) {
+        let mut dropped = false;
         for slot in self.objects.iter_mut() {
             if slot.is_some_and(|object| {
                 object.client == client
@@ -2649,7 +2779,15 @@ impl<A: RmAlloc> Table<A> {
                     && matches!(object.backing, Backing::Virtual { space: owner, .. } if owner == space)
             }) {
                 *slot = None;
+                dropped = true;
             }
+        }
+        if dropped
+            && self.virt_cache_valid
+            && self.virt_cache_client == client
+            && self.virt_cache_space == space
+        {
+            self.virt_cache_valid = false;
         }
     }
     /// Forgets the video memory range at `offset` that no object holds any more (the
@@ -4074,5 +4212,88 @@ mod tests {
         table.insert(make_vid(1, 20, 1, 0x30_0000, 0x4_0000)).unwrap();
         check(&mut table, 1);
         check(&mut table, 0);
+    }
+
+    #[test]
+    fn virt_cache_matches_exact_rebuild_across_virtual_and_dma_ops() {
+        let mut table: Table = Table::new();
+        let make_virt = |client: u32, handle: u32, space: u32, base: u64, size: u64| Object {
+            client,
+            handle,
+            gpu: 0,
+            size,
+            duped: false,
+            p2p: 0,
+            backing: Backing::Virtual {
+                space,
+                range: Some(Extent {
+                    base,
+                    last: base + size - 1,
+                }),
+                pte_kind: 0,
+                sparse: false,
+            },
+        };
+        let check = |table: &mut Table, client: u32, space: u32| {
+            table.ensure_virt_cache(client, space).unwrap();
+            let cached = table.virt_cache.as_slice()[..table.virt_cache_len].to_vec();
+            table.scratch.clear();
+            for obj in table.objects.iter().flatten() {
+                if let Backing::Virtual {
+                    space: owner,
+                    range: Some(ext),
+                    ..
+                } = obj.backing
+                {
+                    if obj.client == client && owner == space {
+                        assert!(table.scratch.try_push(ext));
+                    }
+                }
+            }
+            for m in table.dma_mappings.iter().flatten() {
+                if m.client == client && m.space == space {
+                    assert!(table.scratch.try_push(Extent {
+                        base: m.base,
+                        last: m.last,
+                    }));
+                }
+            }
+            sort_extents_by_base(table.scratch.as_mut_slice());
+            let merged_len = merge_sorted_extents(table.scratch.as_mut_slice());
+            let expected = table.scratch.as_slice()[..merged_len].to_vec();
+            assert_eq!(cached, expected);
+        };
+
+        check(&mut table, 1, 0x10);
+        table
+            .insert(make_virt(1, 1, 0x10, 0x1_2000_0000, 0x1_0000))
+            .unwrap();
+        table
+            .insert(make_virt(1, 2, 0x10, 0x1_2001_0000, 0x1_0000))
+            .unwrap();
+        assert_eq!(table.virt_cache_len, 1);
+        check(&mut table, 1, 0x10);
+
+        let va = table.alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000).unwrap();
+        assert_eq!(va, 0x1_2002_0000);
+        assert_eq!(table.virt_cache_len, 1);
+        check(&mut table, 1, 0x10);
+
+        table.record_dma_va(1, 0x10, 0x70, 0x9a, 0x2_0000_0000, 0x2_0000);
+        check(&mut table, 1, 0x10);
+
+        assert_eq!(table.take_dma_va(1, 0x10, va), Some(0x1_0000));
+        check(&mut table, 1, 0x10);
+
+        table.remove(1, 1).unwrap();
+        check(&mut table, 1, 0x10);
+
+        // Orphan drop invalidates cleanly.
+        table
+            .insert(make_virt(1, 0, 0x10, 0x3_0000_0000, 0x1_0000))
+            .unwrap();
+        check(&mut table, 1, 0x10);
+        table.drop_orphans(1, 0x10);
+        check(&mut table, 1, 0x10);
     }
 }
