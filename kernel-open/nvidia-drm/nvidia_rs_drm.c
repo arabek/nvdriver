@@ -1082,7 +1082,8 @@ static int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
 }
 
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
-					      u64 memory_size, u64 *out_aligned_size);
+					      u64 memory_size, u64 page_size,
+					      u64 *out_aligned_size);
 extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
 						   u64 *out_pages_count);
 
@@ -1102,7 +1103,7 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 		goto out_exit;
 	}
 	ret = nv_rs_drm_validate_gem_alloc_nvkms(modeset ? 1 : 0, p->__pad0, p->__pad1,
-						 p->memory_size, &aligned_size);
+						 p->memory_size, PAGE_SIZE, &aligned_size);
 	if (ret)
 		goto out_exit;
 

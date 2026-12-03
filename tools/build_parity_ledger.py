@@ -567,17 +567,24 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
         if macro in cmd_macros and fn_name not in (
-            "nv_rs_modeset_register_surface",
             "nv_rs_modeset_clear_unicast_event",
         ):
             ported_idxs.add(cmd_macros[macro])
 
     # Per-command live FFI + dedicated Rust unit test verification map:
     # a command is marked PORTED only when its live C handler invokes the named
-    # Rust FFI symbol AND the corresponding dedicated unit test exists in nvkms/mod.rs.
+    # Rust FFI symbol, can reach a stock-compatible success path, AND the
+    # corresponding dedicated unit test exists in nvkms/mod.rs.
+    # (Commands 2 QUERY_DISP and 28 QUERY_FRAMELOCK remain PARTIAL until live
+    # display/framelock enumeration populates non-zero counts.)
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
+        17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
+        18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
+        19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
+        20: ("nv_rs_nvkms_surface_acquire(", "test_acquire_surface"),
+        21: ("nv_rs_nvkms_surface_release(", "test_release_surface"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
         33: ("nv_rs_nvkms_validate_event_interest(", "test_declare_event_interest"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
