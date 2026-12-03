@@ -2744,6 +2744,13 @@ pub fn forward_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> Option<NvStatus> {
+    // A control whose parameters hold a user pointer does not go to GSP-RM as a flat block, on
+    // either ABI. Stock copies the buffer in and serializes it, sends a dedicated RPC or answers it
+    // on the CPU side, except three ROUTE_TO_PHYSICAL controls it forwards flat, which this guard
+    // refuses too (`gsp_pointer_controls`); nvdriver's own server answers them.
+    if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
+        return None;
+    }
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let session = pool.by_gpu_mut(gpu_id)?;
     if !session.active || session.pci.is_null() || session.workspace.is_null() {

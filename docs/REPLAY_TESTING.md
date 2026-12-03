@@ -46,3 +46,35 @@ allocations fail with `runtime initialization failed: -12` otherwise.
 - `nvidia-smi` and a CUDA round trip (`cuInit` … `cuCtxDestroy`) succeed; the CUDA workload
   is 551 ioctls over 65 distinct controls and 18 allocation classes.
 - Not covered: nested pointers inside parameter buffers, mmap contents, GPU-side effects.
+
+## Offline pointer-control check (620 and 580 trees)
+
+`gsp_bringup::forward_escape` does not forward a control to GSP-RM as a flat block when its
+parameter struct holds an `NvP64`, or when stock FINN-serializes it or converts it from a
+deprecated v1 control (`nv_rs_core::gpu::gsp_pointer_controls`); nvdriver's own server answers
+it. Each GSP-RM ABI has its own `NvP64` list: `NVP64_CONTROLS_620` for `gsp_abi=620` and
+`NVP64_CONTROLS_580` for `gsp_abi=580`. Two checks keep the lists right, neither needs hardware:
+
+```sh
+cargo test -p nv-rs-core --lib gsp_pointer_controls
+python3 tools/check_pointer_controls.py <open-gpu-kernel-modules 620 tree> <580 tree>
+```
+
+The script reads the release from each tree's `version.mk` and checks the matching list. Without
+an argument it checks only a 620 tree, found through `NV_RS_OGKM_620`, `OPEN_GPU_ROOT` or
+`target/ref/ogkm`.
+
+- The unit tests check that the lists are sorted and disjoint, that the 580 list is the 620 list
+  without the three commands the trees differ in, that `forwards_flat` refuses every entry on
+  its ABI, that `escape_forwards_flat` (the check `forward_escape` makes) reads the command of an
+  `NV_ESC_RM_CONTROL` block and leaves other escapes alone, and that every control
+  `rmapi::node::Node::nested_plan` copies a nested buffer for is on the lists of both ABIs.
+- The script recomputes, from the tree, every exported control whose parameter struct holds an
+  `NvP64` (the NVOC method tables and the SDK headers). It fails unless the release's list holds
+  exactly those, and unless every FINN-serialized control and every command of the deprecated
+  converter table is on that list or on `POINTER_CONTROLS`. As a cross-check it requires every
+  command `embeddedParamCopyIn` copies a buffer in for to be on a list too, unless the release
+  does not export or define it. It passes on 620.73.04 and 620.70.06 (56 exported controls in
+  each) and on 580.178.04 (53).
+- Not covered: plain `T *` members (only `NvP64` is looked at), allocation parameters, and
+  `gsp_route` (the GA10x runtime), which has its own handling of controls with user pointers.
