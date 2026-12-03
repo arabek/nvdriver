@@ -19,6 +19,8 @@
 #include <linux/hwmon.h>
 #include <linux/hwmon-sysfs.h>
 #include <linux/jiffies.h>
+#include <linux/limits.h>
+#include <linux/minmax.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -373,6 +375,8 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     slot->mirror_seq = 0;
     slot->gpu_id = gpu_id;
     slot->pdev = pdev;
+    /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
+     * arrives; never publish fabricated placeholder readings (#141). */
     slot->has_poll = false;
     slot->last_poll_jiffies = 0;
     atomic_set(&slot->valid_mask, 0);
@@ -400,6 +404,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     }
 
     slot->hwmon_dev = hwmon;
+    smp_wmb();
     WRITE_ONCE(slot->in_use, true);
     mutex_unlock(&nv_rs_hwmon_lock);
     return 0;
@@ -450,16 +455,16 @@ void nv_rs_hwmon_update(u32 gpu_id,
         s.power_uw = (u64)power_mw * 1000ULL;
         s.valid_mask |= NV_RS_HWMON_VALID_POWER;
     }
-    if (volt_uv > 0) {
-        s.volt_mv = volt_uv / 1000u;
+    if (volt_uv >= 1000u) {
+        s.volt_mv = min_t(u32, volt_uv / 1000u, (u32)INT_MAX);
         s.valid_mask |= NV_RS_HWMON_VALID_VOLT;
     }
     if (gpc_mhz > 0) {
-        s.gpc_mhz = gpc_mhz;
+        s.gpc_mhz = min_t(u32, gpc_mhz, (u32)INT_MAX);
         s.valid_mask |= NV_RS_HWMON_VALID_GPC_CLK;
     }
     if (mem_mhz > 0) {
-        s.mem_mhz = mem_mhz;
+        s.mem_mhz = min_t(u32, mem_mhz, (u32)INT_MAX);
         s.valid_mask |= NV_RS_HWMON_VALID_MEM_CLK;
     }
     s.gpu_util_pct = gpu_util_pct > 100 ? 100 : gpu_util_pct;
@@ -476,13 +481,16 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         return;
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
-            unsigned long flags;
-            spin_lock_irqsave(&slot->sample_lock, flags);
-            slot->mirror_seq++;
-            nv_rs_hwmon_apply_sample(slot, sample);
-            spin_unlock_irqrestore(&slot->sample_lock, flags);
-            return;
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                slot->mirror_seq++;
+                nv_rs_hwmon_apply_sample(slot, sample);
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
         }
     }
 }
@@ -493,10 +501,13 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
 
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
-            WRITE_ONCE(slot->last_poll_jiffies, jiffies);
-            WRITE_ONCE(slot->has_poll, true);
-            return;
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+                WRITE_ONCE(slot->last_poll_jiffies, jiffies);
+                WRITE_ONCE(slot->has_poll, true);
+                return;
+            }
         }
     }
 }
@@ -514,11 +525,11 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
         s.valid_mask |= NV_RS_HWMON_VALID_POWER_CAP;
     }
     if (temp_max_c != 0) {
-        s.temp_max_mc = (s32)(temp_max_c * 1000u);
+        s.temp_max_mc = (s32)(min_t(u32, temp_max_c, (u32)(INT_MAX / 1000)) * 1000u);
         s.valid_mask |= NV_RS_HWMON_VALID_TEMP_MAX;
     }
     if (temp_crit_c != 0) {
-        s.temp_crit_mc = (s32)(temp_crit_c * 1000u);
+        s.temp_crit_mc = (s32)(min_t(u32, temp_crit_c, (u32)(INT_MAX / 1000)) * 1000u);
         s.valid_mask |= NV_RS_HWMON_VALID_TEMP_CRIT;
     }
     nv_rs_hwmon_update_sample(gpu_id, &s);

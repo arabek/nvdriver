@@ -84,6 +84,58 @@ pub struct HwmonSample {
     pub pstate: u32,
 }
 
+impl HwmonSample {
+    /// Builds a field-masked snapshot containing ONLY measurements that actually
+    /// arrived from a live poll. Unavailable (`None`) fields keep their `valid_mask`
+    /// bit cleared so `/sys/class/hwmon` returns `-ENODATA` instead of publishing
+    /// cached fallback defaults (such as 30 C / 830 mV).
+    pub fn from_optional_readings(
+        temp_c: Option<u32>,
+        power_mw: Option<u32>,
+        gpc_khz: Option<u32>,
+        mclk_khz: Option<u32>,
+        gpu_util_pct: Option<u32>,
+        mem_util_pct: Option<u32>,
+    ) -> Self {
+        let mut s = Self::default();
+        if let Some(c) = temp_c {
+            if c > 0 && c <= 150 {
+                s.temp_mc = (c * 1000) as i32;
+                s.valid_mask |= VALID_TEMP;
+            }
+        }
+        if let Some(mw) = power_mw {
+            if mw > 0 {
+                s.power_uw = u64::from(mw) * 1000;
+                s.valid_mask |= VALID_POWER;
+            }
+        }
+        if let Some(khz) = gpc_khz {
+            let mhz = khz / 1000;
+            if mhz > 0 {
+                s.gpc_mhz = mhz.min(i32::MAX as u32);
+                s.valid_mask |= VALID_GPC_CLK;
+            }
+        }
+        if let Some(khz) = mclk_khz {
+            let mhz = khz / 1000;
+            if mhz > 0 {
+                s.mem_mhz = mhz.min(i32::MAX as u32);
+                s.valid_mask |= VALID_MEM_CLK;
+            }
+        }
+        if let Some(pct) = gpu_util_pct {
+            s.gpu_util_pct = pct.min(100);
+            s.valid_mask |= VALID_GPU_UTIL;
+        }
+        if let Some(pct) = mem_util_pct {
+            s.mem_util_pct = pct.min(100);
+            s.valid_mask |= VALID_MEM_UTIL;
+        }
+        s
+    }
+}
+
 #[inline(always)]
 fn rd32(buf: &[u8], off: usize) -> Option<u32> {
     let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
@@ -754,5 +806,45 @@ mod tests {
         assert!(is_permanent_unsupported_rm_status(0x57)); // NV_ERR_OBJECT_NOT_FOUND
         assert!(!is_permanent_unsupported_rm_status(0x51)); // NV_ERR_NO_MEMORY (transient)
         assert!(!is_permanent_unsupported_rm_status(0x40)); // NV_ERR_GENERIC (transient)
+    }
+
+    #[test]
+    fn from_optional_readings_masks_only_available_measurements() {
+        // Clock-only poll must never fabricate temp, power, voltage, or utilization.
+        let clk_only = HwmonSample::from_optional_readings(
+            None,
+            None,
+            Some(1_800_000),
+            Some(7_000_000),
+            None,
+            None,
+        );
+        assert_eq!(clk_only.valid_mask, VALID_GPC_CLK | VALID_MEM_CLK);
+        assert_eq!(clk_only.gpc_mhz, 1800);
+        assert_eq!(clk_only.mem_mhz, 7000);
+        assert_eq!(clk_only.temp_mc, 0);
+        assert_eq!(clk_only.power_uw, 0);
+        assert_eq!(clk_only.volt_mv, 0);
+        assert_eq!(clk_only.valid_mask & (VALID_TEMP | VALID_POWER | VALID_VOLT), 0);
+
+        // Zero util is valid when present; out-of-range temp/util clamp or reject safely.
+        let full = HwmonSample::from_optional_readings(
+            Some(62),
+            Some(185_000),
+            Some(2_100_000),
+            None,
+            Some(0),
+            Some(150),
+        );
+        assert_eq!(
+            full.valid_mask,
+            VALID_TEMP | VALID_POWER | VALID_GPC_CLK | VALID_GPU_UTIL | VALID_MEM_UTIL
+        );
+        assert_eq!(full.temp_mc, 62_000);
+        assert_eq!(full.power_uw, 185_000_000);
+        assert_eq!(full.gpc_mhz, 2100);
+        assert_eq!(full.gpu_util_pct, 0);
+        assert_eq!(full.mem_util_pct, 100);
+        assert_eq!(full.valid_mask & VALID_VOLT, 0);
     }
 }

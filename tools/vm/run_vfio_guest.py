@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,14 @@ VMLINUZ = ROOT / "target/vm/vmlinuz"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
+
+# Only needed when --extra-blk is used; missing (built-in) entries are skipped.
+OPTIONAL_KMODS = [
+    ("virtio", "kernel/drivers/virtio/virtio.ko"),
+    ("virtio_ring", "kernel/drivers/virtio/virtio_ring.ko"),
+    ("virtio_pci", "kernel/drivers/virtio/virtio_pci.ko"),
+    ("virtio_blk", "kernel/drivers/block/virtio_blk.ko"),
+]
 
 KMODS_ORDER = [
     ("netfs", "kernel/fs/netfs/netfs.ko", True),
@@ -232,7 +241,7 @@ def ensure_vfio_bound(bdf: str) -> None:
     sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -255,6 +264,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             continue
         stage_kmod(src, fs / "kmods", mod_name)
         staged_kmods.append(f"{mod_name}.ko")
+    if stage_virtio:
+        # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
+        # Absent on kernels that build these in, which is why each is best-effort.
+        for mod_name, rel in OPTIONAL_KMODS:
+            src = resolve_host_kmod(kbase, rel)
+            if src is not None:
+                stage_kmod(src, fs / "kmods", mod_name)
     insmod_9p_lines = "\n".join(f"insmod /kmods/{ko}" for ko in staged_kmods)
 
     if not VMLINUZ.exists():
@@ -349,6 +365,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 {insmod_9p_lines}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
+{mount_block}
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
@@ -406,6 +423,20 @@ def main() -> int:
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
+    ap.add_argument(
+        "--home-mount",
+        metavar="PATH",
+        help="also share PATH read-only into the guest as 9p tag 'hosthome' at the same path "
+        "(for large model/pack trees); off by default",
+    )
+    ap.add_argument(
+        "--extra-blk",
+        metavar="DEV[:MOUNTPOINT]",
+        action="append",
+        default=[],
+        help="attach a raw block device read-only as virtio-blk and mount it in the guest "
+        "(9p is single-threaded and far too slow for multi-GiB model loads); repeatable",
+    )
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument(
         "--cmd",
@@ -427,12 +458,35 @@ def main() -> int:
     log_out = ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"
 
+    mount_lines = []
+    extra_args = []
+    block_index = 0
+    if args.home_mount:
+        home = os.path.abspath(args.home_mount)
+        extra_args += ["-virtfs", f"local,path={home},mount_tag=hosthome,security_model=none,readonly=on"]
+        qhome = shlex.quote(home)
+        mount_lines += [f"mkdir -p {qhome}",
+                        f"mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome {qhome}"]
+    for spec in args.extra_blk:
+        dev, _, mp = spec.partition(":")
+        # Distinct default mountpoints: two disks both at /mnt/extra would hide each other.
+        mp = mp or f"/mnt/extra{block_index}"
+        qmp = shlex.quote(mp)
+        extra_args += ["-drive", f"file={dev},format=raw,if=virtio,readonly=on,cache=writeback"]
+        # virtio-blk enumerates in attach order as vda, vdb, ...; the guest needs the driver
+        # loaded first when the host kernel builds it as a module.
+        mount_lines += [f"insmod /kmods/virtio_blk.ko 2>/dev/null || true",
+                        f"mkdir -p {qmp}",
+                        f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + block_index)} {qmp}"]
+        block_index += 1
+    mount_block = "\n".join(mount_lines)
+
     for bdf in bdfs:
         ensure_vfio_bound(bdf)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path)
+    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = max(64, 64 * len(bdfs))
-    ram_mb = max(4096, 2048 * len(bdfs))
+    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
@@ -470,6 +524,7 @@ def main() -> int:
     qemu_cmd += [
         "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
+        *extra_args,
         "-kernel", str(VMLINUZ),
         "-initrd", str(initramfs_path),
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",

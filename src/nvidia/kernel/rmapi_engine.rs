@@ -1667,7 +1667,8 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
         for _ in 0..10_000 {
-            if self.rd32(MMU_INVALIDATE_REG) & 0x8000_0000 == 0 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX || v & 0x8000_0000 == 0 {
                 break;
             }
         }
@@ -1684,7 +1685,8 @@ impl LiveEngine {
     fn flush_bus(&self) {
         self.wr32(BUS_FLUSH_REG, 1);
         for _ in 0..10_000 {
-            if self.rd32(BUS_FLUSH_REG) & 1 == 0 {
+            let v = self.rd32(BUS_FLUSH_REG);
+            if v == u32::MAX || v & 1 == 0 {
                 break;
             }
         }
@@ -1700,24 +1702,33 @@ impl LiveEngine {
         }
         for p in 0..14u64 {
             let i0 = self.rd32(0x4_0108 + p * 0x2000);
+            if i0 == u32::MAX {
+                return;
+            }
             if i0 != 0 {
                 self.wr32(0x4_0108 + p * 0x2000, i0);
             }
             let i1 = self.rd32(0x4_0148 + p * 0x2000);
+            if i1 == u32::MAX {
+                return;
+            }
             if i1 != 0 {
                 self.wr32(0x4_0148 + p * 0x2000, i1);
             }
         }
         let intr = self.rd32(0x2100);
+        if intr == u32::MAX {
+            return;
+        }
         if intr != 0 {
             self.wr32(0x2100, intr);
         }
         let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 {
+        if fstat != 0 && fstat != u32::MAX {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         let fid = self.rd32(0x259c);
-        if fid != 0 {
+        if fid != 0 && fid != u32::MAX {
             self.wr32(0x259c, fid);
         }
         self.flush_bus();
@@ -2151,7 +2162,11 @@ impl LiveEngine {
         if (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                if (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) == 0 {
+                let v = self.rd32(TSG_PREEMPT_REG);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & (1 << 20)) == 0 {
                     cleared = true;
                     break;
                 }
@@ -2174,7 +2189,11 @@ impl LiveEngine {
         if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                if (self.rd32(eng_rl_reg) & (1 << 20)) == 0 {
+                let v = self.rd32(eng_rl_reg);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & (1 << 20)) == 0 {
                     cleared = true;
                     break;
                 }
@@ -2198,7 +2217,11 @@ impl LiveEngine {
         if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                if (self.rd32(eng_rl_reg) & (1 << 20)) == 0 {
+                let v = self.rd32(eng_rl_reg);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & (1 << 20)) == 0 {
                     cleared = true;
                     break;
                 }
@@ -2527,7 +2550,8 @@ impl LiveEngine {
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
                 for _ in 0..50_000 {
-                    if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
+                    let v = self.rd32(TSG_PREEMPT_REG);
+                    if v == u32::MAX || v & (1 << 20) == 0 {
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(1) };
@@ -2538,26 +2562,31 @@ impl LiveEngine {
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
             if self.used_runlists != 0 {
                 let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched | self.used_runlists);
-                for rl in 0..MAX_RUNLISTS {
-                    if (self.used_runlists >> rl) & 1 != 0 {
-                        let idx = usize::from(self.runlist_flip[rl]);
-                        let buf = self.runlist_bufs[rl][idx];
-                        self.flush_bus();
-                        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-                        self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20);
-                        self.runlist_flip[rl] ^= 1;
+                if sched != u32::MAX {
+                    self.wr32(SCHED_DISABLE_REG, sched | self.used_runlists);
+                    for rl in 0..MAX_RUNLISTS {
+                        if (self.used_runlists >> rl) & 1 != 0 {
+                            let idx = usize::from(self.runlist_flip[rl]);
+                            let buf = self.runlist_bufs[rl][idx];
+                            self.flush_bus();
+                            self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
+                            self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20);
+                            self.runlist_flip[rl] ^= 1;
+                        }
+                    }
+                    self.wr32(RUNLIST_PREEMPT_REG, self.used_runlists);
+                    for _ in 0..50_000 {
+                        let v = self.rd32(RUNLIST_PREEMPT_REG);
+                        if v == u32::MAX || v & self.used_runlists == 0 {
+                            break;
+                        }
+                        unsafe { nv_rs_os_busy_us(1) };
+                    }
+                    let sched = self.rd32(SCHED_DISABLE_REG);
+                    if sched != u32::MAX {
+                        self.wr32(SCHED_DISABLE_REG, sched & !self.used_runlists);
                     }
                 }
-                self.wr32(RUNLIST_PREEMPT_REG, self.used_runlists);
-                for _ in 0..50_000 {
-                    if self.rd32(RUNLIST_PREEMPT_REG) & self.used_runlists == 0 {
-                        break;
-                    }
-                    unsafe { nv_rs_os_busy_us(1) };
-                }
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched & !self.used_runlists);
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             for &ch in self.tracked_channels.as_slice() {
@@ -2566,9 +2595,11 @@ impl LiveEngine {
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
             // PGRAPH can drain and `gr_unload` never times out.
-            if (self.rd32(0x100) & 0x200) != 0 {
+            let pmc0 = self.rd32(0x100);
+            if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
                 for _ in 0..10_000 {
-                    if (self.rd32(0x10_0c80) & 0x00ff_0000) != 0 {
+                    let v = self.rd32(0x10_0c80);
+                    if v == u32::MAX || (v & 0x00ff_0000) != 0 {
                         break;
                     }
                 }
@@ -2577,7 +2608,8 @@ impl LiveEngine {
                 // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
                 self.wr32(0x10_0cbc, 0x8000_00e3);
                 for _ in 0..10_000 {
-                    if (self.rd32(0x10_0c80) & 0x8000) != 0 {
+                    let v = self.rd32(0x10_0c80);
+                    if v == u32::MAX || (v & 0x8000) != 0 {
                         break;
                     }
                 }
@@ -2586,8 +2618,10 @@ impl LiveEngine {
             // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
-                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
+            let fstat = self.rd32(0x10_0e60);
+            let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
+            if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
+                || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
             {
                 const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
                     | (1 << 7)
@@ -3018,17 +3052,19 @@ impl LiveEngine {
         // Broadcast GPC HWW ESRs (`_nv032269rm` / `_nv032296rm` / `_nv032287rm`).
         for reg in [0x41_8900u64, 0x41_8824, 0x41_9028] {
             let v = self.rd32(reg);
-            self.wr32(reg, v | 0x4000_0000);
+            if v != u32::MAX {
+                self.wr32(reg, v | 0x4000_0000);
+            }
         }
         // Acknowledge PGRAPH_INTR and ensure PGRAPH_FIFO is enabled.
         for _ in 0..16 {
             let gr_intr = self.rd32(0x40_0100);
-            if gr_intr == 0 {
+            if gr_intr == 0 || gr_intr == u32::MAX {
                 break;
             }
             self.wr32(0x40_0100, gr_intr);
             let ctl = self.rd32(0x40_0500);
-            if (ctl & 1) == 0 {
+            if ctl != u32::MAX && (ctl & 1) == 0 {
                 self.wr32(0x40_0500, ctl | 1);
             }
         }
@@ -3046,13 +3082,18 @@ impl LiveEngine {
         let rl_bit = 1u32 << (runlist & 31);
         // 1. Disable scheduling on the faulting runlist (`0x2630`).
         let sched = self.rd32(SCHED_DISABLE_REG);
+        if sched == u32::MAX {
+            return (u32::MAX, u32::MAX, u32::MAX);
+        }
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
 
         // 2. Cancel any remaining stalled replayable faults if HUB fault bit (bit 9) is asserted,
         //    and clear `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60` bit 31 = VALID_CLEAR).
-        if (self.rd32(0x100) & 0x200) != 0 {
+        let pmc0 = self.rd32(0x100);
+        if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
             for _ in 0..10_000 {
-                if (self.rd32(0x10_0c80) & 0x00ff_0000) != 0 {
+                let v = self.rd32(0x10_0c80);
+                if v == u32::MAX || (v & 0x00ff_0000) != 0 {
                     break;
                 }
             }
@@ -3061,13 +3102,14 @@ impl LiveEngine {
             // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
             self.wr32(0x10_0cbc, 0x8000_00e3);
             for _ in 0..10_000 {
-                if (self.rd32(0x10_0c80) & 0x8000) != 0 {
+                let v = self.rd32(0x10_0c80);
+                if v == u32::MAX || (v & 0x8000) != 0 {
                     break;
                 }
             }
         }
         let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 {
+        if fstat != 0 && fstat != u32::MAX {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         self.rc_clear_pgraph_exceptions();
@@ -3077,10 +3119,20 @@ impl LiveEngine {
         //    poll & W1C `0x259c`, then restore `0x2140`.
         let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
         let saved_intr_en = self.rd32(0x2140);
+        if saved_intr_en == u32::MAX {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+            }
+            return (u32::MAX, u32::MAX, u32::MAX);
+        }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
         self.wr32(eng_reg, 0x100);
         for _ in 0..10_000 {
             let fault_id = self.rd32(0x259c);
+            if fault_id == u32::MAX {
+                break;
+            }
             if fault_id != 0 {
                 self.wr32(0x259c, fault_id);
                 break;
@@ -3136,13 +3188,15 @@ impl LiveEngine {
         // are un-cancelled and all TLB entries are flushed.
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
         for _ in 0..10_000 {
-            if self.rd32(MMU_INVALIDATE_REG) & 0x8000_0000 == 0 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX || v & 0x8000_0000 == 0 {
                 break;
             }
         }
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
         for _ in 0..10_000 {
-            if self.rd32(MMU_INVALIDATE_REG) & 0x8000_0000 == 0 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX || v & 0x8000_0000 == 0 {
                 break;
             }
         }
@@ -3152,26 +3206,31 @@ impl LiveEngine {
         // 6. Preempt the runlist (`0x2638`) and re-enable scheduling (`0x2630`).
         self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
         for _ in 0..50_000 {
-            if (self.rd32(RUNLIST_PREEMPT_REG) & rl_bit) == 0 {
+            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            if v == u32::MAX || (v & rl_bit) == 0 {
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
         }
         let sched = self.rd32(SCHED_DISABLE_REG);
-        self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
+        if sched != u32::MAX {
+            self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
+        }
 
         // 5. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
         let rl_evt = self.rd32(0x2a00);
-        if rl_evt != 0 {
+        if rl_evt != 0 && rl_evt != u32::MAX {
             self.wr32(0x2a00, rl_evt);
         }
         let fifo = self.rd32(0x2100);
-        if (fifo & 1) != 0 {
-            let _ = self.rd32(0x252c);
-        }
-        let fifo_w1c = fifo & !0x4000_0000;
-        if fifo_w1c != 0 {
-            self.wr32(0x2100, fifo_w1c);
+        if fifo != u32::MAX {
+            if (fifo & 1) != 0 {
+                let _ = self.rd32(0x252c);
+            }
+            let fifo_w1c = fifo & !0x4000_0000;
+            if fifo_w1c != 0 {
+                self.wr32(0x2100, fifo_w1c);
+            }
         }
         self.flush_bus();
         let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
@@ -3191,9 +3250,12 @@ impl LiveEngine {
             return;
         }
         let fifo = self.rd32(0x2100);
+        if fifo == u32::MAX {
+            return;
+        }
         if (fifo & 0x4000_0000) != 0 {
             let rl_evt = self.rd32(0x2a00);
-            if rl_evt != 0 {
+            if rl_evt != 0 && rl_evt != u32::MAX {
                 self.wr32(0x2a00, rl_evt);
             }
         }
@@ -3202,7 +3264,7 @@ impl LiveEngine {
         }
         for _ in 0..64 {
             let gr_intr = self.rd32(0x40_0100);
-            if gr_intr == 0 {
+            if gr_intr == 0 || gr_intr == u32::MAX {
                 break;
             }
             if (gr_intr & 0x10) != 0 {
@@ -3664,7 +3726,11 @@ impl Engine for LiveEngine {
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let mut cleared = false;
         for _ in 0..50_000 {
-            if self.rd32(eng_rl_reg) & (1 << 20) == 0 {
+            let v = self.rd32(eng_rl_reg);
+            if v == u32::MAX {
+                break;
+            }
+            if v & (1 << 20) == 0 {
                 cleared = true;
                 break;
             }
@@ -3721,7 +3787,11 @@ impl Engine for LiveEngine {
         if wait {
             let mut cleared = false;
             for _ in 0..50_000 {
-                if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
+                let v = self.rd32(TSG_PREEMPT_REG);
+                if v == u32::MAX {
+                    break;
+                }
+                if v & (1 << 20) == 0 {
                     cleared = true;
                     break;
                 }
@@ -3770,9 +3840,45 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
-        // 1. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
+        // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
+        //    page tables / `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) / `NV_RAMFC_TARGET`
+        //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
+        //    or leaves orphaned page-table entries.
+        let rl_bit = 1u32 << (runlist & 31);
+        let sched = self.rd32(SCHED_DISABLE_REG);
+        if sched == u32::MAX {
+            return NvStatus(0x65); // NV_ERR_TIMEOUT
+        }
+        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        let mut preempted = false;
+        for _ in 0..50_000 {
+            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            if v == u32::MAX {
+                break;
+            }
+            if (v & rl_bit) == 0 {
+                preempted = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        if !preempted {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                self.flush_bus();
+            }
+            return NvStatus(0x65); // NV_ERR_TIMEOUT
+        }
+        // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                self.flush_bus();
+            }
             return status::NO_MEMORY;
         };
         self.pramin_zero(ctx_phys, 0x1000);
@@ -3793,19 +3899,6 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
-        // 2. `_nv028292rm`: disable & preempt the channel's runlist before updating
-        //    `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) and `NV_RAMFC_TARGET` (0xac |= 0x1_0000)
-        //    so PBDMA reloads the updated RAMFC with `ENG_CTX_VALID = 1`.
-        let rl_bit = 1u32 << (runlist & 31);
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
-        for _ in 0..50_000 {
-            if (self.rd32(RUNLIST_PREEMPT_REG) & rl_bit) == 0 {
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
