@@ -241,13 +241,19 @@ def ensure_vfio_bound(bdf: str) -> None:
     sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
 
 
-def stage_busybox(fs: Path) -> None:
+def stage_busybox(fs: Path, src: Path | None = None) -> None:
     """Copy busybox into the initramfs and, when it is dynamically linked (Debian's is),
     stage its ELF interpreter and shared libraries too. Without this the kernel cannot exec
-    /init and panics with "Failed to execute /init (error -2)"."""
-    src = Path("/usr/bin/busybox")
-    if not src.exists():
-        src = Path("/bin/busybox")
+    /init and panics with "Failed to execute /init (error -2)".
+
+    `src` is overridable so the staging behaviour is unit-testable without touching the
+    host's own busybox."""
+    if src is None:
+        src = Path("/usr/bin/busybox")
+        if not src.exists():
+            src = Path("/bin/busybox")
+    src = Path(src)
+    (fs / "bin").mkdir(parents=True, exist_ok=True)
     dst = fs / "bin/busybox"
     shutil.copy2(src, dst)
     try:
@@ -271,6 +277,15 @@ def stage_busybox(fs: Path) -> None:
         Path(os.path.realpath(target.parent)).mkdir(parents=True, exist_ok=True)
         if not target.exists():
             shutil.copy2(Path(os.path.realpath(real)), target)
+
+
+def stock_drm_preload_line(kver: str) -> str:
+    """The `insmod drm.ko` that must precede stock `nvidia.ko`.
+
+    Best-effort on purpose: CONFIG_DRM is built in on PVE and several distro kernels, so
+    `drm.ko` does not exist there, and a hard `insmod ... && \\` chain aborts the whole stock
+    arm before `nvidia.ko` is ever tried."""
+    return f"insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true"
 
 
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
@@ -313,7 +328,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         load_block = f"""
 STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 [ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
-insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true
+{stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
 echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
@@ -445,6 +460,77 @@ poweroff -f
     sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
 
 
+DEFAULT_GUEST_CPU = "host,host-phys-bits=on,host-phys-bits-limit=39"
+
+
+def guest_cpu() -> str:
+    """Guest CPU model for the FW/VM.
+
+    The physical address width is clamped to the host IOMMU aperture by default. With
+    host-phys-bits=on alone, q35 places the GPU's 64-bit BARs far above the aperture a
+    39-bit DMAR advertises, and every BAR map then fails with `VFIO_MAP_DMA ... EINVAL`.
+    `phys-bits=39` is not a substitute: QEMU only warns about the mismatch and leaves the
+    64-bit hole where it was. Override with NV_RS_VM_CPU."""
+    return os.environ.get("NV_RS_VM_CPU", DEFAULT_GUEST_CPU)
+
+
+def build_qemu_cmd(
+    bdfs: list[str],
+    *,
+    ram_mb: int,
+    hole64_gb: int,
+    root: Path,
+    extra_args: list[str],
+    vmlinuz: Path,
+    initramfs: Path,
+    cpu: str | None = None,
+) -> list[str]:
+    """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
+    qemu_cmd = [
+        "sudo", "-n", "qemu-system-x86_64",
+        "-machine", "q35,accel=kvm",
+        "-cpu", cpu or guest_cpu(),
+        "-m", str(ram_mb),
+        "-smp", "4",
+        "-nodefaults",
+        "-display", "none",
+        "-serial", "stdio",
+        "-monitor", "none",
+        "-no-reboot",
+        "-nic", "none",
+        "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
+    ]
+    if len(bdfs) >= 2:
+        # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
+        # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
+        qemu_cmd += [
+            "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
+            "-device", "x3130-upstream,id=sw_up,bus=rp0",
+        ]
+        for idx, bdf in enumerate(bdfs):
+            slot = idx + 1
+            qemu_cmd += [
+                "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
+                "-device", f"vfio-pci,host={bdf},bus=sw_dn{idx}",
+            ]
+    else:
+        for idx, bdf in enumerate(bdfs):
+            slot = idx + 1
+            qemu_cmd += [
+                "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
+                "-device", f"vfio-pci,host={bdf},bus=rp{idx}",
+            ]
+    qemu_cmd += [
+        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
+        "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
+        *extra_args,
+        "-kernel", str(vmlinuz),
+        "-initrd", str(initramfs),
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
+    ]
+    return qemu_cmd
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed V100s inside a disposable QEMU/KVM VM")
     ap.add_argument(
@@ -519,48 +605,15 @@ def main() -> int:
 
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
-    qemu_cmd = [
-        "sudo", "-n", "qemu-system-x86_64",
-        "-machine", "q35,accel=kvm",
-        "-cpu", os.environ.get("NV_RS_VM_CPU", "host,host-phys-bits=on,host-phys-bits-limit=39"),
-        "-m", str(ram_mb),
-        "-smp", "4",
-        "-nodefaults",
-        "-display", "none",
-        "-serial", "stdio",
-        "-monitor", "none",
-        "-no-reboot",
-        "-nic", "none",
-        "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
-    ]
-    if len(bdfs) >= 2:
-        # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
-        # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
-        qemu_cmd += [
-            "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
-            "-device", "x3130-upstream,id=sw_up,bus=rp0",
-        ]
-        for idx, bdf in enumerate(bdfs):
-            slot = idx + 1
-            qemu_cmd += [
-                "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", f"vfio-pci,host={bdf},bus=sw_dn{idx}",
-            ]
-    else:
-        for idx, bdf in enumerate(bdfs):
-            slot = idx + 1
-            qemu_cmd += [
-                "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", f"vfio-pci,host={bdf},bus=rp{idx}",
-            ]
-    qemu_cmd += [
-        "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
-        "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
-        *extra_args,
-        "-kernel", str(VMLINUZ),
-        "-initrd", str(initramfs_path),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
-    ]
+    qemu_cmd = build_qemu_cmd(
+        bdfs,
+        ram_mb=ram_mb,
+        hole64_gb=hole64_gb,
+        root=ROOT,
+        extra_args=extra_args,
+        vmlinuz=VMLINUZ,
+        initramfs=initramfs_path,
+    )
 
     t0 = time.monotonic()
     timed_out = False
