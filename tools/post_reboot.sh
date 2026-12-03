@@ -14,12 +14,11 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$ROOT/reports"
 LOG="$ROOT/reports/post-reboot-$STAMP.log"
 FIRST_OPEN=0
-case "${1:-}" in
-    "") ;;
-    --first-open) FIRST_OPEN=1 ;;
-    *) echo "usage: sh tools/post_reboot.sh [--first-open]" >&2; exit 2 ;;
-esac
-if [ "$#" -gt 1 ]; then
+if [ "$#" -eq 0 ]; then
+    :
+elif [ "$#" -eq 1 ] && [ "$1" = "--first-open" ]; then
+    FIRST_OPEN=1
+else
     echo "usage: sh tools/post_reboot.sh [--first-open]" >&2
     exit 2
 fi

@@ -35,7 +35,10 @@ mkdir -p "$OUT" 2>/dev/null || OUT=/var/tmp
 } > "$OUT/state.txt" 2>&1
 # Ask the kernel to log every task's stack and all blocked tasks, then keep the log.
 # Temporarily enable all sysrq functions if kernel.sysrq restricts w/t (e.g. default 176 or 0).
-ORIG_SYSRQ=$(cat /proc/sys/kernel/sysrq 2>/dev/null || echo "")
+ORIG_SYSRQ=""
+if ! ORIG_SYSRQ=$(cat /proc/sys/kernel/sysrq 2>/dev/null); then
+  ORIG_SYSRQ=""
+fi
 SYSRQ_MODIFIED=0
 restore_sysrq() {
   if [ "$SYSRQ_MODIFIED" = 1 ] && [ -n "$ORIG_SYSRQ" ]; then
@@ -48,8 +51,9 @@ trap 'restore_sysrq; exit 129' HUP
 trap 'restore_sysrq; exit 130' INT
 trap 'restore_sysrq; exit 143' TERM
 
-if echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; then
+if [ -n "$ORIG_SYSRQ" ]; then
   SYSRQ_MODIFIED=1
+  echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
 fi
 echo w > /proc/sysrq-trigger 2>/dev/null || true
 echo t > /proc/sysrq-trigger 2>/dev/null || true
@@ -63,8 +67,9 @@ fi
 
 echo "restarting through sysrq in 5 seconds (Ctrl-C to abort)"
 sleep 5
-if echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; then
+if [ -n "$ORIG_SYSRQ" ]; then
   SYSRQ_MODIFIED=1
+  echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
 fi
 echo s > /proc/sysrq-trigger   # sync
 sleep 5

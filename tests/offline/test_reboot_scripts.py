@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
         subprocess.run(["sh", "-n", str(EMERGENCY_REBOOT)], check=True)
 
     def test_post_reboot_rejects_unknown_or_extra_arguments(self) -> None:
-        for argv in (["--first_open"], ["--first-open", "extra"], ["--bogus"]):
+        for argv in ([""], ["--first_open"], ["--first-open", "extra"], ["--bogus"]):
             proc = subprocess.run(
                 ["sh", str(POST_REBOOT), *argv],
                 capture_output=True,
@@ -61,9 +62,12 @@ class RebootScriptOfflineTests(unittest.TestCase):
             # Rewrite only the two /proc sysrq paths in a temp copy of the script.
             script = (
                 EMERGENCY_REBOOT.read_text()
-                .replace("/proc/sys/kernel/sysrq", str(fake_sysrq))
-                .replace("/proc/sysrq-trigger", str(fake_trigger))
-                .replace('ROOT=$(cd "$(dirname "$0")/.." && pwd)', f'ROOT="{td}"')
+                .replace("/proc/sys/kernel/sysrq", shlex.quote(str(fake_sysrq)))
+                .replace("/proc/sysrq-trigger", shlex.quote(str(fake_trigger)))
+                .replace(
+                    'ROOT=$(cd "$(dirname "$0")/.." && pwd)',
+                    f"ROOT={shlex.quote(str(td))}",
+                )
             )
             copy = td / "emergency_reboot_copy.sh"
             copy.write_text(script)
@@ -101,7 +105,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
             fake_sysrq.write_text("176\n")
             marker = td / "in_dmesg"
             (fake_bin / "dmesg").write_text(
-                f"#!/bin/sh\ntouch {marker}\nsleep 5\n"
+                f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nsleep 5\n"
             )
             with subprocess.Popen(
                 ["sh", str(copy), "--confirm"],
