@@ -21,3 +21,11 @@ The test aligned the GP104 scratch GR buffer PTE privilege bit with Nouveau. An 
 In both physical P104-100 attempts, all 1520 PTEs and the full PRAMIN area passed readback. The nonprivileged BAR1 marker was 0x719a53ef. GR still timed out after the first bundle record (2000 and 2001 ms), with the same GR and PFIFO state as the earlier first-record test. The next bundle record was not sent, cuInit returned 100, and both cards returned to the NVIDIA driver.
 
 Four offline verification cases and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 93418ad0d10391b68ce896b673df55b607b0e6c7eb25dff1ce591840eebbfb51. The [privileged-page patch](p104-gr-privileged-pages-diagnostic.patch) applies after the previous five patches and reproduces tested tree ddfced80bc7e4746bcd3294204f346c893f4ae3d.
+
+## Direct FECS bind with an empty PFIFO runlist
+
+In both physical P104-100 attempts on 9a972c6, the scratch CCSR was empty and the GR runlist status read zero before the direct FECS bind. FECS_CUR_CTX then matched the expected valid scratch instance (0x801f8096). The first bundle still left GR busy for the full 2001 ms in both attempts, before record 1. Early scratch PFIFO publication is therefore unnecessary to reproduce the first-record stall.
+
+The patched test did not emit its internal BAR1/USERD restoration confirmation, and cuInit returned 101. Do not treat this experiment as a driver fix or evidence of complete internal cleanup. The external harness restored both cards to the NVIDIA driver and Nextcloud was active.
+
+Five offline fixture cases and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: b5dbd7f8bed6fb268df1a4cfed01fbbef671c2f738b50546f8d530cfc22960c0. The [deferred PFIFO diagnostic patch](p104-defer-scratch-pfifo-diagnostic.patch) applies after the previous six patches and reproduces tested tree cfbd6e8d45ddfa11e94fe2200300006655ba8244.
