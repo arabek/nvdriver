@@ -7,3 +7,9 @@ With our nvdriver build 0ecd155 and the probe-side capture tool, the first obser
 cuInit and cuDeviceGet succeeded. The watchdog stopped the probe during cuDevicePrimaryCtxRetain (exit 137). Both GPUs returned to the NVIDIA driver and Nextcloud remained active.
 
 The capture tool opens no GPU device and changes no GPU mapping. Offline replay reproduced the two captured records and rejected four malformed counter or address cases. The loaded module matched the earlier [runlist test](p100-copy-engine-routing.md#pascal-runlist-entries). This commit adds the diagnostic tool and report, with no kernel source changes.
+
+## Stock CE0 semaphore comparison
+
+Two additional stock NVIDIA 580.178.04 CUDA probes each verified the 4096-byte copy. The extended diagnostic captured a later FIFO state for CE0 (PBDMA unit 1, target 6) in both runs. The GPFIFO slot described 76 bytes and both pointers were at the end of that segment. The probe read and decoded all 76 bytes from its own NVIDIA CPU mapping. Both buffers contained the incrementing semaphore method group 0x240 / 0x244 / 0x248 at byte offset 52, followed by LAUNCH_DMA, after earlier copy-engine methods.
+
+The stock segment differs from the 32-byte nvdriver initialization segment at the first PBENTRY. This capture confirms the common method group but does not support a byte-for-byte comparison at the same execution point. The stock capture tool preserved the process-owned VMA checks. Four offline fixture cases passed for decoding, bounds and rejection of invalid input. No kernel changes are included here.
