@@ -3,6 +3,7 @@
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
 #include <linux/capability.h>
+#include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/fdtable.h>
@@ -329,6 +330,78 @@ static struct proc_dir_entry *nv_rs_proc_nvidia;
 static struct proc_dir_entry *nv_rs_proc_gpus;
 static struct proc_dir_entry *nv_rs_proc_caps;
 static struct proc_dir_entry *nv_rs_proc_caps_mig;
+static struct proc_dir_entry *nv_rs_proc_nvidia_caps;
+
+/* Minimal "nvidia-caps" character device matching NVIDIA 580.178.04 nv-caps.c.
+ * NVML reads /proc/driver/nvidia/capabilities/mig/{config,monitor} and looks up
+ * the "nvidia-caps" major in /proc/devices; exposing the procfs capability files
+ * without registering this chrdev causes NVML to abort with "GPU access blocked". */
+#define NV_RS_CAPS_MINOR_COUNT             8192u
+#define NV_RS_CAP_MINOR_NVLINK_FABRIC_MGMT 0u
+#define NV_RS_CAP_MINOR_MIG_CONFIG         1u
+#define NV_RS_CAP_MINOR_MIG_MONITOR        2u
+#define NV_RS_CAP_MIG_MAX_GPUS             32u
+#define NV_RS_CAP_MIG_MAX_GIS              15u
+#define NV_RS_CAP_MIG_MAX_CIS              8u
+#define NV_RS_CAP_MINOR_MIG_GPU_BASE       3u
+#define NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT   \
+    (NV_RS_CAP_MINOR_MIG_GPU_BASE +        \
+     NV_RS_CAP_MIG_MAX_GPUS * NV_RS_CAP_MIG_MAX_GIS * (1u + NV_RS_CAP_MIG_MAX_CIS))
+
+static struct cdev nv_rs_caps_cdev;
+static dev_t nv_rs_caps_devno;
+static bool nv_rs_caps_registered;
+
+static int nv_rs_caps_open(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    (void)file;
+    return 0;
+}
+
+static int nv_rs_caps_release(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    (void)file;
+    return 0;
+}
+
+static const struct file_operations nv_rs_caps_fops = {
+    .owner = THIS_MODULE,
+    .open = nv_rs_caps_open,
+    .release = nv_rs_caps_release,
+};
+
+static int nv_rs_caps_chrdev_init(void)
+{
+    int rc;
+
+    BUILD_BUG_ON(NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT != 4323u);
+    BUILD_BUG_ON(NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT >= NV_RS_CAPS_MINOR_COUNT);
+    if (nv_rs_caps_registered)
+        return 0;
+    rc = alloc_chrdev_region(&nv_rs_caps_devno, 0, NV_RS_CAPS_MINOR_COUNT, "nvidia-caps");
+    if (rc < 0)
+        return rc;
+    cdev_init(&nv_rs_caps_cdev, &nv_rs_caps_fops);
+    nv_rs_caps_cdev.owner = THIS_MODULE;
+    rc = cdev_add(&nv_rs_caps_cdev, nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
+    if (rc < 0) {
+        unregister_chrdev_region(nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
+        return rc;
+    }
+    nv_rs_caps_registered = true;
+    return 0;
+}
+
+static void nv_rs_caps_chrdev_exit(void)
+{
+    if (!nv_rs_caps_registered)
+        return;
+    cdev_del(&nv_rs_caps_cdev);
+    unregister_chrdev_region(nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
+    nv_rs_caps_registered = false;
+}
 
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
@@ -347,8 +420,41 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 
 static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
 {
+    unsigned int minor = (unsigned int)(uintptr_t)m->private;
     (void)v;
-    seq_puts(m, "DeviceFileMinor: 0\nDeviceFileModify: 0\n");
+    seq_printf(m, "DeviceFileMinor: %u\nDeviceFileModify: 0\n", minor);
+    return 0;
+}
+
+static int nv_rs_proc_caps_mig_minors_show(struct seq_file *m, void *v)
+{
+    unsigned int gpu, gi, ci;
+    unsigned int minor = NV_RS_CAP_MINOR_MIG_GPU_BASE;
+
+    (void)v;
+    seq_printf(m, "config %u\nmonitor %u\n",
+               NV_RS_CAP_MINOR_MIG_CONFIG, NV_RS_CAP_MINOR_MIG_MONITOR);
+    for (gpu = 0; gpu < NV_RS_CAP_MIG_MAX_GPUS; gpu++) {
+        for (gi = 0; gi < NV_RS_CAP_MIG_MAX_GIS; gi++) {
+            seq_printf(m, "gpu%u/gi%u/access %u\n", gpu, gi, minor++);
+            for (ci = 0; ci < NV_RS_CAP_MIG_MAX_CIS; ci++)
+                seq_printf(m, "gpu%u/gi%u/ci%u/access %u\n", gpu, gi, ci, minor++);
+        }
+    }
+    return 0;
+}
+
+static int nv_rs_proc_caps_nvlink_minors_show(struct seq_file *m, void *v)
+{
+    (void)v;
+    seq_printf(m, "fabric-mgmt %u\n", NV_RS_CAP_MINOR_NVLINK_FABRIC_MGMT);
+    return 0;
+}
+
+static int nv_rs_proc_caps_sys_minors_show(struct seq_file *m, void *v)
+{
+    (void)v;
+    seq_printf(m, "fabric-imex-mgmt %u\n", NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT);
     return 0;
 }
 
@@ -424,19 +530,45 @@ static void nv_rs_proc_init(void)
     proc_create_single("params", 0444, nv_rs_proc_nvidia, nv_rs_proc_params_show);
     proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
-    nv_rs_proc_caps = proc_mkdir("capabilities", nv_rs_proc_nvidia);
-    if (nv_rs_proc_caps) {
-        proc_create_single("fabric-imex-mgmt", 0444, nv_rs_proc_caps, nv_rs_proc_cap_show);
-        nv_rs_proc_caps_mig = proc_mkdir("mig", nv_rs_proc_caps);
-        if (nv_rs_proc_caps_mig) {
-            proc_create_single("config", 0444, nv_rs_proc_caps_mig, nv_rs_proc_cap_show);
-            proc_create_single("monitor", 0444, nv_rs_proc_caps_mig, nv_rs_proc_cap_show);
+    if (kern_path("/proc/driver/nvidia-caps", LOOKUP_FOLLOW, &existing) == 0) {
+        path_put(&existing);
+        pr_info("nvidia_rs: /proc/driver/nvidia-caps already exists; skipping nvidia-caps chrdev\n");
+    } else if (nv_rs_caps_chrdev_init() == 0) {
+        nv_rs_proc_caps = proc_mkdir("capabilities", nv_rs_proc_nvidia);
+        if (nv_rs_proc_caps) {
+            proc_create_single_data("fabric-imex-mgmt", 0444, nv_rs_proc_caps,
+                                    nv_rs_proc_cap_show,
+                                    (void *)(uintptr_t)NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT);
+            nv_rs_proc_caps_mig = proc_mkdir("mig", nv_rs_proc_caps);
+            if (nv_rs_proc_caps_mig) {
+                proc_create_single_data("config", 0444, nv_rs_proc_caps_mig,
+                                        nv_rs_proc_cap_show,
+                                        (void *)(uintptr_t)NV_RS_CAP_MINOR_MIG_CONFIG);
+                proc_create_single_data("monitor", 0444, nv_rs_proc_caps_mig,
+                                        nv_rs_proc_cap_show,
+                                        (void *)(uintptr_t)NV_RS_CAP_MINOR_MIG_MONITOR);
+            }
         }
+        nv_rs_proc_nvidia_caps = proc_mkdir("driver/nvidia-caps", NULL);
+        if (nv_rs_proc_nvidia_caps) {
+            proc_create_single("mig-minors", 0444, nv_rs_proc_nvidia_caps,
+                               nv_rs_proc_caps_mig_minors_show);
+            proc_create_single("nvlink-minors", 0444, nv_rs_proc_nvidia_caps,
+                               nv_rs_proc_caps_nvlink_minors_show);
+            proc_create_single("sys-minors", 0444, nv_rs_proc_nvidia_caps,
+                               nv_rs_proc_caps_sys_minors_show);
+        }
+    } else {
+        pr_warn("nvidia_rs: failed to register nvidia-caps chrdev; skipping capabilities procfs\n");
     }
 }
 
 static void nv_rs_proc_exit(void)
 {
+    if (nv_rs_proc_nvidia_caps) {
+        proc_remove(nv_rs_proc_nvidia_caps);
+        nv_rs_proc_nvidia_caps = NULL;
+    }
     if (nv_rs_proc_nvidia) {
         proc_remove(nv_rs_proc_nvidia);
         nv_rs_proc_nvidia = NULL;
@@ -444,6 +576,7 @@ static void nv_rs_proc_exit(void)
         nv_rs_proc_caps = NULL;
         nv_rs_proc_caps_mig = NULL;
     }
+    nv_rs_caps_chrdev_exit();
 }
 #else
 static inline void nv_rs_proc_init(void) {}

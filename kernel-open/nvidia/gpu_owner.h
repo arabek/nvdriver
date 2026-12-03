@@ -73,4 +73,12 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci);
 bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *func);
+u32 nv_rs_force_pcie_gen(void);
+size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
+u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
+u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
+int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
+u32 nv_rs_gddr5x_timing_profile(void);
+size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
+void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 #endif
