@@ -130,6 +130,12 @@ def sample_run(mapping, device, folder, probe, uuid, node):
             "later_semaphore_reference": later,
             "matched_stages": sorted(matched - {LATE_STAGE}),
             "later_packet_matches": LATE_STAGE in matched,
+            "later_segments": [
+                {"size": row["push_size"],
+                 "semaphore_groups": len(row.get("semaphore_groups", [])),
+                 "decode_error": row.get("decode_error")}
+                for row in results if row.get("stage") == LATE_STAGE and "push_words" in row
+            ],
             "later_packet_shape_matches": any(
                 row.get("stage") == LATE_STAGE and row.get("packet_shape_matches")
                 for row in results
