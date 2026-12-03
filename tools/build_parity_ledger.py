@@ -572,19 +572,38 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         ):
             ported_idxs.add(cmd_macros[macro])
 
-    has_rust_nvkms_tests = bool(m_arr) and "nv_rs_nvkms_param_size_580" in our_ms
+    # Per-command live FFI + dedicated Rust unit test verification map:
+    # a command is marked PORTED only when its live C handler invokes the named
+    # Rust FFI symbol AND the corresponding dedicated unit test exists in nvkms/mod.rs.
+    verified_ffi_tests: dict[int, tuple[str, str]] = {
+        0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
+        33: ("nv_rs_nvkms_validate_event_interest(", "test_declare_event_interest"),
+        46: ("nv_rs_nvkms_validate_alloc_swap_group(", "test_alloc_swap_group"),
+        65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
+    }
 
     entries = []
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
-        if idx in ported_idxs and our_sizes.get(idx) == stock_sz and has_rust_nvkms_tests:
+        ffi_pair = verified_ffi_tests.get(idx)
+        is_verified = (
+            idx in ported_idxs
+            and our_sizes.get(idx) == stock_sz
+            and ffi_pair is not None
+            and ffi_pair[0] in our_ms
+            and f"fn {ffi_pair[1]}()" in nvkms_rs_text
+        )
+        if is_verified:
             status = "PORTED"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, handled in nvidia_rs_modeset.c backed by nv_rs_core::nvkms FFI + unit tests"
+            verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
         elif our_sizes.get(idx) == stock_sz:
             status = "PARTIAL"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend pending)"
+            verif = None
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
         else:
             status = "MISSING"
+            verif = None
             note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
         entries.append(
             {
@@ -601,7 +620,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                         else None
                     )
                 ),
-                "verification": "cargo test nvkms::tests::*" if status == "PORTED" else None,
+                "verification": verif,
                 "note": note,
             }
         )

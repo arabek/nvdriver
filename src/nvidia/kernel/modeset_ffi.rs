@@ -581,6 +581,19 @@ pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
     }
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_fbcon_disabled_userspace(
+    address: u64,
+    size: u32,
+    device_exists: u8,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_fbcon_disabled_userspace(address, size, device_exists != 0) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY`
 /// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms` implementation.
 #[unsafe(no_mangle)]

@@ -21,6 +21,7 @@ extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_devic
                                              u32 mig_device);
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_validate_alloc_swap_group(u64 address, u32 size, const u32 *head_masks);
+extern int nv_rs_nvkms_validate_fbcon_disabled_userspace(u64 address, u32 size, u8 device_exists);
 
 /* Exact NvKmsIoctlParams UAPI from 580.178.04 nvkms-ioctl.h. */
 struct nv_rs_kms_ioctl_params {
@@ -443,6 +444,7 @@ static long nv_rs_modeset_fbcon_disabled(struct nv_rs_modeset_file *f,
                                          const struct nv_rs_kms_ioctl_params *p)
 {
     u32 device_handle = 0;
+    bool exists;
 
     if (!p->address || p->size != NV_RS_KMS_SIMPLE_8B_SIZE)
         return -EINVAL;
@@ -450,16 +452,9 @@ static long nv_rs_modeset_fbcon_disabled(struct nv_rs_modeset_file *f,
                        sizeof(device_handle)))
         return -EFAULT;
     mutex_lock(&f->lock);
-    if (!nv_rs_modeset_find_device_locked(f, device_handle)) {
-        mutex_unlock(&f->lock);
-        return -EINVAL;
-    }
+    exists = nv_rs_modeset_find_device_locked(f, device_handle) != NULL;
     mutex_unlock(&f->lock);
-    /*
-     * Stock 580.178.04 (_nv000413kms) restricts NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED
-     * to kernel-mode clients (NVKMS_CLIENT_KERNEL_SPACE); reject userspace callers.
-     */
-    return -EPERM;
+    return nv_rs_nvkms_validate_fbcon_disabled_userspace(p->address, p->size, exists ? 1 : 0);
 }
 
 static long nv_rs_modeset_ownership(struct nv_rs_modeset_file *f,

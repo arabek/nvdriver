@@ -208,17 +208,23 @@ mod tests {
     }
 
     #[test]
-    fn alloc_device_event_interest_swap_group_and_fbcon_validation() {
+    fn test_alloc_device() {
         assert_eq!(validate_alloc_device(0, 1512, 0, 0), Err(EINVAL));
         assert_eq!(validate_alloc_device(0x1000, 100, 0, 0), Err(EINVAL));
         assert_eq!(validate_alloc_device(0x1000, 1512, 32, 0), Err(EINVAL));
         assert_eq!(validate_alloc_device(0x1000, 1512, 0, 1), Err(EINVAL));
         assert_eq!(validate_alloc_device(0x1000, 1512, 0, 0), Ok(()));
+    }
 
+    #[test]
+    fn test_declare_event_interest() {
         assert_eq!(validate_event_interest(0x1000, 8, 0), Ok(()));
         assert_eq!(validate_event_interest(0x1000, 8, 1), Err(EOPNOTSUPP));
         assert_eq!(validate_event_interest(0x1000, 12, 0), Err(EINVAL));
+    }
 
+    #[test]
+    fn test_alloc_swap_group() {
         let zero_masks = [0u32; 8];
         let mut nonzero = [0u32; 8];
         nonzero[0] = 1;
@@ -228,7 +234,10 @@ mod tests {
             Err(EINVAL)
         );
         assert_eq!(validate_alloc_swap_group(0x1000, 40, &nonzero), Err(EINVAL));
+    }
 
+    #[test]
+    fn test_fbcon_disabled_userspace() {
         assert_eq!(
             validate_fbcon_disabled_userspace(0x1000, 8, false),
             Err(EINVAL)
