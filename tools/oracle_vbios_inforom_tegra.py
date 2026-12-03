@@ -496,8 +496,11 @@ def run_offline_checks() -> list[dict]:
     if rust_inforom_packed_object_size(b"3n") != 0:
         diffs.append("odd nibble count must return 0")
     ok, unpacked = rust_inforom_unpack_object(b"2bw", bytes([0x11, 0x22, 0x34, 0x12]))
-    if not ok or len(unpacked) != 12:
-        diffs.append(f"rust_inforom_unpack_object unexpected result: ok={ok} len={len(unpacked)}")
+    expected = struct.pack("<III", 0x11, 0x22, 0x1234)
+    if not ok or unpacked != expected:
+        diffs.append(
+            f"rust_inforom_unpack_object unexpected result: ok={ok} got={unpacked.hex()} expected={expected.hex()}"
+        )
     if rust_inforom_first_nonzero_parity([0, 0, 0x07]) != 1:
         diffs.append("rust_inforom_first_nonzero_parity mismatch")
     return [{"name": "vbios_inforom_tegra_reference_offline", "passed": not diffs, "diffs": diffs}]
