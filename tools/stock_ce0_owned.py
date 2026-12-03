@@ -11,9 +11,16 @@ from pathlib import Path
 
 from first_pbentry_owned import address, read_owned
 
-MAX_CANDIDATES = 8
+CANDIDATES_PER_STAGE = 4
+LATE_STAGE = "semaphore_c_end"
 TIME_LIMIT = 8.0
 CE_PACKET = (0x20018000, 0xc0b5, 0x20038090, None, None, 1, 0x200180c0, 0x14)
+STAGES = {
+    (0x20140000, 0x20018000): ("set_object", 8),
+    (0x20140240, 0x20038090): ("semaphore_a", 16),
+    (0x20140248, 0x20038090): (LATE_STAGE, 32),
+}
+MAX_CANDIDATES = CANDIDATES_PER_STAGE * len(STAGES)
 
 
 def stage(state):
@@ -22,10 +29,7 @@ def stage(state):
     # FIRST/FINAL are hardware bookkeeping. Retain the raw header in the
     # capture, but match the type, level, subchannel and method here.
     header = state["pb_header"] & 0xe0173ffc
-    return {
-        (0x20140000, 0x20018000): ("set_object", 8),
-        (0x20140240, 0x20038090): ("semaphore_a", 16),
-    }.get((header, state["hdr_shadow"]))
+    return STAGES.get((header, state["hdr_shadow"]))
 
 
 def capture(state, read):
@@ -55,12 +59,23 @@ def capture(state, read):
                       fetch_delta=fetch_delta)
         if size != 32 or get_delta != expected_get or not get_delta <= fetch_delta <= size:
             raise ValueError("entry length or relative GET/PB_FETCH does not match the CE0 sample")
+        # For the stock end-of-segment sample, GET and PB_FETCH are both
+        # one-past-end. Read only the packet, never the address they name.
+        if label == LATE_STAGE and state["pb_fetch_hi"] >> 11:
+            raise ValueError("stock end sample still has outstanding fetch length")
         words = struct.unpack("<8I", read(pb, size))
         if read(gp, 8) != gp_bytes:
             raise ValueError("GPFIFO slot changed during snapshot")
         result["push_words"] = [hex(word) for word in words]
         result["packet_matches"] = all(want is None or have == want
                                        for have, want in zip(words, CE_PACKET))
+        if label == LATE_STAGE:
+            # The stock semaphore sequence value can differ between smoke runs.
+            result["semaphore_payload"] = hex(words[5])
+            result["packet_shape_matches"] = all(
+                index == 5 or want is None or have == want
+                for index, (have, want) in enumerate(zip(words, CE_PACKET))
+            )
     except (OSError, ValueError, KeyError) as error:
         result["unavailable"] = str(error)
     return result
@@ -87,7 +102,7 @@ def watch(source, output, stop, read):
         seen += 1
         if result.get("packet_matches"):
             matched.add(result["stage"])
-            if len(matched) == 2:
+            if len(matched) == len(STAGES):
                 break
 
 

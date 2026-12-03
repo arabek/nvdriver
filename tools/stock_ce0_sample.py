@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from stock_ce0_owned import MAX_CANDIDATES, TIME_LIMIT, stage
+from stock_ce0_owned import CANDIDATES_PER_STAGE, LATE_STAGE, MAX_CANDIDATES, TIME_LIMIT, stage
 
 REGISTERS = {
     "gp_put": 0x000, "gp_get": 0x014, "get": 0x018, "get_hi": 0x01c,
@@ -102,12 +102,10 @@ def sample_run(mapping, device, folder, probe, uuid, node):
                             continue
                         if state == baseline[unit]:
                             continue
-                        if (state["target"], state["hdr_shadow"], state["pb_header"]) == (
-                            6, 0x20038090, 0x20140248
-                        ) and later is None:
-                            later = {"unit": unit, "state": state}
                         selected = stage(state)
-                        if selected is None or per_stage[selected[0]] >= MAX_CANDIDATES // 2:
+                        if selected and selected[0] == LATE_STAGE and later is None:
+                            later = {"unit": unit, "state": state}
+                        if selected is None or per_stage[selected[0]] >= CANDIDATES_PER_STAGE:
                             continue
                         key = (unit, *(state[field] for field in ANCHORS))
                         if key in seen:
@@ -126,10 +124,16 @@ def sample_run(mapping, device, folder, probe, uuid, node):
                 stdout, stderr = process.communicate(timeout=3)
     calls = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
     results = [json.loads(line) for line in owned.read_text().splitlines()] if owned.exists() else []
+    matched = {row["stage"] for row in results if row.get("packet_matches")}
     return {"rc": process.returncode, "calls": calls, "stderr": stderr, "candidates": count,
             "candidates_by_stage": per_stage, "unstable_samples": unstable,
             "later_semaphore_reference": later,
-            "matched_stages": sorted({row["stage"] for row in results if row.get("packet_matches")})}
+            "matched_stages": sorted(matched - {LATE_STAGE}),
+            "later_packet_matches": LATE_STAGE in matched,
+            "later_packet_shape_matches": any(
+                row.get("stage") == LATE_STAGE and row.get("packet_shape_matches")
+                for row in results
+            )}
 
 
 def main():
