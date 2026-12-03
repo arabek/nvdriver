@@ -131,6 +131,149 @@ the PMU init handshake (`pmu_init`/`pmu_post_init`, referenced from `kernel/pci.
 invoked from the bring-up path. Until the stack is driven in order, 1290 MHz is the honest
 ceiling here — 19% below the 1530 MHz stock reaches.
 
+## Installation notes (what the documented path needed here)
+
+`install.sh` could not complete as shipped, for two reasons:
+
+1. **Stock modules cannot be unloaded.** `rmmod nvidia_drm` fails with `in use` while
+   nothing holds `/dev/nvidia*` and `lsof`/`fuser` show no holders — the refcount is
+   internal DRM/fbdev registration, and unbinding the vtconsole does not clear it. The
+   installer's unload loop aborted under `set -e`. Patch: tolerate the failure and
+   **unbind the device from stock** instead, then let the blacklist keep stock out at the
+   next boot.
+2. **The udev rule only published `/dev/nvidiactl`.** NVML resolves the device through
+   `/dev/char/<major>:<minor>`, so `nvidia-smi` failed with *"GPU access blocked by the
+   operating system"* even though `/dev/nvidiactl` existed and pointed at the right node.
+   Patch: `SYMLINK+="nvidiactl char/195:255"` (and `char/195:%n`, `char/504:0`,
+   `char/195:254` for the GPU/UVM/modeset nodes).
+
+The live-swap also leaves stale stock device nodes at `/dev/nvidia*` which shadow the udev
+symlinks; delete them and re-trigger udev. A clean boot avoids both problems entirely.
+
+Working configuration (persisted in `/etc/modprobe.d/nvdriver.conf`):
+
+```
+options nvidia_rs runtime_engines=1 pci_target=* v100_hbm_ndiv=82 \
+        v100_p0_gpc_ndiv=172 nvlink=0 enable_resizable_bar=0
+```
+
+`nvlink=0` and `enable_resizable_bar=0` are from the #160 workaround set; on a single GPU
+without NVLink peers they are the conservative choice.
+
+## Operational behaviour
+
+- **Live clock writes work.** `echo 78 > /sys/module/nvidia_rs/parameters/v100_hbm_ndiv`
+  moved the memory clock to 1053 MHz within a second, no reload.
+- **Do not write clocks while a model is loading.** Two consecutive engine starts died
+  (`native head upload: out of memory`) when the divider was changed mid-load. Set clocks
+  while the GPU is idle.
+- **First start after boot is flaky.** Twice the engine failed at bring-up
+  (`cublasCreate: cuBLAS status 3`, once `native head upload: out of memory`) with the GPU
+  otherwise idle and 0 MiB in use; the immediate retry succeeded and served normally at
+  12 GiB VRAM free. A `Restart=on-failure` / `RestartSec=15` drop-in papers over it.
+- **`power.draw` is `N/A`** and the power limit cannot be set (#136). The card enforces
+  300 W on its own. Do not tune against the power reading.
+- **`nvidia-smi` process table is empty** while VRAM is demonstrably in use. (An earlier
+  draft also claimed `utilization.gpu` was stuck at 0%; that was sampled during model load
+  and is wrong — it tracks load correctly, see the soak below.)
+- **Going back to stock needs a reboot** — the module refcount does not reach zero, so
+  `rmmod` refuses after a workload has run.
+
+## Verification performed
+
+- `nvidia-smi` native, no namespace launcher: `1107 MHz` mem, `1290 MHz` SM, `P0`,
+  41–44 °C, 0 volatile ECC errors.
+- Survived a **reboot**: udev recreated `/dev/nvidiactl` and `/dev/char/195:255`, the module
+  autoloaded with the tuned options, X (VNC) started, engine served, chat completed.
+- Concurrency: 4 simultaneous CUDA processes at 30.6 / 31.4 / 33.9 / 34.2 tok/s, no `0x65`,
+  no back-off. (Not the target workload — single-stream is — but it did not fall over.)
+- Clean `rmmod` after a single-process run in the VFIO harness: `clean_unload: true`.
+- The heaviest paging workload on this box (DeepSeek V4.1 Flash IQ1_M, 112 GiB, 32 GB card,
+  expert streaming) loads in 60 s and serves coherently at 6.9 tok/s decode / 8.4 tok/s
+  prompt — it runs, on a driver whose SM ceiling is 19% below stock's.
+
+## Harness changes carried in this branch
+
+`tools/vm/run_vfio_guest.py` gained two opt-in options for large-model work in the guest,
+both off by default so the stock parity-suite guest is unchanged on any host:
+
+- `--home-mount PATH` shares a host directory read-only over 9p at the same path.
+- `--extra-blk DEV[:MOUNTPOINT]` attaches a raw block device read-only as `virtio-blk` and
+  mounts it in the guest (default mountpoints `/mnt/extra0`, `/mnt/extra1`, …). The guest
+  loads `virtio_blk` and its dependencies first, staged into the initramfs only when a disk
+  is attached.
+
+Plus `NV_RS_VM_RAM_MB` to override the guest RAM size, which the 4 GiB default cannot cover
+for a 45 GiB expert set.
+
+The reason the block path exists: 9p is single-threaded, and an 84 GiB model took **>20 min**
+to load over it versus ~90 s over `virtio-blk` with `cache=writeback`; `cache=none`
+(O_DIRECT) is ~10% slower again.
+
+## Reproduction
+
+```sh
+git checkout field-report/v100-sxm2-hardening
+PATH=/usr/sbin:$PATH make modules uvm-bridge modeset-bridge
+sudo ./install.sh            # patched: tolerates pinned stock modules
+# add the tuning options to /etc/modprobe.d/nvdriver.conf, then reboot
+```
+
+Bench (Strata, 256k, 4k prompt, 3 runs, warm cache) — swap `--mmap-experts` for the
+resident arena as the workload dictates:
+
+```sh
+strata --pack <pack> --tokens-file <4k-ids> --native <shard1.gguf> --ple-gguf <shard1.gguf> \
+       --expert-profile <profile.bin> --expert-cache auto --mmap-experts \
+       --prefill 2048 --spec 4 --max-context 262144 --kv k8v4 --max-new 128 --stats
+```
+
+## Stability soak
+
+30 minutes of continuous load (`llama-bench`, 4B BF16, 512/512, 400 repetitions), telemetry
+sampled every 30 s. This is the run that decides whether the card is safe to leave on this
+driver.
+
+| Metric | Result |
+|---|---|
+| Sustained utilisation | 94–96% |
+| Peak die temperature | **71 °C** (the driver steps GPC down at 80 °C) |
+| Clocks | 1290 MHz SM / 1107 MHz HBM, **no stepping** |
+| ECC | **0 corrected, 0 uncorrected** across the whole run |
+| Xid | none |
+| Throughput | `pp512` 5228 ± 59, `tg512` **136.05 ± 0.06** |
+| Cool-down | 41 °C at 0% utilisation afterwards |
+
+The ±0.06 tok/s spread over 400 repetitions is the meaningful part: no drift, no silent
+throttling, no degradation as the run progressed. Nothing in dmesg.
+
+For contrast, the adapter-board V100-SXM2-16GB in #136 settles at 84 °C at the same 1290 MHz
+and steps to 1200 MHz at ~80 °C. On a real server chassis (SYS-6028R-T, stock fans) the same
+silicon holds 71 °C, so that gap is the heatsink and airflow, not the driver.
+
+## Operational recovery notes
+
+Two failure modes cost real time on this host and are worth writing down.
+
+**A stale BAR reservation blocks every subsequent bind.** After a module unload/reload cycle the
+device can end up with `BAR 0` reserved by a driver instance that no longer exists. Symptoms:
+`echo <bdf> > /sys/bus/pci/drivers/nvidia_rs/bind` fails with `I/O error`, dmesg shows
+`BAR 0: can't reserve [mem ...]` and `probe with driver nvidia_rs failed with error -16`, and
+reading `/sys/bus/pci/devices/<bdf>/resource0` returns `EIO` even with no driver bound and the
+device in `D0`. Rebinding does not clear it; `rmmod nvidia_rs` plus a fresh `modprobe` does,
+because the unload releases the reservation.
+
+**A device handed to `vfio-pci` needs its BARs enabled and must be awake.** A freshly bound device
+comes up with `Region 0 ... [disabled]` in `D3hot`; QEMU then reports `Failed to mmap BAR 0:
+Device or resource busy` and every `vfio_region_read` fails, so the guest never probes the GPU.
+`echo 1 > enable` plus `echo on > power/control` after the bind fixes that. Separately, `rmmod`
+while the device is still bound leaks the BAR for the next guest — unbind first.
+
+**Telemetry that does work:** `utilization.gpu` tracks load correctly on this build (94% under a
+sustained `llama-bench` run, 0% idle). An earlier draft of this report claimed it was stuck at 0%;
+that was sampled while the engine was still loading the model. `power.draw` stays `N/A` and the
+process table stays empty — both real gaps, covered above.
+
 ## Related issues
 
 #58 (default OC), #63 (second process `0x65`), #76 (PCIe instability at 82/78, live-write
