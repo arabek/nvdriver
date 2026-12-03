@@ -26,16 +26,28 @@ bind_one() {
         fi
         umount "$dst"
     fi
+    local created_stub=0
     if [ ! -e "$dst" ]; then
         touch "$dst"
+        created_stub=1
     fi
-    mount --bind "$src" "$dst"
+    if ! mount --bind "$src" "$dst"; then
+        if [ "$created_stub" -eq 1 ]; then
+            rm -f "$dst"
+        fi
+        return 1
+    fi
 }
 
 unbind_one() {
     local dst="$1"
     if mountpoint -q "$dst" 2>/dev/null; then
         umount "$dst"
+    fi
+    # Clean up empty regular-file stub created by bind_one even if already unmounted
+    # (never delete real char device nodes, symlinks, or non-empty files).
+    if [ ! -L "$dst" ] && [ -f "$dst" ] && [ ! -s "$dst" ]; then
+        rm -f "$dst"
     fi
 }
 
