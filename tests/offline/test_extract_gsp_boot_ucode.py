@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -239,6 +240,60 @@ class ExtractGspBootUcodeTests(unittest.TestCase):
                 rc = extractor.main(["--rm-object", str(obj), "--chip", "ad102", "--out-dir", str(out_dir)])
             self.assertEqual(rc, 1)
             self.assertIn("invalid HS signature count", err.getvalue())
+
+    def test_failed_write_and_replace_preserve_existing_firmware_and_clean_tempfiles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            obj = root / "nv-kernel.o_binary"
+            obj.write_bytes(_make_elf64(_make_full_chip_entries(["ad102"])))
+            out_dir = root / "fw"
+            gsp_dir = out_dir / "ad102" / "gsp"
+            gsp_dir.mkdir(parents=True)
+            existing = gsp_dir / "bootloader-580.bin"
+            existing.write_bytes(b"ORIGINAL_INSTALLED_FIRMWARE")
+
+            # 1. os.replace failure preserves existing file, removes tempfiles, returns 1.
+            err1 = io.StringIO()
+            with (
+                mock.patch.object(extractor.os, "replace", side_effect=OSError("simulated replace failure")),
+                redirect_stderr(err1),
+            ):
+                rc1 = extractor.main(["--rm-object", str(obj), "--chip", "ad102", "--out-dir", str(out_dir)])
+            self.assertEqual(rc1, 1)
+            self.assertIn("simulated replace failure", err1.getvalue())
+            self.assertEqual(existing.read_bytes(), b"ORIGINAL_INSTALLED_FIRMWARE")
+            self.assertEqual(list(gsp_dir.glob("*.tmp")), [])
+
+            # 2. Write failure inside os.fdopen preserves existing file, removes tempfiles, returns 1.
+            real_fdopen = extractor.os.fdopen
+
+            class FailingWriter:
+                def __init__(self, fh):
+                    self._fh = fh
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    self._fh.close()
+                    return False
+
+                def write(self, _data: bytes) -> int:
+                    raise OSError("simulated disk full")
+
+                def flush(self) -> None:
+                    pass
+
+            err2 = io.StringIO()
+            with (
+                mock.patch.object(extractor.os, "fdopen", side_effect=lambda fd, mode: FailingWriter(real_fdopen(fd, mode))),
+                redirect_stderr(err2),
+            ):
+                rc2 = extractor.main(["--rm-object", str(obj), "--chip", "ad102", "--out-dir", str(out_dir)])
+            self.assertEqual(rc2, 1)
+            self.assertIn("simulated disk full", err2.getvalue())
+            self.assertEqual(existing.read_bytes(), b"ORIGINAL_INSTALLED_FIRMWARE")
+            self.assertEqual(list(gsp_dir.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
