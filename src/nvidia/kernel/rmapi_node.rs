@@ -249,15 +249,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     unsafe {
         #[cfg(not(test))]
         unsafe extern "C" {
-            fn nv_rs_hwmon_update(
+            fn nv_rs_hwmon_update_sample(
                 gpu_id: u32,
-                temp_c: u32,
-                power_mw: u32,
-                volt_uv: u32,
-                gpc_mhz: u32,
-                mem_mhz: u32,
-                gpu_util_pct: u32,
-                mem_util_pct: u32,
+                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
             );
             fn nv_rs_hwmon_set_limits(
                 gpu_id: u32,
@@ -271,6 +265,18 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
             #[cfg(not(test))]
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
         }
+        let sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
+            temp_c,
+            power_mw,
+            gpc_khz,
+            mclk_khz,
+            gpu_util_pct,
+            mem_util_pct,
+        );
+        if sample.valid_mask != 0 {
+            #[cfg(not(test))]
+            nv_rs_hwmon_update_sample(gpu_id, &sample);
+        }
         #[cfg(not(test))]
         nv_rs_hwmon_mark_polled(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
@@ -280,43 +286,23 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
             return;
         };
-        let mut updated = false;
         if let Some(c) = temp_c {
             f.temp_celsius = c as i32;
-            updated = true;
         }
         if let Some(mw) = power_mw {
             f.live_power_mw = mw;
-            updated = true;
         }
         if let Some(khz) = gpc_khz {
             f.live_gpc_khz = khz;
-            updated = true;
         }
         if let Some(khz) = mclk_khz {
             f.live_mclk_khz = khz;
-            updated = true;
         }
         if let Some(pct) = gpu_util_pct {
             f.live_gpu_util_pct = pct;
-            updated = true;
         }
         if let Some(pct) = mem_util_pct {
             f.live_mem_util_pct = pct;
-            updated = true;
-        }
-        if updated {
-            #[cfg(not(test))]
-            nv_rs_hwmon_update(
-                gpu_id,
-                f.temp_celsius.max(0) as u32,
-                f.live_power_mw,
-                f.live_volt_uv,
-                f.live_gpc_khz / 1000,
-                f.live_mclk_khz / 1000,
-                f.live_gpu_util_pct,
-                f.live_mem_util_pct,
-            );
         }
     }
 }
