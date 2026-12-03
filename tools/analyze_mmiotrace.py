@@ -83,20 +83,32 @@ def parse(path, ranges):
                 phase = " ".join(fields[2:])
                 yield phase, "MARK", None, None, None, None
             elif fields[0] in ("R", "W"):
-                if len(fields) < 6:
+                if len(fields) < 5:
                     yield phase, "MALFORMED", None, None, None, None
                     continue
                 try:
-                    width = int(fields[1])
                     address = int(fields[4], 16)
-                    value = int(fields[5], 16)
                 except ValueError:
                     yield phase, "MALFORMED", None, None, None, None
                     continue
+                matched_bar = None
                 for index, start, end in ranges:
                     if start <= address <= end:
-                        yield (phase, fields[0], index, address - start, width, value)
+                        matched_bar = (index, address - start)
                         break
+                if matched_bar is None:
+                    continue
+                bar_idx, bar_off = matched_bar
+                if len(fields) < 6:
+                    yield phase, "MALFORMED", bar_idx, bar_off, None, None
+                    continue
+                try:
+                    width = int(fields[1])
+                    value = int(fields[5], 16)
+                except ValueError:
+                    yield phase, "MALFORMED", bar_idx, bar_off, None, None
+                    continue
+                yield (phase, fields[0], bar_idx, bar_off, width, value)
 
 
 def summarize(path, pci, first_writes, *, resource_file=None):
@@ -143,7 +155,8 @@ def find(path, pci, pattern, *, resource_file=None):
     window, hits, position = [], [], 0
     for phase, kind, bar, offset, _width, value in parse(path, bars(pci, resource_file=resource_file)):
         if kind == "MALFORMED":
-            window.clear()
+            if bar in (None, 0):
+                window.clear()
             continue
         if kind == "MARK" or bar != 0:
             continue

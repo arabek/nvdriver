@@ -47,12 +47,14 @@ class TestAnalyzeMmiotrace(unittest.TestCase):
             # A malformed access between R:200 and W:200:fffffffe breaks consecutiveness.
             self.assertEqual(mod.find(trace, "0000:01:00.0", "R:200 W:200:FFFFFFFE", resource_file=res), [])
 
-            # Truly consecutive accesses still match uppercase patterns cleanly.
+            # Truly consecutive BAR0 accesses still match uppercase patterns even across
+            # malformed accesses targeting an unrelated PCI device outside our BAR ranges.
             trace_ok = td_path / "trace_ok.txt"
             trace_ok.write_text(
                 "MARK 1.0 init\n"
                 "W badwidth 1.05 1 0xc0000300 0x00000002 0x0 1\n"
                 "R 4 1.1 1 0xc0000200 0x00000001 0x0 1\n"
+                "W badwidth 1.2 1 0xe0000300 0x00000002 0x0 1\n"
                 "W 4 1.3 1 0xc0000200 0xfffffffe 0x0 1\n"
             )
             hits = mod.find(trace_ok, "0000:01:00.0", "R:200 W:200:FFFFFFFE", resource_file=res)
