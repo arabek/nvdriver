@@ -5,6 +5,7 @@
  * queries nvidia_rs.ko's exported modeset RM ops interface
  * (nv_rs_modeset_get_rm_ops) to complete 5-module parity with stock 580.178.04.
  */
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/ioctl.h>
 #include <linux/miscdevice.h>
@@ -15,7 +16,7 @@
 
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
 
-/* Exact NvKmsIoctlParams UAPI from 580.126.09 nvkms-ioctl.h. */
+/* Exact NvKmsIoctlParams UAPI from 580.178.04 nvkms-ioctl.h. */
 struct nv_rs_kms_ioctl_params {
     u32 cmd;
     u32 size;
@@ -27,103 +28,113 @@ struct nv_rs_kms_ioctl_params {
 #define NV_RS_KMS_IOCTL_IOWR \
     _IOWR(NV_RS_KMS_IOCTL_MAGIC, NV_RS_KMS_IOCTL_CMD, struct nv_rs_kms_ioctl_params)
 
-/* NvKmsIoctlCommand values (nvkms-api.h, 580.178.04). */
-#define NV_RS_KMS_CMD_ALLOC_DEVICE                 0
-#define NV_RS_KMS_CMD_FREE_DEVICE                  1
-#define NV_RS_KMS_CMD_QUERY_DISP                   2
-#define NV_RS_KMS_CMD_REGISTER_SURFACE             16
-#define NV_RS_KMS_CMD_UNREGISTER_SURFACE           17
-#define NV_RS_KMS_CMD_GET_NEXT_EVENT               31
-#define NV_RS_KMS_CMD_DECLARE_EVENT_INTEREST       32
-#define NV_RS_KMS_CMD_CLEAR_UNICAST_EVENT          33
-#define NV_RS_KMS_CMD_GRAB_OWNERSHIP               37
-#define NV_RS_KMS_CMD_RELEASE_OWNERSHIP            38
-#define NV_RS_KMS_CMD_ALLOC_SWAP_GROUP             45
-#define NV_RS_KMS_CMD_FREE_SWAP_GROUP              46
-#define NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED 62
-#define NV_RS_KMS_CMD_MAX                          65u
-#define NV_RS_KMS_VERSION_LEN      32u
-#define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET 624u
-#define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS 0u
-#define NV_RS_KMS_MAX_DEVICES_PER_FILE 16u
-#define NV_RS_KMS_MAX_SURFACES_PER_FILE 64u
-#define NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE 16u
-#define NV_RS_KMS_REGISTER_SURFACE_SIZE 152u
-#define NV_RS_KMS_REGISTER_SURFACE_REPLY_OFFSET 144u
-#define NV_RS_KMS_UNREGISTER_SURFACE_SIZE 16u
-#define NV_RS_KMS_GET_NEXT_EVENT_SIZE 48u
-#define NV_RS_KMS_GET_NEXT_EVENT_REPLY_OFFSET 8u
-#define NV_RS_KMS_GET_NEXT_EVENT_REPLY_SIZE 40u
-#define NV_RS_KMS_SIMPLE_8B_SIZE 8u
-#define NV_RS_KMS_SWAP_GROUP_SIZE 12u
+/*
+ * Exact NvKmsIoctlCommand values verified directly from stock 580.178.04
+ * nvidia-modeset.ko nvKmsIoctl dispatch table (.rodata+0x25ee0, 66 entries,
+ * which retains NVKMS_IOCTL_CHECK_LUT_NOTIFIER at index 13).
+ */
+#define NV_RS_KMS_CMD_ALLOC_DEVICE                 0u
+#define NV_RS_KMS_CMD_FREE_DEVICE                  1u
+#define NV_RS_KMS_CMD_QUERY_DISP                   2u
+#define NV_RS_KMS_CMD_CHECK_LUT_NOTIFIER           13u
+#define NV_RS_KMS_CMD_REGISTER_SURFACE             17u
+#define NV_RS_KMS_CMD_UNREGISTER_SURFACE           18u
+#define NV_RS_KMS_CMD_GET_NEXT_EVENT               32u
+#define NV_RS_KMS_CMD_DECLARE_EVENT_INTEREST       33u
+#define NV_RS_KMS_CMD_CLEAR_UNICAST_EVENT          34u
+#define NV_RS_KMS_CMD_GRAB_OWNERSHIP               38u
+#define NV_RS_KMS_CMD_RELEASE_OWNERSHIP            39u
+#define NV_RS_KMS_CMD_ALLOC_SWAP_GROUP             46u
+#define NV_RS_KMS_CMD_FREE_SWAP_GROUP              47u
+#define NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED 65u
+#define NV_RS_KMS_CMD_MAX                          66u
+#define NV_RS_KMS_VERSION_LEN                      32u
+#define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET        624u
+#define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS      0u
+#define NV_RS_KMS_MAX_DEVICES_PER_FILE             16u
+#define NV_RS_KMS_MAX_GLOBAL_OWNERS                64u
+#define NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE         16u
+#define NV_RS_KMS_REGISTER_SURFACE_SIZE            152u
+#define NV_RS_KMS_GET_NEXT_EVENT_SIZE              48u
+#define NV_RS_KMS_GET_NEXT_EVENT_REPLY_OFFSET      8u
+#define NV_RS_KMS_GET_NEXT_EVENT_REPLY_SIZE        40u
+#define NV_RS_KMS_SIMPLE_8B_SIZE                   8u
+#define NV_RS_KMS_ALLOC_SWAP_GROUP_SIZE            40u
+#define NV_RS_KMS_ALLOC_SWAP_GROUP_REPLY_OFFSET    36u
+#define NV_RS_KMS_FREE_SWAP_GROUP_SIZE             12u
+#define NV_RS_KMS_FREE_SWAP_GROUP_REPLY_OFFSET     8u
 
-/* Exact 580.178.04 sizeof(struct NvKms*Params) table (0 = removed in stock nvkms.c). */
+/*
+ * Exact 580.178.04 sizeof(struct NvKms*Params) table dumped from stock
+ * nvidia-modeset.ko (.rodata+0x25ee0, stride 72, paramsSize at +0x18).
+ */
 static const u32 nv_rs_kms_param_sizes[NV_RS_KMS_CMD_MAX] = {
-    [0]  = 1440,   /* NVKMS_IOCTL_ALLOC_DEVICE */
+    [0]  = 1512,   /* NVKMS_IOCTL_ALLOC_DEVICE */
     [1]  = 8,      /* NVKMS_IOCTL_FREE_DEVICE */
     [2]  = 172,    /* NVKMS_IOCTL_QUERY_DISP */
     [3]  = 44,     /* NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA */
     [4]  = 20,     /* NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA */
-    [5]  = 96,     /* NVKMS_IOCTL_QUERY_DPY_STATIC_DATA */
-    [6]  = 37168,  /* NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA */
-    [7]  = 736,    /* NVKMS_IOCTL_VALIDATE_MODE_INDEX */
-    [8]  = 664,    /* NVKMS_IOCTL_VALIDATE_MODE */
-    [9]  = 190880, /* NVKMS_IOCTL_SET_MODE */
+    [5]  = 92,     /* NVKMS_IOCTL_QUERY_DPY_STATIC_DATA */
+    [6]  = 37160,  /* NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA */
+    [7]  = 720,    /* NVKMS_IOCTL_VALIDATE_MODE_INDEX */
+    [8]  = 640,    /* NVKMS_IOCTL_VALIDATE_MODE */
+    [9]  = 171936, /* NVKMS_IOCTL_SET_MODE */
     [10] = 52,     /* NVKMS_IOCTL_SET_CURSOR_IMAGE */
     [11] = 20,     /* NVKMS_IOCTL_MOVE_CURSOR */
     [12] = 72,     /* NVKMS_IOCTL_SET_LUT */
-    [13] = 36,     /* NVKMS_IOCTL_IDLE_BASE_CHANNEL */
-    [14] = 3104,   /* NVKMS_IOCTL_FLIP */
-    [15] = 20,     /* NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST */
-    [16] = 152,    /* NVKMS_IOCTL_REGISTER_SURFACE */
-    [17] = 16,     /* NVKMS_IOCTL_UNREGISTER_SURFACE */
-    [18] = 16,     /* NVKMS_IOCTL_GRANT_SURFACE */
-    [19] = 12,     /* NVKMS_IOCTL_ACQUIRE_SURFACE */
-    [20] = 12,     /* NVKMS_IOCTL_RELEASE_SURFACE */
-    [21] = 32,     /* NVKMS_IOCTL_SET_DPY_ATTRIBUTE */
-    [22] = 24,     /* NVKMS_IOCTL_GET_DPY_ATTRIBUTE */
-    [23] = 40,     /* NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES */
-    [24] = 32,     /* NVKMS_IOCTL_SET_DISP_ATTRIBUTE */
-    [25] = 24,     /* NVKMS_IOCTL_GET_DISP_ATTRIBUTE */
-    [26] = 40,     /* NVKMS_IOCTL_GET_DISP_ATTRIBUTE_VALID_VALUES */
-    [27] = 20,     /* NVKMS_IOCTL_QUERY_FRAMELOCK */
-    [28] = 24,     /* NVKMS_IOCTL_SET_FRAMELOCK_ATTRIBUTE */
-    [29] = 16,     /* NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE */
-    [30] = 32,     /* NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE_VALID_VALUES */
-    [31] = 48,     /* NVKMS_IOCTL_GET_NEXT_EVENT */
-    [32] = 8,      /* NVKMS_IOCTL_DECLARE_EVENT_INTEREST */
-    [33] = 8,      /* NVKMS_IOCTL_CLEAR_UNICAST_EVENT */
-    [34] = 0,      /* removed 3DVision */
-    [35] = 0,      /* removed 3DVision */
-    [36] = 1196,   /* NVKMS_IOCTL_SET_LAYER_POSITION */
-    [37] = 8,      /* NVKMS_IOCTL_GRAB_OWNERSHIP */
-    [38] = 8,      /* NVKMS_IOCTL_RELEASE_OWNERSHIP */
-    [39] = 32,     /* NVKMS_IOCTL_GRANT_PERMISSIONS */
-    [40] = 28,     /* NVKMS_IOCTL_ACQUIRE_PERMISSIONS */
-    [41] = 32,     /* NVKMS_IOCTL_REVOKE_PERMISSIONS */
-    [42] = 36,     /* NVKMS_IOCTL_QUERY_DPY_CRC32 */
-    [43] = 12,     /* NVKMS_IOCTL_REGISTER_DEFERRED_REQUEST_FIFO */
-    [44] = 12,     /* NVKMS_IOCTL_UNREGISTER_DEFERRED_REQUEST_FIFO */
-    [45] = 12,     /* NVKMS_IOCTL_ALLOC_SWAP_GROUP */
-    [46] = 12,     /* NVKMS_IOCTL_FREE_SWAP_GROUP */
-    [47] = 2568,   /* NVKMS_IOCTL_JOIN_SWAP_GROUP */
-    [48] = 1032,   /* NVKMS_IOCTL_LEAVE_SWAP_GROUP */
-    [49] = 32,     /* NVKMS_IOCTL_SET_SWAP_GROUP_CLIP_LIST */
-    [50] = 16,     /* NVKMS_IOCTL_GRANT_SWAP_GROUP */
-    [51] = 12,     /* NVKMS_IOCTL_ACQUIRE_SWAP_GROUP */
-    [52] = 12,     /* NVKMS_IOCTL_RELEASE_SWAP_GROUP */
-    [53] = 24,     /* NVKMS_IOCTL_SWITCH_MUX */
-    [54] = 16,     /* NVKMS_IOCTL_GET_MUX_STATE */
-    [55] = 20,     /* NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT */
-    [56] = 20,     /* NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT */
-    [57] = 20,     /* NVKMS_IOCTL_NOTIFY_VBLANK */
-    [58] = 72,     /* NVKMS_IOCTL_SET_FLIPLOCK_GROUP */
-    [59] = 32,     /* NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL */
-    [60] = 16,     /* NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL */
-    [61] = 16,     /* NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS */
-    [62] = 8,      /* NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED */
-    [63] = 40,     /* NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK */
-    [64] = 20,     /* NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK */
+    [13] = 20,     /* NVKMS_IOCTL_CHECK_LUT_NOTIFIER */
+    [14] = 36,     /* NVKMS_IOCTL_IDLE_BASE_CHANNEL */
+    [15] = 3112,   /* NVKMS_IOCTL_FLIP */
+    [16] = 20,     /* NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST */
+    [17] = 152,    /* NVKMS_IOCTL_REGISTER_SURFACE */
+    [18] = 16,     /* NVKMS_IOCTL_UNREGISTER_SURFACE */
+    [19] = 16,     /* NVKMS_IOCTL_GRANT_SURFACE */
+    [20] = 12,     /* NVKMS_IOCTL_ACQUIRE_SURFACE */
+    [21] = 12,     /* NVKMS_IOCTL_RELEASE_SURFACE */
+    [22] = 32,     /* NVKMS_IOCTL_SET_DPY_ATTRIBUTE */
+    [23] = 24,     /* NVKMS_IOCTL_GET_DPY_ATTRIBUTE */
+    [24] = 40,     /* NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES */
+    [25] = 32,     /* NVKMS_IOCTL_SET_DISP_ATTRIBUTE */
+    [26] = 24,     /* NVKMS_IOCTL_GET_DISP_ATTRIBUTE */
+    [27] = 40,     /* NVKMS_IOCTL_GET_DISP_ATTRIBUTE_VALID_VALUES */
+    [28] = 20,     /* NVKMS_IOCTL_QUERY_FRAMELOCK */
+    [29] = 24,     /* NVKMS_IOCTL_SET_FRAMELOCK_ATTRIBUTE */
+    [30] = 16,     /* NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE */
+    [31] = 32,     /* NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE_VALID_VALUES */
+    [32] = 48,     /* NVKMS_IOCTL_GET_NEXT_EVENT */
+    [33] = 8,      /* NVKMS_IOCTL_DECLARE_EVENT_INTEREST */
+    [34] = 8,      /* NVKMS_IOCTL_CLEAR_UNICAST_EVENT */
+    [35] = 32,     /* NVKMS_IOCTL_GET_3DVISION_DONGLE_PARAM_BYTES */
+    [36] = 24,     /* NVKMS_IOCTL_SET_3DVISION_AEGIS_PARAMS */
+    [37] = 1196,   /* NVKMS_IOCTL_SET_LAYER_POSITION */
+    [38] = 8,      /* NVKMS_IOCTL_GRAB_OWNERSHIP */
+    [39] = 8,      /* NVKMS_IOCTL_RELEASE_OWNERSHIP */
+    [40] = 144,    /* NVKMS_IOCTL_GRANT_PERMISSIONS */
+    [41] = 140,    /* NVKMS_IOCTL_ACQUIRE_PERMISSIONS */
+    [42] = 144,    /* NVKMS_IOCTL_REVOKE_PERMISSIONS */
+    [43] = 36,     /* NVKMS_IOCTL_QUERY_DPY_CRC32 */
+    [44] = 12,     /* NVKMS_IOCTL_REGISTER_DEFERRED_REQUEST_FIFO */
+    [45] = 12,     /* NVKMS_IOCTL_UNREGISTER_DEFERRED_REQUEST_FIFO */
+    [46] = 40,     /* NVKMS_IOCTL_ALLOC_SWAP_GROUP */
+    [47] = 12,     /* NVKMS_IOCTL_FREE_SWAP_GROUP */
+    [48] = 2568,   /* NVKMS_IOCTL_JOIN_SWAP_GROUP */
+    [49] = 1032,   /* NVKMS_IOCTL_LEAVE_SWAP_GROUP */
+    [50] = 32,     /* NVKMS_IOCTL_SET_SWAP_GROUP_CLIP_LIST */
+    [51] = 16,     /* NVKMS_IOCTL_GRANT_SWAP_GROUP */
+    [52] = 12,     /* NVKMS_IOCTL_ACQUIRE_SWAP_GROUP */
+    [53] = 12,     /* NVKMS_IOCTL_RELEASE_SWAP_GROUP */
+    [54] = 24,     /* NVKMS_IOCTL_SWITCH_MUX */
+    [55] = 16,     /* NVKMS_IOCTL_GET_MUX_STATE */
+    [56] = 12,     /* NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT */
+    [57] = 20,     /* NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT */
+    [58] = 20,     /* NVKMS_IOCTL_NOTIFY_VBLANK */
+    [59] = 20,     /* NVKMS_IOCTL_SET_FLIPLOCK_GROUP */
+    [60] = 328,    /* NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL */
+    [61] = 32,     /* NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL */
+    [62] = 16,     /* NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS */
+    [63] = 16,     /* stock 580.178.04 cmd 63 */
+    [64] = 12,     /* stock 580.178.04 cmd 64 */
+    [65] = 8,      /* NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED */
 };
 
 struct nv_rs_kms_alloc_device_req_head {
@@ -153,12 +164,6 @@ struct nv_rs_kms_device_slot {
     u32 mig_device;
 };
 
-struct nv_rs_kms_surface_slot {
-    bool in_use;
-    u32 device_handle;
-    u32 surface_handle;
-};
-
 struct nv_rs_kms_swap_group_slot {
     bool in_use;
     u32 device_handle;
@@ -168,13 +173,65 @@ struct nv_rs_kms_swap_group_slot {
 struct nv_rs_modeset_file {
     struct mutex lock;
     u32 next_handle;
-    u32 next_surface_handle;
     u32 next_swap_group_handle;
     u32 event_interest_mask;
+    bool unicast_event_pending;
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
-    struct nv_rs_kms_surface_slot surfaces[NV_RS_KMS_MAX_SURFACES_PER_FILE];
     struct nv_rs_kms_swap_group_slot swap_groups[NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE];
 };
+
+struct nv_rs_kms_owner_entry {
+    bool in_use;
+    u32 rm_device_id;
+    u32 mig_device;
+    struct nv_rs_modeset_file *owner_file;
+    u32 owner_device_handle;
+};
+
+/*
+ * Module-wide exclusive display-ownership table per (rm_device_id, mig_device).
+ * Lock ordering: always acquire nv_rs_modeset_owner_lock before f->lock.
+ */
+static DEFINE_MUTEX(nv_rs_modeset_owner_lock);
+static struct nv_rs_kms_owner_entry nv_rs_modeset_owners[NV_RS_KMS_MAX_GLOBAL_OWNERS];
+
+static const struct file_operations nv_rs_modeset_fops;
+
+static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f,
+                                               u32 device_handle,
+                                               bool all_for_file)
+{
+    u32 i;
+
+    for (i = 0; i < NV_RS_KMS_MAX_GLOBAL_OWNERS; i++) {
+        if (!nv_rs_modeset_owners[i].in_use)
+            continue;
+        if (nv_rs_modeset_owners[i].owner_file != f)
+            continue;
+        if (all_for_file || nv_rs_modeset_owners[i].owner_device_handle == device_handle) {
+            nv_rs_modeset_owners[i].in_use = false;
+            nv_rs_modeset_owners[i].owner_file = NULL;
+            nv_rs_modeset_owners[i].owner_device_handle = 0;
+            nv_rs_modeset_owners[i].rm_device_id = 0;
+            nv_rs_modeset_owners[i].mig_device = 0;
+        }
+    }
+}
+
+static void nv_rs_modeset_clear_swap_groups_locked(struct nv_rs_modeset_file *f,
+                                                   u32 device_handle)
+{
+    u32 j;
+
+    for (j = 0; j < NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE; j++) {
+        if (f->swap_groups[j].in_use &&
+            f->swap_groups[j].device_handle == device_handle) {
+            f->swap_groups[j].in_use = false;
+            f->swap_groups[j].device_handle = 0;
+            f->swap_groups[j].swap_group_handle = 0;
+        }
+    }
+}
 
 static int nv_rs_modeset_open(struct inode *inode, struct file *file)
 {
@@ -186,7 +243,6 @@ static int nv_rs_modeset_open(struct inode *inode, struct file *file)
         return -ENOMEM;
     mutex_init(&f->lock);
     f->next_handle = 1;
-    f->next_surface_handle = 1;
     f->next_swap_group_handle = 1;
     file->private_data = f;
     return 0;
@@ -197,6 +253,11 @@ static int nv_rs_modeset_release(struct inode *inode, struct file *file)
     struct nv_rs_modeset_file *f = file->private_data;
 
     (void)inode;
+    if (f) {
+        mutex_lock(&nv_rs_modeset_owner_lock);
+        nv_rs_modeset_release_owner_locked(f, 0, true);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
+    }
     file->private_data = NULL;
     kfree(f);
     return 0;
@@ -285,36 +346,23 @@ static long nv_rs_modeset_free_device(struct nv_rs_modeset_file *f,
     if (req.device_handle == 0)
         return -EINVAL;
 
+    mutex_lock(&nv_rs_modeset_owner_lock);
     mutex_lock(&f->lock);
     for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
         if (f->devices[i].in_use && f->devices[i].handle == req.device_handle) {
-            u32 j;
             f->devices[i].in_use = false;
             f->devices[i].has_ownership = false;
             f->devices[i].handle = 0;
             f->devices[i].rm_device_id = 0;
             f->devices[i].mig_device = 0;
-            for (j = 0; j < NV_RS_KMS_MAX_SURFACES_PER_FILE; j++) {
-                if (f->surfaces[j].in_use &&
-                    f->surfaces[j].device_handle == req.device_handle) {
-                    f->surfaces[j].in_use = false;
-                    f->surfaces[j].device_handle = 0;
-                    f->surfaces[j].surface_handle = 0;
-                }
-            }
-            for (j = 0; j < NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE; j++) {
-                if (f->swap_groups[j].in_use &&
-                    f->swap_groups[j].device_handle == req.device_handle) {
-                    f->swap_groups[j].in_use = false;
-                    f->swap_groups[j].device_handle = 0;
-                    f->swap_groups[j].swap_group_handle = 0;
-                }
-            }
+            nv_rs_modeset_release_owner_locked(f, req.device_handle, false);
+            nv_rs_modeset_clear_swap_groups_locked(f, req.device_handle);
             found = true;
             break;
         }
     }
     mutex_unlock(&f->lock);
+    mutex_unlock(&nv_rs_modeset_owner_lock);
     return found ? 0 : -EINVAL;
 }
 
@@ -336,9 +384,6 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
                                            const struct nv_rs_kms_ioctl_params *p)
 {
     u32 device_handle = 0;
-    u32 surf_handle = 0;
-    u32 i;
-    struct nv_rs_kms_surface_slot *slot = NULL;
 
     if (!p->address || p->size != NV_RS_KMS_REGISTER_SURFACE_SIZE)
         return -EINVAL;
@@ -351,71 +396,15 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
         mutex_unlock(&f->lock);
         return -EINVAL;
     }
-    for (i = 0; i < NV_RS_KMS_MAX_SURFACES_PER_FILE; i++) {
-        if (!f->surfaces[i].in_use) {
-            slot = &f->surfaces[i];
-            break;
-        }
-    }
-    if (!slot) {
-        mutex_unlock(&f->lock);
-        return -ENOSPC;
-    }
-    surf_handle = f->next_surface_handle++;
-    if (f->next_surface_handle == 0)
-        f->next_surface_handle = 1;
-    slot->in_use = true;
-    slot->device_handle = device_handle;
-    slot->surface_handle = surf_handle;
     mutex_unlock(&f->lock);
 
-    if (copy_to_user((u8 __user *)(uintptr_t)p->address +
-                         NV_RS_KMS_REGISTER_SURFACE_REPLY_OFFSET,
-                     &surf_handle, sizeof(surf_handle))) {
-        mutex_lock(&f->lock);
-        if (slot->in_use && slot->surface_handle == surf_handle)
-            slot->in_use = false;
-        mutex_unlock(&f->lock);
-        return -EFAULT;
-    }
-    return 0;
-}
-
-static long nv_rs_modeset_unregister_surface(struct nv_rs_modeset_file *f,
-                                             const struct nv_rs_kms_ioctl_params *p)
-{
-    u32 req[2] = { 0, 0 };
-    u32 zero = 0;
-    u32 i;
-    bool found = false;
-
-    if (!p->address || p->size != NV_RS_KMS_UNREGISTER_SURFACE_SIZE)
-        return -EINVAL;
-    if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-        return -EFAULT;
-
-    mutex_lock(&f->lock);
-    if (!nv_rs_modeset_find_device_locked(f, req[0])) {
-        mutex_unlock(&f->lock);
-        return -EINVAL;
-    }
-    for (i = 0; i < NV_RS_KMS_MAX_SURFACES_PER_FILE; i++) {
-        if (f->surfaces[i].in_use &&
-            f->surfaces[i].device_handle == req[0] &&
-            f->surfaces[i].surface_handle == req[1]) {
-            f->surfaces[i].in_use = false;
-            f->surfaces[i].device_handle = 0;
-            f->surfaces[i].surface_handle = 0;
-            found = true;
-            break;
-        }
-    }
-    mutex_unlock(&f->lock);
-    if (!found)
-        return -EINVAL;
-    if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, &zero, sizeof(zero)))
-        return -EFAULT;
-    return 0;
+    /*
+     * Stock nvKmsRegisterSurface requires useFd == TRUE for userspace and
+     * imports/retains the backing RM memory object. Return -EOPNOTSUPP until
+     * the backing surface fd import path is implemented rather than fabricating
+     * an unbacked handle.
+     */
+    return -EOPNOTSUPP;
 }
 
 static long nv_rs_modeset_get_next_event(const struct nv_rs_kms_ioctl_params *p)
@@ -451,13 +440,42 @@ static long nv_rs_modeset_declare_event_interest(struct nv_rs_modeset_file *f,
     return 0;
 }
 
-static long nv_rs_modeset_device_simple_8b(struct nv_rs_modeset_file *f,
-                                           const struct nv_rs_kms_ioctl_params *p,
-                                           int ownership_delta)
+static long nv_rs_modeset_clear_unicast_event(const struct nv_rs_kms_ioctl_params *p)
+{
+    s32 event_fd = -1;
+    u32 zero = 0;
+    struct file *filp;
+    struct nv_rs_modeset_file *target_f;
+
+    if (!p->address || p->size != NV_RS_KMS_SIMPLE_8B_SIZE)
+        return -EINVAL;
+    if (copy_from_user(&event_fd, (const void __user *)(uintptr_t)p->address,
+                       sizeof(event_fd)))
+        return -EFAULT;
+    if (event_fd < 0)
+        return -EBADF;
+    filp = fget(event_fd);
+    if (!filp)
+        return -EBADF;
+    if (filp->f_op != &nv_rs_modeset_fops || !filp->private_data) {
+        fput(filp);
+        return -EINVAL;
+    }
+    target_f = filp->private_data;
+    mutex_lock(&target_f->lock);
+    target_f->unicast_event_pending = false;
+    mutex_unlock(&target_f->lock);
+    fput(filp);
+    if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, &zero, sizeof(zero)))
+        return -EFAULT;
+    return 0;
+}
+
+static long nv_rs_modeset_fbcon_disabled(struct nv_rs_modeset_file *f,
+                                         const struct nv_rs_kms_ioctl_params *p)
 {
     u32 device_handle = 0;
     u32 zero = 0;
-    struct nv_rs_kms_device_slot *dev;
 
     if (!p->address || p->size != NV_RS_KMS_SIMPLE_8B_SIZE)
         return -EINVAL;
@@ -465,16 +483,94 @@ static long nv_rs_modeset_device_simple_8b(struct nv_rs_modeset_file *f,
                        sizeof(device_handle)))
         return -EFAULT;
     mutex_lock(&f->lock);
-    dev = nv_rs_modeset_find_device_locked(f, device_handle);
-    if (!dev) {
+    if (!nv_rs_modeset_find_device_locked(f, device_handle)) {
         mutex_unlock(&f->lock);
         return -EINVAL;
     }
-    if (ownership_delta > 0)
-        dev->has_ownership = true;
-    else if (ownership_delta < 0)
-        dev->has_ownership = false;
     mutex_unlock(&f->lock);
+    if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, &zero, sizeof(zero)))
+        return -EFAULT;
+    return 0;
+}
+
+static long nv_rs_modeset_ownership(struct nv_rs_modeset_file *f,
+                                    const struct nv_rs_kms_ioctl_params *p,
+                                    bool grab)
+{
+    u32 device_handle = 0;
+    u32 zero = 0;
+    u32 i;
+    struct nv_rs_kms_device_slot *dev;
+    struct nv_rs_kms_owner_entry *free_slot = NULL;
+    struct nv_rs_kms_owner_entry *existing = NULL;
+
+    if (!p->address || p->size != NV_RS_KMS_SIMPLE_8B_SIZE)
+        return -EINVAL;
+    if (copy_from_user(&device_handle, (const void __user *)(uintptr_t)p->address,
+                       sizeof(device_handle)))
+        return -EFAULT;
+
+    mutex_lock(&nv_rs_modeset_owner_lock);
+    mutex_lock(&f->lock);
+    dev = nv_rs_modeset_find_device_locked(f, device_handle);
+    if (!dev) {
+        mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
+        return -EINVAL;
+    }
+
+    for (i = 0; i < NV_RS_KMS_MAX_GLOBAL_OWNERS; i++) {
+        if (nv_rs_modeset_owners[i].in_use) {
+            if (nv_rs_modeset_owners[i].rm_device_id == dev->rm_device_id &&
+                nv_rs_modeset_owners[i].mig_device == dev->mig_device) {
+                existing = &nv_rs_modeset_owners[i];
+                break;
+            }
+        } else if (!free_slot) {
+            free_slot = &nv_rs_modeset_owners[i];
+        }
+    }
+
+    if (grab) {
+        if (existing) {
+            if (existing->owner_file != f ||
+                existing->owner_device_handle != device_handle) {
+                mutex_unlock(&f->lock);
+                mutex_unlock(&nv_rs_modeset_owner_lock);
+                return -EBUSY;
+            }
+            /* Repeated grab by the current owner succeeds idempotently. */
+            dev->has_ownership = true;
+        } else {
+            if (!free_slot) {
+                mutex_unlock(&f->lock);
+                mutex_unlock(&nv_rs_modeset_owner_lock);
+                return -ENOSPC;
+            }
+            free_slot->in_use = true;
+            free_slot->rm_device_id = dev->rm_device_id;
+            free_slot->mig_device = dev->mig_device;
+            free_slot->owner_file = f;
+            free_slot->owner_device_handle = device_handle;
+            dev->has_ownership = true;
+        }
+    } else {
+        if (existing &&
+            existing->owner_file == f &&
+            existing->owner_device_handle == device_handle) {
+            existing->in_use = false;
+            existing->owner_file = NULL;
+            existing->owner_device_handle = 0;
+            existing->rm_device_id = 0;
+            existing->mig_device = 0;
+        }
+        /* Stock ownership release frees swap groups allocated on this device. */
+        nv_rs_modeset_clear_swap_groups_locked(f, device_handle);
+        dev->has_ownership = false;
+    }
+    mutex_unlock(&f->lock);
+    mutex_unlock(&nv_rs_modeset_owner_lock);
+
     if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, &zero, sizeof(zero)))
         return -EFAULT;
     return 0;
@@ -488,7 +584,8 @@ static long nv_rs_modeset_alloc_swap_group(struct nv_rs_modeset_file *f,
     u32 i;
     struct nv_rs_kms_swap_group_slot *slot = NULL;
 
-    if (!p->address || p->size != NV_RS_KMS_SWAP_GROUP_SIZE)
+    /* 580.178.04 NvKmsAllocSwapGroupParams: 40 bytes (deviceHandle + headMask[8] + reply). */
+    if (!p->address || p->size != NV_RS_KMS_ALLOC_SWAP_GROUP_SIZE)
         return -EINVAL;
     if (copy_from_user(&device_handle, (const void __user *)(uintptr_t)p->address,
                        sizeof(device_handle)))
@@ -517,7 +614,9 @@ static long nv_rs_modeset_alloc_swap_group(struct nv_rs_modeset_file *f,
     slot->swap_group_handle = sg_handle;
     mutex_unlock(&f->lock);
 
-    if (copy_to_user((u8 __user *)(uintptr_t)p->address + 8u, &sg_handle, sizeof(sg_handle))) {
+    if (copy_to_user((u8 __user *)(uintptr_t)p->address +
+                         NV_RS_KMS_ALLOC_SWAP_GROUP_REPLY_OFFSET,
+                     &sg_handle, sizeof(sg_handle))) {
         mutex_lock(&f->lock);
         if (slot->in_use && slot->swap_group_handle == sg_handle)
             slot->in_use = false;
@@ -535,7 +634,7 @@ static long nv_rs_modeset_free_swap_group(struct nv_rs_modeset_file *f,
     u32 i;
     bool found = false;
 
-    if (!p->address || p->size != NV_RS_KMS_SWAP_GROUP_SIZE)
+    if (!p->address || p->size != NV_RS_KMS_FREE_SWAP_GROUP_SIZE)
         return -EINVAL;
     if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
         return -EFAULT;
@@ -559,7 +658,9 @@ static long nv_rs_modeset_free_swap_group(struct nv_rs_modeset_file *f,
     mutex_unlock(&f->lock);
     if (!found)
         return -EINVAL;
-    if (copy_to_user((u8 __user *)(uintptr_t)p->address + 8u, &zero, sizeof(zero)))
+    if (copy_to_user((u8 __user *)(uintptr_t)p->address +
+                         NV_RS_KMS_FREE_SWAP_GROUP_REPLY_OFFSET,
+                     &zero, sizeof(zero)))
         return -EFAULT;
     return 0;
 }
@@ -608,19 +709,18 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd, unsigned lo
         return nv_rs_modeset_free_device(f, &p);
     case NV_RS_KMS_CMD_REGISTER_SURFACE:
         return nv_rs_modeset_register_surface(f, &p);
-    case NV_RS_KMS_CMD_UNREGISTER_SURFACE:
-        return nv_rs_modeset_unregister_surface(f, &p);
     case NV_RS_KMS_CMD_GET_NEXT_EVENT:
         return nv_rs_modeset_get_next_event(&p);
     case NV_RS_KMS_CMD_DECLARE_EVENT_INTEREST:
         return nv_rs_modeset_declare_event_interest(f, &p);
     case NV_RS_KMS_CMD_CLEAR_UNICAST_EVENT:
+        return nv_rs_modeset_clear_unicast_event(&p);
     case NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED:
-        return nv_rs_modeset_device_simple_8b(f, &p, 0);
+        return nv_rs_modeset_fbcon_disabled(f, &p);
     case NV_RS_KMS_CMD_GRAB_OWNERSHIP:
-        return nv_rs_modeset_device_simple_8b(f, &p, 1);
+        return nv_rs_modeset_ownership(f, &p, true);
     case NV_RS_KMS_CMD_RELEASE_OWNERSHIP:
-        return nv_rs_modeset_device_simple_8b(f, &p, -1);
+        return nv_rs_modeset_ownership(f, &p, false);
     case NV_RS_KMS_CMD_ALLOC_SWAP_GROUP:
         return nv_rs_modeset_alloc_swap_group(f, &p);
     case NV_RS_KMS_CMD_FREE_SWAP_GROUP:

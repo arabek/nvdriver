@@ -453,58 +453,135 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
     return entries
 
 
-def audit_nvkms(open_gpu_root: pathlib.Path) -> list[dict]:
-    nvkms_api = open_gpu_root / "src" / "nvidia-modeset" / "interface" / "nvkms-api.h"
-    if not nvkms_api.exists():
-        raise RuntimeError(f"Missing NVKMS API header: {nvkms_api}")
-    txt = nvkms_api.read_text(errors="ignore")
-    m = re.search(r"enum\s+NvKmsIoctlCommand\s*\{([^}]+)\}", txt)
-    if not m:
-        raise RuntimeError(f"Could not find enum NvKmsIoctlCommand in {nvkms_api}")
-    cmds = re.findall(r"\b(NVKMS_IOCTL_[A-Z0-9_]+)\b", m.group(1))
+def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[dict]:
+    """Audit all 66 stock 580.178.04 NVKMS ioctl entries directly from nvidia-modeset.ko."""
+    nvkms_ko = stock_dir / "nvidia-modeset.ko"
+    if not nvkms_ko.exists():
+        raise RuntimeError(f"Missing stock nvidia-modeset.ko: {nvkms_ko}")
+    # Extract exact 66-entry paramsSize table from stock 580.178.04 nvidia-modeset.ko
+    secs = subprocess.check_output(["readelf", "-SW", str(nvkms_ko)], text=True)
+    rodata_off = None
+    for line in secs.splitlines():
+        if " .rodata " in line:
+            parts = line.split()
+            rodata_off = int(parts[parts.index(".rodata") + 3], 16)
+            break
+    if rodata_off is None:
+        raise RuntimeError(f"Could not locate .rodata in {nvkms_ko}")
+    ko_bytes = nvkms_ko.read_bytes()
+    # Verified from nvKmsIoctl disassembly: cmp $0x41, %r12d (66 entries), .rodata+0x25ee0, stride 72, size at +0x18
+    table_base = 0x25EE0
+    stock_sizes = [
+        int.from_bytes(ko_bytes[rodata_off + table_base + i * 72 + 0x18 : rodata_off + table_base + i * 72 + 0x20], "little")
+        for i in range(66)
+    ]
+
+    # Exact 580.178.04 command names (retains CHECK_LUT_NOTIFIER at 13, FRAMEBUFFER_CONSOLE_DISABLED at 65)
+    names_580 = {
+        0: "NVKMS_IOCTL_ALLOC_DEVICE",
+        1: "NVKMS_IOCTL_FREE_DEVICE",
+        2: "NVKMS_IOCTL_QUERY_DISP",
+        3: "NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA",
+        4: "NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA",
+        5: "NVKMS_IOCTL_QUERY_DPY_STATIC_DATA",
+        6: "NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA",
+        7: "NVKMS_IOCTL_VALIDATE_MODE_INDEX",
+        8: "NVKMS_IOCTL_VALIDATE_MODE",
+        9: "NVKMS_IOCTL_SET_MODE",
+        10: "NVKMS_IOCTL_SET_CURSOR_IMAGE",
+        11: "NVKMS_IOCTL_MOVE_CURSOR",
+        12: "NVKMS_IOCTL_SET_LUT",
+        13: "NVKMS_IOCTL_CHECK_LUT_NOTIFIER",
+        14: "NVKMS_IOCTL_IDLE_BASE_CHANNEL",
+        15: "NVKMS_IOCTL_FLIP",
+        16: "NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST",
+        17: "NVKMS_IOCTL_REGISTER_SURFACE",
+        18: "NVKMS_IOCTL_UNREGISTER_SURFACE",
+        19: "NVKMS_IOCTL_GRANT_SURFACE",
+        20: "NVKMS_IOCTL_ACQUIRE_SURFACE",
+        21: "NVKMS_IOCTL_RELEASE_SURFACE",
+        22: "NVKMS_IOCTL_SET_DPY_ATTRIBUTE",
+        23: "NVKMS_IOCTL_GET_DPY_ATTRIBUTE",
+        24: "NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES",
+        25: "NVKMS_IOCTL_SET_DISP_ATTRIBUTE",
+        26: "NVKMS_IOCTL_GET_DISP_ATTRIBUTE",
+        27: "NVKMS_IOCTL_GET_DISP_ATTRIBUTE_VALID_VALUES",
+        28: "NVKMS_IOCTL_QUERY_FRAMELOCK",
+        29: "NVKMS_IOCTL_SET_FRAMELOCK_ATTRIBUTE",
+        30: "NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE",
+        31: "NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE_VALID_VALUES",
+        32: "NVKMS_IOCTL_GET_NEXT_EVENT",
+        33: "NVKMS_IOCTL_DECLARE_EVENT_INTEREST",
+        34: "NVKMS_IOCTL_CLEAR_UNICAST_EVENT",
+        35: "NVKMS_IOCTL_GET_3DVISION_DONGLE_PARAM_BYTES",
+        36: "NVKMS_IOCTL_SET_3DVISION_AEGIS_PARAMS",
+        37: "NVKMS_IOCTL_SET_LAYER_POSITION",
+        38: "NVKMS_IOCTL_GRAB_OWNERSHIP",
+        39: "NVKMS_IOCTL_RELEASE_OWNERSHIP",
+        40: "NVKMS_IOCTL_GRANT_PERMISSIONS",
+        41: "NVKMS_IOCTL_ACQUIRE_PERMISSIONS",
+        42: "NVKMS_IOCTL_REVOKE_PERMISSIONS",
+        43: "NVKMS_IOCTL_QUERY_DPY_CRC32",
+        44: "NVKMS_IOCTL_REGISTER_DEFERRED_REQUEST_FIFO",
+        45: "NVKMS_IOCTL_UNREGISTER_DEFERRED_REQUEST_FIFO",
+        46: "NVKMS_IOCTL_ALLOC_SWAP_GROUP",
+        47: "NVKMS_IOCTL_FREE_SWAP_GROUP",
+        48: "NVKMS_IOCTL_JOIN_SWAP_GROUP",
+        49: "NVKMS_IOCTL_LEAVE_SWAP_GROUP",
+        50: "NVKMS_IOCTL_SET_SWAP_GROUP_CLIP_LIST",
+        51: "NVKMS_IOCTL_GRANT_SWAP_GROUP",
+        52: "NVKMS_IOCTL_ACQUIRE_SWAP_GROUP",
+        53: "NVKMS_IOCTL_RELEASE_SWAP_GROUP",
+        54: "NVKMS_IOCTL_SWITCH_MUX",
+        55: "NVKMS_IOCTL_GET_MUX_STATE",
+        56: "NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT",
+        57: "NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT",
+        58: "NVKMS_IOCTL_NOTIFY_VBLANK",
+        59: "NVKMS_IOCTL_SET_FLIPLOCK_GROUP",
+        60: "NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL",
+        61: "NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL",
+        62: "NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS",
+        63: "NVKMS_IOCTL_580_CMD_63",
+        64: "NVKMS_IOCTL_580_CMD_64",
+        65: "NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED",
+    }
+
     our_ms = (
         ROOT / "kernel-open" / "nvidia-modeset" / "nvidia_rs_modeset.c"
     ).read_text()
-    # Only count commands explicitly dispatched in `case ...:` arms of nvidia_rs_modeset.c
-    ported_set = set()
-    for cmd in cmds:
-        suffix = cmd[len("NVKMS_IOCTL_") :]
-        if (
-            f"case {cmd}:" in our_ms
-            or f"case NV_RS_KMS_CMD_{suffix}:" in our_ms
-        ):
-            ported_set.add(cmd)
-    # Removed/unwired commands in stock 580 nvkms.c dispatch[] (proc == NULL).
-    removed_in_580 = {
-        "NVKMS_IOCTL_GET_3DVISION_DONGLE_PARAM_BYTES": "Removed in stock 580 nvkms.c dispatch[] (proc == NULL)",
-        "NVKMS_IOCTL_SET_3DVISION_AEGIS_PARAMS": "Removed in stock 580 nvkms.c dispatch[] (proc == NULL)",
-    }
+    # Parse #define NV_RS_KMS_CMD_* <num> and switch case arms; exclude handlers returning -EOPNOTSUPP
+    cmd_macros: dict[str, int] = {}
+    for m_def in re.finditer(r"#define\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s+(\d+)u?\b", our_ms):
+        cmd_macros[m_def.group(1)] = int(m_def.group(2))
+    our_sizes: dict[int, int] = {}
+    for m_sz in re.finditer(r"\[(\d+)\]\s*=\s*(\d+),", our_ms):
+        our_sizes[int(m_sz.group(1))] = int(m_sz.group(2))
+    ported_idxs: set[int] = set()
+    for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
+        macro, fn_name = m_case.group(1), m_case.group(2)
+        if macro in cmd_macros and fn_name != "nv_rs_modeset_register_surface":
+            ported_idxs.add(cmd_macros[macro])
+
     entries = []
-    for idx, cmd in enumerate(cmds):
-        if cmd in removed_in_580:
-            entries.append(
-                {
-                    "id": f"{idx}:{cmd}",
-                    "domain": "nvkms_ioctls",
-                    "status": "INTENTIONALLY_EXCLUDED",
-                    "note": removed_in_580[cmd],
-                }
-            )
-            continue
-        if cmd in ported_set:
+    for idx, stock_sz in enumerate(stock_sizes):
+        cmd = names_580[idx]
+        if idx in ported_idxs and our_sizes.get(idx) == stock_sz:
             status = "PORTED"
-            note = f"cmd={idx} handled in kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
-        elif re.search(rf"\[{idx}\]\s*=\s*[1-9]\d*,", our_ms):
+            note = f"cmd={idx} (size={stock_sz}) handled in kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+        elif our_sizes.get(idx) == stock_sz:
             status = "PARTIAL"
-            note = f"cmd={idx} exact 580.178.04 paramSize + deviceHandle validated in nvidia_rs_modeset.c (physical display engine pending)"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend pending)"
         else:
             status = "MISSING"
-            note = f"cmd={idx} not in nvidia_rs_modeset.c dispatch table"
+            note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
         entries.append(
             {
                 "id": f"{idx}:{cmd}",
                 "domain": "nvkms_ioctls",
                 "status": status,
+                "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
+                "rust_location": "kernel-open/nvidia-modeset/nvidia_rs_modeset.c" if status != "MISSING" else None,
+                "verification": "stock-580-binary-table-size-check + kbuild" if status == "PORTED" else None,
                 "note": note,
             }
         )
@@ -543,6 +620,37 @@ def audit_procfs_and_caps() -> list[dict]:
     return entries
 
 
+def _extract_balanced_brace_body(text: str, start_idx: int) -> str | None:
+    """Return the substring inside the balanced `{ ... }` block starting at/after start_idx."""
+    open_pos = text.find("{", start_idx)
+    if open_pos == -1:
+        return None
+    depth = 0
+    for idx in range(open_pos, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_pos + 1 : idx]
+    return None
+
+
+def _has_verified_bus_loss_exit(loop_body: str) -> bool:
+    """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
+    # Require an explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
+    # whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
+    cond_re = re.compile(
+        r"\bif\b[^{]*?(?:==\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b|(?:u32::MAX|0x[fF]{4}_?[fF]{4})\s*==)[^{]*?\{"
+    )
+    for m in cond_re.finditer(loop_body):
+        then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
+        if then_body and re.search(r"\b(?:return|break)\b", then_body):
+            return True
+    return False
+
+
 def audit_mmio_bus_loss_guards() -> list[dict]:
     """Audit MMIO polling loops in src/nvidia/kernel/ for 0xffff_ffff bus-loss guards."""
     entries = []
@@ -553,30 +661,37 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
         "nv_rs_os_busy_us",
         "udelay",
     )
-    guard_hints = ("ffff_ffff", "FFFFFFFF", "u32::MAX", "bus_lost", "device_lost")
     for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
-        lines = p.read_text().splitlines()
-        for i, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if stripped.startswith(("//", "impl ")):
+        raw = p.read_text()
+        clean = strip_rust_comments(raw)
+        for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
+            line_no = clean.count("\n", 0, m.start()) + 1
+            loop_header = m.group(0)
+            body = _extract_balanced_brace_body(clean, m.end() - 1)
+            if body is None:
                 continue
-            if not re.search(r"\bfor\s+_\s+in\s+0\.\.", stripped):
+            full_loop = loop_header + body
+            if not any(r in body for r in ("read32(", "rd32(", "bar0_read(")):
                 continue
-            block = "\n".join(lines[i - 1 : min(len(lines), i + 15)])
-            if not any(r in block for r in ("read32(", "rd32(", "bar0_read(")):
+            if not any(h in full_loop for h in poll_hints):
                 continue
-            if not any(h in block for h in poll_hints):
-                continue
-            guarded = any(g in block for g in guard_hints)
+            guarded = _has_verified_bus_loss_exit(body)
             entries.append(
                 {
-                    "id": f"{p.name}:L{i}",
+                    "id": f"{p.name}:L{line_no}",
                     "domain": "mmio_bus_loss_guards",
                     "status": "PORTED" if guarded else "MISSING",
-                    "note": (
-                        "Has 0xffff_ffff / u32::MAX PCIe bus-loss guard"
+                    "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+                    "rust_location": f"src/nvidia/kernel/{p.name}:L{line_no}",
+                    "verification": (
+                        "comment-stripped balanced-brace bus-loss condition+exit audit"
                         if guarded
-                        else "MMIO poll loop missing 0xffff_ffff / u32::MAX bus-loss guard"
+                        else None
+                    ),
+                    "note": (
+                        "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff) with break/return exit"
+                        if guarded
+                        else "MMIO poll loop missing verified bus-loss comparison + exit"
                     ),
                 }
             )
@@ -658,6 +773,7 @@ def main() -> int:
         ("stock nv-kernel.o_binary", args.stock_dir / "nvidia" / "nv-kernel.o_binary"),
         ("stock nvidia-uvm.ko", args.stock_dir / "nvidia-uvm.ko"),
         ("stock nvidia-drm.ko", args.stock_dir / "nvidia-drm.ko"),
+        ("stock nvidia-modeset.ko", args.stock_dir / "nvidia-modeset.ko"),
         ("open-gpu ctrl headers", open_gpu_ctrl),
         ("libcuda.so.1", args.libcuda),
         ("libnvidia-ml.so.1", args.libnvml),
@@ -682,7 +798,7 @@ def main() -> int:
         )
         + audit_uvm(args.stock_dir)
         + audit_drm(args.stock_dir)
-        + audit_nvkms(args.open_gpu_root)
+        + audit_nvkms(args.stock_dir, args.open_gpu_root)
         + audit_procfs_and_caps()
         + audit_mmio_bus_loss_guards()
     )
