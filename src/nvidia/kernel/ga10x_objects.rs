@@ -188,6 +188,13 @@ impl Objects {
             .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
     }
 
+    pub(crate) fn channel_tsg(&self, client: u32, handle: u32) -> Option<u32> {
+        self.chan
+            .iter()
+            .find(|c| c.handle != 0 && c.client == client && c.handle == handle)
+            .map(|c| c.tsg)
+    }
+
     fn chid_used(&self, i: usize) -> bool {
         self.chids[i / 64] >> (i % 64) & 1 != 0
     }

@@ -2474,6 +2474,9 @@ pub struct GpuFacts {
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
+    /// Effective total framebuffer size in bytes after any `vram_limit_mb` / `vram_limit_mb_map`
+    /// clamp (0 if not explicitly supplied, falling back to `video` + 512 MiB).
+    pub vram_total_bytes: u64,
     /// PCI BAR bases and sizes from probe (`0x20801803`).
     pub bars: Option<PciBars>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
@@ -2710,6 +2713,7 @@ impl GpuFacts {
             swept: false,
             ce: CeState::NotLoaded,
             video: None,
+            vram_total_bytes: 0,
             bars: None,
             gr_fs: None,
             ecc_enabled: false,
@@ -3213,18 +3217,34 @@ pub fn fb_info_v2_with_usable(
     allocated_vram_bytes: u64,
     params: &mut [u8],
 ) -> NvStatus {
+    fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
+}
+
+/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit effective total VRAM size and
+/// optional client heap size (supporting sub-1 GiB `vram_limit_mb` caps where the reserved
+/// top window scales below 512 MiB).
+pub fn fb_info_v2_with_heap(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 128 {
         return status::INVALID_ARGUMENT;
     }
-    let ram_kib = if usable_vram_bytes >= (1u64 << 30) {
-        (usable_vram_bytes >> 10) as u32
+    let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
+        (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
         (bars.bar1_size >> 10) as u32
     } else {
         0x200_0000 // 32 GiB in KiB
     };
-    let heap_kib = ram_kib.saturating_sub(0x4_4780);
+    let heap_kib = match explicit_heap_bytes {
+        Some(heap_bytes) => (heap_bytes >> 10).min(u64::from(ram_kib)) as u32,
+        None => ram_kib.saturating_sub(0x4_4780),
+    };
     let free_kib = heap_kib.saturating_sub((allocated_vram_bytes >> 10) as u32);
     let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
         (bars.bar1_size >> 10) as u32
@@ -3255,6 +3275,45 @@ pub fn fb_info_v2_with_usable(
         put(params, 8 + 8 * i, val);
     }
     status::OK
+}
+
+/// Patches `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) replies returned by GSP-RM so
+/// `RAM_SIZE` (`0x08`, clamped to `ram_cap_bytes` when non-zero), `HEAP_SIZE` (`0x09`),
+/// `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and `HEAP_FREE` (`0x16`) agree with the
+/// kernel-side capped client heap (`#174`).
+pub fn patch_fb_info_v2_gsp_reply(
+    params: &mut [u8],
+    ram_cap_bytes: u64,
+    heap_total_bytes: u64,
+    heap_free_bytes: u64,
+    largest_free_bytes: u64,
+) {
+    if params.len() < 4 {
+        return;
+    }
+    let count = (get(params, 0) as usize).min(128);
+    if params.len() < 4 + count * 8 {
+        return;
+    }
+    let ram_cap_kib = (ram_cap_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let total_kib = (heap_total_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let free_kib = (heap_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let largest_free_kib = (largest_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    for i in 0..count {
+        let idx = get(params, 4 + i * 8);
+        match idx {
+            0x08 if ram_cap_kib != 0 => {
+                let gsp_ram_kib = get(params, 8 + i * 8);
+                if gsp_ram_kib == 0 || gsp_ram_kib > ram_cap_kib {
+                    put(params, 8 + i * 8, ram_cap_kib);
+                }
+            }
+            0x09 => put(params, 8 + i * 8, total_kib),
+            0x12 => put(params, 8 + i * 8, largest_free_kib),
+            0x16 => put(params, 8 + i * 8, free_kib),
+            _ => {}
+        }
+    }
 }
 
 /// Exact 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID from silicon fuses
@@ -3942,6 +4001,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn resolve_memory_handle(&self, client: u32, handle: u32) -> u32 {
         self.resolve_memory_with_offset(client, handle).0
     }
+    /// Returns the first `Subdevice` handle belonging to `(client, gpu_id)`,
+    /// matching `Some(gpu_id)` exactly (including `0`) or any GPU when `None`.
+    pub fn first_subdevice_for_gpu(&self, client: u32, gpu_id: Option<u32>) -> Option<u32> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| {
+                e.client == client
+                    && e.kind == Kind::Subdevice
+                    && gpu_id.is_none_or(|id| e.gpu_id == id)
+            })
+            .map(|e| e.handle)
+    }
     pub fn insert_entry(&mut self, entry: Entry) -> Result<(), NvStatus> {
         self.entries
             .insert(entry)
@@ -4104,6 +4176,51 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             Kind::Device => Some(*entry),
             Kind::Subdevice => self.find(entry.client, entry.parent),
             _ => None,
+        }
+    }
+    pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
+        self.remove(client, handle)
+    }
+    pub fn remove_client(&mut self, client: u32) {
+        if client == 0 {
+            return;
+        }
+        for slot in self.spaces.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.p2p.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.p2p_links.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.entries.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+    }
+    pub fn remove_gpu(&mut self, gpu_id: u32) {
+        if gpu_id == 0 {
+            return;
+        }
+        for slot in self.entries.iter_mut() {
+            if slot.is_some_and(|entry| entry.gpu_id == gpu_id) {
+                if let Some(entry) = slot.take() {
+                    let (c, h) = (entry.client, entry.handle);
+                    for s in self.spaces.iter_mut() {
+                        if s.is_some_and(|e| e.client == c && e.handle == h) {
+                            *s = None;
+                        }
+                    }
+                }
+            }
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
@@ -5077,14 +5194,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 internal: scope.internal,
             },
         );
+        classes
+            .channels
+            .drain_retired_userds(&mut classes.memory, self.os);
         if result != status::OK {
             return result;
         }
         let result = self.child(object, Kind::Channel);
         if result != status::OK {
-            self.classes
-                .channels
-                .channel_free(&mut *self.engine, object.client, object.handle);
+            self.classes.channels.channel_free_with_memory(
+                &mut *self.engine,
+                &mut self.classes.memory,
+                self.os,
+                object.client,
+                object.handle,
+            );
         }
         result
     }
@@ -5257,46 +5381,62 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             device,
         };
         let (client, handle) = (object.client, object.handle);
-        let channels = &mut classes.channels;
-        match (entry.kind, cmd) {
-            (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
-                channels.schedule(&mut *self.engine, &view, client, handle, params)
-            }
-            (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
-                channels.set_timeslice(&mut *self.engine, client, handle, params)
-            }
-            (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
-                channels.preempt(&mut *self.engine, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
-                channels.class_engine_id(client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => {
-                channels.channel_schedule(&mut *self.engine, &view, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CHANNEL_BIND) => {
-                channels.channel_bind(&mut *self.engine, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_WORK_SUBMIT_TOKEN) => {
-                channels.work_submit_token(&mut *self.engine, &mut *self.os, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_SET_WORK_SUBMIT_TOKEN_NOTIF) => {
-                channels.set_work_submit_token_notif(client, handle, params)
-            }
-            (Kind::Device, channel::CMD_CHANNEL_LIST) => {
-                channels.channel_list(client, params, self.nested)
-            }
-            (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => {
-                channels.context_buffer_size(&mut *self.engine, &view, client, params)
-            }
-            (Kind::Subdevice, channel::CMD_PROMOTE_CTX) => {
-                channels.promote_ctx(&mut *self.engine, client, params)
-            }
-            (Kind::Subdevice, channel::CMD_EVICT_CTX) => {
-                channels.evict_ctx(&mut *self.engine, client, params)
-            }
-            _ => status::NOT_SUPPORTED,
-        }
+        let st =
+            match (entry.kind, cmd) {
+                (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
+                    classes
+                        .channels
+                        .schedule(&mut *self.engine, &view, client, handle, params)
+                }
+                (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
+                    classes
+                        .channels
+                        .set_timeslice(&mut *self.engine, client, handle, params)
+                }
+                (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
+                    classes
+                        .channels
+                        .preempt(&mut *self.engine, client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
+                    classes.channels.class_engine_id(client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => classes
+                    .channels
+                    .channel_schedule(&mut *self.engine, &view, client, handle, params),
+                (Kind::Channel, channel::CMD_CHANNEL_BIND) => {
+                    classes
+                        .channels
+                        .channel_bind(&mut *self.engine, client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_WORK_SUBMIT_TOKEN) => classes
+                    .channels
+                    .work_submit_token(&mut *self.engine, &mut *self.os, client, handle, params),
+                (Kind::Channel, channel::CMD_SET_WORK_SUBMIT_TOKEN_NOTIF) => classes
+                    .channels
+                    .set_work_submit_token_notif(client, handle, params),
+                (Kind::Device, channel::CMD_CHANNEL_LIST) => {
+                    classes.channels.channel_list(client, params, self.nested)
+                }
+                (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => classes
+                    .channels
+                    .context_buffer_size(&mut *self.engine, &view, client, params),
+                (Kind::Subdevice, channel::CMD_PROMOTE_CTX) => {
+                    classes
+                        .channels
+                        .promote_ctx(&mut *self.engine, client, params)
+                }
+                (Kind::Subdevice, channel::CMD_EVICT_CTX) => {
+                    classes
+                        .channels
+                        .evict_ctx(&mut *self.engine, client, params)
+                }
+                _ => status::NOT_SUPPORTED,
+            };
+        classes
+            .channels
+            .drain_retired_userds(&mut classes.memory, self.os);
+        st
     }
 
     fn child(&mut self, object: &ObjectRef, kind: Kind) -> NvStatus {
@@ -5551,41 +5691,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
-                self.classes
-                    .channels
-                    .channel_free(&mut *self.engine, object.client, object.handle);
+                self.classes.channels.channel_free_with_memory(
+                    &mut *self.engine,
+                    &mut self.classes.memory,
+                    self.os,
+                    object.client,
+                    object.handle,
+                );
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel {
-                    match channel.userd_aperture {
-                        Aperture::Video if channel.userd_memory == 0 => {
-                            if !self
-                                .classes
-                                .channels
-                                .userd_orphan(channel.gpu, channel.userd_base)
-                            {
-                                self.classes
-                                    .memory
-                                    .drop_video_orphan(channel.gpu, channel.userd_base);
-                            }
-                        }
-                        Aperture::SystemCoherent
-                            if !self.classes.channels.has_sysmem_userd(channel.userd_pages) =>
-                        {
-                            if let Some(orphan) =
-                                self.classes.memory.take_system_orphan(channel.userd_pages)
-                            {
-                                if !self
-                                    .classes
-                                    .memory
-                                    .has_backing_ref(orphan.gpu, orphan.backing)
-                                {
-                                    memory::release(&orphan, self.os);
-                                }
-                            }
-                        }
-                        _ => {}
+                    if channel.userd_aperture != Aperture::Video || channel.userd_memory == 0 {
+                        channel::release_userd_orphan(
+                            &self.classes.channels,
+                            &mut self.classes.memory,
+                            self.os,
+                            channel.gpu,
+                            channel.userd_aperture,
+                            channel.userd_base,
+                            channel.userd_pages,
+                        );
                     }
                 }
             }
@@ -5621,8 +5747,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         object.handle,
                     );
                 } else {
-                    self.classes.channels.internal_free(
+                    self.classes.channels.internal_free_with_memory(
                         &mut *self.engine,
+                        &mut self.classes.memory,
+                        self.os,
                         object.client,
                         object.handle,
                     );
@@ -5672,6 +5800,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
             }
+        }
+        if object.client == object.handle {
+            self.classes.remove_client(object.client);
+            return;
         }
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
             return;
@@ -6152,11 +6284,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             CMD_FB_INFO_V2 => match &gpu.bars {
                 Some(bars) => {
-                    let usable_vram = gpu
-                        .video
-                        .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+                    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
+                        (
+                            gpu.vram_total_bytes,
+                            gpu.video
+                                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
+                        )
+                    } else {
+                        (
+                            gpu.video.map_or(0, |v| {
+                                v.last.saturating_add(1).saturating_add(0x2000_0000)
+                            }),
+                            None,
+                        )
+                    };
                     match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
-                        Ok(used) => fb_info_v2_with_usable(bars, usable_vram, used, params),
+                        Ok(used) => {
+                            fb_info_v2_with_heap(bars, usable_vram, explicit_heap, used, params)
+                        }
                         Err(st) => st,
                     }
                 }

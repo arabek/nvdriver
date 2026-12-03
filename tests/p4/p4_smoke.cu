@@ -64,7 +64,7 @@ int main(void) {
     CK(cudaMemcpy(h_c, d_c, bytes, cudaMemcpyDeviceToHost));
 
     int bad = 0;
-    for (int i = 0; i < n; ++i) if (fabsf(h_c[i] - (h_a[i] + h_b[i])) > 1e-3f) ++bad;
+    for (int i = 0; i < n; ++i) if (!(fabsf(h_c[i] - (h_a[i] + h_b[i])) <= 1e-3f)) ++bad;
     printf("SMOKE: vadd n=%d mismatches=%d time=%.3f ms (%.1f GB/s)\n",
            n, bad, ms, (3.0 * bytes) / (ms * 1e6));
     if (bad) return 1;
@@ -88,8 +88,8 @@ int main(void) {
     double gflops = (2.0 * g * g * g) / (ms * 1e6);
     printf("SMOKE: sgemm %dx%d time=%.3f ms %.2f GFLOPS expect=%.0f got=%.0f\n",
            g, g, ms, gflops, (double)g, (double)h_C[0]);
-    if (gflops < 1e-9) return 1;
-    if (fabs(h_C[12345] - (double)g) > 0.5) { printf("SMOKE: FAIL sgemm result\n"); return 1; }
+    if (!(gflops >= 1e-9)) return 1;
+    if (!(fabs((double)h_C[12345] - (double)g) <= 0.5)) { printf("SMOKE: FAIL sgemm result\n"); return 1; }
 
     CK(cudaFree(d_a)); CK(cudaFree(d_b)); CK(cudaFree(d_c));
     CK(cudaFree(d_A)); CK(cudaFree(d_B)); CK(cudaFree(d_C));
