@@ -531,6 +531,7 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
 }
 
 /// Returns the `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` code for `minor` (0 if unknown).
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_arch_of_minor(minor: u8) -> u32 {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
@@ -2403,6 +2404,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         if crate::ga10x::any_active() {
             crate::gsp_route::post(
                 &mut *node,
+                &mut KernelOs,
                 escape,
                 top,
                 block(params, params_length),
@@ -2624,6 +2626,44 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             }
             Err(error) => error,
         }
+    }
+}
+
+/// Populates host CPU facts for `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
+///
+/// # Safety
+/// `node` was initialized and `info` points to a valid `HostCpuInfo` struct; called during
+/// `nv_rs_rmapi_node_init` or under the node mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_cpu_info(
+    node: *mut Node,
+    info: *const nv_rs_core::rmapi::client::HostCpuInfo,
+) -> i32 {
+    unsafe {
+        if !valid(node) || info.is_null() {
+            return EINVAL;
+        }
+        let src = &*info;
+        let props = &mut (&mut *node).gpus.props;
+        props.cpu_info.cpu_type = src.cpu_type;
+        props.cpu_info.capabilities = src.capabilities;
+        props.cpu_info.clock_mhz = src.clock_mhz;
+        props.cpu_info.l1_data_cache_kb = src.l1_data_cache_kb;
+        props.cpu_info.l2_data_cache_kb = src.l2_data_cache_kb;
+        props.cpu_info.data_cache_line_bytes = src.data_cache_line_bytes;
+        props.cpu_info.num_logical_cpus = src.num_logical_cpus;
+        props.cpu_info.num_physical_cpus = src.num_physical_cpus;
+        let mut i = 0usize;
+        while i < 52 {
+            props.cpu_info.name[i] = core::hint::black_box(src.name[i]);
+            i += 1;
+        }
+        props.cpu_info.family = src.family;
+        props.cpu_info.model = src.model;
+        props.cpu_info.stepping = src.stepping;
+        props.cpu_info.cores_on_die = src.cores_on_die;
+        props.cpu_info_valid = true;
+        0
     }
 }
 

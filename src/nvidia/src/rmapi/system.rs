@@ -3,7 +3,9 @@
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
 use crate::inventory::{CardInventory, InventoryCard};
-use crate::rmapi::client::{AttachedGpu, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS};
+use crate::rmapi::client::{
+    AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
+};
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
 use nv_rs_abi::CardInfo;
@@ -330,6 +332,9 @@ impl SystemView for GpuTable {
     }
     fn imex_channel_count(&self) -> u32 {
         self.imex_channels
+    }
+    fn cpu_info(&self) -> Option<HostCpuInfo> {
+        self.props.cpu_info_valid.then_some(self.props.cpu_info)
     }
     fn memop(&self) -> bool {
         self.props.memop
