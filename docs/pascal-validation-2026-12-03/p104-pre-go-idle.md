@@ -37,3 +37,11 @@ Commit 349eec7 stops GR while keeping FIFO enabled and verifies that FIFO is idl
 Both physical P104-100 attempts still timed out after the first bundle record (2001 and 2000 ms). Both recorded BAR1/USERD restoration (4c47006a), scratch VRAM verification (4c47006b) and successful teardown (4c470316). There were no teardown phase errors in those two attempts. cuInit returned 100. The external harness restored both cards to the NVIDIA driver.
 
 Six offline teardown checks and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 31a01fbd60b564588eb4b3a9db71d8567e525c3eb68b61220cf301cc530d08e7. The [teardown patch](p104-direct-teardown-diagnostic.patch) applies after the previous seven patches and reproduces tested tree f2002d70cb00d2ef57479848b517a0386ce5c071.
+
+## BAR flush after the golden-context header write
+
+Commit bd96bed adds a BAR flush after writing and verifying the golden-context header following direct FECS bind. The placement follows the release of the instance-memory object in the Nouveau GF100 context generation path used for this comparison.
+
+On the same physical P104-100, both attempts confirmed the BAR flush (4c470327=1). Both still waited 2000 ms after the first bundle record (4c4702f0=1), with GR_ACTIVITY 0x00200001. Both confirmed teardown (4c470316=1). The flush alone did not clear the stall. cuInit returned 100. Both cards returned to the NVIDIA driver and Nextcloud was active after the run.
+
+Four offline MMIO fixture cases and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 58fe0d925f610f2692f3d53bf536c1309dd8277bf1163aaa562b3e42de162760. The [BAR flush patch](p104-golden-header-flush-diagnostic.patch) applies after the previous eight patches and reproduces tested tree 1e94a9815d7709f9a8a81631069d378c1070fdc7.
