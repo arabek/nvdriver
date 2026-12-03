@@ -35,7 +35,11 @@ def verify_580_binary(path: Path, expected_sha256: str = REFERENCE_580_SHA256) -
 def resolve_580_binary(*, verify: bool = False) -> Path:
     """Resolve `nv-kernel.o_binary` via env overrides, local target, system `/usr/src`, or legacy path."""
     path: Path | None = None
-    explicit = os.environ.get("NV_RS_580_BINARY") or os.environ.get("NV_RS_ORIGINAL")
+    explicit = (
+        os.environ.get("NV_RS_580_BINARY")
+        or os.environ.get("NV_RS_ORIGINAL_BINARY")
+        or os.environ.get("NV_RS_ORIGINAL")
+    )
     if explicit:
         path = Path(explicit)
     else:
