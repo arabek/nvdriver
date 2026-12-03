@@ -55,13 +55,19 @@ def identify(bdf):
         raise RuntimeError(f"{bdf} is not the expected Tesla P100 PCIe")
     row = subprocess.check_output(
         ["nvidia-smi", "-i", bdf,
-         "--query-gpu=uuid,pci.bus_id,minor_number,driver_version", "--format=csv,noheader"],
+         "--query-gpu=uuid,pci.bus_id,driver_version", "--format=csv,noheader"],
         text=True, timeout=5,
     ).strip()
-    uuid, actual_bdf, minor, version = (value.strip() for value in row.split(","))
+    uuid, actual_bdf, version = (value.strip() for value in row.split(","))
     if actual_bdf.lower()[-len(bdf):] != bdf or version != "580.178.04":
         raise RuntimeError(f"unmatched stock device or userspace driver: {row}")
-    return device, uuid, f"/dev/nvidia{int(minor)}", version
+    info = Path("/proc/driver/nvidia/gpus") / bdf / "information"
+    minors = [value.strip() for line in info.read_text().splitlines()
+              for key, separator, value in [line.partition(":")]
+              if separator and key == "Device Minor"]
+    if len(minors) != 1 or not minors[0].isascii() or not minors[0].isdigit():
+        raise RuntimeError(f"cannot resolve NVIDIA device minor for {bdf}")
+    return device, uuid, f"/dev/nvidia{int(minors[0])}", version
 
 
 def sample_run(mapping, device, folder, probe, uuid, node):
