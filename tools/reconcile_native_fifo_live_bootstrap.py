@@ -36,6 +36,8 @@ def main():
     if hashlib.sha256(P.read_bytes()).hexdigest() != SHA:
         raise SystemExit(f"unexpected sha256 for {P}")
     REF = A / 'reference/open-gpu-kernel-modules-580.178.04'
+    index_path = R / 'reports/native-fifo-live-bootstrap-rea/index.json'
+    early_rea_path = R / 'reports/native-fifo-live-bootstrap-rea/_nv028064rm.rea.json'
     inputs = [
         R / 'reports/original-live-init-bp-4/timestamped-dispatch.json',
         R / 'reports/original-live-init-pt-3/live-initialization-timeline.json',
@@ -44,6 +46,8 @@ def main():
         REF / 'src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr.c',
         REF / 'src/nvidia/src/kernel/gpu/mem_mgr/ce_utils.c',
         REF / 'src/common/sdk/nvidia/inc/class/cl0050.h',
+        index_path,
+        early_rea_path,
     ]
     for path in inputs:
         if not path.is_file():
@@ -109,6 +113,8 @@ def main():
         raise SystemExit("observed PT call order mismatch")
     dispatch = json.loads(inputs[0].read_text(encoding='utf-8'))
     groups = dispatch['gpu_groups']
+    if len(groups) != 8:
+        raise SystemExit(f"expected 8 live GPU owner groups in {inputs[0]}, found {len(groups)}")
     live = []
     for group in groups:
         rows = [e for e in dispatch['events'] if e['gpu_owner'] == group['gpu_owner'] and e['stage'] == 'Load' and e['engine_ordinal'] in (69, 70)]

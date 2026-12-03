@@ -109,6 +109,17 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             self.assertEqual(data["samples"], 1)
             self.assertEqual(data["events"][0]["callback"]["name"], "_nv000001rm")
 
+            bad_sites = root / "bad_sites.json"
+            bad_sites.write_text(json.dumps({"sites": [{"runtime_ip": "0x1"}]}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "invalid sites file"):
+                mod.main([str(regs), "--kallsyms", str(syms), "--sites", str(bad_sites), "--output", str(out)])
+
+    def test_run_live_control_bindings_fails_closed_when_sysfs_missing(self):
+        runner = _load("run_live_control", "tools/run_live_control.py")
+        with mock.patch.object(runner.Path, "is_dir", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "PCI device inventory unavailable"):
+                runner.bindings()
+
     def test_summarize_live_init_reports_missing_frida_record_cleanly(self):
         mod = _load("summarize_original_live_init", "tools/summarize_original_live_init.py")
         with tempfile.TemporaryDirectory() as tmp:

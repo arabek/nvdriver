@@ -39,7 +39,12 @@ def main(argv=None):
 
     try:
         sites_doc = json.loads(a.sites.read_text(encoding='utf-8'))
-        sites = {int(s['runtime_ip'], 16): s for s in sites_doc['sites']}
+        sites = {}
+        for s in sites_doc['sites']:
+            stage = s['stage']
+            if not isinstance(stage, str) or not stage:
+                raise ValueError(f"site missing valid string 'stage': {s!r}")
+            sites[int(s['runtime_ip'], 16)] = s
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"invalid sites file {a.sites}: {error}") from error
 

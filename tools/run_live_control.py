@@ -10,7 +10,7 @@ def bindings():
     d = {}
     pci_root = Path('/sys/bus/pci/devices')
     if not pci_root.is_dir():
-        return d
+        raise RuntimeError(f'PCI device inventory unavailable: {pci_root} is not a directory')
     for f in pci_root.iterdir():
         try:
             if (f / 'vendor').read_text(encoding='utf-8').strip() == '0x10de' and int((f / 'class').read_text(encoding='utf-8'), 16) >> 16 == 3:
