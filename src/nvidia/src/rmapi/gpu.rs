@@ -5667,6 +5667,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COMPUTE_MAXWELL_B
             | channel::CLASS_COMPUTE_PASCAL_A
             | channel::CLASS_COMPUTE_PASCAL_B
+            | channel::CLASS_3D_VOLTA
+            | channel::CLASS_3D_MAXWELL_A
+            | channel::CLASS_3D_MAXWELL_B
+            | channel::CLASS_3D_PASCAL_A
+            | channel::CLASS_3D_PASCAL_B
+            | channel::CLASS_TWOD
             | channel::CLASS_COPY
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
