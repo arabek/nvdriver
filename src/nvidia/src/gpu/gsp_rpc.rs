@@ -1511,6 +1511,14 @@ impl ContinuationAssembler {
         NvStatus(self.primary_status)
     }
 
+    pub const fn expected_seq(&self) -> u32 {
+        self.expected_seq
+    }
+
+    pub const fn received_primary(&self) -> bool {
+        self.received_primary
+    }
+
     /// Feeds one decoded `(RpcHeader, payload)` packet into `out`, validating function/sequence
     /// progression (`expected_func @ start_seq`, then `CONTINUATION_RECORD @ start_seq + k`).
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {

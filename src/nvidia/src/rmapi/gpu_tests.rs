@@ -5253,3 +5253,57 @@ fn gv100_get_pids_and_get_pid_info_report_processes_and_vram() {
         0
     );
 }
+
+#[test]
+fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
+    let mut node = Node::new();
+    node.classes
+        .insert_entry(Entry {
+            client: 0xc1d0_0001,
+            handle: 0x2081,
+            parent: 0x8001,
+            kind: Kind::Subdevice,
+            gpu_id: 1,
+            instance: 1,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            ctx_dma_offset: 0,
+        })
+        .unwrap();
+    // Exact lookup for GPU 0 must NOT return GPU 1's subdevice.
+    assert_eq!(
+        node.classes.first_subdevice_for_gpu(0xc1d0_0001, Some(0)),
+        None
+    );
+    // Explicit wildcard (`None`) still matches any GPU.
+    assert_eq!(
+        node.classes.first_subdevice_for_gpu(0xc1d0_0001, None),
+        Some(0x2081)
+    );
+    // Once GPU 0 has its own subdevice, `Some(0)` returns GPU 0's subdevice.
+    node.classes
+        .insert_entry(Entry {
+            client: 0xc1d0_0001,
+            handle: 0x2080,
+            parent: 0x8000,
+            kind: Kind::Subdevice,
+            gpu_id: 0,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            ctx_dma_offset: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        node.classes.first_subdevice_for_gpu(0xc1d0_0001, Some(0)),
+        Some(0x2080)
+    );
+    assert_eq!(
+        node.classes.first_subdevice_for_gpu(0xc1d0_0001, Some(1)),
+        Some(0x2081)
+    );
+}

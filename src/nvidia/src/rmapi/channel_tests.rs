@@ -58,6 +58,7 @@ pub(super) struct RecordingEngine {
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
     pub scrub_rebuild_runlist: Option<u32>,
+    pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     instances: u64,
@@ -83,6 +84,7 @@ impl Default for RecordingEngine {
             buffers: Vec::new(),
             fail: None,
             scrub_rebuild_runlist: None,
+            runlist_prefix: 0,
             timeslice: None,
             dummy: None,
             instances: 0,
@@ -254,6 +256,9 @@ impl Engine for RecordingEngine {
     fn runlist_begin(&mut self, _: u32, runlist: u32) -> NvStatus {
         self.log.push(format!("runlist-begin rl={runlist:x}"));
         self.result("runlist-begin")
+    }
+    fn runlist_prefix_entries(&self, _: u32, _: u32) -> usize {
+        self.runlist_prefix
     }
     fn runlist_group(&mut self, _: u32, header: [u32; 4]) -> NvStatus {
         self.log.push(format!(
@@ -2194,6 +2199,27 @@ fn timeslice_and_preempt() {
         .engine
         .log
         .contains(&String::from("runlist-group 80050001 1 0 0")));
+    // Updating scheduling (timeslice + interleave) resubmits runlist ordered by interleave (HIGH -> MED -> LOW).
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG, 0x1000, 2)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .interleave_level,
+        2
+    );
     // The commands of the group without a body.
     for cmd in [0xa06c_0102u32, 0xa06c_0104, 0xa06c_0106, 0xa06c_0107] {
         let size = super::server::control_info(cmd).unwrap().param_size as usize;
@@ -2202,6 +2228,549 @@ fn timeslice_and_preempt() {
             status::NOT_SUPPORTED.0
         );
     }
+}
+
+#[test]
+fn runlist_interleave_preserves_default_order_and_applies_weighted_frequency() {
+    let mut world = World::new();
+    const TSG_LOW: u32 = 0x5c00_0021;
+    const TSG_MED: u32 = 0x5c00_0022;
+    const TSG_HIGH: u32 = 0x5c00_0023;
+    const CH_LOW: u32 = 0x5c00_0031;
+    const CH_MED: u32 = 0x5c00_0032;
+    const CH_HIGH: u32 = 0x5c00_0033;
+
+    for (tsg, ch, off) in [
+        (TSG_LOW, CH_LOW, 0u64),
+        (TSG_MED, CH_MED, 1),
+        (TSG_HIGH, CH_HIGH, 2),
+    ] {
+        world.compute_group(tsg, SHARE + off as u32);
+        assert_eq!(
+            world
+                .channel(
+                    tsg,
+                    ch,
+                    &ChannelParams::workload(off, 0, SHARE + off as u32)
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(
+                    ch,
+                    0x5c00_0050 + off as u32,
+                    channel::CLASS_COMPUTE,
+                    &[0; 16]
+                )
+                .0,
+            0
+        );
+        let client = world.client;
+        world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, ch, true);
+        assert_eq!(world.control(tsg, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    }
+
+    let client = world.client;
+    let grp_low = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    let gpu = grp_low.gpu;
+    let id_low = grp_low.id;
+    let rl = grp_low.runlist;
+    let id_med = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_MED)
+        .unwrap()
+        .id;
+    let id_high = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_HIGH)
+        .unwrap()
+        .id;
+
+    // 1. Default uniform MED level -> each TSG emitted once in ascending group.id order
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let default_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(default_groups, vec![id_low, id_med, id_high]);
+
+    // 2. Mixed levels with 0 LOW, 1 MED, 1 HIGH -> stock emits each once (HIGH then MED).
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 1024, 1),
+        status::OK
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_HIGH, 4000, 2),
+        status::OK
+    );
+    let med_high_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    // 2 MED (TSG_LOW temporarily MED + TSG_MED) + 1 HIGH -> HIGH=2, each MED=1
+    assert_eq!(med_high_groups, vec![id_high, id_low, id_med, id_high]);
+
+    // 2b. Single MED + single HIGH (0 LOW, 1 MED, 1 HIGH) -> emits each once
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 4000, 2),
+        status::OK
+    );
+    // Now 2 HIGH, 1 MED, 0 LOW -> each emitted once
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let single_med_two_high: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(single_med_two_high, vec![id_low, id_high, id_med]);
+
+    // 2c. Mixed levels (1 LOW, 1 MED, 1 HIGH) -> stock 580.178.04 emits HIGH 2x, MED 1x, LOW 1x
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 256, 0),
+        status::OK
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let weighted_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(weighted_groups, vec![id_high, id_med, id_low, id_high]);
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_high).count(),
+        2
+    );
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_med).count(),
+        1
+    );
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_low).count(),
+        1
+    );
+
+    // 3. Capacity-bounded fallback -> falls back cleanly to 1x ascending group.id order
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 6),
+        status::OK
+    );
+    let capped_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(capped_groups, vec![id_low, id_med, id_high]);
+
+    // 4. `runlist_begin` prefix entries count toward mixed-weight and uniform capacity checks
+    world.engine.runlist_prefix = 2;
+    world.engine.take();
+    // Weighted table (1 LOW, 1 MED, 1 HIGH) = 8 entries; +2 prefix = 10 > 9 -> falls back to uniform (2 + 6 = 8 <= 9)
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 9),
+        status::OK
+    );
+    let prefix_fallback: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(prefix_fallback, vec![id_low, id_med, id_high]);
+
+    // When prefix + uniform (2 + 6 = 8) exceeds capacity (7), reject before emitting any groups
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 7),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(!world
+        .engine
+        .log
+        .iter()
+        .any(|line| line.starts_with("runlist-group ") || line.starts_with("runlist-submit")));
+    world.engine.runlist_prefix = 0;
+
+    // 5. Failed `set_scheduling` on an in-use group rolls back staged timeslice/interleave,
+    // while an idle group keeps its staged policy for its first submit.
+    let before_low = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 4000, 2),
+        NvStatus(0x65)
+    );
+    let after_fail = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    assert_eq!(after_fail.timeslice_us, before_low.timeslice_us);
+    assert_eq!(after_fail.interleave_level, before_low.interleave_level);
+    // Failed `set_timeslice` on an in-use group also rolls back staged `timeslice_us`.
+    assert_eq!(
+        world.node.classes.channels.set_timeslice(
+            &mut world.engine,
+            client,
+            TSG_LOW,
+            &4000u64.to_le_bytes()
+        ),
+        NvStatus(0x65)
+    );
+    let after_ts_fail = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    assert_eq!(after_ts_fail.timeslice_us, before_low.timeslice_us);
+    world.engine.fail = None;
+
+    const TSG_IDLE: u32 = 0x5c00_0024;
+    world.compute_group(TSG_IDLE, SHARE + 10);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_IDLE, 256, 0),
+        status::OK
+    );
+    let idle_grp = world.node.classes.channels.group(client, TSG_IDLE).unwrap();
+    assert_eq!(idle_grp.timeslice_us, 256);
+    assert_eq!(idle_grp.interleave_level, 0);
+    assert_eq!(
+        world.node.classes.channels.set_timeslice(
+            &mut world.engine,
+            client,
+            TSG_IDLE,
+            &512u64.to_le_bytes()
+        ),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_IDLE)
+            .unwrap()
+            .timeslice_us,
+        512
+    );
+
+    // 6. Capacity rejection during `schedule` rolls back bound/enabled/on_runlist/in_use so a
+    //    retry resubmits instead of falsely reporting OK.
+    assert_eq!(
+        world
+            .channel(
+                TSG_IDLE,
+                0x5c00_0034,
+                &ChannelParams::workload(3, 0, SHARE + 10)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(0x5c00_0034, 0x5c00_0054, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, 0x5c00_0034, true);
+    world.engine.runlist_prefix = channel::Table::<super::slab::DefaultAlloc>::MAX_RUNLIST_ENTRIES;
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    let failed_grp = world.node.classes.channels.group(client, TSG_IDLE).unwrap();
+    assert!(!failed_grp.in_use);
+    let failed_ch = world
+        .node
+        .classes
+        .channels
+        .channel(client, 0x5c00_0034)
+        .unwrap();
+    assert!(!failed_ch.bound);
+    assert!(!failed_ch.enabled);
+    assert!(!failed_ch.on_runlist);
+
+    // Retry while prefix still overflows must return INSUFFICIENT_RESOURCES again (not OK).
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    // Clearing prefix overflow allows the retry to submit and succeed.
+    world.engine.runlist_prefix = 0;
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_IDLE)
+            .unwrap()
+            .in_use
+    );
+
+    // 7. Capacity-forced uniform fallback is reported separately and cleared once weighted fits.
+    world.engine.take();
+    let (st_fb, mode_fb) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 8);
+    assert_eq!(st_fb, status::OK);
+    assert_eq!(mode_fb, channel::RunlistInterleaveMode::UniformFallback);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .runlist_interleave_fallback(gpu, rl));
+
+    let (st_ok, mode_ok) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 64);
+    assert_eq!(st_ok, status::OK);
+    assert_eq!(mode_ok, channel::RunlistInterleaveMode::Weighted);
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .runlist_interleave_fallback(gpu, rl));
+
+    // 8. Mixed LOW + MED with 0 HIGH skips empty slots while preserving emission order/counts.
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_HIGH, 1024, 1),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_IDLE, 256, 0),
+        status::OK
+    );
+    world.engine.take();
+    let (st_no_high, mode_no_high) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 64);
+    assert_eq!(st_no_high, status::OK);
+    assert_eq!(mode_no_high, channel::RunlistInterleaveMode::Weighted);
+    let no_high_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    let id_idle = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_IDLE)
+        .unwrap()
+        .id;
+    // L=2 (TSG_LOW, TSG_IDLE), M=2 (TSG_MED, TSG_HIGH) -> MED=2x, LOW=1x in slot order
+    assert_eq!(
+        no_high_groups,
+        vec![id_med, id_high, id_low, id_idle, id_med, id_high]
+    );
+}
+
+#[test]
+fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+
+    // Timeout during runlist_submit (hardware command already written): must NOT unbind!
+    world.engine.take();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x65
+    );
+    let log_fail = world.engine.take();
+    assert!(
+        !log_fail.iter().any(|l| l.starts_with("unbind")),
+        "must not unbind on pending runlist_submit timeout: {log_fail:?}"
+    );
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(ch.bound);
+    assert!(ch.enabled);
+    assert!(ch.on_runlist);
+    let grp = world.node.classes.channels.group(client, TSG).unwrap();
+    assert!(grp.in_use);
+    assert!(grp.schedule_pending);
+
+    // Retry while hardware is still pending (runlist-begin returns 0x65) must NOT return OK or unbind.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x65
+    );
+    let log_pending = world.engine.take();
+    assert!(!log_pending.iter().any(|l| l.starts_with("unbind")));
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH0)
+            .unwrap()
+            .bound
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .schedule_pending
+    );
+
+    // Once hardware retires/replaces the image, retry succeeds and clears schedule_pending.
+    world.engine.fail = None;
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .schedule_pending
+    );
+    let log_recover = world.engine.take();
+    assert!(log_recover.iter().any(|l| l.starts_with("runlist-submit")));
+    // Retry did not re-bind or re-enable already bound channel.
+    assert!(!log_recover.iter().any(|l| l.starts_with("bind")));
 }
 
 #[test]

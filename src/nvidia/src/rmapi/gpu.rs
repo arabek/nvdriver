@@ -3942,6 +3942,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn resolve_memory_handle(&self, client: u32, handle: u32) -> u32 {
         self.resolve_memory_with_offset(client, handle).0
     }
+    /// Returns the first `Subdevice` handle belonging to `(client, gpu_id)`,
+    /// matching `Some(gpu_id)` exactly (including `0`) or any GPU when `None`.
+    pub fn first_subdevice_for_gpu(&self, client: u32, gpu_id: Option<u32>) -> Option<u32> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| {
+                e.client == client
+                    && e.kind == Kind::Subdevice
+                    && gpu_id.is_none_or(|id| e.gpu_id == id)
+            })
+            .map(|e| e.handle)
+    }
     pub fn insert_entry(&mut self, entry: Entry) -> Result<(), NvStatus> {
         self.entries
             .insert(entry)

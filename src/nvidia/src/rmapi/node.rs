@@ -6,6 +6,7 @@
 //! copy the parameter block and the escape block back. Like `nvidia_ioctl`, the ioctl result
 //! is `-EINVAL` when the dispatcher refuses the request and 0 otherwise, with the NV status
 //! inside the escape block; the block is copied back in both cases.
+use crate::gpu_nice::GpuNiceTable;
 use crate::inventory;
 use crate::mmu::ramin::Aperture;
 use crate::resources;
@@ -232,6 +233,8 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
     /// Optional isolated policy store for unit tests.
     #[cfg(test)]
     test_version_store: Option<client::VersionStore>,
+    /// Per-PID / per-TSG GPU nice & desktop priority state.
+    pub gpu_nice: GpuNiceTable,
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -322,6 +325,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             negotiated_versions: Slab::new(),
             #[cfg(test)]
             test_version_store: None,
+            gpu_nice: GpuNiceTable::new(),
         }
     }
 
@@ -2032,12 +2036,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
-                let freed = self
-                    .server
-                    .free(caller, word(top, 0), word(top, 8), &mut bound);
+                let client_h = word(top, 0);
+                let obj_h = word(top, 8);
+                let rm_group = bound
+                    .classes
+                    .channels
+                    .channel(client_h, obj_h)
+                    .map_or(0, |ch| ch.rm_group);
+                let freed = self.server.free(caller, client_h, obj_h, &mut bound);
+                if freed.status == status::OK {
+                    self.gpu_nice.remove_object(client_h, obj_h);
+                    if rm_group != 0 {
+                        self.gpu_nice.remove_tsg(client_h, rm_group);
+                    }
+                    if !freed.client {
+                        let server = &self.server;
+                        self.gpu_nice
+                            .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
+                    }
+                }
                 // A freed client's OS events are purged (`_nv054153rm`).
                 if freed.client && freed.status == status::OK {
-                    self.classes.events.purge_client(word(top, 0));
+                    self.gpu_nice.remove_client(client_h);
+                    self.classes.events.purge_client(client_h);
                 }
                 freed.status
             }
@@ -2937,6 +2958,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 *slot = None;
             }
         }
+        self.server.for_each_client_of_owner(owner, |client| {
+            self.gpu_nice.remove_client(client);
+        });
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
@@ -3075,6 +3099,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         gpu_id: u32,
     ) -> usize {
+        self.gpu_nice.remove_gpu(gpu_id);
         let mut freed = 0;
         while let Some(device) = self.classes.device_on(gpu_id) {
             let mut bound = Bound {
@@ -3629,5 +3654,48 @@ mod version_negotiation_tests {
             read_cstr(&query_build_version_v2(&mut node, owner_a, client_a)[..256]),
             b"580.178.04"
         );
+    }
+
+    #[test]
+    fn detach_gpu_zero_preserves_other_gpu_tsg_tracking() {
+        let mut node = ControlNode::<16, 16>::new();
+        let _ = node
+            .gpu_nice
+            .register_tsg(
+                1001,
+                10,
+                1000,
+                b"app0",
+                false,
+                0,
+                0,
+                0xc1d0_0001,
+                0x10,
+                0,
+                1,
+            )
+            .unwrap();
+        let _ = node
+            .gpu_nice
+            .register_tsg(
+                1002,
+                20,
+                1000,
+                b"app1",
+                false,
+                0,
+                1,
+                0xc1d0_0002,
+                0x10,
+                0,
+                1,
+            )
+            .unwrap();
+        assert_eq!(node.gpu_nice.active_tsg_count(), 2);
+
+        let _ = node.detach(0);
+        assert_eq!(node.gpu_nice.active_tsg_count(), 1);
+        assert_eq!(node.gpu_nice.active_pid_count(), 1);
+        assert_eq!(node.gpu_nice.pid_summary(0).unwrap().pid, 1002);
     }
 }

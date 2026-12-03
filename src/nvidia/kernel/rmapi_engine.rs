@@ -450,6 +450,7 @@ pub struct LiveEngine {
     /// Two alternating runlist VRAM buffers per runlist `[runlist][buf_idx]`.
     pub runlist_bufs: [[u64; 2]; MAX_RUNLISTS],
     pub runlist_flip: [u8; MAX_RUNLISTS],
+    pub runlist_pending: [[bool; 2]; MAX_RUNLISTS],
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
@@ -529,6 +530,7 @@ impl LiveEngine {
             rm_default_pdb: 0,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
             runlist_flip: [0; MAX_RUNLISTS],
+            runlist_pending: [[false; 2]; MAX_RUNLISTS],
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
@@ -1793,6 +1795,7 @@ impl LiveEngine {
                 }
             }
             self.runlist_flip[rl] = 0;
+            self.runlist_pending[rl] = [false; 2];
         }
         let main_sz = if main_ctx_size != 0 {
             main_ctx_size
@@ -2887,6 +2890,7 @@ impl LiveEngine {
                 }
             }
             self.runlist_flip[rl] = 0;
+            self.runlist_pending[rl] = [false; 2];
         }
         let main_sz = if main_ctx_size != 0 {
             main_ctx_size
@@ -3621,10 +3625,18 @@ impl Engine for LiveEngine {
         if (runlist as usize) >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
         }
+        let rl = runlist as usize;
+        if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
+            let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+            let v = self.rd32(eng_rl_reg);
+            if v == u32::MAX || (v & (1 << 20)) != 0 {
+                return NvStatus(0x65);
+            }
+            self.runlist_pending[rl] = [false; 2];
+        }
         self.runlist_active = runlist;
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
-        let rl = runlist as usize;
         if self.scrub_ce.active && runlist == SCRUB_RUNLIST {
             if let Ok(words) =
                 nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
@@ -3666,7 +3678,27 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn runlist_prefix_entries(&self, _gpu: u32, _runlist: u32) -> usize {
+        self.runlist_entries as usize
+    }
+
+    fn runlist_max_entries(&self, _gpu: u32) -> usize {
+        if self.arch_mode.is_legacy_8b_runlist() {
+            0x2_0000 / 8
+        } else {
+            0x2_0000 / 16
+        }
+    }
+
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
+        let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
+            8u32
+        } else {
+            16u32
+        };
+        if self.runlist_write_pos.saturating_add(entry_bytes) > 0x2_0000 {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let tsg_id = header[2] & 0xfff;
         let active_rl = self.runlist_active as u8;
         self.record_tsg(tsg_id, active_rl);
@@ -3695,6 +3727,14 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
+        let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
+            8u32
+        } else {
+            16u32
+        };
+        if self.runlist_write_pos.saturating_add(entry_bytes) > 0x2_0000 {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
@@ -3743,6 +3783,11 @@ impl Engine for LiveEngine {
             }
             unsafe { nv_rs_os_busy_us(1) };
         }
+        if cleared {
+            self.runlist_pending[rl] = [false; 2];
+        } else {
+            self.runlist_pending[rl][idx] = true;
+        }
         self.runlist_flip[rl] ^= 1;
         if cleared {
             status::OK
@@ -3751,8 +3796,14 @@ impl Engine for LiveEngine {
         }
     }
 
-    fn timeslice_fields(&mut self, _gpu: u32, _microseconds: u64) -> Result<(u8, u8), NvStatus> {
-        Ok((0x80, 3))
+    fn timeslice_fields(&mut self, _gpu: u32, microseconds: u64) -> Result<(u8, u8), NvStatus> {
+        let mut timeout = microseconds.max(1);
+        let mut scale = 0u8;
+        while timeout > 0xff && scale < 15 {
+            timeout >>= 1;
+            scale += 1;
+        }
+        Ok((timeout.min(0xff) as u8, scale))
     }
 
     fn set_timeslice(
@@ -4584,12 +4635,8 @@ impl LiveEnginePool {
                     }
                 }
                 let fused_off = nvl::nvlink_is_fused_off(eng);
-                let topo = nvl::select_gv100_pce2lce_topology(
-                    fused_off,
-                    0,
-                    max_links,
-                    num_peers as u32,
-                );
+                let topo =
+                    nvl::select_gv100_pce2lce_topology(fused_off, 0, max_links, num_peers as u32);
                 let mut topo_key = 0u64;
                 for i in 0..9usize {
                     topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
@@ -5148,6 +5195,16 @@ impl Engine for LiveEnginePool {
             Some(e) => e.runlist_begin(gpu, runlist),
             None => status::INVALID_STATE,
         }
+    }
+
+    fn runlist_prefix_entries(&self, gpu: u32, runlist: u32) -> usize {
+        self.by_gpu(gpu)
+            .map_or(0, |e| e.runlist_prefix_entries(gpu, runlist))
+    }
+
+    fn runlist_max_entries(&self, gpu: u32) -> usize {
+        self.by_gpu(gpu)
+            .map_or(0x2_0000 / 16, |e| e.runlist_max_entries(gpu))
     }
 
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
