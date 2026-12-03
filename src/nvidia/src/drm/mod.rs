@@ -32,8 +32,8 @@ pub const MAX_GEM_ALLOC_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 #[repr(u32)]
 pub enum GemObjectType {
     NvkmsMemory = 0,
-    UserMemory = 1,
-    DmaBuf = 2,
+    DmaBuf = 1,
+    UserMemory = 2,
     SemSurf = 3,
     PrimeFenceCtx = 4,
     Unknown = 0x7fff_ffff,
@@ -45,8 +45,8 @@ impl GemObjectType {
     pub const fn to_uapi(self) -> u32 {
         match self {
             Self::NvkmsMemory => 0,
-            Self::UserMemory => 1,
-            Self::DmaBuf => 2,
+            Self::DmaBuf => 1,
+            Self::UserMemory => 2,
             Self::SemSurf => 3,
             Self::PrimeFenceCtx | Self::Unknown => 0x7fff_ffff,
         }
@@ -415,8 +415,8 @@ mod tests {
         assert!(tl.signal(15));
         assert!(tl.is_signaled(15));
         assert_eq!(GemObjectType::NvkmsMemory.to_uapi(), 0);
-        assert_eq!(GemObjectType::UserMemory.to_uapi(), 1);
-        assert_eq!(GemObjectType::DmaBuf.to_uapi(), 2);
+        assert_eq!(GemObjectType::DmaBuf.to_uapi(), 1);
+        assert_eq!(GemObjectType::UserMemory.to_uapi(), 2);
         assert_eq!(GemObjectType::SemSurf.to_uapi(), 3);
         assert_eq!(GemObjectType::PrimeFenceCtx.to_uapi(), 0x7fff_ffff);
     }

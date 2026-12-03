@@ -67,8 +67,8 @@ MODULE_PARM_DESC(fbdev, "Enable DRM fbdev emulation (default 0)");
 #define NV_RS_DRM_MAX_GEM_ALLOC_BYTES              (4ULL * 1024ULL * 1024ULL * 1024ULL)
 
 #define NV_RS_GEM_OBJECT_NVKMS_MEMORY              0u
-#define NV_RS_GEM_OBJECT_USER_MEMORY               1u
-#define NV_RS_GEM_OBJECT_DMABUF                    2u
+#define NV_RS_GEM_OBJECT_DMABUF                    1u
+#define NV_RS_GEM_OBJECT_USER_MEMORY               2u
 #define NV_RS_GEM_OBJECT_SEMSURF                   3u
 #define NV_RS_GEM_OBJECT_UNKNOWN                   0x7fffffffu
 #define NV_RS_DRM_PERMISSIONS_TYPE_MODESET         2u
@@ -197,6 +197,13 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
                 return ret;
         }
         return 0;
+    }
+
+    if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF) {
+        if (!obj->import_attach || !obj->import_attach->dmabuf)
+            return -EINVAL;
+        vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+        return dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
     }
 
     return -EOPNOTSUPP;
@@ -504,7 +511,7 @@ static int nv_rs_drm_get_dev_info(struct drm_device *dev, void *data,
     params->gpu_id = slot ? slot->gpu_id : 0;
     params->mig_device = 0;
     params->primary_index = dev && dev->primary ? (u32)dev->primary->index : 0;
-    params->supports_alloc = modeset ? 1 : 0;
+    params->supports_alloc = 0;
     params->supports_sync_fd = 1;
     params->supports_semsurf = 0;
     return 0;
@@ -553,9 +560,16 @@ static int nv_rs_drm_fence_supported(struct drm_device *dev, void *data,
 static int nv_rs_drm_dmabuf_supported(struct drm_device *dev, void *data,
                                       struct drm_file *file_priv)
 {
+    /*
+     * Generic PRIME DMA-BUF import (.gem_prime_import_sg_table) is enabled, but
+     * NVIDIA's DMABUF_SUPPORTED probe specifically gates NVKMS DMA-BUF export
+     * (DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY); keep it -EOPNOTSUPP until
+     * NVKMS DMA-BUF conversion is wired.
+     */
+    (void)dev;
     (void)data;
     (void)file_priv;
-    return drm_core_check_feature(dev, DRIVER_MODESET) ? 0 : -EOPNOTSUPP;
+    return -EOPNOTSUPP;
 }
 
 static int nv_rs_drm_get_file_unique_id(struct drm_device *dev, void *data,
@@ -679,41 +693,6 @@ static int nv_rs_drm_revoke_permissions(struct drm_device *dev, void *data,
     return -EOPNOTSUPP;
 }
 
-static int nv_rs_drm_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
-                                            struct drm_file *file_priv)
-{
-    struct drm_nvidia_gem_alloc_nvkms_memory_params *p = data;
-    struct nv_rs_drm_gem_object *nv_gem;
-    u64 aligned_size = 0;
-    int ret;
-
-    ret = nv_rs_drm_validate_gem_alloc_nvkms(
-        drm_core_check_feature(dev, DRIVER_MODESET) ? 1 : 0,
-        p->pad0, p->pad1, p->memory_size, &aligned_size);
-    if (ret)
-        return ret;
-
-    nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
-    if (!nv_gem)
-        return -ENOMEM;
-    mutex_init(&nv_gem->pages_lock);
-    nv_gem->kind = NV_RS_GEM_KIND_NVKMS_MEMORY;
-    nv_gem->block_linear = p->block_linear;
-    nv_gem->compressible = p->compressible;
-    nv_gem->alloc_flags = p->flags;
-    nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
-
-    ret = drm_gem_object_init(dev, &nv_gem->base, aligned_size);
-    if (ret) {
-        mutex_destroy(&nv_gem->pages_lock);
-        kfree(nv_gem);
-        return ret;
-    }
-    ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
-    drm_gem_object_put(&nv_gem->base);
-    return ret;
-}
-
 static int nv_rs_drm_gem_import_userspace_memory(struct drm_device *dev, void *data,
                                                  struct drm_file *file_priv)
 {
@@ -809,7 +788,7 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_MAP_OFFSET, nv_rs_drm_gem_map_offset,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_ALLOC_NVKMS_MEMORY, nv_rs_drm_gem_alloc_nvkms_memory,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_ALLOC_NVKMS_MEMORY, nv_rs_drm_eopnotsupp,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32_V2, nv_rs_drm_get_crtc_crc32_v2,
                       DRM_RENDER_ALLOW),
