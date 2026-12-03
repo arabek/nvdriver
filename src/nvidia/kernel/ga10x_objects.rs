@@ -1816,7 +1816,8 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
 /// the caller's bImmediate: 580.178.04 nv_gpu_ops.c:10960; one NvBool, ctrla06fgpfifo.h:241-243) on the channel, then
 /// for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0, hClient, ChID 0, hChanClient, hObject;
 /// 20 bytes) on its session's subdevice, so the engine saves the context while the buffers are still mapped. Here on
-/// the channel's own client and subdevice. Returns the first RM error.
+/// the channel's own client and subdevice. EVICT_CTX goes out whatever STOP_CHANNEL returned, as in stock (each
+/// control is only `NV_ASSERT_OK`, nv_gpu_ops.c:10961-10988). Returns the first error, transport or RM.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
@@ -1841,15 +1842,20 @@ pub(crate) fn stop_channel(
         1
     };
     let mut p = [u8::from(immediate)];
-    let st = g.rm_control(client, handle, 0xa06f_0112, &mut p)?;
-    let mut st2 = 0u32;
+    // A STOP_CHANNEL whose reply wait timed out here (bImmediate = 0 may wait for a busy channel) does not skip
+    // EVICT_CTX. GSP-RM answers in order (620.73.04 kernel_gsp.c:3957-3961, :1852-1854), so EVICT_CTX's reply
+    // comes only after GSP-RM has finished the stop; the late STOP_CHANNEL reply is dropped as stale
+    // (`Ga10xGsp::wait`).
+    let stop = g.rm_control(client, handle, 0xa06f_0112, &mut p);
+    let mut evict = Ok(0u32);
     if engine == 1 && subdevice != 0 {
         let mut e = [0u8; 20];
         for (o, v) in [(0usize, 1u32), (4, client), (12, client), (16, handle)] {
             fw::wr32(&mut e, o, v).map_err(|_| EINVAL)?;
         }
-        st2 = g.rm_control(client, subdevice, 0x2080_012c, &mut e)?;
+        evict = g.rm_control(client, subdevice, 0x2080_012c, &mut e);
     }
+    let (st, st2) = (stop.unwrap_or(0), evict.unwrap_or(0));
     if st != 0 || st2 != 0 {
         ga10x_gsp::error(
             g.pci,
@@ -1860,6 +1866,9 @@ pub(crate) fn stop_channel(
             0,
         );
     }
+    // the first error: STOP_CHANNEL's (transport or RM), then EVICT_CTX's
+    stop?;
+    evict?;
     Ok(if st != 0 { st } else { st2 })
 }
 
