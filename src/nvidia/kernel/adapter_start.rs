@@ -1966,6 +1966,8 @@ enum PascalFlushOwnerState {
     Reserved(*mut core::ffi::c_void),
     Retiring(*mut core::ffi::c_void),
     Retained(PascalFlushPage),
+    RetainedConflict(PascalFlushPage, PascalFlushPage),
+    MarkerConflict(*mut core::ffi::c_void, PascalFlushPage),
 }
 
 struct PascalFlushOwnerStore(
@@ -2088,20 +2090,37 @@ impl PascalFlushOwnerStore {
         result
     }
 
-    fn retain_retiring(page: PascalFlushPage) -> Result<(), PascalFlushPage> {
+    fn retain_retiring(page: PascalFlushPage) {
         let slot = page.owner_slot;
         let pci = page.pci;
         let flags = Self::lock();
         let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
-        let result = if matches!(target, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci)
-        {
-            *target = Some(PascalFlushOwnerState::Retained(page));
-            Ok(())
-        } else {
-            Err(page)
+        *target = match target.take() {
+            Some(PascalFlushOwnerState::Retiring(owner)) if owner == pci => {
+                Some(PascalFlushOwnerState::Retained(page))
+            }
+            Some(PascalFlushOwnerState::Retained(prior)) => {
+                Some(PascalFlushOwnerState::RetainedConflict(prior, page))
+            }
+            Some(PascalFlushOwnerState::Reserved(owner))
+            | Some(PascalFlushOwnerState::Retiring(owner)) => {
+                Some(PascalFlushOwnerState::MarkerConflict(owner, page))
+            }
+            Some(PascalFlushOwnerState::RetainedConflict(first, second)) => {
+                // A conflict state rejects every new prepare, so a third owner
+                // cannot be produced through the serialized runtime path.
+                *target = Some(PascalFlushOwnerState::RetainedConflict(first, second));
+                Self::unlock(flags);
+                return;
+            }
+            Some(PascalFlushOwnerState::MarkerConflict(owner, prior)) => {
+                *target = Some(PascalFlushOwnerState::MarkerConflict(owner, prior));
+                Self::unlock(flags);
+                return;
+            }
+            None => Some(PascalFlushOwnerState::Retained(page)),
         };
         Self::unlock(flags);
-        result
     }
 }
 
@@ -2114,7 +2133,7 @@ impl PascalFlushRetireFailure {
     fn preserve(self) -> i32 {
         let error = self.error;
         if let Some(owner) = self.owner {
-            let _ = PascalFlushOwnerStore::retain_retiring(owner);
+            PascalFlushOwnerStore::retain_retiring(owner);
         }
         error
     }
