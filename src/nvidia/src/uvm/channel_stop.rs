@@ -13,9 +13,11 @@
 //! Here the reply wait can end before GSP-RM is done with the stop (a fixed RPC deadline).
 //! When neither control was answered, nothing shows that the channel left the GPU, and
 //! [`ChannelStop::Unconfirmed`] tells the VA space to keep what the channel may still reach
-//! instead of unmapping it (`va_space::Backend::keep_gpu_va_space`). Stock would carry on and
-//! unmap; with no answer to show the channel stopped, keeping mappings and memory rather than
-//! freeing them is the fail-safe choice. This is a deliberate difference from stock.
+//! instead of unmapping it: from the stop on, memory its GPU VA space maps is not freed
+//! (`va_space::Backend::hold_gpu_va_space`), and when the GPU VA space goes it is kept whole
+//! (`va_space::Backend::keep_gpu_va_space`). Stock would carry on and unmap; with no answer to
+//! show the channel stopped, keeping mappings and memory rather than freeing them is the
+//! fail-safe choice. This is a deliberate difference from stock.
 use super::ioctl::put32;
 
 /// What a channel stop established.
@@ -27,6 +29,36 @@ pub enum ChannelStop {
     /// No reply shows that RM finished the stop: the channel may still run in its GPU VA
     /// space and use what is mapped there.
     Unconfirmed,
+}
+
+/// What unconfirmed stops ([`ChannelStop::Unconfirmed`]) made of the page tree of a GPU VA
+/// space, for a backend with one page tree per GPU VA space. Not in stock (see above).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeHold {
+    /// Every channel stop in the GPU VA space was confirmed.
+    #[default]
+    Normal,
+    /// A channel in it was not confirmed stopped while the GPU VA space is still registered
+    /// (`va_space::Backend::hold_gpu_va_space`). The tree stays in use as before.
+    Unstopped,
+    /// The GPU VA space went after that (`va_space::Backend::keep_gpu_va_space`): the tree
+    /// and every mapping in it stay as they were while the GPU may still walk it.
+    Kept,
+}
+
+impl TreeHold {
+    /// Memory the tree may map is not freed, from the unconfirmed stop on: a semaphore pool of
+    /// the file is left allocated, owned by no file (`va_space::Backend::semaphore_pool_free`).
+    pub fn keeps_memory(self) -> bool {
+        self != Self::Normal
+    }
+
+    /// The tree gets the mappings made for every GPU VA space of the file at once (an eager
+    /// managed mapping), and loses them again when that fails. A kept tree does neither:
+    /// what the GPU may still walk there stays as it was kept.
+    pub fn takes_new_mappings(self) -> bool {
+        self != Self::Kept
+    }
 }
 
 /// `NVA06F_CTRL_CMD_STOP_CHANNEL`.
