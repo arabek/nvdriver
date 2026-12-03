@@ -4286,16 +4286,28 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                 }
             }
         }
+        let engine_nonstall_mask = mask
+            & !((1u32 << crate::ga10x_events::SLOT_GSP)
+                | (1u32 << crate::ga10x_events::SLOT_DISP));
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if !e.nonstall || e.gpu_id != gpu {
                 continue;
             }
-            let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
-                continue;
+            let nidx = e.notify_index & 0xffff;
+            // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
+            // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
+            // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
+            let fired = if nidx == 0x23 {
+                registered += 1;
+                engine_nonstall_mask != 0
+            } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
+                registered += 1;
+                (mask & (1 << slot)) != 0
+            } else {
+                false
             };
-            registered += 1;
-            if mask & (1 << slot) == 0 {
+            if !fired {
                 continue;
             }
             if e.callback_fn != 0 {

@@ -60,7 +60,8 @@ unsafe extern "C" {
 /// - `25` = NVJPG0 (`MC_ENGINE_IDX_NVJPG0` `0x33` / `NV2080_NOTIFIERS_NVJPG0` `0x7e`)
 /// - `26` = OFA0 (`MC_ENGINE_IDX_OFA0` `0x51` / `NV2080_NOTIFIERS_OFA0` `0x99`)
 /// - `27` = SEC2 (`MC_ENGINE_IDX_SEC2` `0x2f` / `NV2080_NOTIFIERS_SEC2` `0x73`)
-pub(crate) const SLOTS: usize = 28;
+/// - `28` = FIFO/HOST (`MC_ENGINE_IDX_FIFO` `0x04` / `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` `0x23`)
+pub(crate) const SLOTS: usize = 29;
 pub(crate) const SLOT_GSP: usize = 11;
 pub(crate) const SLOT_DISP: usize = 12;
 const SLOT_NVDEC0: usize = 13;
@@ -68,6 +69,7 @@ const SLOT_NVENC0: usize = 21;
 const SLOT_NVJPG0: usize = 25;
 const SLOT_OFA0: usize = 26;
 const SLOT_SEC2: usize = 27;
+const SLOT_FIFO: usize = 28;
 
 /// Snapshot of deferred modeset IRQ work (vblank heads + hotplug masks) for one GPU,
 /// collected under `nv_rs_rmapi_lock` and dispatched outside it.
@@ -657,6 +659,12 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
             0x2f => {
                 if nonstall != u32::MAX && nonstall < 32 * 64 {
                     e.vec[SLOT_SEC2] = nonstall;
+                }
+            }
+            // MC_ENGINE_IDX_FIFO (0x04) non-stall vector (`intrServiceNonStall_TU102` 0x22996c).
+            0x04 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[SLOT_FIFO] = nonstall;
                 }
             }
             // MC_ENGINE_IDX_GSP (0x32) uses stall vector (+8) for async MSGQ events.
