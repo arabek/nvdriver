@@ -116,7 +116,7 @@ def snapshot_unit(unit, pending, read=read_owned):
 def watch(source, output, stop):
     deadline = time.monotonic() + TIME_LIMIT
     result = {"status": "no fresh PBENTRY"}
-    while not stop.is_set() and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
         offset = source.tell()
         line = source.readline(65537)
         if len(line) > 65536:
@@ -124,6 +124,8 @@ def watch(source, output, stop):
             break
         if not line.endswith("\n"):
             source.seek(offset)
+            if stop.is_set():
+                break
             stop.wait(0.02)
             continue
         try:

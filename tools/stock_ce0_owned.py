@@ -142,13 +142,15 @@ def watch(source, output, stop, read):
     deadline = time.monotonic() + TIME_LIMIT
     matched = set()
     seen = 0
-    while not stop.is_set() and time.monotonic() < deadline and seen < MAX_CANDIDATES:
+    while time.monotonic() < deadline and seen < MAX_CANDIDATES:
         offset = source.tell()
         line = source.readline(8193)
         if len(line) > 8192:
             break
         if not line.endswith("\n"):
             source.seek(offset)
+            if stop.is_set():
+                break
             stop.wait(0.001)
             continue
         row = json.loads(line)
