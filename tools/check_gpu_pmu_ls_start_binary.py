@@ -148,8 +148,13 @@ require(status == 0)
 registers = [token for token in events if token[:2] in ("r:", "w:")]
 expected = [token for line, token in transcript_numbered(FIRST, LAST)
             if not CLOCK_LINES[0] <= line <= CLOCK_LINES[1]]
-require(registers == expected, next(
-    (index, a, e) for index, (a, e) in enumerate(zip(registers + [None], expected)) if a != e))
+if registers != expected:
+    mismatch = next(
+        (index, a, e)
+        for index, (a, e) in enumerate(zip(registers + [None], expected + [None]))
+        if a != e
+    )
+    require(False, mismatch)
 ARGUMENTS_TRACED = bytes(cpu.mem_read(PMU + 0xd30, 0x30))
 require(ARGUMENTS_TRACED.hex() == (
     "00bf2f20" + "00" * 24 + "00000004" + "00000000" + "007a2020" + "00000000" + "00000000"))

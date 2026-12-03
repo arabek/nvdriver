@@ -19,8 +19,13 @@ _ACR = Path(__file__).resolve().with_name("check_gpu_acr_load_binary.py")
 _source = _ACR.read_text()
 _marker = 'if "--traced" in sys.argv:'
 require(_marker in _source)
+_prefix = _source[:_source.index(_marker)]
+_write_marker = '(ROOT / "target/gpu-stage").mkdir('
+if _write_marker in _prefix:
+    _prefix = _prefix[:_prefix.index(_write_marker)]
+_PMU_ORIGINAL_ENV = True
 _saved_file, __file__ = __file__, str(_ACR)
-exec(compile(_source[:_source.index(_marker)], str(_ACR), "exec"), globals())  # noqa: S102
+exec(compile(_prefix, str(_ACR), "exec"), globals())  # noqa: S102
 __file__ = _saved_file
 
 calls, asserts, diag = [], [], []
