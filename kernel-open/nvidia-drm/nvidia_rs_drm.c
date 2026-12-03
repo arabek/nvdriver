@@ -13,6 +13,7 @@
  * `dma_fence`/`sync_file` explicit sync, and boot `simpledrm`/`efifb` handoff.
  */
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
@@ -24,6 +25,8 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/sync_file.h>
@@ -420,6 +423,7 @@ struct nv_rs_gem_object {
 	/* Userptr backing */
 	struct page **user_pages;
 	unsigned long user_pages_count;
+	struct mm_struct *pinned_mm;
 	/* Imported DMA-BUF sg_table */
 	struct sg_table *import_sgt;
 	/* Fence context backing (SEMSURF / PRIME fence ctx) */
@@ -539,6 +543,11 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 		unpin_user_pages(nv_gem->user_pages, nv_gem->user_pages_count);
 		kvfree(nv_gem->user_pages);
 		nv_gem->user_pages = NULL;
+		if (nv_gem->pinned_mm) {
+			atomic64_sub(nv_gem->user_pages_count, &nv_gem->pinned_mm->pinned_vm);
+			mmdrop(nv_gem->pinned_mm);
+			nv_gem->pinned_mm = NULL;
+		}
 	} else if (nv_gem->kind == NV_RS_GEM_DMABUF) {
 		if (nv_gem->kms_mem && nv_dev->kms_dev) {
 			nv_kms.free_memory(nv_dev->kms_dev, nv_gem->kms_mem);
@@ -1035,20 +1044,28 @@ static int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
 	return (modeset && nv_dev->kms_dev) ? 0 : -EINVAL;
 }
 
+extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
+					      u64 memory_size, u64 *out_aligned_size);
+extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
+						   u64 *out_pages_count);
+
 static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
 					      struct drm_file *file_priv)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct drm_nvidia_gem_alloc_nvkms_memory_params *p = data;
 	struct nv_rs_gem_object *nv_gem;
+	u64 aligned_size = 0;
 	int ret;
 
 	if (!modeset || !nv_dev->kms_dev)
 		return -EOPNOTSUPP;
-	if (p->memory_size == 0)
-		return -EINVAL;
+	ret = nv_rs_drm_validate_gem_alloc_nvkms(modeset ? 1 : 0, p->__pad0, p->__pad1,
+						 p->memory_size, &aligned_size);
+	if (ret)
+		return ret;
 
-	nv_gem = nv_rs_gem_create_nvkms(nv_dev, p->memory_size,
+	nv_gem = nv_rs_gem_create_nvkms(nv_dev, aligned_size,
 					p->block_linear, p->compressible,
 					p->flags);
 	if (IS_ERR(nv_gem))
@@ -1125,20 +1142,35 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct drm_nvidia_gem_import_userspace_memory_params *p = data;
 	struct nv_rs_gem_object *nv_gem;
+	struct mm_struct *mm = current->mm;
+	u64 pages_count_u64 = 0;
 	unsigned long nr_pages;
+	unsigned long lock_limit;
+	s64 new_pinned;
 	struct page **pages;
 	long pinned;
 	int ret;
 
-	if (!p->size || !PAGE_ALIGNED(p->size) || !PAGE_ALIGNED(p->address))
+	if (!mm)
 		return -EINVAL;
-	nr_pages = (unsigned long)(p->size >> PAGE_SHIFT);
-	if (nr_pages == 0 || nr_pages > (256UL * 1024UL))
-		return -EINVAL;
+	ret = nv_rs_drm_validate_gem_import_userspace(p->address, p->size, PAGE_SIZE,
+						      &pages_count_u64);
+	if (ret)
+		return ret;
+	nr_pages = (unsigned long)pages_count_u64;
+
+	lock_limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
+	new_pinned = atomic64_add_return(nr_pages, &mm->pinned_vm);
+	if (new_pinned > (s64)lock_limit && !capable(CAP_IPC_LOCK)) {
+		atomic64_sub(nr_pages, &mm->pinned_vm);
+		return -ENOMEM;
+	}
 
 	pages = kvcalloc(nr_pages, sizeof(struct page *), GFP_KERNEL);
-	if (!pages)
+	if (!pages) {
+		atomic64_sub(nr_pages, &mm->pinned_vm);
 		return -ENOMEM;
+	}
 
 	pinned = pin_user_pages_fast((unsigned long)p->address, (int)nr_pages,
 				     FOLL_WRITE | FOLL_LONGTERM, pages);
@@ -1146,6 +1178,7 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 		if (pinned > 0)
 			unpin_user_pages(pages, (unsigned long)pinned);
 		kvfree(pages);
+		atomic64_sub(nr_pages, &mm->pinned_vm);
 		return (pinned < 0) ? (int)pinned : -EFAULT;
 	}
 
@@ -1153,18 +1186,23 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 	if (!nv_gem) {
 		unpin_user_pages(pages, nr_pages);
 		kvfree(pages);
+		atomic64_sub(nr_pages, &mm->pinned_vm);
 		return -ENOMEM;
 	}
+	mmgrab(mm);
 	nv_gem->nv_dev = nv_dev;
 	nv_gem->kind = NV_RS_GEM_USERMEMORY;
 	nv_gem->user_pages = pages;
 	nv_gem->user_pages_count = nr_pages;
+	nv_gem->pinned_mm = mm;
 	nv_gem->base.funcs = &nv_rs_gem_object_funcs;
 
 	ret = drm_gem_object_init(dev, &nv_gem->base, p->size);
 	if (ret) {
 		unpin_user_pages(pages, nr_pages);
 		kvfree(pages);
+		atomic64_sub(nr_pages, &mm->pinned_vm);
+		mmdrop(mm);
 		kfree(nv_gem);
 		return ret;
 	}

@@ -799,6 +799,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
+        // 0x0080_1c01 NV0080_CTRL_CMD_NVDEC_GET_CAPS (`_nv012973rm`, 24 B):
+        // { u32 capsTblSize @ 0, u32 pad @ 4, NvP64 capsTbl @ 8, u32 instanceId @ 16 }.
+        if cmd == 0x80_1c01 && params.len() == 24 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len == 8 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
         if cmd == 0x0080_1104 && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
@@ -958,7 +969,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `rm_create_mmap_context` `_nv054155rm`. The reply holds the address and the flags.
     fn map_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &mut [u8]) -> NvStatus {
         let (client, device, handle) = (word(top, 0), word(top, 4), word(top, 8));
-        let (offset, length) = (quad(top, 16), quad(top, 24));
+        let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
         let is_kernel = caller.is_kernel();
         let descriptor = if is_kernel { 0 } else { word(top, 48) as i32 };
         let sent = word(top, 44);
@@ -1000,7 +1011,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     crate::fifo::USERD_BYTES as u64
                 } else {
                     if channel.userd_aperture != Aperture::Video
-                        || channel.userd == 0
+                        || (!channel.internal_userd && channel.userd == 0)
                         || self
                             .gpus
                             .facts(channel.gpu)
@@ -1009,7 +1020,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // Only the driver-owned Pascal pool has an established BAR1 route.
                         return status::NOT_SUPPORTED;
                     }
-                    0x1000
+                    if channel.internal_userd {
+                        crate::fifo::USERD_BYTES as u64
+                    } else {
+                        0x1000
+                    }
                 };
                 memory::Object {
                     client,
@@ -1045,6 +1060,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(flags) => flags,
             Err(status) => return status,
         };
+        if target.kind == Kind::Channel && (flags & (1 << 17)) != 0 {
+            offset = 0;
+            length = object.size;
+        }
         if let Err(status) = memory::map_range(object.size, offset, length) {
             return status;
         }
@@ -1170,9 +1189,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                 };
                 top[32..40].copy_from_slice(&address.to_le_bytes());
-                // A BAR1 mapping is reflected and write-combined (observed on the original:
-                // the workload's request 0xc0000 comes back as 0x010d0000).
-                set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                if target.kind == Kind::Channel {
+                    set_word(top, 44, flags);
+                } else {
+                    // A BAR1 mapping is reflected and write-combined (observed on the original:
+                    // the workload's request 0xc0000 comes back as 0x010d0000).
+                    set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                }
                 if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
