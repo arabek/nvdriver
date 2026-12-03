@@ -669,6 +669,766 @@ pub(crate) unsafe fn visit_video_range(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_current_tgid() -> u32;
+    fn nv_rs_current_start_time() -> u64;
+    fn nv_rs_current_nice() -> i32;
+    fn nv_rs_current_uid() -> u32;
+    fn nv_rs_current_comm(out: *mut u8, len: usize);
+    fn nv_rs_current_has_desktop_cap() -> bool;
+    fn nv_rs_os_capable_admin() -> bool;
+    fn nv_rs_os_capable_nice() -> bool;
+}
+
+/// Records a newly allocated `0xa06c` TSG in `gpu_nice` using the caller's active `Node` borrow
+/// and returns its initial policy.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn on_tsg_alloc(
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    handle: u32,
+    engine_type: u32,
+) -> Option<nv_rs_core::gpu_nice::TsgSchedulePolicy> {
+    on_tsg_alloc_with_legacy_subdev(node, gpu_id, client, handle, engine_type, None)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn on_tsg_alloc_with_legacy_subdev(
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    handle: u32,
+    engine_type: u32,
+    legacy_subdevices: Option<&[(u32, u32)]>,
+) -> Option<nv_rs_core::gpu_nice::TsgSchedulePolicy> {
+    let (pid, start_time, nice, uid, has_desktop_cap, mut comm) = unsafe {
+        (
+            nv_rs_current_tgid(),
+            nv_rs_current_start_time(),
+            nv_rs_current_nice(),
+            nv_rs_current_uid(),
+            nv_rs_current_has_desktop_cap(),
+            [0u8; 16],
+        )
+    };
+    unsafe { nv_rs_current_comm(comm.as_mut_ptr(), comm.len()) };
+    let subdev = node
+        .classes
+        .first_subdevice_for_gpu(client, Some(gpu_id))
+        .or_else(|| crate::gsp_route::subdevice_of_for_gpu(client, gpu_id))
+        .or_else(|| match legacy_subdevices {
+            Some(subs) => subs
+                .iter()
+                .find(|&&(c, h)| c == client && h != 0)
+                .map(|&(_, h)| h),
+            None => crate::gsp_bringup::subdevice_of_for_gpu(client, gpu_id),
+        })
+        .unwrap_or(0);
+    node.gpu_nice.register_tsg(
+        pid,
+        start_time,
+        uid,
+        &comm,
+        has_desktop_cap,
+        nice,
+        gpu_id,
+        client,
+        handle,
+        subdev,
+        engine_type,
+    )
+}
+
+/// Records a newly allocated `0xa06c` TSG in `gpu_nice` and returns its initial policy.
+///
+/// When called from a context already borrowing an active legacy `GspRpcSession`, pass
+/// `Some(&session.subdevices)` in `legacy_subdevices` so subdevice resolution never re-borrows
+/// `GSP_SESSIONS`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_tsg_alloc(
+    gpu_id: u32,
+    client: u32,
+    handle: u32,
+    engine_type: u32,
+    legacy_subdevices: Option<&[(u32, u32)]>,
+) -> Option<nv_rs_core::gpu_nice::TsgSchedulePolicy> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        on_tsg_alloc_with_legacy_subdev(
+            &mut *ptr,
+            gpu_id,
+            client,
+            handle,
+            engine_type,
+            legacy_subdevices,
+        )
+    }
+}
+
+/// Confirms an allocation-time scheduling apply on `(client, tsg_handle)`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_tsg_confirmed(
+    client: u32,
+    tsg_handle: u32,
+    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .gpu_nice
+                .confirm_tsg_applied(client, tsg_handle, policy);
+        }
+    }
+}
+
+/// Attaches a channel handle to its parent TSG using an active `&mut GpuNiceTable` borrow.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn on_channel_alloc(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    client: u32,
+    tsg_handle: u32,
+    channel_handle: u32,
+    is_compute_heavy: bool,
+) -> Option<(u32, u32, nv_rs_core::gpu_nice::TsgSchedulePolicy)> {
+    gpu_nice.attach_channel(client, tsg_handle, channel_handle, is_compute_heavy)
+}
+
+/// Attaches a channel handle to its parent TSG in `gpu_nice`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_channel_alloc(
+    client: u32,
+    tsg_handle: u32,
+    channel_handle: u32,
+    is_compute_heavy: bool,
+) -> Option<(u32, u32, nv_rs_core::gpu_nice::TsgSchedulePolicy)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        on_channel_alloc(
+            &mut (&mut *ptr).gpu_nice,
+            client,
+            tsg_handle,
+            channel_handle,
+            is_compute_heavy,
+        )
+    }
+}
+
+/// Marks a channel (resolved via its handle) as owning a GR object (and compute-heavy when
+/// `is_compute_heavy` is `true`) on GR/compute object allocation.
+///
+/// When called from a context already borrowing an active legacy `GspRpcSession`, pass
+/// `Some(&session.subdevices)` in `legacy_subdevices` so subdevice validation/resolution never
+/// re-borrows `GSP_SESSIONS`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_gr_object_alloc(
+    client: u32,
+    channel_handle: u32,
+    is_compute_heavy: bool,
+    legacy_subdevices: Option<&[(u32, u32)]>,
+) -> Option<(u32, u32, nv_rs_core::gpu_nice::TsgSchedulePolicy)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let (mut subdev, chan, pol) = (&mut *ptr).gpu_nice.attach_channel_by_handle(
+            client,
+            channel_handle,
+            is_compute_heavy,
+        )?;
+        if let Some((gpu_id, tsg_handle)) = (&*ptr).gpu_nice.tsg_for_channel(client, channel_handle)
+        {
+            let subdev_live = subdev != 0
+                && ((&*ptr).classes.find(client, subdev).is_some_and(|e| {
+                    e.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice && e.gpu_id == gpu_id
+                }) || crate::gsp_route::is_live_subdevice(client, gpu_id, subdev)
+                    || match legacy_subdevices {
+                        Some(subs) => subs.iter().any(|&(c, h)| c == client && h == subdev),
+                        None => crate::gsp_bringup::is_live_subdevice(client, gpu_id, subdev),
+                    });
+            if !subdev_live {
+                let resolved = (&*ptr)
+                    .classes
+                    .first_subdevice_for_gpu(client, Some(gpu_id))
+                    .or_else(|| crate::gsp_route::subdevice_of_for_gpu(client, gpu_id))
+                    .or_else(|| match legacy_subdevices {
+                        Some(subs) => subs
+                            .iter()
+                            .find(|&&(c, h)| c == client && h != 0)
+                            .map(|&(_, h)| h),
+                        None => crate::gsp_bringup::subdevice_of_for_gpu(client, gpu_id),
+                    })
+                    .filter(|&s| s != 0)
+                    .unwrap_or(0);
+                (&mut *ptr)
+                    .gpu_nice
+                    .set_tsg_subdevice(client, tsg_handle, resolved);
+                subdev = resolved;
+            }
+        }
+        Some((subdev, chan, pol))
+    }
+}
+
+/// Queries tracked preemption state for `(client, channel_handle)`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_channel_preempt_state(
+    client: u32,
+    channel_handle: u32,
+) -> Option<nv_rs_core::gpu_nice::ChannelPreemptState> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&*ptr)
+            .gpu_nice
+            .channel_preempt_state(client, channel_handle)
+    }
+}
+
+/// Records the outcome of allocation-time `0x2080_1210` on `(client, channel_handle)`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_channel_preempt_result(
+    client: u32,
+    channel_handle: u32,
+    gfx_result: Option<
+        nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::GfxPreemptMode>,
+    >,
+    compute_result: Option<
+        nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::ComputePreemptMode>,
+    >,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.record_channel_preempt_result(
+                client,
+                channel_handle,
+                gfx_result,
+                compute_result,
+            );
+        }
+    }
+}
+
+/// Records observed preemption modes from a successful userspace `0x2080_1210` ioctl.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_observe_channel_preempt_ioctl(
+    client: u32,
+    channel_handle: u32,
+    gfx: Option<nv_rs_core::gpu_nice::GfxPreemptMode>,
+    compute: Option<nv_rs_core::gpu_nice::ComputePreemptMode>,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.observe_channel_preempt_ioctl(
+                client,
+                channel_handle,
+                gfx,
+                compute,
+            );
+        }
+    }
+}
+
+/// Returns `true` if the current unprivileged caller is an admin-trusted desktop compositor
+/// eligible for `HIGH` interleave under `gpu_desktop_boost`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn on_can_unpriv_high_interleave(gpu_nice: &nv_rs_core::gpu_nice::GpuNiceTable) -> bool {
+    let pid = unsafe { nv_rs_current_tgid() };
+    let start_time = unsafe { nv_rs_current_start_time() };
+    gpu_nice.can_unpriv_high_interleave(pid, start_time)
+}
+
+/// Returns `true` if the current unprivileged caller is an admin-trusted desktop compositor
+/// eligible for `HIGH` interleave under `gpu_desktop_boost`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_can_unpriv_high_interleave() -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        on_can_unpriv_high_interleave(&(&*ptr).gpu_nice)
+    }
+}
+
+/// Evaluates a userspace `SET_INTERLEAVE_LEVEL` (`0xa06c0107`/`0xa06f0109`) request.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn on_interleave_request(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    client: u32,
+    handle: u32,
+    requested_level: u32,
+    privileged: bool,
+) -> Option<u32> {
+    let lvl = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(requested_level)?;
+    let pid = unsafe { nv_rs_current_tgid() };
+    let start_time = unsafe { nv_rs_current_start_time() };
+    let uid = unsafe { nv_rs_current_uid() };
+    let nice = unsafe { nv_rs_current_nice() };
+    let has_desktop_cap = unsafe { nv_rs_current_has_desktop_cap() };
+    let mut comm = [0u8; 16];
+    unsafe { nv_rs_current_comm(comm.as_mut_ptr(), comm.len()) };
+    let _ = gpu_nice.update_linux_nice_with_sample(
+        pid,
+        start_time,
+        Some(uid),
+        nice,
+        Some(&comm),
+        Some(has_desktop_cap),
+    );
+    let effective =
+        gpu_nice.evaluate_interleave_request(pid, start_time, client, handle, lvl, privileged);
+    Some(effective as u32)
+}
+
+/// Reconciles tracked TSG policy after a successful direct `SET_INTERLEAVE_LEVEL` GSP RPC.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_direct_interleave_write(client: u32, handle: u32, written_level: u32) {
+    let Some(lvl) = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(written_level) else {
+        return;
+    };
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .gpu_nice
+                .reconcile_direct_interleave_write(client, handle, lvl);
+        }
+    }
+}
+
+/// Invalidates tracked TSG policy after an ambiguous/timed-out direct `SET_INTERLEAVE_LEVEL` RPC.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_direct_interleave_unknown(
+    client: u32,
+    handle: u32,
+    attempted_level: u32,
+) {
+    let attempted = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(attempted_level);
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .gpu_nice
+                .invalidate_tsg_by_obj(client, handle, attempted);
+        }
+    }
+}
+
+/// Reconciles tracked TSG policy after a successful direct `SET_TIMESLICE` GSP RPC.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_direct_timeslice_write(client: u32, handle: u32, written_us: u64) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .gpu_nice
+                .reconcile_direct_timeslice_write(client, handle, written_us);
+        }
+    }
+}
+
+/// Invalidates tracked TSG policy after an ambiguous/timed-out direct `SET_TIMESLICE` RPC.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_direct_timeslice_unknown(client: u32, handle: u32, attempted_us: u64) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.invalidate_tsg_timeslice_by_obj(
+                client,
+                handle,
+                Some(attempted_us),
+            );
+        }
+    }
+}
+
+/// Evaluates a userspace `SET_INTERLEAVE_LEVEL` (`0xa06c0107`/`0xa06f0109`) request on GSP-RM.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn on_gsp_interleave_request(
+    client: u32,
+    handle: u32,
+    requested_level: u32,
+    privileged: bool,
+) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        on_interleave_request(
+            &mut (&mut *ptr).gpu_nice,
+            client,
+            handle,
+            requested_level,
+            privileged,
+        )
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_legacy_object_alloc(
+    gpu_id: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+) {
+    if client == 0 || object == 0 || object == client {
+        return;
+    }
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        if (&*ptr).classes.find(client, object).is_some() {
+            return;
+        }
+        let kind = match class {
+            0x0080 => nv_rs_core::rmapi::gpu::Kind::Device,
+            0x2080 => nv_rs_core::rmapi::gpu::Kind::Subdevice,
+            _ => nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+        };
+        let instance = if class == 0x0080 || class == 0x2080 {
+            0
+        } else {
+            class
+        };
+        let _ = (&mut *ptr).classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
+            client,
+            handle: object,
+            parent,
+            kind,
+            gpu_id,
+            instance,
+            cache_instance: None,
+            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            ctx_dma_offset: 0,
+        });
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.remove_object(client, object);
+            let _ = (&mut *ptr).classes.remove_entry(client, object);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_sync_failed(client: u32, tsg_handle: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.mark_tsg_needs_sync(client, tsg_handle);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_sync_partial_unknown(
+    client: u32,
+    tsg_handle: u32,
+    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .gpu_nice
+                .mark_tsg_partial_unknown(client, tsg_handle, policy);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.mark_object_free_pending(client, object);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.mark_client_free_pending(client);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_client_free(client: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.remove_client(client);
+            (&mut *ptr).classes.remove_client(client);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
+            (&mut *ptr).classes.remove_gpu(gpu_id);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn drain_pending_gpu_nice_sync() {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            drain_gpu_nice_sync(ptr);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn sync_gpu_nice_interleave_fallbacks(node: &mut Node) {
+    let channels = &node.classes.channels;
+    node.gpu_nice
+        .sync_interleave_fallbacks(|client, handle, gpu| {
+            !crate::ga10x::is_ga10x(gpu)
+                && !crate::gsp_bringup::has_session_for(gpu)
+                && channels.group(client, handle).is_some_and(|g| {
+                    g.in_use && channels.runlist_interleave_fallback(gpu, g.runlist)
+                })
+        });
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
+    use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+    let mut cursor = node.gpu_nice.drain_cursor();
+    let mut remaining = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
+    let mut timed_out_gpus = [0u32; nv_rs_core::rmapi::client::MAX_GPUS];
+    let mut timed_out_count = 0usize;
+    let mut next_cursor: Option<usize> = None;
+    while let Some((slot, mut action)) =
+        node.gpu_nice
+            .pop_next_sync_circular(&mut cursor, &mut remaining, |gid| {
+                !timed_out_gpus[..timed_out_count].contains(&gid)
+            })
+    {
+        let subdev_live = action.subdevice_handle != 0
+            && (node
+                .classes
+                .find(action.client, action.subdevice_handle)
+                .is_some_and(|e| {
+                    e.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice && e.gpu_id == action.gpu_id
+                })
+                || crate::gsp_route::is_live_subdevice(
+                    action.client,
+                    action.gpu_id,
+                    action.subdevice_handle,
+                )
+                || crate::gsp_bringup::is_live_subdevice(
+                    action.client,
+                    action.gpu_id,
+                    action.subdevice_handle,
+                ));
+        if !subdev_live {
+            let resolved = node
+                .classes
+                .first_subdevice_for_gpu(action.client, Some(action.gpu_id))
+                .or_else(|| crate::gsp_route::subdevice_of_for_gpu(action.client, action.gpu_id))
+                .or_else(|| crate::gsp_bringup::subdevice_of_for_gpu(action.client, action.gpu_id))
+                .filter(|&s| s != 0)
+                .unwrap_or(0);
+            action.subdevice_handle = resolved;
+            node.gpu_nice
+                .set_tsg_subdevice(action.client, action.handle, resolved);
+        }
+        let (sched_outcome, preempt_outcome, channels_ok, timed_out) =
+            if crate::ga10x::is_ga10x(action.gpu_id) {
+                crate::gsp_route::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
+            } else if crate::gsp_bringup::has_session_for(action.gpu_id) {
+                crate::gsp_bringup::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
+            } else {
+                let mut local_timed_out = false;
+                let sched_outcome = if action.sched_now {
+                    let classes = &mut node.classes;
+                    let mut os = KernelOs;
+                    let (st_sched, il_mode) = unsafe {
+                        classes.channels.set_scheduling_report_with_memory(
+                            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                            &mut classes.memory,
+                            &mut os,
+                            action.client,
+                            action.handle,
+                            action.policy.timeslice_us,
+                            action.policy.interleave as u8,
+                        )
+                    };
+                    if st_sched == nv_rs_core::rmapi::status::OK {
+                        if il_mode
+                            == nv_rs_core::rmapi::channel::RunlistInterleaveMode::UniformFallback
+                        {
+                            SchedSyncOutcome::AppliedUnweightedFallback
+                        } else {
+                            SchedSyncOutcome::Applied
+                        }
+                    } else if st_sched == nv_rs_abi::NvStatus(0x65) {
+                        local_timed_out = true;
+                        SchedSyncOutcome::PartialUnknown
+                    } else {
+                        SchedSyncOutcome::UnchangedFailed
+                    }
+                } else {
+                    SchedSyncOutcome::Applied
+                };
+                let preempt_outcome = if action.preempt_now {
+                    if !matches!(
+                        sched_outcome,
+                        SchedSyncOutcome::Applied | SchedSyncOutcome::AppliedUnweightedFallback
+                    ) {
+                        PreemptSyncOutcome::Rejected
+                    } else {
+                        let mut pr = [0u8; 8];
+                        if action.preempt_wait {
+                            pr[0] = 1; // bWait = NV_TRUE
+                            pr[1] = 1; // bManualTimeout = NV_TRUE
+                            let t = 5_000u32.to_le_bytes();
+                            pr[4] = t[0];
+                            pr[5] = t[1];
+                            pr[6] = t[2];
+                            pr[7] = t[3];
+                        }
+                        let st_pre = unsafe {
+                            node.classes.channels.preempt(
+                                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                                action.client,
+                                action.handle,
+                                &pr,
+                            )
+                        };
+                        if st_pre == nv_rs_core::rmapi::status::OK {
+                            PreemptSyncOutcome::Applied
+                        } else if st_pre == nv_rs_abi::NvStatus(0x65) {
+                            local_timed_out = true;
+                            PreemptSyncOutcome::AmbiguousTimeout
+                        } else {
+                            PreemptSyncOutcome::Rejected
+                        }
+                    }
+                } else {
+                    PreemptSyncOutcome::Applied
+                };
+                (sched_outcome, preempt_outcome, true, local_timed_out)
+            };
+        node.gpu_nice
+            .finish_tsg_sync_result(&action, sched_outcome, preempt_outcome, channels_ok);
+        if timed_out {
+            if next_cursor.is_none() {
+                next_cursor = Some((slot + 1) % nv_rs_core::gpu_nice::MAX_TRACKED_TSGS);
+            }
+            if timed_out_count < timed_out_gpus.len()
+                && !timed_out_gpus[..timed_out_count].contains(&action.gpu_id)
+            {
+                timed_out_gpus[timed_out_count] = action.gpu_id;
+                timed_out_count += 1;
+            }
+        }
+    }
+    node.gpu_nice.set_drain_cursor(next_cursor.unwrap_or(0));
+    sync_gpu_nice_interleave_fallbacks(node);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn drain_gpu_nice_sync(node: *mut Node) {
+    unsafe {
+        if !valid(node) {
+            return;
+        }
+        drain_gpu_nice_sync_node(&mut *node);
+    }
+}
 /// Commits or revokes the UVM page directory on an externally owned `0x90f1` VA space.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn set_vaspace_page_directory(
@@ -1266,14 +2026,25 @@ pub(crate) unsafe fn activate_legacy_runtime(
 }
 
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
+/// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
+/// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+            fn nv_rs_rm_api_lock();
+            fn nv_rs_rm_api_unlock();
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
+            nv_rs_rm_api_unlock();
+            nv_rs_rmapi_node_lock();
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
@@ -1285,6 +2056,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                     facts.video = None;
                 }
             }
+            nv_rs_rmapi_node_unlock();
+            nv_rs_rm_api_lock();
         }
     }
 }
@@ -1992,15 +2765,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         #[cfg(not(nv_rs_edu_guest))]
         {
             crate::ga10x::end(gpu_id);
-            crate::gsp_route::forget_gpu(gpu_id);
+            crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node).detach_full(
-            &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            gpu_id,
-        );
+        (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
@@ -2315,6 +3084,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
+            // Lazily sync current process Linux nice on RM ioctls so renice takes effect immediately
+            // even before the periodic 250ms scanner runs.
+            if matches!(escape, 0x2a | 0x2b) {
+                let pid = nv_rs_current_tgid();
+                let start_time = nv_rs_current_start_time();
+                let uid = nv_rs_current_uid();
+                let nice = nv_rs_current_nice();
+                let has_desktop_cap = nv_rs_current_has_desktop_cap();
+                let mut comm = [0u8; 16];
+                nv_rs_current_comm(comm.as_mut_ptr(), comm.len());
+                if (&mut *node).gpu_nice.update_linux_nice_with_sample(
+                    pid,
+                    start_time,
+                    Some(uid),
+                    nice,
+                    Some(&comm),
+                    Some(has_desktop_cap),
+                ) > 0
+                {
+                    drain_gpu_nice_sync(node);
+                }
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
             let params_slice = block(params, params_length);
             // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
             if crate::ga10x::any_active() {
@@ -2351,9 +3145,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // here: the caller must own `hClient`.
             if escape == 0x2a
                 && top.len() >= 32
-                && (&*node)
-                    .server
-                    .client_owned_by(u32::from_le_bytes([top[0], top[1], top[2], top[3]]), &caller)
+                && (&*node).server.client_owned_by(
+                    u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
+                    &caller,
+                )
             {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
@@ -2390,6 +3185,66 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             None
         };
         #[cfg(not(nv_rs_edu_guest))]
+        let mut local_interleave_req: Option<(u32, [u8; 4])> = None;
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == 0x2a
+            && top.len() >= 32
+            && params_length == 4
+            && !params.is_null()
+            && (&*node).server.client_owned_by(
+                u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
+                &caller,
+            )
+        {
+            let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+            let object = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+            let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+            if matches!(cmd, 0xa06c_0107 | 0xa06f_0109)
+                && (&*node).classes.find(client, object).is_some_and(|e| {
+                    (cmd == 0xa06c_0107 && e.kind == nv_rs_core::rmapi::gpu::Kind::ChannelGroup)
+                        || (cmd == 0xa06f_0109 && e.kind == nv_rs_core::rmapi::gpu::Kind::Channel)
+                })
+            {
+                let p = block(params, params_length);
+                let orig = [p[0], p[1], p[2], p[3]];
+                let req_level = u32::from_le_bytes(orig);
+                if req_level > 2 {
+                    let b = nv_rs_core::rmapi::status::INVALID_ARGUMENT.0.to_le_bytes();
+                    top[28] = b[0];
+                    top[29] = b[1];
+                    top[30] = b[2];
+                    top[31] = b[3];
+                    return 0;
+                }
+                let has_nice_cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
+                let can_unpriv_high = on_can_unpriv_high_interleave(&(&*node).gpu_nice);
+                let eff_level = on_interleave_request(
+                    &mut (&mut *node).gpu_nice,
+                    client,
+                    object,
+                    req_level,
+                    has_nice_cap,
+                )
+                .unwrap_or(req_level);
+                if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                    let b = nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
+                        .0
+                        .to_le_bytes();
+                    top[28] = b[0];
+                    top[29] = b[1];
+                    top[30] = b[2];
+                    top[31] = b[3];
+                    return 0;
+                }
+                let b = eff_level.to_le_bytes();
+                p[0] = b[0];
+                p[1] = b[1];
+                p[2] = b[2];
+                p[3] = b[3];
+                local_interleave_req = Some((eff_level, orig));
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         let value = (&mut *node).execute_full_with_file_owner(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -2400,6 +3255,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        #[cfg(not(nv_rs_edu_guest))]
+        let local_interleave_eff = if let Some((eff_level, orig)) = local_interleave_req {
+            let p = block(params, params_length);
+            if p.len() >= 4 {
+                p[0] = orig[0];
+                p[1] = orig[1];
+                p[2] = orig[2];
+                p[3] = orig[3];
+            }
+            Some(eff_level)
+        } else {
+            None
+        };
         #[cfg(not(nv_rs_edu_guest))]
         if crate::ga10x::any_active() {
             crate::gsp_route::post(
@@ -2417,8 +3285,52 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor
             // on ALL GPU paths (including Pre-GSP Volta/GV100 where `ga10x::any_active()` is false, #136).
             if escape == 0x2a && top.len() >= 32 {
+                let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let object = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+                if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) {
+                    let p = block(params, params_length);
+                    let attempted_lvl = local_interleave_eff
+                        .or_else(|| {
+                            (p.len() >= 4).then(|| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+                        })
+                        .and_then(nv_rs_core::gpu_nice::InterleaveLevel::from_u32);
+                    if st == 0 {
+                        if let Some(lvl) = attempted_lvl {
+                            (&mut *node)
+                                .gpu_nice
+                                .reconcile_direct_interleave_write(client, object, lvl);
+                            drain_gpu_nice_sync_node(&mut *node);
+                        } else {
+                            (&mut *node)
+                                .gpu_nice
+                                .invalidate_tsg_by_obj(client, object, None);
+                        }
+                    } else if st == 0x65 {
+                        (&mut *node)
+                            .gpu_nice
+                            .invalidate_tsg_by_obj(client, object, attempted_lvl);
+                    }
+                } else if cmd == 0xa06c_0103 && params_length >= 8 {
+                    let p = block(params, params_length);
+                    if p.len() >= 8 {
+                        let written_us =
+                            u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+                        if st == 0 {
+                            (&mut *node)
+                                .gpu_nice
+                                .reconcile_direct_timeslice_write(client, object, written_us);
+                            drain_gpu_nice_sync_node(&mut *node);
+                        } else if st == 0x65 {
+                            (&mut *node).gpu_nice.invalidate_tsg_timeslice_by_obj(
+                                client,
+                                object,
+                                Some(written_us),
+                            );
+                        }
+                    }
+                }
                 if st == 0 {
                     if let Some(gid) =
                         (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
@@ -2446,6 +3358,159 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
                 {
                     signal_gpu_activity(gid);
+                }
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if value == 0 && escape == 0x2b && top.len() >= 0x20 {
+            let class = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+            let st = if top.len() >= 0x30 {
+                u32::from_le_bytes([top[40], top[41], top[42], top[43]])
+            } else {
+                u32::from_le_bytes([top[28], top[29], top[30], top[31]])
+            };
+            if st == 0 {
+                let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let parent = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                let handle = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                if class == 0xa06c {
+                    if let Some(gpu_id) = (&*node)
+                        .classes
+                        .channels
+                        .group(client, handle)
+                        .map(|g| g.gpu)
+                    {
+                        if !crate::ga10x::is_ga10x(gpu_id)
+                            && !crate::gsp_bringup::has_session_for(gpu_id)
+                        {
+                            let eng_type = if params_length >= 16 {
+                                let p = block(params, params_length);
+                                u32::from_le_bytes([p[12], p[13], p[14], p[15]])
+                            } else {
+                                1
+                            };
+                            if let Some(pol) =
+                                on_tsg_alloc(&mut *node, gpu_id, client, handle, eng_type)
+                            {
+                                (&mut *node)
+                                    .gpu_nice
+                                    .set_tsg_channel_preempt_supported(client, handle, false);
+                                let (st_sched, il_mode) = {
+                                    let classes = &mut (&mut *node).classes;
+                                    let mut os = KernelOs;
+                                    classes.channels.set_scheduling_report_with_memory(
+                                        &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                                        &mut classes.memory,
+                                        &mut os,
+                                        client,
+                                        handle,
+                                        pol.timeslice_us,
+                                        pol.interleave as u8,
+                                    )
+                                };
+                                if st_sched == nv_rs_core::rmapi::status::OK {
+                                    (&mut *node).gpu_nice.confirm_tsg_applied_with_fallback(
+                                        client,
+                                        handle,
+                                        pol,
+                                        il_mode == nv_rs_core::rmapi::channel::RunlistInterleaveMode::UniformFallback,
+                                    );
+                                } else if st_sched == nv_rs_abi::NvStatus(0x65) {
+                                    (&mut *node)
+                                        .gpu_nice
+                                        .mark_tsg_partial_unknown(client, handle, pol);
+                                } else {
+                                    (&mut *node).gpu_nice.mark_tsg_needs_sync(client, handle);
+                                }
+                            }
+                        }
+                    }
+                } else if matches!(
+                    class,
+                    0xb06f
+                        | 0xc06f
+                        | 0xc36f
+                        | 0xc46f
+                        | 0xc56f
+                        | 0xc76f
+                        | 0xc86f
+                        | 0xc96f
+                        | 0xca6f
+                        | 0xcb6f
+                ) {
+                    if let Some(ch) = (&*node).classes.channels.channel(client, handle) {
+                        let gpu_id = ch.gpu;
+                        let tsg_handle = ch.group;
+                        let rm_group = ch.rm_group;
+                        if tsg_handle != 0
+                            && !crate::ga10x::is_ga10x(gpu_id)
+                            && !crate::gsp_bringup::has_session_for(gpu_id)
+                        {
+                            if rm_group != 0 {
+                                let eng_type = (&*node)
+                                    .classes
+                                    .channels
+                                    .group(client, rm_group)
+                                    .map_or(1, |g| g.engine_param);
+                                if let Some(pol) =
+                                    on_tsg_alloc(&mut *node, gpu_id, client, rm_group, eng_type)
+                                {
+                                    (&mut *node)
+                                        .gpu_nice
+                                        .set_tsg_channel_preempt_supported(client, rm_group, false);
+                                    let (st_sched, il_mode) = {
+                                        let classes = &mut (&mut *node).classes;
+                                        let mut os = KernelOs;
+                                        classes.channels.set_scheduling_report_with_memory(
+                                            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                                            &mut classes.memory,
+                                            &mut os,
+                                            client,
+                                            rm_group,
+                                            pol.timeslice_us,
+                                            pol.interleave as u8,
+                                        )
+                                    };
+                                    if st_sched == nv_rs_core::rmapi::status::OK {
+                                        (&mut *node).gpu_nice.confirm_tsg_applied_with_fallback(
+                                            client,
+                                            rm_group,
+                                            pol,
+                                            il_mode == nv_rs_core::rmapi::channel::RunlistInterleaveMode::UniformFallback,
+                                        );
+                                    } else if st_sched == nv_rs_abi::NvStatus(0x65) {
+                                        (&mut *node)
+                                            .gpu_nice
+                                            .mark_tsg_partial_unknown(client, rm_group, pol);
+                                    } else {
+                                        (&mut *node).gpu_nice.mark_tsg_needs_sync(client, rm_group);
+                                    }
+                                }
+                            }
+                            let _ = on_channel_alloc(
+                                &mut (&mut *node).gpu_nice,
+                                client,
+                                tsg_handle,
+                                handle,
+                                false,
+                            );
+                        }
+                    }
+                } else if (class & 0xff) == 0xc0 {
+                    if let Some(ch) = (&*node).classes.channels.channel(client, parent) {
+                        if ch.group != 0
+                            && !crate::ga10x::is_ga10x(ch.gpu)
+                            && !crate::gsp_bringup::has_session_for(ch.gpu)
+                        {
+                            let _ = on_channel_alloc(
+                                &mut (&mut *node).gpu_nice,
+                                client,
+                                ch.group,
+                                parent,
+                                true,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2527,9 +3592,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        crate::gsp_route::close(owner);
+        crate::gsp_route::close(&mut (*node).gpu_nice, owner);
         #[cfg(not(nv_rs_edu_guest))]
         {
+            (&*node).server.for_each_client_of_owner(owner, |client| {
+                crate::gsp_bringup::remove_client_tracking(client);
+            });
             (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner)
                 as i32
         }
@@ -2866,4 +3934,459 @@ pub extern "C" fn nv_rs_rmapi_register_fd(
         referenced: false,
     };
     node::register_fd(&caller, target_control.then_some(&target), same_file).0
+}
+
+/// C-compatible per-PID GPU priority summary row for `/proc/driver/nvidia/gpu-prio`.
+#[repr(C)]
+pub struct GpuNiceRow {
+    pub pid: u32,
+    pub uid: u32,
+    pub linux_nice: i32,
+    pub gpu_nice: i32,
+    pub timeslice_us: u64,
+    pub start_time: u64,
+    pub gr_tsgs: u16,
+    pub ce_tsgs: u16,
+    pub other_tsgs: u16,
+    pub has_override: u8,
+    pub is_desktop: u8,
+    pub class_id: u8,
+    pub interleave: u8,
+    pub gfx_preempt: u8,
+    pub compute_preempt: u8,
+    pub comm: [u8; 16],
+    pub interleave_fallback: u8,
+    pub ambiguous_pid: u8,
+    pub pad: [u8; 2],
+}
+
+/// Updates global GPU nice policy knobs (`>= 0` sets `!= 0`, `< 0` preserves existing).
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_set_policy(
+    node: *mut Node,
+    auto_nice: i32,
+    desktop_boost: i32,
+    preempt_policy: i32,
+    drain: bool,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        let mut cfg = (&*node).gpu_nice.config();
+        if auto_nice >= 0 {
+            cfg.auto_nice = auto_nice != 0;
+        }
+        if desktop_boost >= 0 {
+            cfg.desktop_boost = desktop_boost != 0;
+        }
+        if preempt_policy >= 0 {
+            cfg.preempt_policy = preempt_policy != 0;
+        }
+        (&mut *node).gpu_nice.set_config(cfg);
+        #[cfg(not(nv_rs_edu_guest))]
+        if drain {
+            drain_gpu_nice_sync(node);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = drain;
+        0
+    }
+}
+
+/// Reads global GPU nice policy knobs and active PID/TSG counts.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; non-null outputs are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_get_policy(
+    node: *mut Node,
+    auto_out: *mut u32,
+    desktop_out: *mut u32,
+    preempt_out: *mut u32,
+    pids_out: *mut u32,
+    tsgs_out: *mut u32,
+) {
+    unsafe {
+        if !valid(node) {
+            return;
+        }
+        let tbl = &(&*node).gpu_nice;
+        let cfg = tbl.config();
+        if !auto_out.is_null() {
+            ptr::write(auto_out, u32::from(cfg.auto_nice));
+        }
+        if !desktop_out.is_null() {
+            ptr::write(desktop_out, u32::from(cfg.desktop_boost));
+        }
+        if !preempt_out.is_null() {
+            ptr::write(preempt_out, u32::from(cfg.preempt_policy));
+        }
+        if !pids_out.is_null() {
+            ptr::write(pids_out, tbl.active_pid_count() as u32);
+        }
+        if !tsgs_out.is_null() {
+            ptr::write(tsgs_out, tbl.active_tsg_count() as u32);
+        }
+    }
+}
+
+/// Refreshes `interleave_fallback` flags from live runlist state before enumerating rows.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_refresh_fallbacks(node: *mut Node) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        if valid(node) {
+            sync_gpu_nice_interleave_fallbacks(&mut *node);
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = node;
+}
+
+/// Reads the `index`-th active GPU PID summary row. Returns `1` if populated, `0` at end.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_get_row(
+    node: *mut Node,
+    index: u32,
+    out: *mut GpuNiceRow,
+) -> i32 {
+    unsafe {
+        if !valid(node) || out.is_null() {
+            return 0;
+        }
+        let Some(sum) = (&*node).gpu_nice.pid_summary(index as usize) else {
+            return 0;
+        };
+        ptr::write(
+            out,
+            GpuNiceRow {
+                pid: sum.pid,
+                uid: sum.uid,
+                linux_nice: i32::from(sum.linux_nice),
+                gpu_nice: i32::from(sum.effective_nice),
+                timeslice_us: sum.policy.timeslice_us,
+                start_time: sum.start_time,
+                gr_tsgs: sum.gr_tsgs,
+                ce_tsgs: sum.ce_tsgs,
+                other_tsgs: sum.other_tsgs,
+                has_override: u8::from(sum.has_override),
+                is_desktop: u8::from(sum.is_desktop),
+                class_id: sum.policy.class as u8,
+                interleave: sum.policy.interleave as u8,
+                gfx_preempt: sum.applied_preempt.gfx as u8,
+                compute_preempt: sum.applied_preempt.compute as u8,
+                comm: sum.comm,
+                interleave_fallback: u8::from(sum.interleave_fallback),
+                ambiguous_pid: u8::from(sum.ambiguous_pid),
+                pad: [0; 2],
+            },
+        );
+        1
+    }
+}
+
+/// Returns the number of currently tracked active TSGs.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_active_count(node: *mut Node) -> u32 {
+    unsafe {
+        if !valid(node) {
+            return 0;
+        }
+        (&*node).gpu_nice.active_tsg_count() as u32
+    }
+}
+
+/// Returns `true` while any active TSG or tracked PID (including overrides) exists.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_has_tracked(node: *mut Node) -> bool {
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        let tbl = &(&*node).gpu_nice;
+        tbl.active_tsg_count() > 0 || tbl.active_pid_count() > 0
+    }
+}
+
+/// Collects up to `cap` tracked PIDs into `out_pids` and returns the count written.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; `out_pids` holds `cap` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_list_pids(
+    node: *mut Node,
+    out_pids: *mut u32,
+    cap: u32,
+) -> u32 {
+    unsafe {
+        if !valid(node) || out_pids.is_null() || cap == 0 {
+            return 0;
+        }
+        let slice = slice::from_raw_parts_mut(out_pids, cap as usize);
+        (&*node).gpu_nice.list_tracked_pids(slice) as u32
+    }
+}
+
+/// Queries tracked metadata for `pid` (verifying `live_start_time` if non-zero).
+/// Returns `1` if tracked for this process instance, `0` otherwise.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; non-null out pointers are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_query_pid(
+    node: *mut Node,
+    pid: u32,
+    live_start_time: u64,
+    uid_out: *mut u32,
+    eff_nice_out: *mut i32,
+    linux_nice_out: *mut i32,
+    has_override_out: *mut u8,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return 0;
+        }
+        (&mut *node)
+            .gpu_nice
+            .retire_if_stale_pid(pid, live_start_time);
+        let Some((uid, eff, lnice, has_ov)) =
+            (&*node).gpu_nice.query_pid_access(pid, live_start_time)
+        else {
+            return 0;
+        };
+        if !uid_out.is_null() {
+            ptr::write(uid_out, uid);
+        }
+        if !eff_nice_out.is_null() {
+            ptr::write(eff_nice_out, i32::from(eff));
+        }
+        if !linux_nice_out.is_null() {
+            ptr::write(linux_nice_out, i32::from(lnice));
+        }
+        if !has_override_out.is_null() {
+            ptr::write(has_override_out, u8::from(has_ov));
+        }
+        1
+    }
+}
+
+/// Computes the effective GPU nice a process would receive using `policy_for`,
+/// optionally ignoring any current explicit override (`ignore_override = true` for `auto` checks).
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; `comm` is readable for `comm_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_preview_nice(
+    node: *mut Node,
+    pid: u32,
+    live_start_time: u64,
+    live_nice: i32,
+    comm: *const u8,
+    comm_len: usize,
+    live_has_desktop_cap: bool,
+    ignore_override: bool,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return 0;
+        }
+        let comm_slice = if comm.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts(comm, comm_len.min(16)))
+        };
+        i32::from((&*node).gpu_nice.preview_effective_nice(
+            pid,
+            live_start_time,
+            live_nice,
+            comm_slice,
+            live_has_desktop_cap,
+            ignore_override,
+        ))
+    }
+}
+
+/// Sets or clears (`clear_override = true`) a GPU-only nice override or admin desktop-trust
+/// grant (`admin_desktop`: `< 0` preserve, `0` clear, `> 0` grant) for `pid` and syncs hardware.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; `comm` is readable for `comm_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_set_pid(
+    node: *mut Node,
+    pid: u32,
+    start_time: u64,
+    uid: u32,
+    comm: *const u8,
+    comm_len: usize,
+    has_desktop_cap: i32,
+    linux_nice: i32,
+    override_nice: i32,
+    clear_override: bool,
+    admin_desktop: i32,
+) -> i32 {
+    unsafe {
+        if !valid(node) || pid == 0 {
+            return EINVAL;
+        }
+        let comm_slice = if comm.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts(comm, comm_len.min(16)))
+        };
+        let cap_opt = (has_desktop_cap >= 0).then_some(has_desktop_cap > 0);
+        let adm_opt = (admin_desktop >= 0).then_some(admin_desktop > 0);
+        let ov = if clear_override {
+            None
+        } else {
+            let Some(n) = nv_rs_core::gpu_nice::GpuNice::new(override_nice) else {
+                return EINVAL;
+            };
+            Some(n)
+        };
+        match (&mut *node).gpu_nice.set_override_with_sample(
+            pid, start_time, uid, comm_slice, cap_opt, linux_nice, ov, adm_opt,
+        ) {
+            Ok(_) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                drain_gpu_nice_sync(node);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+}
+
+/// Syncs a tracked PID's observed Linux `task_nice` (or retires it if `!alive`) to GPU hardware.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; `comm` is readable for `comm_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_sync_pid(
+    node: *mut Node,
+    pid: u32,
+    start_time: u64,
+    uid: u32,
+    linux_nice: i32,
+    comm: *const u8,
+    comm_len: usize,
+    has_desktop_cap: i32,
+    alive: bool,
+    drain: bool,
+) -> i32 {
+    unsafe {
+        if !valid(node) || pid == 0 {
+            return EINVAL;
+        }
+        if !alive {
+            (&mut *node).gpu_nice.retire_dead_pid(pid);
+            return 0;
+        }
+        let comm_slice = if comm.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts(comm, comm_len.min(16)))
+        };
+        let cap_opt = (has_desktop_cap >= 0).then_some(has_desktop_cap > 0);
+        let changed = (&mut *node).gpu_nice.update_linux_nice_with_sample(
+            pid,
+            start_time,
+            Some(uid),
+            linux_nice,
+            comm_slice,
+            cap_opt,
+        );
+        if drain && changed > 0 {
+            #[cfg(not(nv_rs_edu_guest))]
+            drain_gpu_nice_sync(node);
+        }
+        changed as i32
+    }
+}
+
+/// Drains all pending `gpu_nice` TSG scheduling updates once with a shared per-GPU timeout filter,
+/// advancing ambiguous-preempt backoff counters only when called from the periodic worker
+/// (`tick_backoff == true`).
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_drain(node: *mut Node, tick_backoff: bool) {
+    unsafe {
+        if !valid(node) {
+            return;
+        }
+        if tick_backoff {
+            (&mut *node).gpu_nice.tick_preempt_backoffs();
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        drain_gpu_nice_sync(node);
+    }
+}
+
+/// Adds (`add = true`) or removes (`add = false`) a custom desktop/compositor comm name.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; `name` is readable for `name_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_desktop_comm(
+    node: *mut Node,
+    add: bool,
+    name: *const u8,
+    name_len: usize,
+) -> i32 {
+    unsafe {
+        if !valid(node) || name.is_null() || name_len == 0 {
+            return EINVAL;
+        }
+        let bytes = slice::from_raw_parts(name, name_len.min(32));
+        let ok = if add {
+            (&mut *node).gpu_nice.add_desktop_comm(bytes)
+        } else {
+            (&mut *node).gpu_nice.del_desktop_comm(bytes)
+        };
+        if !ok {
+            return EINVAL;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        drain_gpu_nice_sync(node);
+        0
+    }
+}
+
+/// Copies the comma-separated custom desktop comms list into `out` (NUL-terminated if `cap > 0`).
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`; `out` is writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_copy_custom_comms(
+    node: *mut Node,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    unsafe {
+        if !valid(node) || out.is_null() || cap == 0 {
+            return 0;
+        }
+        let dst = slice::from_raw_parts_mut(out, cap - 1);
+        let n = (&*node).gpu_nice.copy_custom_desktop_comms(dst);
+        ptr::write(out.add(n), 0);
+        n
+    }
 }

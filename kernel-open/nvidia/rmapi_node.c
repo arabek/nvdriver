@@ -6,6 +6,8 @@
 #include <linux/capability.h>
 #include <linux/cdev.h>
 #include <linux/cpumask.h>
+#include <linux/cred.h>
+#include <linux/ctype.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/fdtable.h>
@@ -20,10 +22,17 @@
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/pci.h>
+#include <linux/pid.h>
+#include <linux/pid_namespace.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/topology.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
@@ -107,6 +116,51 @@ extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, 
                                        void *os_device_ptr);
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 
+struct nv_rs_gpu_nice_row {
+    u32 pid;
+    u32 uid;
+    s32 linux_nice;
+    s32 gpu_nice;
+    u64 timeslice_us;
+    u64 start_time;
+    u16 gr_tsgs;
+    u16 ce_tsgs;
+    u16 other_tsgs;
+    u8 has_override;
+    u8 is_desktop;
+    u8 class_id;
+    u8 interleave;
+    u8 gfx_preempt;
+    u8 compute_preempt;
+    char comm[16];
+    u8 interleave_fallback;
+    u8 ambiguous_pid;
+    u8 pad[2];
+};
+extern int nv_rs_gpu_nice_set_policy(void *node, int auto_nice, int desktop_boost,
+                                     int preempt_policy, bool drain);
+extern void nv_rs_gpu_nice_get_policy(void *node, u32 *auto_out, u32 *desktop_out, u32 *preempt_out,
+                                      u32 *pids_out, u32 *tsgs_out);
+extern void nv_rs_gpu_nice_refresh_fallbacks(void *node);
+extern int nv_rs_gpu_nice_get_row(void *node, u32 index, struct nv_rs_gpu_nice_row *out);
+extern u32 nv_rs_gpu_nice_active_count(void *node);
+extern bool nv_rs_gpu_nice_has_tracked(void *node);
+extern u32 nv_rs_gpu_nice_list_pids(void *node, u32 *out_pids, u32 cap);
+extern int nv_rs_gpu_nice_query_pid(void *node, u32 pid, u64 live_start_time, u32 *uid_out,
+                                    s32 *eff_nice_out, s32 *linux_nice_out, u8 *has_override_out);
+extern s32 nv_rs_gpu_nice_preview_nice(void *node, u32 pid, u64 live_start_time, s32 live_nice,
+                                       const u8 *comm, size_t comm_len,
+                                       bool live_has_desktop_cap, bool ignore_override);
+extern int nv_rs_gpu_nice_set_pid(void *node, u32 pid, u64 start_time, u32 uid, const u8 *comm,
+                                  size_t comm_len, int has_desktop_cap, s32 linux_nice,
+                                  s32 override_nice, bool clear_override, int admin_desktop);
+extern int nv_rs_gpu_nice_sync_pid(void *node, u32 pid, u64 start_time, u32 uid, s32 linux_nice,
+                                   const u8 *comm, size_t comm_len, int has_desktop_cap,
+                                   bool alive, bool drain);
+extern void nv_rs_gpu_nice_drain(void *node, bool tick_backoff);
+extern int nv_rs_gpu_nice_desktop_comm(void *node, bool add, const u8 *name, size_t name_len);
+extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
+
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
@@ -143,6 +197,224 @@ void nv_rs_version_unlock(void)
     mutex_unlock(&nv_rs_version_lock_mtx);
 }
 static void *nv_rs_rmapi_state;
+static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
+static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
+static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
+
+static int gpu_nice_auto = 1;
+static int gpu_desktop_boost = 1;
+
+static void nv_rs_gpu_nice_apply_params_locked(bool drain)
+{
+    if (!nv_rs_rmapi_state)
+        return;
+    (void)nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state,
+                                    READ_ONCE(gpu_nice_auto) ? 1 : 0,
+                                    READ_ONCE(gpu_desktop_boost) ? 1 : 0,
+                                    -1,
+                                    drain);
+}
+
+static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
+{
+    unsigned long flags;
+
+    if (!has_tracked)
+        return;
+    spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
+    if (!atomic_read(&nv_rs_gpu_nice_stopping))
+        schedule_delayed_work(&nv_rs_gpu_nice_work, msecs_to_jiffies(250));
+    spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
+}
+
+static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *kp)
+{
+    int v = 0;
+    int rc = kstrtoint(val, 0, &v);
+
+    if (rc)
+        return rc;
+    if (v != 0 && v != 1)
+        return -EINVAL;
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
+        bool has_tracked = false;
+        if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+            return -ERESTARTSYS;
+        WRITE_ONCE(*(int *)kp->arg, v);
+        if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
+            nv_rs_gpu_nice_apply_params_locked(true);
+            has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        }
+        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_gpu_nice_schedule_if_active(has_tracked);
+    } else {
+        WRITE_ONCE(*(int *)kp->arg, v);
+    }
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_gpu_nice_param_ops = {
+    .set = nv_rs_gpu_nice_param_set,
+    .get = param_get_int,
+};
+
+module_param_cb(gpu_nice_auto, &nv_rs_gpu_nice_param_ops, &gpu_nice_auto, 0644);
+MODULE_PARM_DESC(gpu_nice_auto,
+                 "Automatically map Linux process nice (-20..+19) to GPU TSG priority (1=on, 0=off)");
+
+module_param_cb(gpu_desktop_boost, &nv_rs_gpu_nice_param_ops, &gpu_desktop_boost, 0644);
+MODULE_PARM_DESC(gpu_desktop_boost,
+                 "Protect interactive desktop/compositor GPU workloads with HIGH interleave (1=on, 0=off)");
+
+/* Caller holds rcu_read_lock(). Returns a live thread in `leader`'s thread group,
+ * or NULL when the entire thread group has exited (including unreaped zombies). */
+static struct task_struct *nv_rs_live_tg_thread(struct task_struct *leader)
+{
+    struct signal_struct *sig;
+    struct task_struct *t;
+
+    if (!leader || !pid_alive(leader))
+        return NULL;
+    if (!READ_ONCE(leader->exit_state))
+        return leader;
+    sig = READ_ONCE(leader->signal);
+    if (!sig)
+        return NULL;
+    __for_each_thread(sig, t) {
+        if (!READ_ONCE(t->exit_state))
+            return t;
+    }
+    return NULL;
+}
+
+/* Caller holds rcu_read_lock(). Resolves TGID-instance start time from `leader` and
+ * derives live task metadata (nice, uid, euid, desktop capability, comm) from the same
+ * `nv_rs_live_tg_thread(leader)` selector used by polling and ioctl paths. */
+static bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader,
+                                     u64 *start_time_out,
+                                     s32 *nice_out,
+                                     u32 *uid_out,
+                                     u32 *euid_out,
+                                     u8 *comm_out,
+                                     size_t comm_len,
+                                     bool *trusted_cap_out)
+{
+    struct task_struct *live = nv_rs_live_tg_thread(leader);
+    const struct cred *cred;
+
+    if (!live)
+        return false;
+    cred = __task_cred(live);
+    if (start_time_out)
+        *start_time_out = leader->start_boottime;
+    if (nice_out)
+        *nice_out = task_nice(live);
+    if (uid_out)
+        *uid_out = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
+    if (euid_out)
+        *euid_out = cred ? from_kuid_munged(&init_user_ns, cred->euid) : (u32)-1;
+    if (trusted_cap_out) {
+        *trusted_cap_out = cred && cred->user_ns == &init_user_ns &&
+            (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
+             cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
+    }
+    if (comm_out && comm_len) {
+        size_t n = min_t(size_t, comm_len - 1, TASK_COMM_LEN - 1);
+        task_lock(live);
+        memcpy(comm_out, live->comm, n);
+        task_unlock(live);
+        comm_out[n] = '\0';
+    }
+    return true;
+}
+
+static struct task_struct *nv_rs_current_tg_leader_rcu(void)
+{
+    struct task_struct *leader = READ_ONCE(current->group_leader);
+    return leader ? leader : current;
+}
+
+static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 *uid_out,
+                          u32 *euid_out, u8 *comm_out, size_t comm_len, bool *trusted_cap_out)
+{
+    struct pid *p;
+    struct task_struct *leader;
+    int rc = -ESRCH;
+
+    if (!init_pid)
+        return -EINVAL;
+    rcu_read_lock();
+    p = find_pid_ns((pid_t)init_pid, &init_pid_ns);
+    leader = p ? pid_task(p, PIDTYPE_TGID) : NULL;
+    if (nv_rs_sample_tg_meta_rcu(leader, start_time_out, nice_out, uid_out, euid_out,
+                                 comm_out, comm_len, trusted_cap_out))
+        rc = 0;
+    rcu_read_unlock();
+    return rc;
+}
+
+static void nv_rs_gpu_nice_reap_dead_locked(void)
+{
+    u32 pids[64];
+    u32 count, i;
+
+    if (!nv_rs_rmapi_state)
+        return;
+    count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
+    for (i = 0; i < count; i++) {
+        u64 st = 0;
+        if (nv_rs_pid_info(pids[i], &st, NULL, NULL, NULL, NULL, 0, NULL) != 0) {
+            (void)nv_rs_gpu_nice_sync_pid(nv_rs_rmapi_state, pids[i], 0, 0, 0, NULL, 0,
+                                          -1, false, false);
+        } else {
+            (void)nv_rs_gpu_nice_query_pid(nv_rs_rmapi_state, pids[i], st, NULL, NULL, NULL,
+                                           NULL);
+        }
+    }
+}
+
+static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
+{
+    u32 pids[64];
+    u32 count, i;
+
+    if (!nv_rs_rmapi_state)
+        return;
+    nv_rs_gpu_nice_apply_params_locked(false);
+    count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
+    for (i = 0; i < count; i++) {
+        u64 start_time = 0;
+        s32 lnice = 0;
+        u32 uid = 0;
+        bool trusted_cap = false;
+        u8 comm[16] = { 0 };
+        int rc = nv_rs_pid_info(pids[i], &start_time, &lnice, &uid, NULL, comm, sizeof(comm),
+                                &trusted_cap);
+        (void)nv_rs_gpu_nice_sync_pid(nv_rs_rmapi_state, pids[i], start_time, uid, lnice,
+                                      (rc == 0) ? comm : NULL,
+                                      (rc == 0) ? strnlen((const char *)comm, sizeof(comm)) : 0,
+                                      (rc == 0) ? (trusted_cap ? 1 : 0) : -1,
+                                      rc == 0, false);
+    }
+    nv_rs_gpu_nice_drain(nv_rs_rmapi_state, tick_backoff);
+}
+
+static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
+{
+    bool has_tracked = false;
+    (void)work;
+
+    if (atomic_read(&nv_rs_gpu_nice_stopping))
+        return;
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
+        nv_rs_gpu_nice_sync_all_locked(true);
+        has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_gpu_nice_schedule_if_active(has_tracked);
+}
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_RM_GET_EVENT_DATA 0x52
 #define NV_RS_ESC_REGISTER_FD 0xc9
@@ -607,6 +879,455 @@ static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
     return 0;
 }
 
+static const char *nv_rs_gpu_prio_class_name(u8 cls)
+{
+    switch (cls) {
+    case 0: return "rt";
+    case 1: return "desktop";
+    case 2: return "normal";
+    case 3: return "bg";
+    case 4: return "idle";
+    default: return "unknown";
+    }
+}
+
+static const char *nv_rs_gpu_prio_interleave_name(u8 lvl, u8 fallback)
+{
+    if (fallback) {
+        switch (lvl) {
+        case 0: return "LOW/unif";
+        case 1: return "MED/unif";
+        case 2: return "HIGH/unif";
+        default: return "?/unif";
+        }
+    }
+    switch (lvl) {
+    case 0: return "LOW";
+    case 1: return "MED";
+    case 2: return "HIGH";
+    default: return "?";
+    }
+}
+
+static const char *nv_rs_gpu_prio_preempt_name(u8 gfx, u8 compute)
+{
+    if (gfx == 0 && compute == 0)
+        return "WFI";
+    if (gfx != 0 && compute == 2)
+        return "GFXP/CILP";
+    if (gfx != 0 && compute == 1)
+        return "GFXP/CTA";
+    if (gfx != 0)
+        return "GFXP/WFI";
+    if (compute == 2)
+        return "WFI/CILP";
+    return "WFI/CTA";
+}
+
+static void nv_rs_escape_comm(const u8 *src, size_t src_len, char *dst, size_t dst_cap)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t i = 0, pos = 0;
+
+    if (!dst || !dst_cap)
+        return;
+    while (i < src_len && src[i] != '\0') {
+        u8 c = src[i++];
+        if (c == '\\') {
+            if (pos + 2 >= dst_cap)
+                break;
+            dst[pos++] = '\\';
+            dst[pos++] = '\\';
+        } else if (c <= 0x20 || c >= 0x7f) {
+            if (pos + 4 >= dst_cap)
+                break;
+            dst[pos++] = '\\';
+            dst[pos++] = 'x';
+            dst[pos++] = hex[(c >> 4) & 0xf];
+            dst[pos++] = hex[c & 0xf];
+        } else {
+            if (pos + 1 >= dst_cap)
+                break;
+            dst[pos++] = (char)c;
+        }
+    }
+    dst[pos] = '\0';
+}
+
+static int nv_rs_proc_gpu_prio_show(struct seq_file *m, void *v)
+{
+    u32 auto_on = 1, desktop_on = 1, preempt_on = 1, pids = 0, tsgs = 0;
+    char custom_comms[280];
+    struct nv_rs_gpu_nice_row row;
+    u32 idx = 0;
+    bool in_init_ns;
+    (void)v;
+
+    if (!nv_rs_rmapi_state) {
+        seq_puts(m, "# unavailable\n");
+        return 0;
+    }
+
+    BUILD_BUG_ON(sizeof(struct nv_rs_gpu_nice_row) != 64);
+    memset(custom_comms, 0, sizeof(custom_comms));
+    in_init_ns = (task_active_pid_ns(current) == &init_pid_ns);
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_gpu_nice_refresh_fallbacks(nv_rs_rmapi_state);
+    nv_rs_gpu_nice_get_policy(nv_rs_rmapi_state, &auto_on, &desktop_on, &preempt_on, &pids, &tsgs);
+    (void)nv_rs_gpu_nice_copy_custom_comms(nv_rs_rmapi_state, (u8 *)custom_comms, sizeof(custom_comms));
+    seq_printf(m, "# policy: auto=%u desktop_boost=%u preempt=%u tracked_pids=%u active_tsgs=%u\n",
+               auto_on, desktop_on, preempt_on, pids, tsgs);
+    seq_printf(m, "# desktop_comms: builtin=kwin_wayland,kwin_x11,gnome-shell,mutter,Hyprland,sway,Xorg,Xwayland,gamescope,weston,niri,river,labwc,wayfire,picom,compiz,cage,cosmic-comp%s%s\n",
+               custom_comms[0] ? " custom=" : "",
+               custom_comms[0] ? custom_comms : "");
+    seq_puts(m, "PID     UID     COMM             LINUX_NICE GPU_NICE OVERRIDE CLASS    INTERLEAVE TIMESLICE_US TSGS_GR TSGS_CE TSGS_OTH PREEMPT    DESKTOP\n");
+    while (nv_rs_gpu_nice_get_row(nv_rs_rmapi_state, idx, &row) == 1) {
+        char comm_esc[64];
+        char pid_col[16];
+        u32 disp_pid = row.pid;
+        bool has_live = false;
+
+        if (!in_init_ns || row.start_time != 0 || row.ambiguous_pid) {
+            struct pid *p;
+            struct task_struct *leader = NULL;
+            pid_t vnr = 0;
+            bool reused = false;
+            rcu_read_lock();
+            p = find_pid_ns((pid_t)row.pid, &init_pid_ns);
+            if (p) {
+                leader = pid_task(p, PIDTYPE_TGID);
+                if (leader) {
+                    if (row.start_time != 0 && leader->start_boottime != row.start_time) {
+                        reused = true;
+                    } else {
+                        has_live = nv_rs_live_tg_thread(leader) != NULL;
+                        if (!in_init_ns)
+                            vnr = pid_vnr(p);
+                    }
+                } else {
+                    struct task_struct *tid_task = pid_task(p, PIDTYPE_PID);
+                    if (tid_task && !READ_ONCE(tid_task->exit_state))
+                        reused = true;
+                }
+            }
+            rcu_read_unlock();
+            if (reused || (!in_init_ns && vnr <= 0)) {
+                idx++;
+                continue;
+            }
+            if (!in_init_ns)
+                disp_pid = (u32)vnr;
+        }
+        if (row.ambiguous_pid && !has_live)
+            snprintf(pid_col, sizeof(pid_col), "retired");
+        else
+            snprintf(pid_col, sizeof(pid_col), "%u", disp_pid);
+        nv_rs_escape_comm((const u8 *)row.comm, sizeof(row.comm), comm_esc, sizeof(comm_esc));
+        seq_printf(m, "%-7s %-7u %-16s %-10d %-8d %-8s %-8s %-10s %-12llu %-7u %-7u %-7u %-10s %s\n",
+                   pid_col,
+                   row.uid,
+                   comm_esc[0] ? comm_esc : "?",
+                   row.linux_nice,
+                   row.gpu_nice,
+                   row.has_override ? "override" : "auto",
+                   nv_rs_gpu_prio_class_name(row.class_id),
+                   nv_rs_gpu_prio_interleave_name(row.interleave, row.interleave_fallback),
+                   (unsigned long long)row.timeslice_us,
+                   row.gr_tsgs,
+                   row.ce_tsgs,
+                   row.other_tsgs,
+                   nv_rs_gpu_prio_preempt_name(row.gfx_preempt, row.compute_preempt),
+                   row.is_desktop ? "yes" : "no");
+        idx++;
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return 0;
+}
+
+static int nv_rs_proc_gpu_prio_open(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    return single_open(file, nv_rs_proc_gpu_prio_show, NULL);
+}
+
+static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *ubuf,
+                                         size_t count, loff_t *ppos)
+{
+    char buf[256];
+    char *p, *cmd, *arg1, *arg2;
+    size_t len;
+    int rc = 0;
+    bool has_active = false;
+    (void)file;
+    (void)ppos;
+
+    if (!nv_rs_rmapi_state)
+        return -ENODEV;
+    if (count == 0)
+        return 0;
+    if (count >= sizeof(buf))
+        return -EINVAL;
+    if (copy_from_user(buf, ubuf, count))
+        return -EFAULT;
+    if (memchr(buf, '\0', count) != NULL)
+        return -EINVAL;
+    buf[count] = '\0';
+    len = count;
+    while (len > 0 && isspace((unsigned char)buf[len - 1]))
+        buf[--len] = '\0';
+    p = skip_spaces(buf);
+    if (*p == '\0' || *p == '#')
+        return (ssize_t)count;
+
+    cmd = strsep(&p, " \t");
+    if (!cmd)
+        return -EINVAL;
+
+    if (strcmp(cmd, "pid") == 0) {
+        u32 vpid = 0;
+        u32 init_pid = 0;
+        u64 live_start_time = 0;
+        bool clear_ov = false;
+        int admin_desktop = -1;
+        s32 val = 0;
+        s32 live_nice = 0;
+        u32 live_uid = 0;
+        u32 live_euid = 0;
+        bool live_cap = false;
+        u8 live_comm[16] = { 0 };
+        int live_rc = -ESRCH;
+        bool in_init_ns;
+        struct pid *p_vpid;
+        struct task_struct *task;
+        u32 tracked_uid = 0;
+        s32 cur_eff = 0, cur_lnice = 0;
+        u8 has_ov = 0;
+        int tracked;
+        u32 target_uid, caller_uid;
+        bool has_cap;
+
+        arg1 = p ? strsep(&p, " \t") : NULL;
+        arg2 = p ? strsep(&p, " \t") : NULL;
+        if (!arg1 || !arg2 || *arg1 == '\0' || *arg2 == '\0' ||
+            (p && *skip_spaces(p) != '\0'))
+            return -EINVAL;
+        if (kstrtou32(arg1, 10, &vpid) || vpid == 0)
+            return -EINVAL;
+        if (strcmp(arg2, "auto") == 0) {
+            clear_ov = true;
+            admin_desktop = 0;
+        } else if (strcmp(arg2, "desktop") == 0) {
+            clear_ov = true;
+            admin_desktop = 1;
+        } else {
+            if (kstrtos32(arg2, 10, &val) || val < -20 || val > 19)
+                return -EINVAL;
+        }
+
+        rcu_read_lock();
+        in_init_ns = (task_active_pid_ns(current) == &init_pid_ns);
+        p_vpid = find_vpid((pid_t)vpid);
+        task = p_vpid ? pid_task(p_vpid, PIDTYPE_TGID) : NULL;
+        if (task) {
+            if (nv_rs_sample_tg_meta_rcu(task, &live_start_time, &live_nice, &live_uid,
+                                         &live_euid, live_comm, sizeof(live_comm), &live_cap)) {
+                init_pid = (u32)task_tgid_nr(task);
+                live_rc = 0;
+            }
+        } else if (p_vpid) {
+            task = pid_task(p_vpid, PIDTYPE_PID);
+            if (task && !READ_ONCE(task->exit_state)) {
+                struct task_struct *leader = READ_ONCE(task->group_leader);
+                const struct cred *cred = __task_cred(task);
+                size_t n;
+                if (!leader || !pid_alive(leader))
+                    leader = task;
+                init_pid = (u32)task_tgid_nr(leader);
+                live_start_time = leader->start_boottime;
+                live_nice = task_nice(task);
+                live_uid = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
+                live_euid = cred ? from_kuid_munged(&init_user_ns, cred->euid) : (u32)-1;
+                live_cap = cred && cred->user_ns == &init_user_ns &&
+                    (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
+                     cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
+                n = min_t(size_t, sizeof(live_comm) - 1, TASK_COMM_LEN - 1);
+                task_lock(task);
+                memcpy(live_comm, task->comm, n);
+                task_unlock(task);
+                live_comm[n] = '\0';
+                live_rc = 0;
+            }
+        }
+        rcu_read_unlock();
+
+        if (live_rc != 0) {
+            if (!in_init_ns)
+                return -ESRCH;
+            init_pid = vpid;
+        }
+
+        caller_uid = from_kuid_munged(&init_user_ns, current_euid());
+        has_cap = capable(CAP_SYS_NICE) || capable(CAP_SYS_ADMIN);
+        if (admin_desktop == 1 && !has_cap)
+            return -EPERM;
+
+        if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+            return -ERESTARTSYS;
+        {
+            u64 re_start_time = 0;
+            s32 re_nice = 0;
+            u32 re_uid = 0;
+            u32 re_euid = 0;
+            bool re_cap = false;
+            u8 re_comm[16] = { 0 };
+            int re_rc = nv_rs_pid_info(init_pid, &re_start_time, &re_nice, &re_uid, &re_euid,
+                                       re_comm, sizeof(re_comm), &re_cap);
+            if (live_rc == 0) {
+                if (re_rc != 0 || re_start_time != live_start_time) {
+                    mutex_unlock(&nv_rs_rmapi_lock);
+                    return -ESRCH;
+                }
+                if (re_uid != live_uid || re_euid != live_euid) {
+                    mutex_unlock(&nv_rs_rmapi_lock);
+                    return -EPERM;
+                }
+                live_nice = re_nice;
+                live_cap = re_cap;
+                memcpy(live_comm, re_comm, sizeof(live_comm));
+            } else if (re_rc == 0) {
+                /* PID was recycled while waiting for the lock; reject stale override. */
+                mutex_unlock(&nv_rs_rmapi_lock);
+                return -ESRCH;
+            }
+        }
+        nv_rs_gpu_nice_apply_params_locked(false);
+        tracked = nv_rs_gpu_nice_query_pid(nv_rs_rmapi_state, init_pid, live_start_time,
+                                           &tracked_uid, &cur_eff, &cur_lnice, &has_ov);
+        if (live_rc != 0 && !tracked) {
+            mutex_unlock(&nv_rs_rmapi_lock);
+            return -ESRCH;
+        }
+        target_uid = (live_rc == 0) ? live_uid : tracked_uid;
+        {
+            const u8 *comm_ptr = (live_rc == 0) ? live_comm : NULL;
+            size_t comm_n = (live_rc == 0) ? strnlen((const char *)live_comm, sizeof(live_comm)) : 0;
+            int cap_arg = (live_rc == 0) ? (live_cap ? 1 : 0) : -1;
+            if (!has_cap) {
+                s32 cur_eff_pol = nv_rs_gpu_nice_preview_nice(nv_rs_rmapi_state, init_pid,
+                                                              live_start_time,
+                                                              (live_rc == 0) ? live_nice : cur_lnice,
+                                                              comm_ptr, comm_n, live_cap, false);
+                if (caller_uid != target_uid && (live_rc != 0 || caller_uid != live_euid)) {
+                    mutex_unlock(&nv_rs_rmapi_lock);
+                    return -EPERM;
+                }
+                if (!clear_ov) {
+                    if (val < cur_eff_pol) {
+                        mutex_unlock(&nv_rs_rmapi_lock);
+                        return -EACCES;
+                    }
+                } else if (tracked) {
+                    s32 after_eff = nv_rs_gpu_nice_preview_nice(nv_rs_rmapi_state, init_pid,
+                                                                live_start_time,
+                                                                (live_rc == 0) ? live_nice : cur_lnice,
+                                                                comm_ptr, comm_n, live_cap, true);
+                    if (after_eff < cur_eff_pol) {
+                        mutex_unlock(&nv_rs_rmapi_lock);
+                        return -EACCES;
+                    }
+                }
+            }
+            rc = nv_rs_gpu_nice_set_pid(nv_rs_rmapi_state, init_pid, live_start_time, target_uid,
+                                        comm_ptr, comm_n, cap_arg,
+                                        (live_rc == 0) ? live_nice : cur_lnice,
+                                        val, clear_ov, admin_desktop);
+            if (rc == -ENOMEM) {
+                nv_rs_gpu_nice_reap_dead_locked();
+                rc = nv_rs_gpu_nice_set_pid(nv_rs_rmapi_state, init_pid, live_start_time, target_uid,
+                                            comm_ptr, comm_n, cap_arg,
+                                            (live_rc == 0) ? live_nice : cur_lnice,
+                                            val, clear_ov, admin_desktop);
+            }
+        }
+        has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_gpu_nice_schedule_if_active(has_active);
+        return rc ? rc : (ssize_t)count;
+    }
+
+    if (!capable(CAP_SYS_NICE) && !capable(CAP_SYS_ADMIN))
+        return -EPERM;
+
+    if (strcmp(cmd, "auto") == 0 || strcmp(cmd, "desktop_boost") == 0 ||
+        strcmp(cmd, "preempt") == 0) {
+        u32 v = 0;
+        arg1 = p ? strsep(&p, " \t") : NULL;
+        if (!arg1 || *arg1 == '\0' || (p && *skip_spaces(p) != '\0') ||
+            kstrtou32(arg1, 10, &v) || v > 1)
+            return -EINVAL;
+        if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+            return -ERESTARTSYS;
+        if (strcmp(cmd, "auto") == 0) {
+            WRITE_ONCE(gpu_nice_auto, (int)v);
+            rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, (int)v, -1, -1, true);
+        } else if (strcmp(cmd, "desktop_boost") == 0) {
+            WRITE_ONCE(gpu_desktop_boost, (int)v);
+            rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, (int)v, -1, true);
+        } else {
+            rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, -1, (int)v, true);
+        }
+        has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_gpu_nice_schedule_if_active(has_active);
+        return rc ? rc : (ssize_t)count;
+    }
+
+    if (strcmp(cmd, "desktop_comm") == 0) {
+        bool add;
+        arg1 = p ? strsep(&p, " \t") : NULL;
+        arg2 = p ? strsep(&p, " \t") : NULL;
+        if (!arg1 || !arg2 || *arg2 == '\0' || (p && *skip_spaces(p) != '\0'))
+            return -EINVAL;
+        if (strcmp(arg1, "add") == 0)
+            add = true;
+        else if (strcmp(arg1, "del") == 0)
+            add = false;
+        else
+            return -EINVAL;
+        if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+            return -ERESTARTSYS;
+        rc = nv_rs_gpu_nice_desktop_comm(nv_rs_rmapi_state, add,
+                                         (const u8 *)arg2, strlen(arg2));
+        has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_gpu_nice_schedule_if_active(has_active);
+        return rc ? rc : (ssize_t)count;
+    }
+
+    if (strcmp(cmd, "sync") == 0) {
+        if (p && *skip_spaces(p) != '\0')
+            return -EINVAL;
+        if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+            return -ERESTARTSYS;
+        nv_rs_gpu_nice_sync_all_locked(false);
+        has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_gpu_nice_schedule_if_active(has_active);
+        return (ssize_t)count;
+    }
+
+    return -EINVAL;
+}
+
+static const struct proc_ops nv_rs_proc_gpu_prio_ops = {
+    .proc_open    = nv_rs_proc_gpu_prio_open,
+    .proc_read    = seq_read,
+    .proc_write   = nv_rs_proc_gpu_prio_write,
+    .proc_lseek   = seq_lseek,
+    .proc_release = single_release,
+};
+
 static void nv_rs_proc_init(void)
 {
     struct path existing;
@@ -622,6 +1343,7 @@ static void nv_rs_proc_init(void)
         return;
     proc_create_single("params", 0444, nv_rs_proc_nvidia, nv_rs_proc_params_show);
     proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
+    proc_create("gpu-prio", 0666, nv_rs_proc_nvidia, &nv_rs_proc_gpu_prio_ops);
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
     if (kern_path("/proc/driver/nvidia-caps", LOOKUP_FOLLOW, &existing) == 0) {
         path_put(&existing);
@@ -1399,6 +2121,96 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     return status;
 }
 
+/* Returns the init-namespace TGID (stable across PID namespaces) for TSG nice tracking. */
+u32 nv_rs_current_tgid(void);
+u32 nv_rs_current_tgid(void)
+{
+    return (u32)task_tgid_nr(current);
+}
+
+/* Returns the group leader's monotonic boot start time for PID-reuse detection. */
+u64 nv_rs_current_start_time(void);
+u64 nv_rs_current_start_time(void)
+{
+    u64 start_time = 0;
+
+    rcu_read_lock();
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), &start_time, NULL, NULL,
+                                  NULL, NULL, 0, NULL))
+        start_time = nv_rs_current_tg_leader_rcu()->start_boottime;
+    rcu_read_unlock();
+    return start_time;
+}
+
+bool nv_rs_os_capable_nice(void);
+bool nv_rs_os_capable_nice(void)
+{
+    return capable(CAP_SYS_NICE);
+}
+
+bool nv_rs_current_has_desktop_cap(void);
+bool nv_rs_current_has_desktop_cap(void)
+{
+    bool has_cap = false;
+
+    rcu_read_lock();
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, NULL, NULL,
+                                  NULL, 0, &has_cap)) {
+        const struct cred *cred = __task_cred(current);
+        has_cap = cred && cred->user_ns == &init_user_ns &&
+                  (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
+                   cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
+    }
+    rcu_read_unlock();
+    return has_cap;
+}
+
+int nv_rs_current_nice(void);
+int nv_rs_current_nice(void)
+{
+    s32 nice = 0;
+
+    rcu_read_lock();
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, &nice, NULL, NULL,
+                                  NULL, 0, NULL))
+        nice = task_nice(current);
+    rcu_read_unlock();
+    return (int)nice;
+}
+
+u32 nv_rs_current_uid(void);
+u32 nv_rs_current_uid(void)
+{
+    u32 uid = (u32)-1;
+
+    rcu_read_lock();
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, &uid, NULL,
+                                  NULL, 0, NULL)) {
+        const struct cred *cred = __task_cred(current);
+        uid = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
+    }
+    rcu_read_unlock();
+    return uid;
+}
+
+void nv_rs_current_comm(u8 *out, size_t len);
+void nv_rs_current_comm(u8 *out, size_t len)
+{
+    if (!out || !len)
+        return;
+    memset(out, 0, len);
+    rcu_read_lock();
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, NULL, NULL,
+                                  out, len, NULL)) {
+        size_t n = min_t(size_t, len - 1, TASK_COMM_LEN - 1);
+        task_lock(current);
+        memcpy(out, current->comm, n);
+        task_unlock(current);
+        out[n] = '\0';
+    }
+    rcu_read_unlock();
+}
+
 /* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
  * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
  * mapping, which these nodes do not have. Counted, nothing else. */
@@ -1821,11 +2633,18 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 admin = true;
         }
     }
+    if (request.command == 0x2a || request.command == 0x2b)
+        nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count);
-    mutex_unlock(&nv_rs_rmapi_lock);
+    {
+        bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
+                             nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
+    }
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
                             request.command, request.size, result);
@@ -2499,6 +3318,17 @@ int nv_rs_rmapi_node_init(void)
         return result;
     }
     {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
+        atomic_set(&nv_rs_gpu_nice_stopping, 0);
+        spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
+    }
+    (void)nv_rs_gpu_nice_set_policy(state,
+                                    gpu_nice_auto ? 1 : 0,
+                                    gpu_desktop_boost ? 1 : 0,
+                                    1,
+                                    false);
+    {
         /* The chipset input of the host capabilities: the first host bridge the PCI core
          * lists (configuration ids only; nothing of a GPU is touched). */
         struct pci_dev *bridge = pci_get_class(PCI_CLASS_BRIDGE_HOST << 8, NULL);
@@ -2534,6 +3364,12 @@ void nv_rs_rmapi_node_exit(void)
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
 #endif
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
+        atomic_set(&nv_rs_gpu_nice_stopping, 1);
+        spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
+    }
     /* Deregistration waits for no one: open files pin the module, so none exist here. The
      * PCI driver removes its GPUs' device nodes before this runs; a node that is still
      * live is removed here. */
@@ -2552,7 +3388,9 @@ void nv_rs_rmapi_node_exit(void)
         }
     }
     nv_rs_proc_exit();
+    cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     misc_deregister(&nv_rs_rmapi_device);
+    cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     /* Every file is released by now, and with it every client and its memory objects: the
      * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */
     {
