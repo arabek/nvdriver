@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 
 class FirstOpenVerdict(unittest.TestCase):
-    def exercise(self, runtime=False, open_errno=None, restore_error=False, inventory=True):
+    def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True):
         # No real child process, device open, sysfs access or file write is allowed.
         state = {'loaded': False, 'logs': 0, 'calls': [], 'report': None}
         node = Path('/dev/nvidia-rs-0000:ee:00.0')
@@ -33,6 +33,8 @@ class FirstOpenVerdict(unittest.TestCase):
                 return 'fixture stock version'
             if str(path) == '/sys/module/nvidia_rs/parameters/runtime_engines':
                 return 'Y\n' if runtime else 'N\n'
+            if str(path) == '/sys/module/nvidia_rs/parameters/bringup':
+                return f'{bringup}\n'
             raise AssertionError(f'unexpected read: {path}')
         def read_bytes(path):
             self.assertEqual(path, ROOT / 'kernel-open/nvidia_rs.ko')
@@ -76,6 +78,8 @@ class FirstOpenVerdict(unittest.TestCase):
                 raise OSError(open_errno, 'fixture error')
             return 12345
         argv = [str(SCRIPT), '--pci', '0000:ee:00.0', '--confirm', '0000:ee:00.0', '--label', 'fixture']
+        if bringup:
+            argv += ['--bringup', str(bringup)]
         if runtime:
             argv += ['--module-param', 'runtime_engines=1']
         with contextlib.ExitStack() as stack:
@@ -106,6 +110,13 @@ class FirstOpenVerdict(unittest.TestCase):
     def test_diagnostic_mode_still_expects_refusal(self):
         self.assertTrue(self.exercise(open_errno=errno.EOPNOTSUPP)['passed'])
         self.assertFalse(self.exercise()['passed'])
+
+    def test_positive_bringup_overrides_runtime_engines_to_expect_refusal(self):
+        ok_rep = self.exercise(runtime=True, bringup=1, open_errno=errno.EOPNOTSUPP)
+        self.assertTrue(ok_rep['passed'])
+        self.assertTrue(ok_rep['runtime_engines'])
+        self.assertFalse(ok_rep['effective_runtime_engines'])
+        self.assertFalse(self.exercise(runtime=True, bringup=1)['passed'])
 
     def test_other_errors_restore_and_fail(self):
         for runtime in (False, True):
