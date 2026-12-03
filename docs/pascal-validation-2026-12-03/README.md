@@ -135,3 +135,25 @@ relative to the contributor's exact PR #358 tree.
 
 Both PCI functions were returned to NVIDIA 580.178.04 after the hardware
 runs. CUDA context creation and model inference on nvdriver remain open.
+
+## PR #382 review follow-up
+
+The live driver source changes separate USERD remap from runtime revocation,
+retain BAR1/DMA owners when teardown cannot be verified, preserve the GP102
+fallback, and reject oversized Pascal groups before allocating a channel.
+The P100 flush-page owner releases its allocation only after confirming
+bus mastering is disabled, pending PCIe transactions have drained, and
+the device reports the flush register cleared. Conflicting owner state
+remains blocked for recovery.
+
+See the [P100 USERD follow-ups](p100-userd-review.md) and
+[P104 follow-up](p104-pre-go-idle.md#review-corrections-for-pr-382) for corrective
+patches to the historical diagnostic trees.
+
+The merged core test suite ran 1284 passing tests with 150 ignored. The
+USERD C fixture and four stock capture tests passed. The final driver
+sources at `97adbb6c8f3a8d34d66c96aa6fdb75007efd8cf8` built for
+Linux 7.0.0-44-generic and passed the kernel module static gate. The host
+configuration did not enforce IBT in that gate. Module SHA-256:
+354528f9ebd05465c2b55011489821ad8cb4347dafbe8c01293aa62ff2548290.
+The final review changes have no hardware test results.
