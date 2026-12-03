@@ -13,3 +13,11 @@ On the same P104-100, commit 63b3374 waits immediately after the bundle port rep
 This locates persistent activity at the first tested boundary. The experiment does not establish that the isolated first record is expected to retire without later records or that its encoding is the cause. cuInit returned 100, and both cards returned to the NVIDIA driver.
 
 Eleven MMIO fixture cases and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: d2184be5eb3ee5f59c42dcdca9c8a98d4e4fe7ab5d188e0114ac24947e90b71f. The [first-record patch](p104-first-bundle-diagnostic.patch) applies after the four preceding patches and reproduces tested tree 986aa98bcc0e2b2b7570c2d4b525094720ae02cd.
+
+## Privileged GR buffer pages
+
+The test aligned the GP104 scratch GR buffer PTE privilege bit with Nouveau. An intermediate build placed the bit on 1520 PTEs and verified those entries, but its CPU BAR1 probe then failed on the last privileged page. For the controlled build cc4173b, the driver retained the PTEs. It verified the entire 0x5f0000-byte GR area through PRAMIN, and BAR1 still verified the context and the last nonprivileged scratch page.
+
+In both physical P104-100 attempts, all 1520 PTEs and the full PRAMIN area passed readback. The nonprivileged BAR1 marker was 0x719a53ef. GR still timed out after the first bundle record (2000 and 2001 ms), with the same GR and PFIFO state as the earlier first-record test. The next bundle record was not sent, cuInit returned 100, and both cards returned to the NVIDIA driver.
+
+Four offline verification cases and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 93418ad0d10391b68ce896b673df55b607b0e6c7eb25dff1ce591840eebbfb51. The [privileged-page patch](p104-gr-privileged-pages-diagnostic.patch) applies after the previous five patches and reproduces tested tree ddfced80bc7e4746bcd3294204f346c893f4ae3d.
