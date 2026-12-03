@@ -363,24 +363,41 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
 }
 /* System memory of the RM API (rmapi_node.c) DMA-mapped for the listed GPU: an allocation of more than one page is
  * mapped in one scatterlist, as the original does (nv_dma_map_scatterlist), so behind a translating IOMMU its pages
- * get one IOVA range, in order; without one each page's DMA address is its own physical address. */
+ * get one IOVA range, in order; without one each page's DMA address is its own physical address. An allocation that
+ * is not cached (cache type 1 or 2) has an uncached (UC-) kernel mapping until it is freed (nv_set_memory_type). */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
+u32 nv_rs_rmapi_os_kernel_write(u64 token,u64 offset,const u8 *bytes,size_t length);
+/* The cache mode of the kernel's linear mapping of the page at `phys`, read as rom_fw_adapter.c verify_pages does. */
+static bool rmapi_page_cache_is(u64 phys,bool uncached)
+{
+ unsigned int level;pteval_t value;unsigned long expected=cachemode2protval(uncached?_PAGE_CACHE_MODE_UC_MINUS:_PAGE_CACHE_MODE_WB)&_PAGE_CACHE_MASK;
+ pte_t *entry=lookup_address((unsigned long)page_address(pfn_to_page(phys>>PAGE_SHIFT)),&level);
+ if(!entry)return false;
+ value=pte_val(*entry);
+ if(level>PG_LEVEL_4K)value=protval_large_2_4k(value);
+ return (value&_PAGE_CACHE_MASK)==expected;
+}
 static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
 {
  struct iommu_domain *domain=iommu_get_domain_for_dev(&pdev->dev);
  bool translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
  u32 gpu_id=((u32)(pci_domain_nr(pdev->bus)&0xffff)<<16)|((u32)pdev->bus->number<<8)|PCI_SLOT(pdev->devfn);
- u64 token=0,first=0,dma=0,phys=0;unsigned int i;int e=0;
+ u64 token=0,first=0,dma=0,phys[16]={0};unsigned int i;int e=0;u8 byte=0x5a;
  if(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,cache,&token))e=-ENOMEM;
+ /* the kernel mapping of the whole allocation (vmap; PAGE_KERNEL_NOCACHE when it is not cached) */
+ if(!e&&nv_rs_rmapi_os_kernel_write(token,15*PAGE_SIZE+7,&byte,1))e=-EIO;
  for(i=0;i<16&&!e;i++){
-  if(nv_rs_rmapi_os_page_dma(gpu_id,token,i,&dma)||nv_rs_rmapi_os_page_phys(token,i,&phys))e=-EIO;
+  if(nv_rs_rmapi_os_page_dma(gpu_id,token,i,&dma)||nv_rs_rmapi_os_page_phys(token,i,&phys[i]))e=-EIO;
   else if(!i)first=dma;
-  if(!e&&(translated?dma!=first+(u64)i*PAGE_SIZE:dma!=phys))e=-ERANGE;
+  if(!e&&(translated?dma!=first+(u64)i*PAGE_SIZE:dma!=phys[i]))e=-ERANGE;
+  if(!e&&!rmapi_page_cache_is(phys[i],cache!=0))e=-EPROTO;
  }
  if(token)nv_rs_rmapi_os_free_pages(token);
+ /* freed pages are write-back again (only the direct map's entry is read) */
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
  if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
  return e;
 }
@@ -394,6 +411,7 @@ static int rmapi_start(void)
  if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
  e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
+ if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
  if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }

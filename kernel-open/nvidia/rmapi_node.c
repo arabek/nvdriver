@@ -41,6 +41,7 @@
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
+#include <asm/set_memory.h>
 #include <asm/tsc.h>
 #endif
 #ifdef CONFIG_COMPAT
@@ -536,9 +537,10 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 /* System memory of the RM API (class 0x3e): the operating-system side the Rust provider
  * src/nvidia/kernel/rmapi_memory.rs calls. Every function below runs under
  * nv_rs_rmapi_lock, from an ioctl or a release of one of this driver's RM API nodes; none
- * touches a device. The pages are ordinary kernel pages with the kernel's cached
- * attribute: the original also changes the page attributes for the uncached and
- * write-combined cache types and maps the pages for the GPU's DMA, neither is done here.
+ * touches a device. The pages are ordinary kernel pages. On x86 an allocation of the
+ * uncached or write-combined cache type gets an uncached kernel mapping and user mappings
+ * of its type, as the original's (nv_set_memory_type, nv_encode_caching); elsewhere it
+ * stays cached.
  *
  * An allocation lives while it has users: the RM object (until nv_rs_rmapi_os_free_pages)
  * and every file that carries a mapping context of it (until the file is released; the
@@ -610,6 +612,10 @@ struct nv_rs_rmapi_alloc {
     u32 cache;
     bool user_pinned;
     bool writable;
+    /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
+     * (nv_rs_sysmem_make_uncached): user and kernel mappings carry `cache`, and the pages get their
+     * write-back attribute back before they are freed or pooled. */
+    bool kernel_uc;
     void *kernel;
     struct page *pages[];
 };
@@ -1493,6 +1499,31 @@ static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
     nv_rs_rmapi_trim_page_pools((unsigned long)retain_pages);
 }
 
+/* The page-attribute changes of the original's nv_set_pages_array_type (580.178.04 nv-vm.c:106-128), which it has
+ * on x86 only (conftest-guarded set_pages_array_*). nv_rs_sysmem_make_uncached and nv_rs_sysmem_may_release
+ * (src/nvidia/kernel/rmapi_memory.rs) call them and decide what a failure means. set_pages_array_* take an int count:
+ * a larger allocation is never changed, so it has nothing to restore. */
+int nv_rs_sysmem_make_uncached(struct page **pages, u64 count);
+bool nv_rs_sysmem_may_release(struct page **pages, u64 count, bool kernel_uc);
+bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count);
+bool nv_rs_rmapi_os_pages_wb(struct page **pages, u64 count);
+bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
+{
+#ifdef CONFIG_X86
+    return count <= INT_MAX && set_pages_array_uc(pages, (int)count) == 0;
+#else
+    return false;
+#endif
+}
+bool nv_rs_rmapi_os_pages_wb(struct page **pages, u64 count)
+{
+#ifdef CONFIG_X86
+    return count > INT_MAX || set_pages_array_wb(pages, (int)count) == 0;
+#else
+    return true;
+#endif
+}
+
 void *nv_rs_rmapi_kvzalloc(size_t size);
 void nv_rs_rmapi_kvfree(void *ptr);
 
@@ -1713,6 +1744,11 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
         unpin_user_pages_dirty_lock(alloc->pages, alloc->count, alloc->writable);
+    } else if (!nv_rs_sysmem_may_release(alloc->pages, alloc->count, alloc->kernel_uc)) {
+        /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620). Pages that may still be
+         * uncached are leaked: never pooled, never handed back to the page allocator. */
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                            alloc->count);
     } else {
         int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
         for (index = 0; index < alloc->count; index++) {
@@ -1844,12 +1880,27 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     }
     alloc->count = count;
     alloc->cache = cache;
+    /* nv_alloc_system_pages: not cached -> nv_set_memory_type(at, NV_MEMORY_UNCACHED) (580.178.04 nv-vm.c:583-584).
+     * If that fails the allocation stays cached everywhere, user mappings included. */
+    if (cache != 0) {
+        int uc = nv_rs_sysmem_make_uncached(alloc->pages, count);
+        if (uc < 0) {
+            pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                                count);
+            kvfree(alloc);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
+        alloc->kernel_uc = uc == 0;
+    }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     ok = nv_rs_alloc_reg_insert(alloc, count, false, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
-        for (index = 0; index < count; index++)
-            __free_page(alloc->pages[index]);
+        /* as on free: pages that may still be uncached are leaked */
+        if (nv_rs_sysmem_may_release(alloc->pages, count, alloc->kernel_uc)) {
+            for (index = 0; index < count; index++)
+                __free_page(alloc->pages[index]);
+        }
         kvfree(alloc);
         return NV_RS_STATUS_NO_MEMORY;
     }
@@ -1875,6 +1926,17 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr);
 }
 
+/* nv_vmap (580.178.04 nv-vm.c:634-656), which nv_alloc_kernel_mapping asks for a cached mapping only for
+ * NV_MEMORY_CACHED (nv.c:3762-3763): PAGE_KERNEL_NOCACHE for pages whose kernel mapping was made uncached. */
+static pgprot_t nv_rs_rmapi_kernel_prot(const struct nv_rs_rmapi_alloc *alloc)
+{
+#ifdef CONFIG_X86
+    if (alloc->kernel_uc)
+        return PAGE_KERNEL_NOCACHE;
+#endif
+    return PAGE_KERNEL;
+}
+
 /* nv_alloc_kernel_mapping of the whole allocation: the page's own address for one page,
  * vmap for more. */
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
@@ -1888,7 +1950,8 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!alloc->kernel) {
         alloc->kernel = alloc->count == 1 ? page_address(alloc->pages[0])
-                                          : vmap(alloc->pages, alloc->count, VM_MAP, PAGE_KERNEL);
+                                          : vmap(alloc->pages, alloc->count, VM_MAP,
+                                                 nv_rs_rmapi_kernel_prot(alloc));
         if (!alloc->kernel)
             rc = NV_RS_STATUS_NO_MEMORY;
     }
@@ -1928,7 +1991,8 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
             if (!alloc->kernel) {
                 alloc->kernel = alloc->count == 1
                                     ? page_address(alloc->pages[0])
-                                    : vmap(alloc->pages, alloc->count, VM_MAP, PAGE_KERNEL);
+                                    : vmap(alloc->pages, alloc->count, VM_MAP,
+                                           nv_rs_rmapi_kernel_prot(alloc));
                 if (!alloc->kernel)
                     rc = NV_RS_STATUS_NO_MEMORY;
             }
@@ -3032,10 +3096,9 @@ static const struct vm_operations_struct nv_rs_rmapi_vm_operations = {
  * whose page references keep them alive while mapped.
  *
  * Differences from the original: a private mapping is refused with EINVAL (the original
- * turns it into a shared one by setting VM_SHARED afterwards); the pages are always mapped
- * cached (the original applies the allocation's cache type to the protection, after
- * changing the pages' kernel attributes at allocation); a read-only context is applied
- * before the pages are inserted, not after.
+ * turns it into a shared one by setting VM_SHARED afterwards); the allocation's cache type
+ * is applied only when its kernel mapping was made uncached, otherwise the pages are mapped
+ * cached; a read-only context is applied before the pages are inserted, not after.
  *
  * The context is immutable once valid and holds a use of the allocation until the file is
  * released, so nothing is locked here. */
@@ -3177,6 +3240,11 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
+    /* nvidia_mmap: nv_encode_caching(at->cache_type) before nvidia_mmap_sysmem (580.178.04 nv-mmap.c:328-394,
+     * 699-708; 620.73.04 nv-mmap.c:346-363 uses pgprot_writecombine / pgprot_noncached as here) */
+    if (alloc->kernel_uc)
+        vma->vm_page_prot = alloc->cache == 2 ? pgprot_writecombine(vma->vm_page_prot)
+                                              : pgprot_noncached(vma->vm_page_prot);
     nv_rs_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
     for (index = mapping.page_index; index < mapping.page_index + pages; index++) {

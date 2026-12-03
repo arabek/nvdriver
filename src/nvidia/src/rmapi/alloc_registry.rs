@@ -1146,6 +1146,136 @@ impl SysmemPagePool {
     }
 }
 
+/// The two attribute changes `rmapi_node.c` makes to the kernel mapping of one allocation's pages
+/// (`set_pages_array_uc` / `set_pages_array_wb` on x86). Each returns `false` when it failed.
+pub trait SysmemPageAttrs {
+    fn set_uncached(&mut self) -> bool;
+    fn set_write_back(&mut self) -> bool;
+}
+
+/// What became of the kernel mapping of a new allocation RM does not want cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysmemUncached {
+    /// The kernel mapping is uncached; user and kernel mappings carry the allocation's cache type.
+    Uncached,
+    /// The change failed and was undone: the allocation stays cached everywhere.
+    Cached,
+    /// The change failed and could not be undone, so part of the pages may still be uncached:
+    /// they are never mapped cached, pooled or freed.
+    Leak,
+}
+
+/// `nv_set_memory_type(at, NV_MEMORY_UNCACHED)`, which the original's `nv_alloc_system_pages`
+/// applies to every allocation that is not `NV_MEMORY_CACHED` (580.178.04 nv-vm.c:583-584,
+/// nv-vm.c:106-128). The original ignores the result. Here a failure is undone, because
+/// `set_pages_array_uc` can fail after it changed the attribute of some pages (it releases only
+/// the memtype reservations), and a cached user mapping must not alias an uncached page.
+pub fn sysmem_make_uncached(attrs: &mut impl SysmemPageAttrs) -> SysmemUncached {
+    if attrs.set_uncached() {
+        SysmemUncached::Uncached
+    } else if attrs.set_write_back() {
+        SysmemUncached::Cached
+    } else {
+        SysmemUncached::Leak
+    }
+}
+
+/// `nv_set_memory_type(at, NV_MEMORY_WRITEBACK)` before the original frees the pages of an
+/// allocation that is not cached (580.178.04 nv-vm.c:619-620). `true`: the pages may go back to
+/// the page pool or the page allocator. `false`: their attribute could not be restored and they
+/// are leaked.
+pub fn sysmem_may_release(kernel_uc: bool, attrs: &mut impl SysmemPageAttrs) -> bool {
+    !kernel_uc || attrs.set_write_back()
+}
+
+#[cfg(test)]
+mod sysmem_memtype_tests {
+    use super::*;
+
+    /// Page attributes as the x86 calls leave them: `set_uncached` may fail after it changed
+    /// some pages, which then stay uncached until a successful `set_write_back`.
+    struct Pages {
+        uncached: [bool; 4],
+        uc_fails_after: Option<usize>,
+        wb_fails: bool,
+        uc_calls: u32,
+        wb_calls: u32,
+    }
+
+    impl Pages {
+        fn new(uc_fails_after: Option<usize>, wb_fails: bool) -> Self {
+            Self {
+                uncached: [false; 4],
+                uc_fails_after,
+                wb_fails,
+                uc_calls: 0,
+                wb_calls: 0,
+            }
+        }
+        fn any_uncached(&self) -> bool {
+            self.uncached.iter().any(|&page| page)
+        }
+    }
+
+    impl SysmemPageAttrs for Pages {
+        fn set_uncached(&mut self) -> bool {
+            self.uc_calls += 1;
+            let changed = self.uc_fails_after.unwrap_or(self.uncached.len());
+            for page in self.uncached.iter_mut().take(changed) {
+                *page = true;
+            }
+            self.uc_fails_after.is_none()
+        }
+        fn set_write_back(&mut self) -> bool {
+            self.wb_calls += 1;
+            if self.wb_fails {
+                return false;
+            }
+            self.uncached = [false; 4];
+            true
+        }
+    }
+
+    #[test]
+    fn conversion_that_succeeds_is_kept() {
+        let mut pages = Pages::new(None, false);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Uncached);
+        assert_eq!((pages.uc_calls, pages.wb_calls), (1, 0));
+        assert!(pages.uncached.iter().all(|&page| page));
+        // free: write-back first, then the pages may be released
+        assert!(sysmem_may_release(true, &mut pages));
+        assert_eq!(pages.wb_calls, 1);
+        assert!(!pages.any_uncached());
+    }
+
+    #[test]
+    fn failed_conversion_is_undone_before_the_cached_fallback() {
+        // two of four pages changed before the failure
+        let mut pages = Pages::new(Some(2), false);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Cached);
+        assert_eq!((pages.uc_calls, pages.wb_calls), (1, 1));
+        assert!(!pages.any_uncached());
+        // a cached allocation is released without another attribute change
+        assert!(sysmem_may_release(false, &mut pages));
+        assert_eq!(pages.wb_calls, 1);
+    }
+
+    #[test]
+    fn failed_conversion_that_cannot_be_undone_leaks_the_pages() {
+        let mut pages = Pages::new(Some(2), true);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Leak);
+        assert!(pages.any_uncached());
+    }
+
+    #[test]
+    fn pages_whose_write_back_fails_on_free_are_leaked() {
+        let mut pages = Pages::new(None, true);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Uncached);
+        assert!(!sysmem_may_release(true, &mut pages));
+        assert!(pages.any_uncached());
+    }
+}
+
 /// Number of hash buckets in [`UvmCpuDmaLedger`], matching the 10-bit hash table
 /// (`DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht, 10)`) previously maintained in C.
 pub const UVM_DMA_BUCKETS: usize = 1024;

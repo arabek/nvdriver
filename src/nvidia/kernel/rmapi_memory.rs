@@ -13,8 +13,9 @@ use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
-    AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord,
-    GpuSlotLedger, SysmemPagePool, UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
+    sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord,
+    FileMappingLedger, FileMappingRecord, GpuSlotLedger, SysmemPageAttrs, SysmemPagePool,
+    SysmemUncached, UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
@@ -86,6 +87,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
+    fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
 }
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
@@ -94,7 +97,9 @@ pub struct KernelOs;
 impl OsMemory for KernelOs {
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
-    /// The cache type is recorded only: the pages keep the kernel's cached attribute.
+    /// On x86 an allocation of cache type 1 (uncached) or 2 (write-combined) gets an uncached
+    /// kernel mapping (`nv_rs_sysmem_make_uncached`) and user mappings of its type; elsewhere,
+    /// or when that change fails and is undone, it stays cached.
     fn alloc_pages(
         &mut self,
         _gpu: u32,
@@ -761,6 +766,47 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_release_storage() {
     pool.reset();
     slots.clear_and_free();
     SYSMEM_POOL_LEN.store(0, Ordering::Release);
+}
+
+/// The `struct page *` array of one allocation in `rmapi_node.c`, whose kernel mapping
+/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wb` change.
+struct OsPages {
+    pages: *mut c_void,
+    count: u64,
+}
+
+impl SysmemPageAttrs for OsPages {
+    fn set_uncached(&mut self) -> bool {
+        // SAFETY: `pages` is the caller's array of `count` pages, which it owns for the call.
+        unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+    }
+    fn set_write_back(&mut self) -> bool {
+        // SAFETY: as in `set_uncached`.
+        unsafe { nv_rs_rmapi_os_pages_wb(self.pages, self.count) }
+    }
+}
+
+/// Makes the kernel mapping of a new allocation that is not cached uncached
+/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
+    match sysmem_make_uncached(&mut OsPages { pages, count }) {
+        SysmemUncached::Uncached => 0,
+        SysmemUncached::Cached => 1,
+        SysmemUncached::Leak => -1,
+    }
+}
+
+/// Before an allocation's pages go back to the pool or the page allocator
+/// (`sysmem_may_release`): `false` when they must be leaked instead.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_may_release(
+    pages: *mut c_void,
+    count: u64,
+    kernel_uc: bool,
+) -> bool {
+    sysmem_may_release(kernel_uc, &mut OsPages { pages, count })
 }
 
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();
