@@ -935,6 +935,33 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION (20 B: event @ +0, action @ +4):
+        // when `event` is a host-side non-stall engine notifier (`NV01_EVENT_NONSTALL_INTR`,
+        // `eventConstruct_IMPL` `0x327d50`), handle locally without forwarding to GSP-RM
+        // (which has no mirror of non-stall subdevice events and would return `0x40`).
+        0x2080_0301 if m.class == 0x2080 && params.len() >= 8 => {
+            let ev_idx = rd(params, 0);
+            let action = rd(params, 4);
+            if nv_rs_core::rmapi::event::nonstall_engine_exists(ev_idx)
+                && node.classes.events.events.iter().flatten().any(|e| {
+                    e.nonstall
+                        && e.client == client
+                        && e.source == object
+                        && (e.notify_index & 0xffff) == ev_idx
+                })
+            {
+                let st = if action <= 2 {
+                    if action != 0 {
+                        crate::ga10x_events::arm(g);
+                    }
+                    0
+                } else {
+                    ST_INVALID_ARGUMENT
+                };
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO (4 B: hEvent @ +0): 100% host-side in 580.196.07
         // (`subdeviceCtrlCmdEventSetTriggerFifo_IMPL` `0x2c2320` -> `engineNonStallIntrNotifyEvent`
         // for `MC_ENGINE_IDX_FIFO` / `NV2080_NOTIFIERS_FIFO_EVENT_MTHD = 35`), avoiding ~110 GSP-RM
