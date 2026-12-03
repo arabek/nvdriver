@@ -2042,9 +2042,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let raw_vram_bytes =
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
-            .unwrap_or(16 * 1024 * 1024 * 1024);
+    let probed_vram_bytes =
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok());
+    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
         nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, unsafe { nv_rs_vram_limit_mb() });
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
@@ -2213,7 +2213,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
+            crate::rmapi_node::activate_legacy_runtime(
+                pci,
+                profile,
+                main_ctx_size,
+                vram_bytes,
+                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+            )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             loop {

@@ -369,6 +369,29 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_offset(
+    gpu_id: u32,
+    address: u64,
+    length: u64,
+    block: u32,
+) -> Option<u64> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .pascal_userd_offset(address, length, block)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
@@ -1184,7 +1207,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
     vram_bytes: u64,
-) {
+    vram_probed: bool,
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -1192,13 +1216,21 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Err(-19);
         }
         let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Err(-19);
         }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            vram_bytes,
+            vram_probed,
+        )?;
         let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes
         } else {
@@ -1244,13 +1276,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
-            gpu_id,
-            pci,
-            profile,
-            main_ctx_size,
-            total_vram,
-        );
         crate::uvm_interface_ffi::register_live_gv100(
             gpu_id,
             legacy_uuid,
@@ -1263,6 +1288,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
     }
+    Ok(())
 }
 
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
@@ -1274,6 +1300,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32);
+            }
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id);
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }

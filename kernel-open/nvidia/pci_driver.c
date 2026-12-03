@@ -169,8 +169,10 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     if (nv_rs_gpu_pm_verify_alive(gpu) == 0)
         nv_rs_gpu_owner_runtime_stop(owner);
-    else
+    else {
+        nv_rs_rmapi_revoke_runtime_userd(gpu_id);
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);

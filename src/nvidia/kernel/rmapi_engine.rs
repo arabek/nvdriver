@@ -41,6 +41,11 @@ unsafe extern "C" {
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -432,6 +437,17 @@ pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
     (cursor, floor, floor - 1)
 }
 
+#[derive(Clone, Copy)]
+struct PascalUserdBar1 {
+    data: u64,
+    bytes: u64,
+    previous_block: u32,
+    previous_userd: u32,
+    programmed_block: u32,
+    programmed_userd: u32,
+    ready: bool,
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -439,6 +455,7 @@ pub struct LiveEngine {
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
+    pascal_userd_bar1: Option<PascalUserdBar1>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -522,6 +539,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
+            pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -2693,6 +2711,10 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.clear_and_free();
         self.clear_pfifo_pbdma_intrs();
+        if let Err(error) = self.restore_pascal_userd_bar1() {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+        }
+        self.pascal_userd_bar1 = None;
         self.active = false;
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
@@ -2845,6 +2867,328 @@ impl LiveEngine {
         self.last_throttle = ThermalThrottleLevel::Nominal;
     }
 
+    fn wait_pascal_bar1_bind(&self) -> bool {
+        use nv_rs_core::mmu::bar1_setup::BIND_STATUS;
+
+        for _ in 0..1000 {
+            let word = self.rd32(u64::from(BIND_STATUS));
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return false;
+            }
+            if word & 3 == 0 {
+                return true;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        false
+    }
+
+    fn restore_pascal_userd_bar1(&mut self) -> Result<(), i32> {
+        use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
+
+        let Some(binding) = self.pascal_userd_bar1 else {
+            return Ok(());
+        };
+        let userd = u64::from(BAR1_USERD_BASE);
+        let block = u64::from(BAR1_BLOCK);
+        self.wr32(userd, binding.previous_userd);
+        self.wr32(block, binding.previous_block);
+        if !self.wait_pascal_bar1_bind()
+            || self.rd32(block) != binding.previous_block
+            || self.rd32(userd) != binding.previous_userd
+        {
+            return Err(-5);
+        }
+        self.flush_bus();
+        self.pascal_userd_bar1 = None;
+        Ok(())
+    }
+
+    fn read_pascal_register(&self, reg: u32) -> Option<u32> {
+        let mut value = 0;
+        if self.pci.is_null()
+            || unsafe { nv_rs_pci_read32(self.pci, u64::from(reg), &mut value) } != 0
+            || value == u32::MAX
+            || value >> 20 == 0xbad
+        {
+            return None;
+        }
+        Some(value)
+    }
+
+    /// Wait for usable MMU register state and bounded queue progress.
+    fn wait_pascal_mmu(&self, mask: u32) -> Result<(), i32> {
+        for _ in 0..10_000 {
+            let state = self
+                .read_pascal_register(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL)
+                .ok_or(-5)?;
+            if state & mask != 0 {
+                return Ok(());
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        Err(-110)
+    }
+
+    /// Publish this BAR's new, VRAM-backed root to the HUB TLB before CPU access.
+    #[inline(never)]
+    fn invalidate_pascal_bar1(&self, table: u64) -> Result<(), i32> {
+        self.wait_pascal_mmu(0x00ff_0000)?;
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: table,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: false,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        });
+        for op in &ops[..3] {
+            let MmioOp::Write32 { reg, mut val } = *op else {
+                return Err(-22);
+            };
+            if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
+                val |= 1 << 2; // HUB_ONLY (BAR address space)
+            }
+            let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(reg), val) };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
+        self.wait_pascal_mmu(1 << 15)?;
+        self.flush_bus();
+        Ok(())
+    }
+
+    /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
+    #[inline(never)]
+    fn bind_pascal_userd_bar1(&mut self, data: u64, bytes: u64) -> Result<(), i32> {
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+        use nv_rs_core::mmu::{bar1_setup::BAR1_BLOCK, ramin};
+
+        let reg = u64::from(BAR1_BLOCK);
+        let previous = self.rd32(reg);
+        let userd_reg = u64::from(nv_rs_core::fifo::load::BAR1_USERD_BASE);
+        let previous_userd = self.rd32(userd_reg);
+        if self.pascal_userd_bar1.is_some()
+            || previous == u32::MAX
+            || previous >> 20 == 0xbad
+            || previous & (1 << 31) != 0
+            || previous_userd == u32::MAX
+            || previous_userd >> 20 == 0xbad
+            || previous_userd & (1 << 28) != 0
+            || !self.wait_pascal_bar1_bind()
+        {
+            return Err(-16);
+        }
+        let mut aperture = 0;
+        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
+            || Span::VA + bytes > aperture
+        {
+            return Err(-22);
+        }
+        let table = self
+            .alloc_vram(Span::TABLE_BYTES + Span::PAGE, Span::PAGE)
+            .ok_or(-12)?;
+        let layout = Span::new(table, data, bytes).ok_or(-22)?;
+        let instance = table + Span::TABLE_BYTES;
+        let pdb = ramin::encode_pdb(
+            Some(ramin::RootDescriptor {
+                dma_address: table,
+                aperture: ramin::Aperture::Video,
+                volatile: false,
+            }),
+            ramin::Target::Base,
+            false,
+            ramin::BaseFeatures {
+                version2: true,
+                big_page_64k: true,
+            },
+        )
+        .map_err(|_| -22)?;
+        self.pramin_zero(table, Span::TABLE_BYTES + Span::PAGE);
+        for (offset, word) in layout.directories() {
+            self.pramin_write64(table + offset, word);
+        }
+        for page in 0..(bytes / Span::PAGE) as u16 {
+            let (offset, word) = layout.pte(page).ok_or(-22)?;
+            self.pramin_write64(table + offset, word);
+        }
+        self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
+        self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
+        self.pramin_write64(instance + 0x208, Span::VA + bytes - 1);
+        let samples = [(0x400, 0x73c1_0001), (bytes - 4, 0x73c1_0002)];
+        for (off, value) in samples {
+            self.pramin_write32(data + off, value);
+        }
+        self.flush_bus();
+        let valid = self.pramin_read32(instance + u64::from(pdb.low.offset)) == pdb.low.value
+            && self.pramin_read32(instance + u64::from(pdb.high.offset)) == pdb.high.value
+            && self.pascal_bar1_tables_match(&layout, table, bytes)
+            && samples
+                .iter()
+                .all(|&(off, expected)| self.pramin_read32(data + off) == expected);
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid)) };
+        let mapped = if valid {
+            unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
+        } else {
+            -5
+        };
+        if mapped != 0 {
+            for (off, _) in samples {
+                self.pramin_write32(data + off, 0);
+            }
+            self.flush_bus();
+            return Err(mapped);
+        }
+
+        let bind = (1 << 31) | (instance >> 12) as u32;
+        let userd = (1 << 28) | (Span::VA >> 12) as u32;
+        self.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data,
+            bytes,
+            previous_block: previous,
+            previous_userd,
+            programmed_block: bind,
+            programmed_userd: userd,
+            ready: false,
+        });
+        self.wr32(reg, bind);
+        let result = (|| {
+            if !self.wait_pascal_bar1_bind() || self.rd32(reg) != bind {
+                return Err(-5);
+            }
+            let invalidate = self.invalidate_pascal_bar1(table);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_007b, invalidate.err().unwrap_or(0) as u32)
+            };
+            invalidate?;
+            for (off, expected) in samples {
+                let mut value = 0;
+                let rc = unsafe { nv_rs_pci_bar1_read32(self.pci, off, &mut value) };
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0072, value) };
+                if rc != 0 || value != expected {
+                    return Err(-5);
+                }
+                let rc = unsafe { nv_rs_pci_bar1_write32(self.pci, off, !expected) };
+                if rc != 0 {
+                    return Err(rc);
+                }
+            }
+            self.flush_bus();
+            for (off, expected) in samples {
+                let observed = self.pramin_read32(data + off);
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0073, observed) };
+                if observed != !expected {
+                    return Err(-5);
+                }
+            }
+            Ok(())
+        })();
+        unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+        for (off, _) in samples {
+            self.pramin_write32(data + off, 0);
+        }
+        self.flush_bus();
+        if let Err(error) = result {
+            self.restore_pascal_userd_bar1()?;
+            return Err(error);
+        }
+        self.wr32(userd_reg, userd);
+        if self.rd32(userd_reg) != userd {
+            self.restore_pascal_userd_bar1()?;
+            return Err(-5);
+        }
+        if let Some(binding) = &mut self.pascal_userd_bar1 {
+            binding.ready = true;
+        }
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0075, userd) };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn pascal_bar1_tables_match(
+        &self,
+        layout: &mmu_v2_pascal::Bar1VramSpan,
+        table: u64,
+        bytes: u64,
+    ) -> bool {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+
+        let matches = |offset, word: u64| {
+            self.pramin_read32(table + offset) == word as u32
+                && self.pramin_read32(table + offset + 4) == (word >> 32) as u32
+        };
+        layout
+            .directories()
+            .into_iter()
+            .all(|(offset, word)| matches(offset, word))
+            && (0..(bytes / Span::PAGE) as u16).all(|page| {
+                layout
+                    .pte(page)
+                    .is_some_and(|(offset, word)| matches(offset, word))
+            })
+    }
+
+    pub(crate) fn has_pascal_userd_bar1(&self) -> bool {
+        self.pascal_userd_bar1.is_some()
+    }
+
+    fn live_pascal_userd(&self) -> Option<PascalUserdBar1> {
+        use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
+
+        let binding = self.pascal_userd_bar1?;
+        (self.active
+            && binding.ready
+            && self.rd32(u64::from(BAR1_BLOCK)) == binding.programmed_block
+            && self.rd32(u64::from(BAR1_USERD_BASE)) == binding.programmed_userd)
+            .then_some(binding)
+    }
+
+    pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+
+        let binding = self.live_pascal_userd()?;
+        let delta = address.checked_sub(binding.data)?;
+        let slot_bytes = nv_rs_core::fifo::USERD_BYTES as u64;
+        let pool_bytes = u64::from(self.num_channels) * slot_bytes;
+        (length != 0
+            && delta < pool_bytes
+            && delta / Span::PAGE == u64::from(block)
+            && length <= slot_bytes - delta % slot_bytes
+            && length <= pool_bytes - delta)
+            .then_some(Span::VA + delta)
+    }
+
+    #[inline(never)]
+    fn init_pascal_userd_bar1(&mut self, chip: ChipId) -> Result<(), i32> {
+        use nv_rs_core::gpu::mc_load::PMC_ENABLE;
+        const PMC_ENABLE_PFIFO: u32 = 1 << 8;
+        const PFIFO_INTR: u32 = 0x2100;
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+
+        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
+            return Ok(());
+        }
+        let pmc = self.read_pascal_register(PMC_ENABLE).ok_or(-5)?;
+        if pmc & PMC_ENABLE_PFIFO == 0 || self.read_pascal_register(PFIFO_INTR).is_none() {
+            return Err(-95);
+        }
+        let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
+            .next_multiple_of(Span::PAGE);
+        if bytes == 0 || bytes > Span::VA {
+            return Err(-22);
+        }
+        let cursor = self.vram_cursor;
+        let data = self.alloc_vram(bytes, Span::PAGE).ok_or(-12)?;
+        let result = self.bind_pascal_userd_bar1(data, bytes);
+        if result.is_err() && self.pascal_userd_bar1.is_none() {
+            self.vram_cursor = cursor;
+        }
+        result
+    }
+
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
@@ -2855,7 +3199,8 @@ impl LiveEngine {
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
         vram_bytes: u64,
-    ) {
+        vram_probed: bool,
+    ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = if profile.id.is_maxwell() {
@@ -2872,6 +3217,19 @@ impl LiveEngine {
         let reserved = (total / 8).min(512 * 1024 * 1024);
         self.vram_floor = total.saturating_sub(reserved);
         self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
+        if vram_probed {
+            if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
+                // On an uncertain rollback, abort before publishing the engine.
+                if self.has_pascal_userd_bar1() {
+                    let _ = self.restore_pascal_userd_bar1();
+                    self.pascal_userd_bar1 = None;
+                    self.pci = core::ptr::null_mut();
+                    self.gpu_id = 0;
+                    return Err(error);
+                }
+            }
+        }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -2907,6 +3265,7 @@ impl LiveEngine {
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
+        Ok(())
     }
 
     /// Configures MIG hardware capability based on GPU architecture family:
@@ -3555,9 +3914,52 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
+        let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
+        let offset = u64::from(channel) * nv_rs_core::fifo::USERD_BYTES as u64;
+        if channel >= self.num_channels || offset >= binding.bytes {
+            return Err(status::INVALID_ADDRESS);
+        }
+        Ok(Some((binding.data, binding.data + offset)))
+    }
+
+    #[inline(never)]
+    fn clear_pascal_userd_block(&mut self, _gpu: u32, userd: u64) -> NvStatus {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+
+        let Some(binding) = self.live_pascal_userd() else {
+            return status::INVALID_STATE;
+        };
+        let page = userd & !(Span::PAGE - 1);
+        if page < binding.data || page - binding.data >= binding.bytes {
+            return status::INVALID_ADDRESS;
+        }
+        self.pramin_zero(page, Span::PAGE);
+        self.flush_bus();
+        for offset in (0..Span::PAGE).step_by(4) {
+            if self.pramin_read32(page + offset) != 0 {
+                return status::INVALID_STATE;
+            }
+        }
+        status::OK
+    }
+
     fn userd_clear(&mut self, _gpu: u32, address: u64, bytes: u32) -> NvStatus {
+        let slot_bytes = nv_rs_core::fifo::USERD_BYTES as u64;
+        let internal = self
+            .pascal_userd_bar1
+            .is_some_and(|binding| (binding.data..binding.data + binding.bytes).contains(&address));
+        if internal && (u64::from(bytes) != slot_bytes || address % slot_bytes != 0) {
+            return status::INVALID_ARGUMENT;
+        }
         self.pramin_zero(address, u64::from(bytes));
         self.flush_bus();
+        if internal
+            && (self.pramin_read32(address) != 0
+                || self.pramin_read32(address + slot_bytes - 4) != 0)
+        {
+            return status::INVALID_STATE;
+        }
         status::OK
     }
 
@@ -4107,15 +4509,13 @@ impl LiveEnginePool {
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
         vram_bytes: u64,
-    ) {
-        let slot = self
-            .engines
-            .iter()
-            .position(|e| e.active && e.gpu_id == gpu_id)
-            .or_else(|| self.engines.iter().position(|e| !e.active));
-        if let Some(idx) = slot {
-            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes);
+        vram_probed: bool,
+    ) -> Result<(), i32> {
+        if self.by_gpu(gpu_id).is_some() {
+            return Ok(());
         }
+        let engine = self.engines.iter_mut().find(|e| !e.active).ok_or(-28)?;
+        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -5081,6 +5481,26 @@ impl Engine for LiveEnginePool {
             Some(e) => e.instance_modify(gpu, instance, offset, clear, set),
             None => status::INVALID_STATE,
         }
+    }
+
+    fn userd_block_available(&self, gpu: u32, block: u32, owner: u64) -> bool {
+        self.by_gpu(gpu).is_none_or(|engine| {
+            !engine.has_pascal_userd_bar1()
+                || unsafe { nv_rs_rmapi_userd_block_available(gpu, block, owner) }
+        })
+    }
+
+    fn pascal_userd_slot(&self, gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
+        self.by_gpu(gpu)
+            .ok_or(status::NOT_SUPPORTED)?
+            .pascal_userd_slot(gpu, channel)
+    }
+
+    fn clear_pascal_userd_block(&mut self, gpu: u32, userd: u64) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::INVALID_STATE, |engine| {
+                engine.clear_pascal_userd_block(gpu, userd)
+            })
     }
 
     fn userd_clear(&mut self, gpu: u32, address: u64, bytes: u32) -> NvStatus {
