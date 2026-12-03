@@ -30,6 +30,23 @@ module gate passed. The first hardware attempt on that build stopped at
 cuInit=803, before it could exercise the flush-page path. Its module SHA-256
 is 58dc788e7e20f6c35ec73ccf733e52c951507a08b4108193dcfbba61444922f8.
 
+### Follow-up on the current upstream base
+
+Setting the module's reported driver version to 580.178.04 matched the CUDA
+userspace already installed on the host. On the same build a5b1bd2, CUDA
+initialization and enumeration then returned zero. The test stopped at
+the Pascal channel address-space query (0xd01, RM status 0x56), matching
+the failure stage described in [issue #369](https://github.com/QuixiAI/nvdriver/issues/369).
+The flush register was updated to the coherent allocation. No DMAR read
+failure was logged during this probe.
+
+With 9f44383e6b233bb491fd94a1ab6b69a73bd0e79a, the channel query returned
+RM status zero and framebuffer type 2 (sequence 125). The next request
+to map its 512-byte USERD range returned RM status 0x56 (sequence 126).
+The targeted regression test, module build and static module check passed.
+CUDA context creation still returned 801. The module SHA-256 was
+62c5e1929fc7f18ee34f1e07c8d1e358b39b095a1e962b5ab0d5aaf975a9863f.
+
 ## P104-100 warm graphics initialization
 
 The baseline is [PR #358](https://github.com/QuixiAI/nvdriver/pull/358) revision
