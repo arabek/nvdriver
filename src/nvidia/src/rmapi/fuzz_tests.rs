@@ -338,17 +338,34 @@ fn fuzz_repeated_calls_are_stable() {
                 &payload,
             ));
         }
-        // Statuses never flip between repeats of a read-only query (state-changing
-        // commands may legitimately move from OK to a refusal, but not back).
-        if seen[1] == seen[2] {
-            continue;
-        }
+        let statuses = [seen[0].1, seen[1].1, seen[2].1];
         assert!(
-            seen[1].1 == 0 || seen[2].1 != 0,
-            "{:#x}: status regained OK after refusal",
+            ok_after_refusal(&statuses).is_none(),
+            "{:#x}: status regained OK after refusal: {statuses:#x?}",
             m.id
         );
     }
+}
+
+/// Index of the first call that answered OK after an earlier call of the same case was
+/// refused. A refusal is final: state-changing commands may legitimately move from OK to a
+/// refusal on a repeat, but never back.
+fn ok_after_refusal(statuses: &[u32]) -> Option<usize> {
+    let refused = statuses.iter().position(|&s| s != 0)?;
+    statuses[refused..]
+        .iter()
+        .position(|&s| s == 0)
+        .map(|i| refused + i)
+}
+
+#[test]
+fn ok_after_refusal_checks_every_repeat() {
+    let refused = status::INVALID_ARGUMENT.0;
+    assert_eq!(ok_after_refusal(&[refused, 0, 0]), Some(1));
+    assert_eq!(ok_after_refusal(&[refused, 0, refused]), Some(1));
+    assert_eq!(ok_after_refusal(&[0, refused, refused]), None);
+    assert_eq!(ok_after_refusal(&[0, 0, 0]), None);
+    assert_eq!(ok_after_refusal(&[0, refused, 0]), Some(2));
 }
 
 #[test]
