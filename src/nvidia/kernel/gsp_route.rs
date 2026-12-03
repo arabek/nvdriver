@@ -2976,13 +2976,19 @@ fn post_alloc(
             } else {
                 class
             };
-            // Arm GA10x IRQs whenever an event is registered on a subdevice (non-stall / hotplug)
-            // or any display RM object (Core/Window channel AWAKEN, NvDisplay WIN_SEM/RG_SEM).
-            if is_event
-                && ((par.class == 0x2080 && params.len() >= 16 && rd(params, 12) & 0x0800_0000 != 0)
-                    || is_gsp_display_class(par.class))
-            {
+            // 580.196.07 `eventConstruct_IMPL` (`0x327d50..0x327d7c`): on GSP-client GPUs,
+            // non-stall Subdevice events (`NV01_EVENT_NONSTALL_INTR`, `0x0800_0000`, e.g. GR0,
+            // CE, video, and `FIFO_EVENT_MTHD` `0x23`) are 100% host-side and NEVER send an
+            // RPC to GSP-RM. Skipping GSP-RM eliminates ~400 sync alloc/free RPCs/sec in Vulkan.
+            let is_subdev_nonstall = is_event
+                && par.class == 0x2080
+                && params.len() >= 16
+                && (rd(params, 12) & 0x0800_0000) != 0;
+            if is_subdev_nonstall || (is_event && is_gsp_display_class(par.class)) {
                 crate::ga10x_events::arm(g);
+            }
+            if is_subdev_nonstall {
+                return Some(0);
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
