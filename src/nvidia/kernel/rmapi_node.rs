@@ -2220,6 +2220,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         ptr::write(write_count, 0);
         let top = block(top, top_length);
+        #[cfg(not(nv_rs_edu_guest))]
+        let caller_pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let caller_pid = 0u32;
+        let caller = Caller {
+            owner,
+            pid: caller_pid,
+            admin,
+            gpu_access,
+            pinned: false,
+        };
         if escape == ESC_CHECK_VERSION_STR {
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
@@ -2251,7 +2267,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params_slice) {
+                    // Only the caller's own clients are forwarded; anything else falls through
+                    // to `execute_full`, which applies the client and share checks.
                     if crate::gsp_bringup::has_session_for(target_gpu)
+                        && (&*node).gsp_forward_allowed(&caller, escape, top)
                         && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params_slice)
                             .is_some()
                     {
@@ -2259,7 +2278,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     }
                 }
             }
-            if escape == 0x2a && top.len() >= 32 {
+            // Live PMU/MIG controls run before `execute_full`, so they get its client check
+            // here: the caller must own `hClient`.
+            if escape == 0x2a
+                && top.len() >= 32
+                && (&*node)
+                    .server
+                    .client_owned_by(u32::from_le_bytes([top[0], top[1], top[2], top[3]]), &caller)
+            {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
@@ -2283,23 +2309,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 }
             }
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
-        #[cfg(nv_rs_edu_guest)]
-        let caller_pid = 0u32;
         let call = Call {
-            caller: Caller {
-                owner,
-                pid: caller_pid,
-                admin,
-                gpu_access,
-                pinned: false,
-            },
+            caller,
             escape,
             control_node,
         };
