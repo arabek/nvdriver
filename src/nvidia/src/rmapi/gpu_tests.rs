@@ -4359,8 +4359,10 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
         bar2: 0,
         bar2_size: 32 << 20,
     });
-    // Reserve the standard 512 MiB top window below the clamped 40 GiB ceiling.
+    // Reserve the standard 512 MiB top window below the clamped 40 GiB ceiling,
+    // populating `vram_total_bytes` identically to `activate_runtime()`.
     let usable_video_bytes = clamped - 0x2000_0000;
+    f.vram_total_bytes = clamped;
     f.video = Some(VideoRegion {
         base: 0,
         last: usable_video_bytes - 1,
@@ -4415,7 +4417,7 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     let (rc, out) = escape_call(&mut node, &ctrl_call, &ctrl, &mut fb);
     assert_eq!((rc, word(&out, 28)), (0, status::OK.0));
     let expected_ram_kib = (clamped >> 10) as u32;
-    let expected_heap_kib = expected_ram_kib.saturating_sub(0x4_4780);
+    let expected_heap_kib = (total >> 10) as u32;
     assert_eq!(
         u32::from_le_bytes(fb[8..12].try_into().unwrap()),
         expected_ram_kib
@@ -4426,8 +4428,54 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     );
     assert_eq!(
         u32::from_le_bytes(fb[24..28].try_into().unwrap()),
+        (free >> 10) as u32
+    );
+
+    // 2b. Allocate 64 MiB of VRAM and confirm free memory drops identically across both
+    //     NVOS32_FUNCTION_INFO and NV2080_CTRL_CMD_FB_GET_INFO_V2, then free it.
+    let alloc_bytes = 64u64 << 20;
+    let h_mem = 0x5000_0001u32;
+    let mut alloc_req = [0u8; 0xb8];
+    alloc_req[0x00..0x04].copy_from_slice(&h_root.to_le_bytes());
+    alloc_req[0x04..0x08].copy_from_slice(&h_dev.to_le_bytes());
+    alloc_req[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+    alloc_req[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    alloc_req[0x2c..0x30].copy_from_slice(&h_mem.to_le_bytes()); // hMemory
+    alloc_req[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes()); // FLAG_HANDLE_PROVIDED
+    alloc_req[0x58..0x60].copy_from_slice(&alloc_bytes.to_le_bytes());
+    let (rc, alloc_out) = escape_call(&mut node, &vid_call, &alloc_req, &mut Vec::new());
+    assert_eq!((rc, word(&alloc_out, 0x14)), (0, status::OK.0));
+
+    let (rc, out_after) = escape_call(&mut node, &vid_call, &vid, &mut Vec::new());
+    assert_eq!((rc, word(&out_after, 0x14)), (0, status::OK.0));
+    let free_after = u64::from_le_bytes(out_after[0x20..0x28].try_into().unwrap());
+    assert_eq!(free_after, usable_video_bytes - alloc_bytes);
+
+    let mut fb_after = std::vec![0u8; 1028];
+    fb_after[0..4].copy_from_slice(&3u32.to_le_bytes());
+    for (i, idx) in [0x08u32, 0x09, 0x16].into_iter().enumerate() {
+        fb_after[4 + i * 8..8 + i * 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    let (rc, ctrl_out) = escape_call(&mut node, &ctrl_call, &ctrl, &mut fb_after);
+    assert_eq!((rc, word(&ctrl_out, 28)), (0, status::OK.0));
+    assert_eq!(
+        u32::from_le_bytes(fb_after[16..20].try_into().unwrap()),
         expected_heap_kib
     );
+    assert_eq!(
+        u32::from_le_bytes(fb_after[24..28].try_into().unwrap()),
+        (free_after >> 10) as u32
+    );
+
+    let mut free_req = [0u8; 0xb8];
+    free_req[0x00..0x04].copy_from_slice(&h_root.to_le_bytes());
+    free_req[0x04..0x08].copy_from_slice(&h_dev.to_le_bytes());
+    free_req[0x08..0x0c].copy_from_slice(&3u32.to_le_bytes()); // FREE
+    free_req[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    free_req[0x2c..0x30].copy_from_slice(&h_mem.to_le_bytes()); // hMemory
+    free_req[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // FREE_HANDLE_PROVIDED
+    let (rc, free_out) = escape_call(&mut node, &vid_call, &free_req, &mut Vec::new());
+    assert_eq!((rc, word(&free_out, 0x14)), (0, status::OK.0));
 
     // 3. Sub-1 GiB GV100 cap (e.g. 512 MiB total, 352 MiB user heap) must report exact
     //    effective RAM_SIZE / HEAP_SIZE / HEAP_FREE rather than falling back to BAR1/32 GiB.
