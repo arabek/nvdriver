@@ -16,6 +16,7 @@
 //! Not modelled: concurrency (the adapter serializes requests of one file, so
 //! `UVM_FD_INITIALIZING` and `NV_ERR_BUSY_RETRY` cannot occur), managed memory (a range
 //! created by `mmap` is tracked but never populated), tools, peer access, ATS.
+pub use super::channel_stop::ChannelStop;
 use super::gpu_ops::Unavailable;
 use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, MappingAttributes};
 use super::status;
@@ -189,6 +190,12 @@ pub trait Backend {
     /// `destroy_gpu_va_space`: `UnsetPageDirectory` if set, tree teardown,
     /// `AddressSpaceDestroy`.
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// Instead of the teardown of a GPU VA space in which a channel was not confirmed
+    /// stopped ([`ChannelStop::Unconfirmed`]): no `UnsetPageDirectory`, unmap or free. The
+    /// page tree and every mapping in it stay, nothing finds or reuses the tree again, and
+    /// memory a mapping in it reaches is not freed while the mapping is there. Not in stock
+    /// (see `channel_stop`).
+    fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
     /// of overlapping mappings: `DupMemory`, placement and size checks,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
@@ -252,8 +259,9 @@ pub trait Backend {
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
     /// `uvm_user_channel_stop`: `StopChannel` with `immediate` =
-    /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`).
-    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<(), Unavailable>;
+    /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
+    /// whether anything confirms that the channel stopped.
+    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -495,6 +503,11 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// and only the `UVM_TEST_MAKE_CHANNEL_STOPS_IMMEDIATE` test ioctl sets it
     /// (`uvm_test.c:86-92`). This module does not route that ioctl, so it stays false.
     user_channel_stops_are_immediate: bool,
+    /// One bit per GPU id: its GPU VA space has a channel whose stop was not confirmed
+    /// ([`ChannelStop::Unconfirmed`]). Until that GPU VA space goes, its channels stay
+    /// registered and mapped, and then it is kept whole (`Backend::keep_gpu_va_space`)
+    /// instead of unmapped. Not in stock, which unmaps after any stop (`channel_stop`).
+    unstopped_gpus: u32,
 }
 
 /// `uvm_api_range_invalid_aligned`.
@@ -550,6 +563,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             tools_tracker_initialized: false,
             tools_queue_active: [false; 8],
             user_channel_stops_are_immediate: false,
+            unstopped_gpus: 0,
         }
     }
 
@@ -1036,6 +1050,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
+    /// When a channel of the GPU VA space was not confirmed stopped, now or before
+    /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
+    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
     fn remove_gpu_va_space(
         &mut self,
         backend: &mut impl Backend,
@@ -1044,25 +1061,31 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some(token) = self.gpu_va_space(gpu) else {
             return Ok(());
         };
+        let mut unstopped = false;
         for channel in self
             .channels
             .iter()
             .flatten()
             .filter(|channel| channel.gpu == gpu)
         {
-            backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            let stop =
+                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            unstopped |= stop == ChannelStop::Unconfirmed;
         }
+        let keep = unstopped || self.unstopped_gpus >> gpu & 1 != 0;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
-                self.detach_channel(backend, index)?;
+                self.detach_channel(backend, index, keep)?;
             }
         }
         for entry in self.maps.iter_mut() {
             if let Some(map) = entry.filter(|map| map.gpu == gpu) {
-                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                if !keep {
+                    backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                }
                 *entry = None;
             }
         }
@@ -1070,16 +1093,23 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let length = range.end - range.start + 1;
             match &mut range.kind {
                 RangeKind::SkedReflected { gpu: owner } if *owner == Some(gpu) => {
-                    backend.unmap_sked_reflected(token, range.start, length)?;
+                    if !keep {
+                        backend.unmap_sked_reflected(token, range.start, length)?;
+                    }
                     *owner = None;
                 }
-                RangeKind::SemaphorePool { .. } => {
+                RangeKind::SemaphorePool { .. } if !keep => {
                     backend.semaphore_pool_unmap_user(range.start, token)?;
                 }
                 _ => {}
             }
         }
-        backend.destroy_gpu_va_space(token)?;
+        if keep {
+            self.unstopped_gpus &= !(1 << gpu);
+            backend.keep_gpu_va_space(token)?;
+        } else {
+            backend.destroy_gpu_va_space(token)?;
+        }
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
@@ -1734,10 +1764,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
+    /// Drops the channel and its references on its resource ranges. With `keep` (its GPU VA
+    /// space is kept whole, `remove_gpu_va_space`) nothing is unmapped or released.
     fn detach_channel(
         &mut self,
         backend: &mut impl Backend,
         index: usize,
+        keep: bool,
     ) -> Result<(), Unavailable> {
         let Some((token, gpu, count)) = self.channels[index]
             .as_ref()
@@ -1758,7 +1791,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             *ref_count -= 1;
             if *ref_count == 0 {
-                if let Some(va_token) = self.gpu_va_space(gpu) {
+                if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
                     backend.unmap_channel_resource(
                         va_token,
                         range.start,
@@ -1771,6 +1804,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         self.channels[index] = None;
+        if keep {
+            return Ok(());
+        }
         backend.release_channel(token)
     }
 
@@ -1789,9 +1825,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_CHANNEL);
         };
         if let Some(channel) = self.channels[index].as_ref() {
-            backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            let gpu = channel.gpu;
+            let stop =
+                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            if stop == ChannelStop::Unconfirmed {
+                self.unstopped_gpus |= 1 << gpu;
+            }
+            if self.unstopped_gpus >> gpu & 1 != 0 {
+                // The channel, or another one in this GPU VA space, may still run: it stays
+                // registered and mapped until the GPU VA space goes (`remove_gpu_va_space`).
+                // NV_OK as in stock, whose `uvm_unregister_channel` gets no stop status.
+                return Ok(status::OK);
+            }
         }
-        self.detach_channel(backend, index)?;
+        self.detach_channel(backend, index, false)?;
         Ok(status::OK)
     }
 
@@ -2228,6 +2275,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             *active = core::hint::black_box(false);
         }
         self.flags = 0;
+        self.unstopped_gpus = 0;
         self.mm_state = MmState::Uninitialized;
         self.range_group_counter = 0;
         self.mps_server_id = 0;

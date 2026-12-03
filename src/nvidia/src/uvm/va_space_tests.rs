@@ -7,6 +7,7 @@
 //!   offsets the handlers use against `target/uvm/ioctl-layout.txt`.
 //! * `captured_uvm_requests_are_answered_as_by_the_original` (ignored): the 192 UVM ioctls
 //!   of a captured libcuda run on the original driver, replied byte for byte.
+use super::channel_stop;
 use super::gpu_ops::Unavailable;
 use super::ioctl::{self, put32, put64, MappingAttributes};
 use super::status;
@@ -38,6 +39,11 @@ struct Mock {
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
     /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
     arch: u32,
+    /// Fault injection for `stop_channel`: the answers GSP-RM gives STOP_CHANNEL and the
+    /// EVICT_CTX after it (`Err(errno)`: no answer), sent through
+    /// `channel_stop::gsp_stop_channel` as for a graphics channel with a subdevice. `None`:
+    /// the stop is confirmed without any control.
+    stop_replies: Option<[Result<u32, i32>; 2]>,
 }
 
 impl Mock {
@@ -107,6 +113,10 @@ impl Backend for Mock {
     }
     fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
+        Ok(())
+    }
+    fn keep_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
+        self.log.push(format!("keep_gpu_va_space {token:x}"));
         Ok(())
     }
     fn map_external(
@@ -194,12 +204,32 @@ impl Backend for Mock {
             format!("bind_channel {channel:x} {}", pairs.join(",")),
         ))
     }
-    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<(), Unavailable> {
+    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
         // ioctl (uvm_user_channel.c:787-788): a stop with 1 shows up in the logs below
         let suffix = if immediate { " immediate" } else { "" };
         self.log.push(format!("stop_channel {channel:x}{suffix}"));
-        Ok(())
+        let Some(replies) = self.stop_replies else {
+            return Ok(ChannelStop::Stopped);
+        };
+        let log = &mut self.log;
+        let mut control = |object: u32, cmd: u32, _: &mut [u8]| {
+            log.push(format!("control {object:x} {cmd:x}"));
+            if cmd == channel_stop::STOP_CHANNEL {
+                replies[0]
+            } else {
+                replies[1]
+            }
+        };
+        let stop = channel_stop::gsp_stop_channel(
+            &mut control,
+            0xc1d0_0001,
+            0x2080,
+            channel as u32,
+            true,
+            immediate,
+        );
+        Ok(stop.outcome())
     }
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         self.log.push(format!("release_channel {channel:x}"));
@@ -1844,6 +1874,164 @@ fn channels_follow_uvm_register_channel() {
     assert_eq!(log.last().unwrap(), "destroy_gpu_va_space 101");
     assert_eq!(file.va_space().unwrap().registered_channels(), 0);
     assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+}
+
+const ETIMEDOUT: i32 = -110;
+
+/// Fault injection on the double timeout (`channel_stop`): GSP-RM answers neither
+/// STOP_CHANNEL nor the EVICT_CTX sent after it, so nothing shows that the channel left the
+/// GPU. Stock carries on and unmaps. Here nothing the channel may reach is unmapped,
+/// released or destroyed: the channel stays registered and mapped, and when its GPU VA space
+/// goes it is kept whole (`keep_gpu_va_space`). One answer is enough to go on as before.
+#[test]
+fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
+    let (mut file, mut mock) = ready();
+    let one = [attributes(&UUID_A, [1, 0, 0, 0, 0])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, 0x2_0000_0000, 0x1000, &one, 1), 0);
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    let buffers = vec![
+        resource(0, 0x1000, 0x2000, 0x1000),
+        resource(2, 0x1_0000, 0x1000, 0x1000),
+    ];
+    mock.channels = vec![(0x60, Some(5), buffers.clone()), (0x72, Some(6), buffers)];
+    for channel in [0x60, 0x72] {
+        assert_eq!(
+            register_channel(
+                &mut file,
+                &mut mock,
+                &UUID_A,
+                channel,
+                0x2_0560_0000,
+                0x10_0000
+            ),
+            0
+        );
+    }
+    mock.taken();
+    // STOP_CHANNEL unanswered, EVICT_CTX answered: GSP-RM finished the stop, so the channel
+    // goes as before.
+    mock.stop_replies = Some([Err(ETIMEDOUT), Ok(0)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x72), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9072",
+            "control 9072 a06f0112",
+            "control 2080 2080012c",
+            "unmap_channel_resource 101 205610000 1000",
+            "unmap_channel_resource 101 205603000 2000",
+            "release_channel 9072",
+        ]
+    );
+    // Neither answered: EVICT_CTX still went out after the unanswered STOP_CHANNEL, and the
+    // channel stays registered with its buffers mapped. NV_OK, as stock answers.
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x60), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "control 9060 a06f0112",
+            "control 2080 2080012c"
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    // Its GPU VA space goes without an unmap, release or destroy, even once GSP-RM answers
+    // again: the earlier stop is still not confirmed.
+    mock.stop_replies = Some([Ok(0), Ok(0)]);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "control 9060 a06f0112",
+            "control 2080 2080012c",
+            "keep_gpu_va_space 101",
+        ]
+    );
+    let va_space = file.va_space().unwrap();
+    assert_eq!(va_space.registered_channels(), 0);
+    assert!(va_space
+        .ranges()
+        .all(|range| !matches!(range.kind, RangeKind::Channel { .. })));
+    // A GPU VA space registered later is a new one (the external mapping stayed with the kept
+    // one) and goes as before.
+    mock.stop_replies = None;
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["pool_unmap_user 200000 102", "destroy_gpu_va_space 102"]
+    );
+}
+
+/// The double timeout at `uvm_release` (`uvm_va_space_destroy`): the GPU VA space of the
+/// channel is kept instead of unmapped and destroyed.
+#[test]
+fn release_keeps_the_gpu_va_space_of_a_channel_stop_without_any_answer() {
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    mock.taken();
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    assert_eq!(
+        &log[..4],
+        [
+            "stop_channel 9060",
+            "control 9060 a06f0112",
+            "control 2080 2080012c",
+            "keep_gpu_va_space 101",
+        ]
+    );
+    assert!(
+        !log.iter().any(|line| line.starts_with("unmap")
+            || line.starts_with("pool_unmap_user")
+            || line.starts_with("release_channel")
+            || line.starts_with("destroy_gpu_va_space")),
+        "{log:?}"
+    );
 }
 
 #[test]
