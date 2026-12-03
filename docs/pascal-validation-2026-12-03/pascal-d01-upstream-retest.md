@@ -29,3 +29,11 @@ Apply the [PTOP routing patch](pascal-ptop-upstream-9d327bf.patch) from 51270e6 
 On the same PCIe P100 and NVIDIA 580.178.04 userspace, cuInit and cuDeviceGet returned 0. Remapping the copy-engine route allowed all 12 captured class 0xc0b5 allocations (eight for instance 2 and four for instance 0) to return RM status 0. The first GPFIFO_SCHEDULE (0xa06f0103, trace sequence 285) then returned RM status 0x65. cuDevicePrimaryCtxRetain returned 999, before a model could be run. Both cards returned to the NVIDIA driver and Nextcloud was active.
 
 The module build and static module gate passed. Across the Rust test suites, 1,221 passed and 150 were ignored. Module SHA-256: 0b6ac49288814905e8649051efb057d9e71745853285018930ffcda45447c54f.
+
+## Retest with Pascal runlist entries
+
+Apply the [Pascal runlist patch](pascal-runlist-upstream-9d327bf.patch) from 0ecd155 after the three patches above. The series reproduces tree 299b878b25026091573ae1d4b711b1742ae9d047, tested as 5831cffc28a1b283f6130c40aa0865156d83ff3c.
+
+On the same PCIe P100 and NVIDIA 580.178.04 userspace, cuInit and cuDeviceGet returned 0. All 12 captured GPFIFO_SCHEDULE controls returned RM status 0 (sequences 285–288, 336–339 and 387–390). The kernel then logged a VT-d DMA Read NO_PASID fault for the P100 with reason 0x06 (PTE read access is not set). Context creation did not return before the watchdog stopped the test, so no inference was run. The later teardown log contained runlist timeouts. Both cards returned to the NVIDIA driver and Nextcloud was active.
+
+The module build and static module gate passed. Across the Rust test suites, 1,221 passed and 150 were ignored. Module SHA-256: 3ac4b20e177b700d0f878eaa17d748c0d27eb14acb0013e58911456335ef670d.
