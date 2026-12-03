@@ -9,7 +9,7 @@ This guide explains how contributors can safely test `nvdriver` on new NVIDIA GP
 - **No permanent bricking risk:** `nvdriver` **never** flashes VBIOS, InfoROM, SPI ROM, or fuses. All register writes are volatile and cleared on power cycle.
 - **Worst-case failure mode:** On untested silicon, a bug in engine bring-up or GSP-RM boot can cause a GPU hang, a host kernel oops, or leave the card in a state where stock `nvidia.ko` requires a reboot / power cycle to re-initialize.
 - **Golden rules for safe testing:**
-  1. **Prefer a disposable VFIO QEMU/KVM VM** (`tools/vm/run_vfio_guest.py`) whenever your host has IOMMU enabled. A guest panic or hang exits in ~3 seconds without tainting or rebooting your host kernel.
+  1. **Prefer a disposable VFIO QEMU/KVM VM** (`tools/vm/run_vfio_guest.py`) whenever your host has IOMMU enabled. A guest panic exits cleanly without tainting or rebooting your host kernel, and a guest hang is bounded by the runner's default 90-second wall-clock timeout (configurable with `--timeout <seconds>`).
   2. **Never reset a GPU via sysfs** (`.../reset`, `.../remove` + rescan, or `setpci` bridge resets) on a host where stock `nvidia.ko` may be reloaded — many boards cannot recover without a full power cycle.
   3. **Stop all GPU services before unbinding stock `nvidia.ko`:** Ensure no display manager, `nvidia-persistenced`, container, or compute process holds `/dev/nvidia*` open before unbinding.
   4. **Use short timeouts on every `/dev/nvidia*` command and treat a hang as a stop signal:** Run `timeout 15 nvidia-smi` / `timeout 15 ./probe` to bound userspace stalls. **Warning:** a process blocked in kernel uninterruptible sleep (`D` state) cannot respond to `timeout` signals until the kernel wait wakes, so `timeout` does **not** protect against a wedged driver open; if a command hangs, stop immediately and do not open `/dev/nvidia*` again.
@@ -85,13 +85,17 @@ Key kernel-module hygiene invariants enforced automatically by `tools/check_kern
 3. Stop any process holding `/dev/nvidia*` open (`lsof /dev/nvidia*` or `fuser -v /dev/nvidia*`).
 
 ### Run Inside a Disposable VM
+
+> [!IMPORTANT]
+> `tools/vm/run_vfio_guest.py`'s `ensure_vfio_bound()` currently requires a **single-device IOMMU group** containing only the supplied `--bdf` and refuses groups with sibling devices. Server cards (V100/P100/P40) typically satisfy this out of the box; consumer multi-function cards (`.1` HDA audio, `.2` USB-C, `.3` UCSI) must either be isolated into a single-device IOMMU group or have all sibling functions in the group bound to `vfio-pci` and passed to a manual QEMU invocation instead.
+
 ```bash
-# Example: Volta / Pascal headless card
+# Example: Volta / Pascal headless card (single-device IOMMU group)
 python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:b3:00.0 \
   --cmd 'timeout 15 nvidia-smi -q | head -n 60'
 
-# Example: Turing / Ampere / Ada / Blackwell consumer card
+# Example: Turing / Ampere / Ada / Blackwell card in an isolated single-device IOMMU group
 python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
   --modparams 'gsp_abi=580' \
@@ -127,6 +131,10 @@ sudo insmod kernel-open/nvidia_rs.ko \
   driver_version=580.178.04 \
   bringup=0 runtime_engines=0
 
+# Trigger nv_rs_gpu_first_open() with a short timeout (with runtime_engines=0,
+# insmod only registers the GPU; stages execute on first open of the device node)
+sudo timeout 15 python3 -c 'import os; fd = os.open("/dev/nvidia-rs-0000:01:00.0", os.O_RDWR); os.close(fd)'
+
 # Inspect bring-up notes after each stage
 dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
 
@@ -153,7 +161,7 @@ sudo rmmod nvidia_rs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
-- `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`) or `0x57` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture.
+- `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`), `0x57` (`NV_ERR_OBJECT_NOT_FOUND`), or `0x1f` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture.
 
 ---
 
