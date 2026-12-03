@@ -347,10 +347,18 @@ impl<A: RmAlloc> Table<A> {
             }
             CLASS_KERNEL_CALLBACK => {
                 let func = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                if func == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
                 (0, func, 0)
             }
             CLASS_KERNEL_CALLBACK_EX => {
-                let (func, arg) = request.kernel_cb_ex.unwrap_or((0, 0));
+                let Some((func, arg)) = request.kernel_cb_ex else {
+                    return status::INVALID_ARGUMENT;
+                };
+                if func == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
                 (0, func, arg)
             }
             _ => return status::INVALID_CLASS,

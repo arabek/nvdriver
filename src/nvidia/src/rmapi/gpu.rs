@@ -3237,6 +3237,7 @@ fn fb_info_entry(
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
+    largest_free_bytes: Option<u64>,
     idx: u32,
 ) -> Option<u32> {
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
@@ -3251,6 +3252,10 @@ fn fb_info_entry(
         None => ram_kib.saturating_sub(0x4_4780),
     };
     let free_kib = heap_kib.saturating_sub((allocated_vram_bytes >> 10) as u32);
+    let largest_free_kib = match largest_free_bytes {
+        Some(bytes) => (bytes >> 10).min(u64::from(free_kib)) as u32,
+        None => free_kib,
+    };
     let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
         (bars.bar1_size >> 10) as u32
     } else {
@@ -3263,7 +3268,7 @@ fn fb_info_entry(
         0x7 => 0,
         0x8 => ram_kib,
         0x9 => heap_kib,
-        0x12 => free_kib,
+        0x12 => largest_free_kib,
         0x16 => free_kib,
         0xb => 0x1000, // 4096-bit HBM2 bus width
         0xd => 0xf,    // HBM2
@@ -3298,6 +3303,24 @@ pub fn fb_info_v2_with_heap(
     allocated_vram_bytes: u64,
     params: &mut [u8],
 ) -> NvStatus {
+    fb_info_v2_with_stats(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        None,
+        params,
+    )
+}
+
+fn fb_info_v2_with_stats(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    largest_free_bytes: Option<u64>,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 128 {
         return status::INVALID_ARGUMENT;
@@ -3309,6 +3332,7 @@ pub fn fb_info_v2_with_heap(
             usable_vram_bytes,
             explicit_heap_bytes,
             allocated_vram_bytes,
+            largest_free_bytes,
             idx,
         ) else {
             return status::INVALID_ARGUMENT;
@@ -3327,6 +3351,26 @@ pub fn fb_info_v1_with_usable(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
+    fb_info_v1_with_stats(
+        bars,
+        usable_vram_bytes,
+        None,
+        allocated_vram_bytes,
+        None,
+        params,
+        nested,
+    )
+}
+
+fn fb_info_v1_with_stats(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    largest_free_bytes: Option<u64>,
+    params: &[u8],
+    nested: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3336,8 +3380,14 @@ pub fn fb_info_v1_with_usable(
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = fb_info_entry(bars, usable_vram_bytes, None, allocated_vram_bytes, idx)
-        else {
+        let Some(val) = fb_info_entry(
+            bars,
+            usable_vram_bytes,
+            explicit_heap_bytes,
+            allocated_vram_bytes,
+            largest_free_bytes,
+            idx,
+        ) else {
             return status::INVALID_ARGUMENT;
         };
         put(nested, 4 + 8 * i, val);
@@ -4344,17 +4394,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             (max_mem.gpu, pages)
         };
-        if let Some(max_sub) = os.kernel_read_u64(max_pages, off + SEMSURF_MAX_SUBMITTED_OFF) {
-            if val > max_sub {
+        let Some(max_sub) = os.kernel_read_u64(max_pages, off + SEMSURF_MAX_SUBMITTED_OFF) else {
+            return false;
+        };
+        let updated_max = val > max_sub;
+        if updated_max
+            && os.kernel_write(
+                max_gpu,
+                max_pages,
+                off + SEMSURF_MAX_SUBMITTED_OFF,
+                &val.to_le_bytes(),
+            ) != status::OK
+        {
+            return false;
+        }
+        if os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes()) != status::OK {
+            if updated_max {
                 let _ = os.kernel_write(
                     max_gpu,
                     max_pages,
                     off + SEMSURF_MAX_SUBMITTED_OFF,
-                    &val.to_le_bytes(),
+                    &max_sub.to_le_bytes(),
                 );
             }
+            return false;
         }
-        os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes()) == status::OK
+        true
     }
 
     /// Updates `monitoredFenceThreshold` (`slot * 0x20 + 0x10`) to the minimum pending `wait_val`
@@ -4474,6 +4539,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if cur < w.wait_val {
                     continue;
                 }
+                if w.new_val != 0 && w.new_val > cur {
+                    if !Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os) {
+                        continue;
+                    }
+                    wrote_new = true;
+                }
                 *slot = None;
                 if rec.monitored_fence && dirty_count < dirty_slots.len() {
                     let key = (rec.id, w.index);
@@ -4481,11 +4552,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         dirty_slots[dirty_count] = key;
                         dirty_count += 1;
                     }
-                }
-                if w.new_val != 0 && w.new_val > cur {
-                    let _ =
-                        Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os);
-                    wrote_new = true;
                 }
                 let os_file = if w.os_record != 0 {
                     self.events
@@ -4753,9 +4819,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 *slot = None;
             }
         }
-        for slot in self.entries.iter_mut() {
-            if slot.is_some_and(|entry| entry.client == client) {
-                *slot = None;
+        for idx in 0..self.entries.len() {
+            if let Some(entry) = self.entries[idx] {
+                if entry.client == client {
+                    let _ = self.entries.clear_slot(idx);
+                    self.entry_index.remove(entry.client, entry.handle, idx);
+                }
             }
         }
     }
@@ -4763,9 +4832,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if gpu_id == 0 {
             return;
         }
-        for slot in self.entries.iter_mut() {
-            if slot.is_some_and(|entry| entry.gpu_id == gpu_id) {
-                if let Some(entry) = slot.take() {
+        for idx in 0..self.entries.len() {
+            if let Some(entry) = self.entries[idx] {
+                if entry.gpu_id == gpu_id {
+                    let _ = self.entries.clear_slot(idx);
+                    self.entry_index.remove(entry.client, entry.handle, idx);
                     let (c, h) = (entry.client, entry.handle);
                     for s in self.spaces.iter_mut() {
                         if s.is_some_and(|e| e.client == c && e.handle == h) {
@@ -4777,10 +4848,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
-        let slot = self.entry_slot(client, handle)?;
-        let entry = self.entries.clear_slot(slot)?;
-        self.entry_index.remove(client, handle, slot);
-        if entry.kind != Kind::Memory {
+        let entry = self.entry_slot(client, handle).and_then(|slot| {
+            let entry = self.entries.clear_slot(slot)?;
+            self.entry_index.remove(client, handle, slot);
+            Some(entry)
+        });
+        if entry.is_none_or(|e| e.kind != Kind::Memory) {
             for s in self.spaces.iter_mut() {
                 if s.is_some_and(|e| e.client == client && e.handle == handle) {
                     *s = None;
@@ -4797,7 +4870,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             }
         }
-        Some(entry)
+        entry
     }
 }
 
@@ -6133,6 +6206,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 };
                 (Some(m), false)
             };
+            let caps = self.gpus.facts_mut(gpu_id).map_or(0, |g| g.semsurf_caps());
+            let monitored_fence = (caps & 1) != 0;
+            let is_64bit = (caps & 2) != 0;
+            if monitored_fence {
+                if let memory::Backing::System { pages, .. } = sem_mem.backing {
+                    let shared = self.classes.semsurfs.iter().flatten().any(|existing| {
+                        existing.monitored_fence
+                            && self
+                                .classes
+                                .memory
+                                .find(0, existing.sem_pin)
+                                .is_some_and(|m| {
+                                    matches!(
+                                        m.backing,
+                                        memory::Backing::System { pages: p, .. } if p == pages
+                                    )
+                                })
+                    });
+                    if shared {
+                        return status::IN_USE;
+                    }
+                }
+            }
             let id = self.classes.next_semsurf_id;
             self.classes.next_semsurf_id = id.wrapping_add(1).max(1);
             let sem_pin_h = 0x8000_0000 | id;
@@ -6156,9 +6252,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             } else {
                 0
             };
-            let caps = self.gpus.facts_mut(gpu_id).map_or(0, |g| g.semsurf_caps());
-            let monitored_fence = (caps & 1) != 0;
-            let is_64bit = (caps & 2) != 0;
             let rec = SemSurfEntry {
                 id,
                 refcount: 1,
@@ -6711,7 +6804,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     match memory.backing {
                         Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
                         Backing::Video { .. } => os.unmap_video(memory.gpu, mapping.address),
-                        Backing::Register { .. } => os.unmap_register(memory.gpu, mapping.address),
+                        Backing::Register { .. } => {
+                            if mapping.kernel {
+                                os.kernel_unmap_io(mapping.address);
+                            } else {
+                                os.unmap_register(memory.gpu, mapping.address);
+                            }
+                        }
                         _ => {}
                     }
                 });
@@ -7256,21 +7355,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 &gpu.live_ecc_per_fbpa_dbe,
                 params,
             ),
-            CMD_FB_INFO_V1 => match &gpu.bars {
-                Some(bars) => {
-                    let usable_vram = gpu
-                        .video
-                        .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
-                    match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
-                        Ok(used) => {
-                            fb_info_v1_with_usable(bars, usable_vram, used, params, self.nested)
-                        }
-                        Err(st) => st,
-                    }
-                }
-                None => status::NOT_SUPPORTED,
-            },
-            CMD_FB_INFO_V2 => match &gpu.bars {
+            CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => match &gpu.bars {
                 Some(bars) => {
                     let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
                         (
@@ -7286,9 +7371,46 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             None,
                         )
                     };
-                    match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
-                        Ok(used) => {
-                            fb_info_v2_with_heap(bars, usable_vram, explicit_heap, used, params)
+                    let stats = match gpu.video {
+                        Some(region) => self
+                            .classes
+                            .memory
+                            .video_heap_stats(
+                                entry.gpu_id,
+                                memory::Extent {
+                                    base: region.base,
+                                    last: region.last,
+                                },
+                            )
+                            .map(|(used, largest)| (used, Some(largest))),
+                        None => self
+                            .classes
+                            .memory
+                            .video_allocated_bytes(entry.gpu_id)
+                            .map(|used| (used, None)),
+                    };
+                    match stats {
+                        Ok((used, largest_free)) => {
+                            if method.id == CMD_FB_INFO_V1 {
+                                fb_info_v1_with_stats(
+                                    bars,
+                                    usable_vram,
+                                    explicit_heap,
+                                    used,
+                                    largest_free,
+                                    params,
+                                    self.nested,
+                                )
+                            } else {
+                                fb_info_v2_with_stats(
+                                    bars,
+                                    usable_vram,
+                                    explicit_heap,
+                                    used,
+                                    largest_free,
+                                    params,
+                                )
+                            }
                         }
                         Err(st) => st,
                     }

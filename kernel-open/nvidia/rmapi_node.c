@@ -1967,7 +1967,11 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         struct page *head;
         u64 total_order_pages;
 
-        if (order >= MAX_PAGE_ORDER) {
+#if defined(MAX_PAGE_ORDER)
+        if (order > MAX_PAGE_ORDER) {
+#else
+        if (order >= MAX_ORDER) {
+#endif
             kvfree(alloc);
             return NV_RS_STATUS_NO_MEMORY;
         }
@@ -2683,133 +2687,173 @@ put:
     return status;
 }
 
+static u32 nv_rs_rmapi_alloc_ensure_kernel_locked(struct nv_rs_rmapi_alloc *alloc)
+{
+    if (!alloc->kernel) {
+        alloc->kernel = alloc->count == 1 ? page_address(alloc->pages[0])
+                                          : vmap(alloc->pages, alloc->count, VM_MAP, PAGE_KERNEL);
+        if (!alloc->kernel)
+            return NV_RS_STATUS_NO_MEMORY;
+    }
+    return 0;
+}
+
+static struct pci_dev *nv_rs_rmapi_gpu_pci_get(u32 gpu_id)
+{
+    unsigned long flags;
+    struct pci_dev *pdev = NULL;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].pdev) {
+            pdev = pci_dev_get(nv_rs_rmapi_gpu_nodes[i].pdev);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return pdev;
+}
+
 /* Kernel-mode NvRmMapMemory (NVOS33, caller.is_kernel()) for system memory:
- * lazily vmaps the pages and returns the kernel virtual address + offset. */
+ * lazily vmaps the pages and returns the kernel virtual address + offset.
+ * Callers must retain an allocation reference while using the returned address. */
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address)
 {
-    struct nv_rs_rmapi_alloc *alloc = nv_rs_rmapi_alloc_find(token);
+    struct nv_rs_rmapi_alloc *alloc;
     u64 total;
+    u32 rc = 0;
 
-    if (!alloc || !address || !length)
+    if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    total = alloc->count << PAGE_SHIFT;
-    if (offset > total || length > total - offset)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    if (!alloc->kernel) {
-        u32 st = nv_rs_rmapi_os_kernel_map(token, total);
-        if (st)
-            return st;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        total = alloc->count << PAGE_SHIFT;
+        if (offset > total || length > total - offset) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
+            if (!rc)
+                *address = (u64)(uintptr_t)((u8 *)alloc->kernel + offset);
+        }
     }
-    *address = (u64)(uintptr_t)((u8 *)alloc->kernel + offset);
-    return 0;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
 }
 
 /* Kernel-mode NvRmMapMemory (NVOS33) for BAR0 register windows (e.g. DispSfUser
  * and NvDisplay Core/Window/Cursor channels mapped by stock nvidia-modeset.ko). */
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address)
 {
-    struct pci_dev *pdev = NULL;
+    struct pci_dev *pdev;
     resource_size_t bar0_start, bar0_len;
     void __iomem *va;
-    int i;
+    u32 rc = 0;
 
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live &&
-            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
-            nv_rs_rmapi_gpu_nodes[i].pdev) {
-            pdev = nv_rs_rmapi_gpu_nodes[i].pdev;
-            break;
-        }
-    }
+    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
     bar0_start = pci_resource_start(pdev, 0);
     bar0_len = pci_resource_len(pdev, 0);
-    if (!bar0_start || offset > (u64)bar0_len || length > (u64)bar0_len - offset)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
+    if (!bar0_start || offset > (u64)bar0_len || length > (u64)bar0_len - offset) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        goto out_put;
+    }
     va = ioremap(bar0_start + offset, length);
-    if (!va)
-        return NV_RS_STATUS_NO_MEMORY;
+    if (!va) {
+        rc = NV_RS_STATUS_NO_MEMORY;
+        goto out_put;
+    }
     *address = (u64)(uintptr_t)va;
-    return 0;
+out_put:
+    pci_dev_put(pdev);
+    return rc;
 }
 
 /* Kernel-mode NvRmMapMemory (NVOS33) for BAR1 video memory (ioremap_wc). */
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address)
 {
-    struct pci_dev *pdev = NULL;
+    struct pci_dev *pdev;
     resource_size_t bar1_start, bar1_len;
     void __iomem *va;
-    int i;
+    u32 rc = 0;
 
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live &&
-            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
-            nv_rs_rmapi_gpu_nodes[i].pdev) {
-            pdev = nv_rs_rmapi_gpu_nodes[i].pdev;
-            break;
-        }
-    }
+    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
     bar1_start = pci_resource_start(pdev, 1);
     bar1_len = pci_resource_len(pdev, 1);
-    if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
+    if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        goto out_put;
+    }
     va = ioremap_wc(bar1_start + offset, length);
-    if (!va)
-        return NV_RS_STATUS_NO_MEMORY;
+    if (!va) {
+        rc = NV_RS_STATUS_NO_MEMORY;
+        goto out_put;
+    }
     *address = (u64)(uintptr_t)va;
-    return 0;
+out_put:
+    pci_dev_put(pdev);
+    return rc;
 }
 
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out)
 {
-    struct pci_dev *pdev = NULL;
+    struct pci_dev *pdev;
     resource_size_t bar1_start, bar1_len;
-    int i;
+    u32 rc = 0;
 
     if (!phys_out || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live &&
-            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
-            nv_rs_rmapi_gpu_nodes[i].pdev) {
-            pdev = nv_rs_rmapi_gpu_nodes[i].pdev;
-            break;
-        }
-    }
+    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
     bar1_start = pci_resource_start(pdev, 1);
     bar1_len = pci_resource_len(pdev, 1);
-    if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
+    if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        goto out_put;
+    }
     *phys_out = (u64)bar1_start + offset;
-    return 0;
+out_put:
+    pci_dev_put(pdev);
+    return rc;
 }
 
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out)
 {
-    struct nv_rs_rmapi_alloc *alloc = nv_rs_rmapi_alloc_find(token);
+    struct nv_rs_rmapi_alloc *alloc;
     u64 total;
+    u32 rc = 0;
 
-    if (!alloc || !val_out || (offset & 7))
+    if (!val_out || (offset & 7))
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    total = alloc->count << PAGE_SHIFT;
-    if (offset > total || 8 > total - offset)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    if (!alloc->kernel) {
-        u32 st = nv_rs_rmapi_os_kernel_map(token, total);
-        if (st)
-            return st;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        total = alloc->count << PAGE_SHIFT;
+        if (offset > total || 8 > total - offset) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            rc = nv_rs_rmapi_alloc_ensure_kernel_locked(alloc);
+            if (!rc)
+                *val_out = READ_ONCE(*(volatile u64 *)((u8 *)alloc->kernel + offset));
+        }
     }
-    *val_out = READ_ONCE(*(volatile u64 *)((u8 *)alloc->kernel + offset));
-    return 0;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
 }
 
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address)
@@ -3788,7 +3832,7 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
 {
     extern u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap);
     extern void nv_rs_gpu_events_dispatch_modeset(const struct nv_rs_pending_modeset *items, u32 count);
-    struct nv_rs_pending_modeset pending[8];
+    static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
 
     if (!mutex_trylock(&nv_rs_rmapi_lock)) {
@@ -3800,6 +3844,8 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (count > 0)
         nv_rs_gpu_events_dispatch_modeset(pending, count);
+    if (count >= ARRAY_SIZE(pending))
+        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
 
 void nv_rs_rmapi_engine_events_later(void);

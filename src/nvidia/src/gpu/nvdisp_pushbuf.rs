@@ -68,8 +68,12 @@ pub const fn is_c6_plus(family: ArchFamily) -> bool {
 /// Default single-page display channel DMA pushbuffer ring size (4 KiB).
 pub const RING_BYTES: u32 = 0x1000;
 
-/// Safe `PUT` byte-offset high-water mark before emitting a ring-wrap `JUMP(0)`.
-pub const PUT_OFFSET_LIMIT: u32 = 0x0fd0;
+/// Maximum encoded byte length of a single [`encode_window_flip`] packet (10 `push_one` = 20 dwords).
+pub const MAX_WINDOW_FLIP_BYTES: u32 = 20 * 4;
+
+/// Safe `PUT` byte-offset high-water mark before emitting a ring-wrap `JUMP(0)`:
+/// leaves enough space for the largest window flip plus the trailing 4-byte `JUMP(0)`.
+pub const PUT_OFFSET_LIMIT: u32 = RING_BYTES - MAX_WINDOW_FLIP_BYTES - 4;
 
 /// Encodes an NvDisplay incrementing method header word:
 /// `((count & 0x3ff) << 18) | (method_byte_off & 0xfffc)`.
@@ -341,8 +345,7 @@ pub const HEAD_SET_RASTER_SIZE: u32 = 0x064;
 pub const HEAD_SET_RASTER_SYNC_END: u32 = 0x068;
 pub const HEAD_SET_RASTER_BLANK_END: u32 = 0x06c;
 pub const HEAD_SET_RASTER_BLANK_START: u32 = 0x070;
-pub const HEAD_SET_RASTER_VERT_BLANK2: u32 = 0x07c;
-pub const HEAD_SET_RASTER_VERT_BLANK_DMI: u32 = 0x080;
+pub const HEAD_SET_RASTER_VERT_BLANK2: u32 = 0x074;
 pub const HEAD_SET_CTX_DMA_CURSOR_0: u32 = 0x088;
 pub const HEAD_SET_OFFSET_CURSOR_0: u32 = 0x090;
 pub const HEAD_SET_STORAGE_CURSOR: u32 = 0x098;
@@ -483,7 +486,7 @@ pub struct CoreHeadModeset {
     pub control_or: u32,
     /// `HEAD_SET_CONTROL` value.
     pub head_control: u32,
-    /// True for interlaced timing (`HEAD_SET_RASTER_VERT_BLANK_DMI = 0x2`).
+    /// True for interlaced raster timing.
     pub interlaced: bool,
     /// Optional `CORE_SET_INTERLOCK_FLAGS` (emitted when non-zero).
     pub interlock_flags: u32,
@@ -743,10 +746,6 @@ pub fn encode_core_modeset(
         pack_xy15(mode.h_blank_start, mode.v_blank_start),
     )?;
     pb.push_one(base + HEAD_SET_RASTER_VERT_BLANK2, 0)?;
-    pb.push_one(
-        base + HEAD_SET_RASTER_VERT_BLANK_DMI,
-        if mode.interlaced { 0x2 } else { 0x0 },
-    )?;
 
     // 5. Pixel clock (kHz -> Hz, split 31-bit lo + 4-bit hi on Blackwell C9+)
     let pclk_hz = (mode.pclk_khz as u64).saturating_mul(1000);
@@ -768,7 +767,7 @@ pub fn encode_core_modeset(
     )?;
     pb.push_one(
         base + HEAD_SET_VIEWPORT_POINT_OUT_ADJUST,
-        pack_xy15(mode.viewport_out_adjust_x, mode.viewport_out_adjust_y),
+        pack_xy16(mode.viewport_out_adjust_x, mode.viewport_out_adjust_y),
     )?;
 
     // 7. Interlocks (if requested) & Core UPDATE
@@ -810,8 +809,8 @@ pub const WIN_SET_SURFACE_ADDR_HI_ISO_0: u32 = 0x0658;
 /// Blackwell C9+ plane 0 ISO 64-bit address lower 32 bits + flags (`NVC97E_SET_SURFACE_ADDRESS_LO_ISO(0)`).
 pub const WIN_SET_SURFACE_ADDR_LO_ISO_0: u32 = 0x0670;
 
-/// Bit 19 (`0x8_0000`) of `WIN_SET_PARAMS`: clamp/limited range flag (`EvoFlipC5Common+0x1e6`).
-pub const WIN_PARAMS_CLAMP_LIMITED_RANGE: u32 = 0x0008_0000;
+/// Bit 18 (`0x4_0000`) of `WIN_SET_PARAMS`: `CLAMP_BEFORE_BLEND_ENABLE` (bit 19 is `SWAP_UV`).
+pub const WIN_PARAMS_CLAMP_LIMITED_RANGE: u32 = 0x0004_0000;
 
 /// Helper to construct a little-endian DRM fourcc code (`fourcc_code(a, b, c, d)`).
 pub const fn drm_fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -907,7 +906,7 @@ pub struct WindowFlip {
     pub surface_addr: u64,
     /// Blackwell C9+ memory aperture (`C9_ADDR_LO_APERTURE_*`).
     pub aperture: u32,
-    /// Sets bit 19 (`0x8_0000`) in `WIN_SET_PARAMS` when true.
+    /// Sets bit 18 (`0x4_0000`, `CLAMP_BEFORE_BLEND_ENABLE`) in `WIN_SET_PARAMS` when true.
     pub clamp_limited_range: bool,
     /// Payload written to `WIN_SET_CONTROL` (`0x0308`).
     pub control: u32,
@@ -1129,7 +1128,7 @@ mod tests {
         assert_eq!(subdevice_mask_word(0xffff), 0x6000_0fff);
 
         assert_eq!(RING_BYTES, 0x1000);
-        assert_eq!(PUT_OFFSET_LIMIT, 0x0fd0);
+        assert_eq!(PUT_OFFSET_LIMIT, RING_BYTES - MAX_WINDOW_FLIP_BYTES - 4);
 
         let mut words = [0u32; 8];
         let mut pb = PushBuf::new(&mut words);
@@ -1235,9 +1234,7 @@ mod tests {
             (82u32 << 16) | 384u32,
             inc_method_hdr(0x2470, 1),
             (2242u32 << 16) | 4224u32,
-            inc_method_hdr(0x247c, 1),
-            0,
-            inc_method_hdr(0x2480, 1),
+            inc_method_hdr(0x2474, 1),
             0,
             // Pixel clock (594_000_000 Hz)
             inc_method_hdr(0x240c, 1),
@@ -1408,6 +1405,21 @@ mod tests {
             .written()
             .windows(2)
             .any(|p| p == [inc_method_hdr(WIN_SET_PARAMS, 1), 0xd1]));
+
+        // 2b. Ampere C6 with clamp_limited_range: emits CLAMP_BEFORE_BLEND (bit 18) without SWAP_UV (bit 19).
+        let mut clamp_flip = base_flip;
+        clamp_flip.clamp_limited_range = true;
+        let mut clamp_buf = [0u32; 32];
+        let mut clamp_pb = PushBuf::new(&mut clamp_buf);
+        encode_window_flip(&mut clamp_pb, ArchFamily::Ampere, &clamp_flip).unwrap();
+        let params_word = clamp_pb
+            .written()
+            .windows(2)
+            .find_map(|p| (p[0] == inc_method_hdr(WIN_SET_PARAMS, 1)).then_some(p[1]))
+            .expect("WIN_SET_PARAMS packet");
+        assert_eq!(params_word, 0xd1 | WIN_PARAMS_CLAMP_LIMITED_RANGE);
+        assert_ne!(params_word & 0x0004_0000, 0);
+        assert_eq!(params_word & 0x0008_0000, 0);
 
         // 3. Blackwell C9 block-linear: WIN_SET_STORAGE = log2_gobs (4), 64-bit ISO HI/LO!
         let mut bw_flip = base_flip;

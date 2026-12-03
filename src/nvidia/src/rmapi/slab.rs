@@ -226,26 +226,32 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     /// Returns the index of a free (`None`) slot, growing the backing slab if needed.
     /// Returns `None` if `CAP != 0` is reached or memory allocation fails.
     pub fn alloc_slot(&mut self) -> Option<usize> {
-        let slice = self.slots.as_slice();
-        let len = slice.len();
+        let len = self.slots.as_slice().len();
         let hint = self.free_hint.min(len);
-        if let Some(rel) = slice[hint..].iter().position(Option::is_none) {
+        if let Some(rel) = self.slots.as_slice()[hint..]
+            .iter()
+            .position(Option::is_none)
+        {
             let idx = hint + rel;
             self.free_hint = idx + 1;
             return Some(idx);
         }
-        if hint > 0 {
-            if let Some(idx) = slice[..hint].iter().position(Option::is_none) {
+        if CAP == 0 || len < CAP {
+            if let Some(idx) = self.slots.push_none() {
                 self.free_hint = idx + 1;
                 return Some(idx);
             }
         }
-        if CAP != 0 && len >= CAP {
-            return None;
+        if hint > 0 {
+            if let Some(idx) = self.slots.as_slice()[..hint]
+                .iter()
+                .position(Option::is_none)
+            {
+                self.free_hint = idx + 1;
+                return Some(idx);
+            }
         }
-        let idx = self.slots.push_none()?;
-        self.free_hint = idx + 1;
-        Some(idx)
+        None
     }
 
     /// Removes and returns the value at `idx`, updating the O(1) free-slot hint.

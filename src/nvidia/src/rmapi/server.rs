@@ -518,10 +518,16 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
 }
 
 fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
-    METHODS
+    if let Some(method) = METHODS
         .binary_search_by(|method| (method.class, method.id).cmp(&(class, cmd)))
         .ok()
         .map(|index| &METHODS[index])
+    {
+        return Some(method);
+    }
+    OPEN_RM_DISP_METHODS
+        .iter()
+        .find(|method| method.class == class && method.id == cmd)
 }
 
 /// The client's root object (`handle == client`), which has parent 0.

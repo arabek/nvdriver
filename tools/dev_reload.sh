@@ -92,7 +92,7 @@ rmmod_wait() {
     if kill -0 "$RMMOD" 2>/dev/null; then
         echo "rmmod $mod has not returned after 60 s."
         sudo journalctl -k --no-pager --since "$STAMP" | tail -20
-        return 1
+        return 124
     fi
     wait "$RMMOD" || {
         echo "rmmod $mod failed"
@@ -130,7 +130,13 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     if [ "$RELOAD_MODESET" -ne 0 ]; then
-        if ! rmmod_wait nvidia_rs_modeset; then
+        rmmod_rc=0
+        rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
+        if [ "$rmmod_rc" -ne 0 ]; then
+            if [ "$rmmod_rc" -ne 124 ] && [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
+                # shellcheck disable=SC2086
+                sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
+            fi
             [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
             [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             exit 1

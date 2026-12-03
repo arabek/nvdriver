@@ -357,7 +357,7 @@ impl Events {
                     if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
                         let f: extern "C" fn(*mut c_void) =
                             core::mem::transmute(cb.callback_fn as usize);
-                        f(core::ptr::null_mut());
+                        f(cb.callback_arg as usize as *mut c_void);
                     } else if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
                         let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
                             core::mem::transmute(cb.callback_fn as usize);

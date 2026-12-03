@@ -76,12 +76,8 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
-    fn nv_rs_rmapi_os_kernel_map_va(
-        token: u64,
-        offset: u64,
-        length: u64,
-        address: *mut u64,
-    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
+        -> u32;
     fn nv_rs_rmapi_os_kernel_map_register(
         gpu_id: u32,
         offset: u64,
@@ -315,7 +311,8 @@ impl OsMemory for KernelOs {
         owner: u64,
         block: u32,
     ) -> Result<(u64, u64), NvStatus> {
-        let offset = super::pascal_userd_offset(gpu, address, length, block).ok_or(status::INVALID_ADDRESS)?;
+        let offset = super::pascal_userd_offset(gpu, address, length, block)
+            .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
         let mut cookie = 0;
         // The RM node mutex protects the engine and caller's owner token.
@@ -388,12 +385,7 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
-    fn kernel_map_video(
-        &mut self,
-        gpu: u32,
-        offset: u64,
-        length: u64,
-    ) -> Result<u64, NvStatus> {
+    fn kernel_map_video(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
@@ -404,12 +396,7 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
-    fn kernel_video_phys(
-        &mut self,
-        gpu: u32,
-        offset: u64,
-        length: u64,
-    ) -> Result<u64, NvStatus> {
+    fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut phys = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
@@ -428,12 +415,7 @@ impl OsMemory for KernelOs {
             None
         }
     }
-    fn kernel_map_register(
-        &mut self,
-        gpu: u32,
-        offset: u64,
-        length: u64,
-    ) -> Result<u64, NvStatus> {
+    fn kernel_map_register(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         match unsafe { nv_rs_rmapi_os_kernel_map_register(gpu, offset, length, &mut address) } {
             0 => Ok(address),

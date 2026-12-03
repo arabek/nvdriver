@@ -5658,11 +5658,17 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
         assert_eq!(rc, 0);
         assert_eq!(u32::from_le_bytes(top[28..32].try_into().unwrap()), 0);
         let bar1_kib = u32::from_le_bytes(nested[4..8].try_into().unwrap());
-        let ram_kib = u32::from_le_bytes(nested[12..16].try_into().unwrap());
+        let total_ram_kib = u32::from_le_bytes(nested[12..16].try_into().unwrap());
         let heap_kib = u32::from_le_bytes(nested[20..24].try_into().unwrap());
-        assert!(bar1_kib > 0, "BAR1 KiB should be populated");
-        assert!(ram_kib > 0, "RAM KiB should be populated");
-        assert!(heap_kib > 0, "HEAP KiB should be populated");
+        let expected_bar1_kib = (0x4_0000_0000u64 >> 10) as u32;
+        let expected_total_ram_kib = ((0x2_dff0_0001u64 + 0x2000_0000u64) >> 10) as u32;
+        let expected_heap_kib = expected_total_ram_kib.saturating_sub(0x4_4780);
+        assert_eq!(bar1_kib, expected_bar1_kib, "BAR1_SIZE (0x05) KiB");
+        assert_eq!(
+            total_ram_kib, expected_total_ram_kib,
+            "TOTAL_RAM_SIZE (0x08) KiB"
+        );
+        assert_eq!(heap_kib, expected_heap_kib, "HEAP_SIZE (0x09) KiB");
     }
 }
 
@@ -6600,7 +6606,11 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(map_top[40..44].try_into().unwrap()), 0);
     let phys = u64::from_le_bytes(map_top[32..40].try_into().unwrap());
-    assert!(phys >= 0x60_0000_0000);
+    let vid_off = match node.classes.memory.find(kclient, 0x205).unwrap().backing {
+        memory::Backing::Video { offset, .. } => offset,
+        other => panic!("expected Video backing for 0x205, got {other:?}"),
+    };
+    assert_eq!(phys, 0x60_0000_0000 + vid_off);
 
     let mut unmap_top = [0u8; 32];
     unmap_top[0..4].copy_from_slice(&kclient.to_le_bytes());
@@ -6956,6 +6966,8 @@ fn semsurf_32bit_max_submitted_stride() {
     assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
 
     // Write >32-bit value 0x1_0000_0005 to slot 2 (byte offset 0x40, maxSubmitted at 0x58).
+    // Place a sentinel in upper 32 bits 0x44..0x48 to verify 32-bit payload writes do not clobber it.
+    os.buf[0x44..0x48].copy_from_slice(&0xdead_beefu32.to_le_bytes());
     ctop[4..8].copy_from_slice(&0x104u32.to_le_bytes());
     ctop[8..12].copy_from_slice(&0x00da_0004u32.to_le_bytes());
     ctop[24..28].copy_from_slice(&16u32.to_le_bytes());
@@ -6972,15 +6984,19 @@ fn semsurf_32bit_max_submitted_stride() {
         &mut writes,
     );
     assert_eq!(u32::from_le_bytes(ctop[28..32].try_into().unwrap()), 0);
-    // Low 32-bit payload written at 0x40, full 64-bit maxSubmitted updated at 0x58!
+    // Low 32-bit payload written at 0x40, upper 32 bits at 0x44 unchanged, full 64-bit maxSubmitted at 0x58!
     assert_eq!(
         u32::from_le_bytes(os.buf[0x40..0x44].try_into().unwrap()),
         5
     );
+    assert_eq!(
+        u32::from_le_bytes(os.buf[0x44..0x48].try_into().unwrap()),
+        0xdead_beef
+    );
     assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_0005));
 
     // Auto-value-update waiter (pre=0x1_0000_0004 -> post=0x1_0000_0009, notify_handle=0) returns OK
-    // and updates both maxSubmitted (+0x58) and 32-bit payload (+0x40).
+    // and updates both maxSubmitted (+0x58) and 32-bit payload (+0x40) without clobbering 0x44..0x48.
     ctop[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
     ctop[24..28].copy_from_slice(&32u32.to_le_bytes());
     let mut wp = [0u8; 32];
@@ -7000,6 +7016,10 @@ fn semsurf_32bit_max_submitted_stride() {
     assert_eq!(
         u32::from_le_bytes(os.buf[0x40..0x44].try_into().unwrap()),
         9
+    );
+    assert_eq!(
+        u32::from_le_bytes(os.buf[0x44..0x48].try_into().unwrap()),
+        0xdead_beef
     );
     assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_0009));
 }
@@ -7222,14 +7242,15 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
     assert_eq!(out_va & 0xfff, 0x100);
     assert_ne!(out_va & !0xfff, 0xdead_beef_1234_5000);
 
-    // MAP_MEMORY_DMA with DMA_OFFSET_FIXED and mismatched page offset fails with INVALID_ARGUMENT.
+    // MAP_MEMORY_DMA with NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 15 = 0x8000) and mismatched
+    // page offset fails with INVALID_ARGUMENT.
     let mut bad_top = [0u8; 0x40];
     bad_top[0..4].copy_from_slice(&client.to_le_bytes());
     bad_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
     bad_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
     bad_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
     bad_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
-    bad_top[0x20..0x24].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+    bad_top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED (bit 15)
     bad_top[0x30..0x38].copy_from_slice(&0x2_0000_0333u64.to_le_bytes()); // misaligned
     exec(
         &mut node,
@@ -7243,6 +7264,121 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
     assert_eq!(
         u32::from_le_bytes(bad_top[0x38..0x3c].try_into().unwrap()),
         status::INVALID_ARGUMENT.0
+    );
+
+    // MAP_MEMORY_DMA with NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 15 = 0x8000) and aligned VA
+    // on an un-ranged DMA handle selects fixed placement.
+    let mut fixed_top = [0u8; 0x40];
+    fixed_top[0..4].copy_from_slice(&client.to_le_bytes());
+    fixed_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    fixed_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    fixed_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+    fixed_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    fixed_top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+    fixed_top[0x30..0x38].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut fixed_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(fixed_top[0x38..0x3c].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u64::from_le_bytes(fixed_top[0x30..0x38].try_into().unwrap()),
+        0x2_0000_0000
+    );
+
+    // MAP_MEMORY_DMA with bit 29 (NVOS46_FLAGS_DMA_UNICAST_REUSE_ALLOC) without bit 15
+    // does not select fixed placement and allocates a dynamic VA instead.
+    let mut reuse_top = [0u8; 0x40];
+    reuse_top[0..4].copy_from_slice(&client.to_le_bytes());
+    reuse_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    reuse_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    reuse_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+    reuse_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    reuse_top[0x20..0x24].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // REUSE_ALLOC (bit 29)
+    reuse_top[0x30..0x38].copy_from_slice(&0xdead_beef_1234_5677u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut reuse_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(reuse_top[0x38..0x3c].try_into().unwrap()),
+        0
+    );
+    let reuse_va = u64::from_le_bytes(reuse_top[0x30..0x38].try_into().unwrap());
+    assert_eq!(reuse_va & 0xfff, 0);
+    assert_ne!(reuse_va, 0xdead_beef_1234_5000);
+
+    // Legacy RM_ALLOC_MEMORY class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED):
+    // wrong allocation mode returns INVALID_FLAGS; valid ALLOC_NONE clears nonzero address.
+    let dev_call = Call {
+        caller: user,
+        escape: escape::RM_ALLOC_MEMORY,
+        control_node: false,
+    };
+    let mut bad_3f = [0u8; 56];
+    bad_3f[0..4].copy_from_slice(&client.to_le_bytes());
+    bad_3f[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    bad_3f[8..12].copy_from_slice(&0x13fu32.to_le_bytes());
+    bad_3f[12..16].copy_from_slice(&0x3fu32.to_le_bytes());
+    bad_3f[16..20].copy_from_slice(&0u32.to_le_bytes()); // missing ALLOC_NONE
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut engine,
+            &dev_call,
+            &mut bad_3f,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(bad_3f[40..44].try_into().unwrap()),
+        status::INVALID_FLAGS.0
+    );
+
+    let mut ok_3f = [0u8; 56];
+    ok_3f[0..4].copy_from_slice(&client.to_le_bytes());
+    ok_3f[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    ok_3f[8..12].copy_from_slice(&0x13fu32.to_le_bytes());
+    ok_3f[12..16].copy_from_slice(&0x3fu32.to_le_bytes());
+    ok_3f[16..20].copy_from_slice(&(1u32 << 16).to_le_bytes()); // NVOS02_FLAGS_ALLOC_NONE
+    ok_3f[24..32].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes()); // nonzero input addr
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut engine,
+            &dev_call,
+            &mut ok_3f,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(ok_3f[40..44].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(ok_3f[24..32].try_into().unwrap()),
+        0,
+        "class 0x3f ALLOC_NONE must clear the address field"
+    );
+    assert_eq!(
+        u64::from_le_bytes(ok_3f[32..40].try_into().unwrap()),
+        0xffff_ffff
     );
 
     // Turing+ CLASS_VIDEO (0x40) with attr=0 (PITCH) still chooses 0x06 (GENERIC_MEMORY),

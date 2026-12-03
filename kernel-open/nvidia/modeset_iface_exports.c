@@ -13,24 +13,7 @@
 #include <linux/slab.h>
 #include <linux/types.h>
 
-/* Must match Rust #[repr(C)] NvRsModesetVramAlloc in src/nvidia/kernel/modeset_ffi.rs. */
-struct nv_rs_modeset_vram_alloc {
-	u64 vram_offset;
-	u64 bar1_phys;
-	u64 size;
-	u64 token;
-	u8  pte_kind;
-	u8  bar1_mappable;
-	u8  pad[6];
-};
-
-/* Must match nv_rs_kms_abi.h struct nv_rs_modeset_dma_buf. */
-struct nv_rs_modeset_dma_buf {
-	void *cpu_va;
-	u64   dma_addr;
-	u64   size;
-	void *os_handle;
-};
+#include "../nvidia-modeset/nv_rs_kms_abi.h"
 
 struct nv_rs_modeset_dma_handle {
 	struct pci_dev *pdev;

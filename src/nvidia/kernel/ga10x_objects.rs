@@ -67,6 +67,7 @@ pub(crate) const fn ctx_sizes_for_family(
     }
 }
 
+const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
@@ -112,8 +113,8 @@ struct Chan {
     /// Parent TSG handle (`0xa06c`), or `0` for standalone Device-parented channels
     /// (used by NVENC/NVDEC/NVJPG/OFA and non-TSG Vulkan/CUDA clients).
     tsg: u32,
-    /// Non-zero when a standalone Device-parented GR channel created a local TSG tracking slot.
-    internal_tsg: u32,
+    /// Non-zero (`slot + 1`) when a standalone Device-parented GR channel created a local TSG tracking slot.
+    internal_tsg_slot: u16,
     /// `NV2080_ENGINE_TYPE_*` for this channel (standalone or TSG).
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
@@ -402,12 +403,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
     {
         return Ok((0, v.gsp_handle));
     }
-    let slot = g
-        .objs
-        .vas
-        .iter()
-        .position(|v| v.root == 0)
-        .ok_or(ENOSPC)?;
+    let slot = g.objs.vas.iter().position(|v| v.root == 0).ok_or(ENOSPC)?;
     let gsp_handle = DEV_DEFAULT_VAS_BASE | ((slot as u32) + 1);
     let mut pb = crate::ga10x_mem::params(0x38)?;
     let va = &mut pb.get()[..0x38];
@@ -553,7 +549,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.client = 0;
     c.parent = 0;
     c.tsg = 0;
-    c.internal_tsg = 0;
+    c.internal_tsg_slot = 0;
     c.engine = 0;
     c.vas = 0;
     c.own_mthd = 0;
@@ -676,6 +672,12 @@ pub(crate) fn tsg_alloc(
     object: u32,
     params: &mut [u8],
 ) -> Result<u32, i32> {
+    if object == 0 {
+        return Ok(ST_INVALID_ARGUMENT);
+    }
+    if g.objs.tsg(client, object).is_some() {
+        return Ok(ST_INSERT_DUPLICATE_NAME);
+    }
     let slot = g
         .objs
         .tsg
@@ -957,7 +959,7 @@ pub(crate) fn channel_alloc(
         c.handle = object;
         c.parent = parent;
         c.tsg = if tsg_idx.is_some() { parent } else { 0 };
-        c.internal_tsg = 0;
+        c.internal_tsg_slot = 0;
         c.engine = chan_engine;
         c.vas = chan_vas;
         c.chid = chid;
@@ -967,7 +969,11 @@ pub(crate) fn channel_alloc(
         c.flcn_ctx_pa = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
-        c.err = if err_pa != 0 && !err_vram { err_token } else { 0 };
+        c.err = if err_pa != 0 && !err_vram {
+            err_token
+        } else {
+            0
+        };
         c.err_off = if err_pa != 0 && !err_vram { err_off } else { 0 };
         c.err_vram = err_pa != 0 && err_vram;
         c.err_pa = err_pa;
@@ -1371,16 +1377,19 @@ pub(crate) fn gr_object_alloc(
     params: &mut [u8],
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
-    let mut tsg_handle = g.objs.chan[c].tsg;
+    let tsg_handle = g.objs.chan[c].tsg;
     let ch_vas = g.objs.chan[c].vas;
-    if tsg_handle == 0 {
+    let t = if tsg_handle == 0 {
+        let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
+        if g.objs.tsg(client, implicit_tsg).is_some() {
+            return Ok(ST_INSERT_DUPLICATE_NAME);
+        }
         let ts = g
             .objs
             .tsg
             .iter()
             .position(|x| x.handle == 0)
             .ok_or(ENOSPC)?;
-        let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
         let lt = &mut g.objs.tsg[ts];
         lt.client = client;
         lt.handle = implicit_tsg;
@@ -1396,10 +1405,18 @@ pub(crate) fn gr_object_alloc(
         lt.ctx_map_len = [0; 3];
         lt.subctx = 0;
         g.objs.chan[c].tsg = implicit_tsg;
-        g.objs.chan[c].internal_tsg = implicit_tsg;
-        tsg_handle = implicit_tsg;
-    }
-    let t = g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?;
+        g.objs.chan[c].internal_tsg_slot = (ts + 1) as u16;
+        ts
+    } else if g.objs.chan[c].internal_tsg_slot != 0 {
+        let ts = (g.objs.chan[c].internal_tsg_slot - 1) as usize;
+        if ts < MAX_TSG && g.objs.tsg[ts].handle != 0 && g.objs.tsg[ts].client == client {
+            ts
+        } else {
+            return Err(EINVAL);
+        }
+    } else {
+        g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?
+    };
     // Ok also when the golden context is in place and only the cleanup of its attempt is pending
     if !g.golden_done || g.golden_held.held {
         if let Err(e) = golden(g) {
@@ -1458,7 +1475,12 @@ pub(crate) fn gr_object_alloc(
                     0 => (pa[0], ctx[0], false, true),
                     1 => (pa[1], ctx[1], false, true),
                     2 => (pa[2], ctx[2], false, true),
-                    9 => (g.gr_global_pa[9], g.gr_global_size[9], true, !g.gr_global_init),
+                    9 => (
+                        g.gr_global_pa[9],
+                        g.gr_global_size[9],
+                        true,
+                        !g.gr_global_init,
+                    ),
                     10 | 11 => (
                         g.gr_global_pa[id as usize],
                         g.gr_global_size[id as usize],
@@ -1828,7 +1850,9 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     let token = u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
-        && notif_off.checked_add(16).is_some_and(|end| end <= ch.err_size)
+        && notif_off
+            .checked_add(16)
+            .is_some_and(|end| end <= ch.err_size)
         && ch.err_off.checked_add(notif_off + 16).is_some()
     {
         // NvNotification slot `notif_index` at `err_off`: timeStamp, info32, then info16 + status (written last)
@@ -1915,7 +1939,8 @@ pub(crate) fn stop_channel(
     }
     let outcome = r.outcome();
     if outcome == ChannelStop::Unconfirmed {
-        let errno = |reply: Result<u32, i32>| reply.err().map_or(0, |e| u64::from(e.unsigned_abs()));
+        let errno =
+            |reply: Result<u32, i32>| reply.err().map_or(0, |e| u64::from(e.unsigned_abs()));
         ga10x_gsp::error(
             g.pci,
             b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
@@ -1944,7 +1969,8 @@ pub(crate) fn channel_info(
     let c = g.objs.chan(client, handle)?;
     let t = g.objs.tsg(client, g.objs.chan[c].tsg)?;
     let tsg = g.objs.tsg[t];
-    let engine = nv2080_to_rm_engine_type(if tsg.engine != 0 { tsg.engine } else { 1 }).unwrap_or(1);
+    let engine =
+        nv2080_to_rm_engine_type(if tsg.engine != 0 { tsg.engine } else { 1 }).unwrap_or(1);
     let runlist = if engine < g.runlist.len() {
         u32::from(g.runlist[engine])
     } else {
@@ -2154,10 +2180,11 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
 #[inline(never)]
 pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     if let Some(c) = g.objs.chan(client, object) {
-        let internal_tsg = g.objs.chan[c].internal_tsg;
+        let internal_tsg_slot = g.objs.chan[c].internal_tsg_slot;
         chan_release(g, c);
-        if internal_tsg != 0 {
-            if let Some(t) = g.objs.tsg(client, internal_tsg) {
+        if internal_tsg_slot != 0 {
+            let t = (internal_tsg_slot - 1) as usize;
+            if t < MAX_TSG && g.objs.tsg[t].handle != 0 && g.objs.tsg[t].client == client {
                 tsg_release(g, t);
             }
         }

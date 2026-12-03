@@ -72,6 +72,15 @@ ccflags-y += -DNV_RS_HAVE_DRM_IOSYS_MAP
 endif
 
 NV_RS_DRM_EDID_H := $(srctree)/include/drm/drm_edid.h
-ifeq ($(shell grep -q 'drm_edid_read_custom' $(NV_RS_DRM_EDID_H) 2>/dev/null && echo y),y)
+ifeq ($(shell grep -q 'drm_edid_connector_add_modes' $(NV_RS_DRM_EDID_H) 2>/dev/null && grep -q 'drm_edid_read_custom' $(NV_RS_DRM_EDID_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_EDID_READ_CUSTOM
+endif
+
+ifeq ($(shell test -f $(srctree)/include/linux/iosys-map.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_LINUX_IOSYS_MAP_H
+endif
+
+NV_RS_DMA_RESV_H := $(srctree)/include/linux/dma-resv.h
+ifeq ($(shell grep -q 'dma_resv_reserve_fences' $(NV_RS_DMA_RESV_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_RESV_RESERVE_FENCES
 endif

@@ -312,8 +312,9 @@ KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
 KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
 KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
 # Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi
@@ -381,10 +382,10 @@ echo "== reload =="
 sudo modprobe nvidia_rs $MODPROBE_ARGS
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
-    sudo modprobe nvidia_rs_modeset || true
+    sudo modprobe nvidia_rs_modeset
   fi
   if [ "$HAS_DRM_KO" = "1" ]; then
-    sudo modprobe nvidia_rs_drm modeset=1 || true
+    sudo modprobe nvidia_rs_drm modeset=1
   fi
 fi
 if [ "$BUILD_BRIDGES" = "1" ]; then

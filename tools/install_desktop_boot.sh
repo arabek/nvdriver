@@ -167,6 +167,13 @@ EOF
 chmod 0644 /etc/default/grub.d/42-nvidia-rs-saved.cfg
 
 ROOT_UUID="$(findmnt -no UUID /)"
+BOOT_UUID="$(findmnt -no UUID --target /boot)"
+BOOT_MNT="$(findmnt -no TARGET --target /boot)"
+if [ "${BOOT_MNT}" = "/boot" ]; then
+    BOOT_PREFIX=""
+else
+    BOOT_PREFIX="/boot"
+fi
 BASE_CMDLINE="$(grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub | head -n 1 | sed -E 's/^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$/\1/')"
 EXTRA_CMDLINE="$(grep -E '^GRUB_CMDLINE_LINUX=' /etc/default/grub | head -n 1 | sed -E 's/^GRUB_CMDLINE_LINUX="(.*)"$/\1/')"
 
@@ -182,9 +189,9 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 1)' --class ubuntu --class gnu-li
 	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
 	insmod part_gpt
 	insmod ext2
-	search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
-	linux	/boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage1
-	initrd	/boot/initrd.img-${KVER}
+	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
+	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage1
+	initrd	${BOOT_PREFIX}/initrd.img-${KVER}
 }
 
 menuentry 'Ubuntu — nvidia_rs Desktop (Stage 2)' --class ubuntu --class gnu-linux --class gnu --class os {
@@ -195,9 +202,9 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 2)' --class ubuntu --class gnu-li
 	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
 	insmod part_gpt
 	insmod ext2
-	search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
-	linux	/boot/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage2
-	initrd	/boot/initrd.img-${KVER}
+	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
+	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${BASE_CMDLINE} ${EXTRA_CMDLINE} modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage2
+	initrd	${BOOT_PREFIX}/initrd.img-${KVER}
 }
 EOF
 chmod 0755 /etc/grub.d/42_nvidia_rs

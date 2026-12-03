@@ -25,11 +25,19 @@ if [ -n "${STUCK_NV}" ]; then
 fi
 
 # Install freshly built & signed modules from repo if present and newer
-if [ -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]; then
-    if ! modinfo -F sig_id "${REPO_ROOT}/kernel-open/nvidia_rs.ko" 2>/dev/null | grep -q .; then
-        echo "=== Signing repo modules ==="
-        bash "${REPO_ROOT}/tools/sign_modules.sh"
+NEED_SIGN=0
+for ko in \
+    "${REPO_ROOT}/kernel-open/nvidia_rs.ko" \
+    "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"; do
+    if [ -f "${ko}" ] && ! modinfo -F sig_id "${ko}" 2>/dev/null | grep -q .; then
+        NEED_SIGN=1
     fi
+done
+if [ "${NEED_SIGN}" -ne 0 ]; then
+    echo "=== Signing repo modules ==="
+    bash "${REPO_ROOT}/tools/sign_modules.sh"
+fi
+if [ -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]; then
     install -d -m 0755 "${MOD_DIR}"
     install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs.ko"
 fi

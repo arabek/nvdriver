@@ -40,10 +40,7 @@ if command -v mokutil >/dev/null 2>&1; then
     mokutil --test-key "$MOK_CERT" 2>&1 || true
 fi
 
-if [ "$#" -gt 0 ]; then
-    MODULES="$*"
-else
-    MODULES=""
+if [ "$#" -eq 0 ]; then
     for candidate in \
         "$ROOT/kernel-open/nvidia_rs.ko" \
         "$ROOT/kernel-open/nvidia_rs_modeset.ko" \
@@ -52,18 +49,18 @@ else
         "$ROOT/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
     do
         if [ -f "$candidate" ]; then
-            MODULES="$MODULES $candidate"
+            set -- "$@" "$candidate"
         fi
     done
 fi
 
-if [ -z "$MODULES" ]; then
+if [ "$#" -eq 0 ]; then
     echo "error: no .ko modules found to sign (run 'make modules && make modeset-bridge' first)" >&2
     exit 1
 fi
 
 signed=0
-for mod in $MODULES; do
+for mod do
     if [ ! -f "$mod" ]; then
         echo "error: module not found: $mod" >&2
         exit 1

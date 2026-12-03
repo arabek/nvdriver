@@ -1223,22 +1223,24 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             class
         };
-        let _ = (&mut *ptr).classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
-            client,
-            handle: object,
-            parent,
-            kind,
-            gpu_id,
-            instance,
-            cache_instance: None,
-            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
-            va_mode: 0,
-            va_plain: false,
-            ctxdma_flags: 0,
-            ctxdma_offset: 0,
-            ctxdma_limit: 0,
-            is_notifier: false,
-        });
+        let _ = (&mut *ptr)
+            .classes
+            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                client,
+                handle: object,
+                parent,
+                kind,
+                gpu_id,
+                instance,
+                cache_instance: None,
+                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                va_mode: 0,
+                va_plain: false,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            });
     }
 }
 
@@ -1284,7 +1286,9 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_object_free_pending(client, object);
+            (&mut *ptr)
+                .gpu_nice
+                .mark_object_free_pending(client, object);
         }
     }
 }
@@ -3338,9 +3342,6 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
     }
 }
 
-/// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia_rs_modeset.ko`
-/// against the live `ControlNode` and GSP-RM (caller holds `nv_rs_rmapi_lock`).
-///
 /// Looks up the `gpu_id` associated with an RM object `(client, handle)` under `nv_rs_rmapi_lock`.
 #[inline(never)]
 pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32> {
@@ -3355,6 +3356,9 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
+/// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia_rs_modeset.ko`
+/// against the live `ControlNode` and GSP-RM (caller holds `nv_rs_rmapi_lock`).
+///
 /// `ops_cmd` layout verified against 580.178.04 `nv-kernel.o_binary` `rm_kernel_rmapi_op` (`0x115430`):
 /// - `+0x00`: `u32` NVOS opcode:
 ///   - `0x00` = NVOS00 (`RM_FREE`, `0x10` B inline at `+8`)

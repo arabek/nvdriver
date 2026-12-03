@@ -26,6 +26,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/poll.h>
+#include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -353,16 +354,21 @@ static const u8 nv_rs_virtual_edid[128] = {
 struct nv_rs_kms_mem_entry {
 	struct list_head link;
 	struct nv_rs_kms_memory mem;
+	u64 export_token;
+	bool exported;
 };
 
 struct nv_rs_kms_semsurf_waiter {
 	struct list_head link;
+	unsigned long id;
 	u64 index;
 	u64 wait_value;
 	nv_rs_kms_semsurf_cb_t cb;
 	void *ctx;
 	bool armed;
 };
+
+static atomic_long_t nv_rs_kms_waiter_id_gen = ATOMIC_LONG_INIT(0);
 
 struct nv_rs_kms_semsurf {
 	spinlock_t lock;
@@ -1357,22 +1363,19 @@ static struct nv_rs_kms_memory *kms_import_memory(struct nv_rs_kms_device *dev,
 {
 	struct nv_rs_kms_mem_entry *entry;
 
-	if (!dev)
+	(void)size;
+	if (!dev || handle_id == 0)
 		return NULL;
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(entry, &dev->mem_list, link) {
-		if (entry->mem.handle_id == handle_id) {
+		if (entry->exported && entry->export_token == handle_id) {
 			entry->mem.refcount++;
 			mutex_unlock(&nv_rs_kms_lock);
 			return &entry->mem;
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
-
-	/* Allow importing an externally described RM memory object as page-backed KMS buffer. */
-	if (size > 0)
-		return kms_alloc_memory(dev, size, 0, 0, 0);
 	return NULL;
 }
 
@@ -1432,9 +1435,44 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 static int kms_export_memory(struct nv_rs_kms_device *dev,
 			     struct nv_rs_kms_memory *mem, u64 *out_handle_id)
 {
+	struct nv_rs_kms_mem_entry *entry, *target = NULL;
+	u64 token;
+
 	if (!dev || !mem || !out_handle_id)
 		return -EINVAL;
-	*out_handle_id = mem->handle_id;
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(entry, &dev->mem_list, link) {
+		if (&entry->mem == mem) {
+			target = entry;
+			break;
+		}
+	}
+	if (!target) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -ENOENT;
+	}
+	if (!target->exported) {
+		for (;;) {
+			bool collision = false;
+
+			token = get_random_u64();
+			if (token == 0)
+				continue;
+			list_for_each_entry(entry, &dev->mem_list, link) {
+				if (entry->exported && entry->export_token == token) {
+					collision = true;
+					break;
+				}
+			}
+			if (!collision)
+				break;
+		}
+		target->export_token = token;
+		target->exported = true;
+	}
+	*out_handle_id = target->export_token;
+	mutex_unlock(&nv_rs_kms_lock);
 	return 0;
 }
 
@@ -2092,6 +2130,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 {
 	struct nv_rs_kms_semsurf_waiter *w;
 	unsigned long flags;
+	unsigned long id;
 
 	if (!ss || index >= ss->count || !out_waiter)
 		return -EINVAL;
@@ -2101,47 +2140,54 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	if (!w)
 		return -ENOMEM;
 
+	do {
+		id = (unsigned long)atomic_long_inc_return(&nv_rs_kms_waiter_id_gen);
+	} while (id == 0);
+
 	spin_lock_irqsave(&ss->lock, flags);
 	if (ss->values[index] >= wait_value) {
 		spin_unlock_irqrestore(&ss->lock, flags);
 		kfree(w);
 		return 1; /* Already signaled. */
 	}
+	w->id = id;
 	w->index = index;
 	w->wait_value = wait_value;
 	w->cb = cb;
 	w->ctx = ctx;
 	w->armed = true;
+	*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
 	list_add_tail(&w->link, &ss->waiters);
 	spin_unlock_irqrestore(&ss->lock, flags);
 
-	*out_waiter = w;
 	return 0;
 }
 
 static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 				      struct nv_rs_kms_semsurf_waiter *waiter)
 {
-	struct nv_rs_kms_semsurf_waiter *w, *tmp;
+	struct nv_rs_kms_semsurf_waiter *w, *tmp, *matched = NULL;
+	unsigned long target_id = (unsigned long)(uintptr_t)waiter;
 	unsigned long flags;
-	bool found = false;
 
-	if (!ss || !waiter)
+	if (!ss || target_id == 0)
 		return false;
 
 	spin_lock_irqsave(&ss->lock, flags);
 	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w == waiter) {
+		if (w->id == target_id) {
 			list_del(&w->link);
-			found = true;
+			matched = w;
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&ss->lock, flags);
 
-	if (found)
-		kfree(waiter);
-	return found;
+	if (matched) {
+		kfree(matched);
+		return true;
+	}
+	return false;
 }
 
 static int kms_grant_permissions(struct nv_rs_kms_device *dev,

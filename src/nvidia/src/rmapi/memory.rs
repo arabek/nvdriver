@@ -2025,6 +2025,8 @@ pub struct Mapping {
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
+    /// True when created by a kernel caller (e.g. `kernel_map_register` / `kernel_map_va`).
+    pub kernel: bool,
     /// True for kernel `NVOS33_FLAGS_MEM_SPACE_USER` (`0x4000`) mappings that returned a raw
     /// BAR1 physical address without calling `ioremap_wc`.
     pub phys_only: bool,
@@ -2904,10 +2906,10 @@ impl<A: RmAlloc> Table<A> {
         base: u64,
         size: u64,
         reserves_va: bool,
-    ) {
+    ) -> bool {
         let span = size.max(0x1000);
         let Some(last) = base.checked_add(span - 1) else {
-            return;
+            return false;
         };
         let key = dma_base_key(base);
         loop {
@@ -2928,7 +2930,7 @@ impl<A: RmAlloc> Table<A> {
                 None => break,
             }
         }
-        let _ = self.insert_dma_mapping(DmaMapping {
+        self.insert_dma_mapping(DmaMapping {
             client,
             space,
             dma,
@@ -2936,7 +2938,8 @@ impl<A: RmAlloc> Table<A> {
             base,
             last,
             reserves_va,
-        });
+        })
+        .is_some()
     }
     /// Removes a dynamic DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`), recording its
     /// exact span in `last_unmap_dma_size` for `post_unmap_memory_dma`.
@@ -2945,15 +2948,12 @@ impl<A: RmAlloc> Table<A> {
         let key = dma_base_key(va);
         let slot = if self.dma_index.is_active() {
             self.dma_index.find(client, key, |s| {
-                self.dma_mappings[s].is_some_and(|m| {
-                    m.client == client && (space == 0 || m.space == space) && m.base == va
-                })
+                self.dma_mappings[s]
+                    .is_some_and(|m| m.client == client && m.space == space && m.base == va)
             })
         } else {
             self.dma_mappings.iter().position(|slot| {
-                slot.is_some_and(|m| {
-                    m.client == client && (space == 0 || m.space == space) && m.base == va
-                })
+                slot.is_some_and(|m| m.client == client && m.space == space && m.base == va)
             })
         }?;
         let removed = self.remove_dma_mapping_at(slot)?;

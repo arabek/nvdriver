@@ -199,9 +199,7 @@ fn set_mirror_hi(hi: usize) {
 
 #[inline]
 fn mirror_bucket_idx(client: u32, object: u32) -> usize {
-    let h = client
-        .wrapping_mul(0x9e37_79b1)
-        ^ object.wrapping_mul(0x85eb_ca77);
+    let h = client.wrapping_mul(0x9e37_79b1) ^ object.wrapping_mul(0x85eb_ca77);
     ((h ^ (h >> 11)) as usize) & (MIRROR_BUCKETS_LEN - 1)
 }
 
@@ -268,6 +266,10 @@ struct MemMapper {
     h_device: u32,
     h_semsurf: u32,
     max_queue_size: u32,
+    /// Number of currently queued pending operations for this mapper.
+    q_len: u32,
+    /// Latched asynchronous failure status from a queued operation (0 = ok).
+    failed_status: u32,
     /// Pending FIFO queue head/tail (`0` = empty, else `pool_index + 1`).
     q_head: u16,
     q_tail: u16,
@@ -297,6 +299,8 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     h_device: 0,
     h_semsurf: 0,
     max_queue_size: 0,
+    q_len: 0,
+    failed_status: 0,
     q_head: 0,
     q_tail: 0,
 };
@@ -332,6 +336,9 @@ fn mm_pending_count() -> u32 {
 }
 
 fn mm_push(idx: usize, node: MemMapperNode) -> bool {
+    if mem_mappers()[idx].q_len >= mem_mappers()[idx].max_queue_size {
+        return false;
+    }
     let pool = mm_pool();
     let Some(pi) = pool.iter().position(|n| !n.used) else {
         return false;
@@ -349,6 +356,7 @@ fn mm_push(idx: usize, node: MemMapperNode) -> bool {
         mm.q_head = handle;
     }
     mm.q_tail = handle;
+    mm.q_len = mm.q_len.saturating_add(1);
     unsafe {
         let p = core::ptr::addr_of_mut!(MM_PENDING_COUNT);
         *p = (*p).saturating_add(1);
@@ -368,6 +376,7 @@ fn mm_pop(idx: usize) -> Option<MemMapperNode> {
     if mm.q_head == 0 {
         mm.q_tail = 0;
     }
+    mm.q_len = mm.q_len.saturating_sub(1);
     pool[pi] = EMPTY_MM_NODE;
     unsafe {
         let p = core::ptr::addr_of_mut!(MM_PENDING_COUNT);
@@ -1031,6 +1040,7 @@ pub(crate) fn pre(
                 })
             {
                 let st = if action <= 2 {
+                    set_nonstall_action(client, object, ev_idx, action);
                     if action != 0 {
                         crate::ga10x_events::arm(g);
                     }
@@ -1087,7 +1097,9 @@ pub(crate) fn pre(
                 && params.len() >= 4 + count * 8
                 && (0..count).all(|i| matches!(rd(params, 4 + i * 8), 0x09 | 0x12 | 0x16))
             {
-                let st = patch_fb_info_v2_heap(g, node, m.gpu, params).err().unwrap_or(0);
+                let st = patch_fb_info_v2_heap(g, node, m.gpu, params)
+                    .err()
+                    .unwrap_or(0);
                 wr(top, 28, st);
                 return Some(0);
             }
@@ -1989,6 +2001,9 @@ fn bus_get_info_v1_gsp(
         wr(v2, 4 + i * 8, rd(nested, i * 8));
     }
     let r = g.rm_control(client, object, 0x2080_1823, v2);
+    if matches!(r, Err(_) | Ok(ST_NOT_SUPPORTED)) {
+        return None;
+    }
     if r == Ok(0) {
         for i in 0..n {
             wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
@@ -2416,7 +2431,9 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
     }
-    let r = g.rm_dup_object(dst_client, dst_parent, dst_handle, src_client, src_handle, flags);
+    let r = g.rm_dup_object(
+        dst_client, dst_parent, dst_handle, src_client, src_handle, flags,
+    );
     trace(
         b"dup -> GSP (dst_client, dst_handle, class, status)\0",
         dst_client,
@@ -2439,7 +2456,6 @@ fn post_dup_object(
         next: 0,
     };
     if let Err(st) = record(g, m) {
-        let _ = g.rm_free(dst_client, dst_parent, dst_handle);
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(st);
     }
@@ -2468,7 +2484,12 @@ fn post_bind_ctxdma(node: &Node, top: &[u8]) -> Option<u32> {
         .map(|e| e.gpu_id)
         .or_else(|| find(h_client, h_ctxdma).map(|m| m.gpu))?;
     let g = ga10x::get(gpu_id)?;
-    Some(disp_instmem_bind(g, node, gpu_id, h_client, h_ctxdma, h_channel))
+    if disp_channel_num(node, h_client, h_channel).is_none() {
+        return Some(0);
+    }
+    Some(disp_instmem_bind(
+        g, node, gpu_id, h_client, h_ctxdma, h_channel,
+    ))
 }
 
 /// Maps `hMemory` pages (contiguous or scatter-gather VRAM, or coherent sysmem) into the
@@ -2552,7 +2573,11 @@ fn map_dma_ga10x_no_flush(
         return Ok(None);
     };
     let avail = mem.size - mem_offset;
-    let raw_len = if req_len != 0 { req_len.min(avail) } else { avail };
+    let raw_len = if req_len != 0 {
+        req_len.min(avail)
+    } else {
+        avail
+    };
     let map_len = page_off
         .saturating_add(raw_len)
         .div_ceil(0x1000)
@@ -2584,6 +2609,7 @@ fn map_dma_ga10x_no_flush(
         }
     };
     let mut mapped_pages = 0u64;
+    let mut attempted_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
             let kind = resolve_kind(pte_kind);
@@ -2592,7 +2618,11 @@ fn map_dma_ga10x_no_flush(
                 aligned_off,
                 map_len,
                 |delta, phys, chunk| {
+                    if (delta & 0xfff) != 0 || (phys & 0xfff) != 0 {
+                        return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+                    }
                     let chunk_pages = chunk.div_ceil(0x1000);
+                    attempted_pages = mapped_pages.saturating_add(chunk_pages);
                     if g.mem
                         .map4k_range_vram(root, va + delta, phys, chunk_pages, kind)
                         .is_err()
@@ -2622,6 +2652,7 @@ fn map_dma_ga10x_no_flush(
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
+                attempted_pages = mapped_pages.saturating_add(n);
                 if g.mem
                     .map4k_range_sysmem(root, va + (mapped_pages << 12), dmas, kind)
                     .is_err()
@@ -2636,9 +2667,9 @@ fn map_dma_ga10x_no_flush(
         _ => return Ok(None),
     };
     if let Err(st) = res {
-        if mapped_pages != 0 {
+        if attempted_pages != 0 {
             g.mem
-                .unmap4k_range_opt(root, va, mapped_pages, dma_sparse);
+                .unmap4k_range_opt(root, va, attempted_pages, dma_sparse);
             g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
         }
@@ -2848,6 +2879,8 @@ fn post_alloc_mem_mapper(
         h_device,
         h_semsurf,
         max_queue_size,
+        q_len: 0,
+        failed_status: 0,
         q_head: 0,
         q_tail: 0,
     };
@@ -2887,8 +2920,8 @@ fn mem_mapper_semsurf(
 
 #[inline]
 fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
-    let op_type = rd(params, off) as u8;
-    match op_type {
+    let raw_type = rd(params, off);
+    match raw_type {
         1 => MemMapperNode {
             used: true,
             op_type: 1,
@@ -2915,7 +2948,7 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
         },
         3 | 4 => MemMapperNode {
             used: true,
-            op_type,
+            op_type: raw_type as u8,
             next: 0,
             h_virt: rd(params, off + 0x08),
             h_phys: 0,
@@ -2947,15 +2980,29 @@ fn exec_mm_op(
     match op.op_type {
         // 1: MAP
         1 => {
-            let base = match node.classes.memory.find(mm.client, op.h_virt).map(|m| m.backing) {
-                Some(nv_rs_core::rmapi::memory::Backing::Virtual { range, .. }) => {
-                    range.map_or(0, |r| r.base)
-                }
+            let ext = match node
+                .classes
+                .memory
+                .find(mm.client, op.h_virt)
+                .map(|m| m.backing)
+            {
+                Some(nv_rs_core::rmapi::memory::Backing::Virtual {
+                    range: Some(ext), ..
+                }) => ext,
                 _ => return Err(ST_INVALID_ARGUMENT),
             };
-            let Some(va) = base.checked_add(op.virt_off) else {
+            if op.size == 0 || (op.virt_off & 0xfff) != 0 || (op.size & 0xfff) != 0 {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            let Some(va) = ext.base.checked_add(op.virt_off) else {
                 return Err(ST_INVALID_ARGUMENT);
             };
+            let Some(end_incl) = va.checked_add(op.size - 1) else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
+            if va < ext.base || end_incl > ext.last {
+                return Err(ST_INVALID_ARGUMENT);
+            }
             match map_dma_ga10x_no_flush(
                 node,
                 g,
@@ -2982,25 +3029,32 @@ fn exec_mm_op(
         }
         // 2: UNMAP
         2 => {
-            let base = match node.classes.memory.find(mm.client, op.h_virt).map(|m| m.backing) {
-                Some(nv_rs_core::rmapi::memory::Backing::Virtual { range, .. }) => {
-                    range.map_or(0, |r| r.base)
-                }
+            let ext = match node
+                .classes
+                .memory
+                .find(mm.client, op.h_virt)
+                .map(|m| m.backing)
+            {
+                Some(nv_rs_core::rmapi::memory::Backing::Virtual {
+                    range: Some(ext), ..
+                }) => ext,
                 _ => return Err(ST_INVALID_ARGUMENT),
             };
-            let Some(va) = base.checked_add(op.virt_off) else {
+            if op.size == 0 || (op.virt_off & 0xfff) != 0 || (op.size & 0xfff) != 0 {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            let Some(va) = ext.base.checked_add(op.virt_off) else {
                 return Err(ST_INVALID_ARGUMENT);
             };
-            if let Some(root) = unmap_dma_ga10x_no_flush(
-                node,
-                g,
-                mm.client,
-                mm.h_device,
-                op.h_virt,
-                0,
-                va,
-                op.size,
-            ) {
+            let Some(end_incl) = va.checked_add(op.size - 1) else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
+            if va < ext.base || end_incl > ext.last {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            if let Some(root) =
+                unmap_dma_ga10x_no_flush(node, g, mm.client, mm.h_device, op.h_virt, 0, va, op.size)
+            {
                 if dirty_root.is_some_and(|r| r != root) {
                     flush_dirty_vas(g, dirty_root);
                 }
@@ -3097,8 +3151,12 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
             Ok(false) => {
                 break;
             }
-            Err(_) => {
-                let _ = mm_pop(idx);
+            Err(st) => {
+                // Latch the failure and abort remaining queued ops (including any following
+                // SEMAPHORE_SIGNAL) so waiters are never released past a failed MAP.
+                mem_mappers()[idx].failed_status = st;
+                while mm_pop(idx).is_some() {}
+                break;
             }
         }
     }
@@ -3174,6 +3232,12 @@ fn handle_mem_mapper_ctrl(
     let g = ga10x::get(mm.gpu)?;
     // Drain any previously queued ops that are now ready before processing this batch.
     let (mut signaled_any, mut queueing) = pump_mem_mapper(node, idx);
+    if mem_mappers()[idx].failed_status != 0 {
+        let st = mem_mappers()[idx].failed_status;
+        mem_mappers()[idx].failed_status = 0;
+        wr(params, 0x3_8008, 0);
+        return Some(st);
+    }
     let mut dirty_root: Option<u64> = None;
     let mut processed: u32 = 0;
     let mut ret_st: u32 = 0;
@@ -3294,13 +3358,7 @@ fn post_alloc_virtual_sparse(
 /// Clears sparse PDE/PTE entries back to `0` (`INVALID`) before freeing a `FLAG_SPARSE`
 /// `0x50a0` virtual range on a GA10x GPU.
 #[inline(never)]
-fn pre_free_virtual_sparse(
-    node: &Node,
-    client: u32,
-    raw_parent: u32,
-    handle: u32,
-    owner: u64,
-) {
+fn pre_free_virtual_sparse(node: &Node, client: u32, raw_parent: u32, handle: u32, owner: u64) {
     let Some(mem) = node.classes.memory.find(client, handle) else {
         return;
     };
@@ -3387,10 +3445,7 @@ fn post_alloc(
             fw::copy(p, params);
             wr(p, 0, 0);
             let h_share = rd(p, 4);
-            if h_share != 0
-                && h_share != client
-                && !find(h_share, h_share).is_some_and(|m| m.gpu == gpu)
-            {
+            if h_share != 0 && h_share != client && find_root(gpu, h_share).is_none() {
                 wr(p, 4, 0);
             }
             let (h_tgt_cli, h_tgt_dev) = (rd(p, 8), rd(p, 12));
@@ -3611,7 +3666,11 @@ fn post_alloc(
             let is_event = class != 0x83de;
             let eff_class = if class == 0x05 && params.len() >= 12 {
                 let inner = rd(params, 8);
-                if inner != 0 { inner } else { 0x79 }
+                if inner != 0 {
+                    inner
+                } else {
+                    0x79
+                }
             } else {
                 class
             };
@@ -3937,6 +3996,160 @@ fn is_disp_dma_channel_class(class: u32) -> bool {
 /// Sends `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`, 56 B) matching
 /// 580.178.04 `kdispSetPushBufferParamsToPhysical_IMPL` (`0x1a5d10`) and
 /// `kdispGetPBTargetAperture_v03_00` (`0x1a2d10`).
+const MAX_NONSTALL_ACTIONS: usize = 128;
+
+#[derive(Clone, Copy)]
+struct NonstallAction {
+    used: bool,
+    client: u32,
+    source: u32,
+    ev_idx: u32,
+    action: u32,
+}
+
+const EMPTY_NONSTALL_ACTION: NonstallAction = NonstallAction {
+    used: false,
+    client: 0,
+    source: 0,
+    ev_idx: 0,
+    action: 0,
+};
+
+static mut NONSTALL_ACTIONS: [NonstallAction; MAX_NONSTALL_ACTIONS] =
+    [EMPTY_NONSTALL_ACTION; MAX_NONSTALL_ACTIONS];
+
+fn set_nonstall_action(client: u32, source: u32, ev_idx: u32, action: u32) {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
+    if let Some(slot) = table
+        .iter_mut()
+        .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+    {
+        slot.action = action;
+        return;
+    }
+    if let Some(slot) = table.iter_mut().find(|e| !e.used) {
+        *slot = NonstallAction {
+            used: true,
+            client,
+            source,
+            ev_idx,
+            action,
+        };
+    }
+}
+
+fn nonstall_action(client: u32, source: u32, ev_idx: u32) -> u32 {
+    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
+    table
+        .iter()
+        .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+        .map_or(2, |e| e.action)
+}
+
+fn clear_nonstall_actions_client(client: u32) {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
+    for e in table.iter_mut() {
+        if e.used && e.client == client {
+            *e = EMPTY_NONSTALL_ACTION;
+        }
+    }
+}
+
+const DEFERRED_KCB_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+struct DeferredKernelCb {
+    used: bool,
+    gpu: u32,
+    cb: crate::ga10x_events::PendingKernelCb,
+}
+
+const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
+    used: false,
+    gpu: 0,
+    cb: crate::ga10x_events::PendingKernelCb {
+        class: 0,
+        h_event: 0,
+        data: 0,
+        status: 0,
+        callback_fn: 0,
+        callback_arg: 0,
+        ev_data: [0, 0],
+        ev_data_words: 0,
+    },
+};
+
+static mut DEFERRED_KCBS: [DeferredKernelCb; DEFERRED_KCB_CAP] =
+    [EMPTY_DEFERRED_KCB; DEFERRED_KCB_CAP];
+
+/// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring`.
+/// Returns `true` if all deferred callbacks for `gpu` were queued, or `false` if the ring filled.
+fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
+    for slot in buf.iter_mut() {
+        if slot.used && slot.gpu == gpu {
+            if g.ev.queue_kernel_cb(slot.cb) {
+                slot.used = false;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
+    if let Some(slot) = buf.iter_mut().find(|s| !s.used) {
+        *slot = DeferredKernelCb {
+            used: true,
+            gpu,
+            cb,
+        };
+        true
+    } else {
+        false
+    }
+}
+
+/// Verifies that `[offset .. offset + span)` of a `Backing::System` allocation is DMA-contiguous
+/// on `gpu_id`, returning the starting DMA address or `Err(ST_INVALID_ARGUMENT)` if non-contiguous.
+#[inline(never)]
+fn sysmem_contiguous_dma(
+    gpu_id: u32,
+    pages: u64,
+    contiguous: bool,
+    offset: u64,
+    span: u64,
+) -> Result<u64, u32> {
+    if span == 0 {
+        return Err(ST_INVALID_ARGUMENT);
+    }
+    let start_pg = offset >> 12;
+    let end_pg = offset.checked_add(span - 1).ok_or(ST_INVALID_ARGUMENT)? >> 12;
+    let mut first_dma = 0u64;
+    if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, start_pg, &mut first_dma) } != 0
+        || first_dma == 0
+    {
+        return Err(ST_INVALID_STATE);
+    }
+    if end_pg > start_pg && !contiguous {
+        let mut prev = first_dma;
+        for pg in (start_pg + 1)..=end_pg {
+            let mut dma = 0u64;
+            if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, pg, &mut dma) } != 0
+                || dma != prev.saturating_add(0x1000)
+            {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            prev = dma;
+        }
+    }
+    first_dma
+        .checked_add(offset & 0xfff)
+        .ok_or(ST_INVALID_ARGUMENT)
+}
+
 #[inline(never)]
 fn set_disp_channel_pushbuf(
     g: &mut Ga10xGpu,
@@ -3964,33 +4177,66 @@ fn set_disp_channel_pushbuf(
         };
         wr(&mut pb, 0x2c, pb_size);
         wr(&mut pb, 0x30, subdev_id);
-        let h_mem = node
-            .classes
-            .find(client, h_ctxdma)
-            .map(|e| e.instance)
-            .unwrap_or(0);
+        let ctx_entry = node.classes.find(client, h_ctxdma);
+        let h_mem = ctx_entry.map_or(0, |e| e.instance);
+        let ctx_offset = ctx_entry.map_or(0, |e| e.ctxdma_offset);
+        let ctx_limit = ctx_entry.map_or(0, |e| e.ctxdma_limit);
         let pb_desc: Option<(u32, u64, u64, u32)> =
             if let Some(mem) = node.classes.memory.find(client, h_mem) {
                 match mem.backing {
-                    nv_rs_core::rmapi::memory::Backing::System { pages, .. } => {
-                        let mut dma = 0u64;
-                        if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, 0, &mut dma) } != 0
-                            || dma == 0
-                        {
-                            return ST_INVALID_STATE;
+                    nv_rs_core::rmapi::memory::Backing::System {
+                        pages, contiguous, ..
+                    } => {
+                        if mem.size == 0 || ctx_offset >= mem.size {
+                            return ST_INVALID_ARGUMENT;
                         }
+                        let remaining = mem.size - ctx_offset;
+                        let max_lim = remaining - 1;
+                        if ctx_limit > max_lim {
+                            return ST_INVALID_ARGUMENT;
+                        }
+                        let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
+                        let phys = match sysmem_contiguous_dma(
+                            gpu_id,
+                            pages,
+                            contiguous,
+                            ctx_offset,
+                            lim.saturating_add(1),
+                        ) {
+                            Ok(p) => p,
+                            Err(st) => return st,
+                        };
                         // Host sysmem pages in `rmapi_node.c` are mapped WB (`PAGE_KERNEL`), so the
                         // Display FE MUST use snooped coherent PCIe reads (`snoop=1`, `aperture=3`).
-                        Some((1u32, dma, mem.size.saturating_sub(1), 1u32))
+                        Some((1u32, phys, lim, 1u32))
                     }
-                    nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } => {
-                        Some((2u32, offset, bytes.saturating_sub(1), 0u32))
+                    nv_rs_core::rmapi::memory::Backing::Video {
+                        offset,
+                        bytes,
+                        scatter_id,
+                        ..
+                    } => {
+                        if scatter_id != 0 || bytes == 0 || ctx_offset >= bytes {
+                            return ST_INVALID_ARGUMENT;
+                        }
+                        let remaining = bytes - ctx_offset;
+                        let max_lim = remaining - 1;
+                        if ctx_limit > max_lim {
+                            return ST_INVALID_ARGUMENT;
+                        }
+                        let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
+                        let Some(phys) = offset.checked_add(ctx_offset) else {
+                            return ST_INVALID_ARGUMENT;
+                        };
+                        Some((2u32, phys, lim, 0u32))
                     }
                     _ => return ST_INVALID_STATE,
                 }
-            } else if let Some((is_vidmem, phys_addr, limit, _pte_kind, _flags)) =
-                lookup_modeset_ctxdma(client, h_ctxdma)
-            {
+            } else if let Some(res) = lookup_modeset_ctxdma(client, h_ctxdma) {
+                let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
                 if is_vidmem {
                     Some((2u32, phys_addr, limit, 0u32))
                 } else {
@@ -4154,27 +4400,32 @@ fn disp_instmem_bind(
             };
             (phys, lim, 0x1u32, bl)
         }
-        nv_rs_core::rmapi::memory::Backing::System { pages, .. } => {
-            if ctxdma_offset >= mem.size {
+        nv_rs_core::rmapi::memory::Backing::System {
+            pages, contiguous, ..
+        } => {
+            if mem.size == 0 || ctxdma_offset >= mem.size {
                 return ST_INVALID_ARGUMENT;
             }
-            let mut dma = 0u64;
-            let page_idx = ctxdma_offset >> 12;
-            if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, page_idx, &mut dma) } != 0
-                || dma == 0
-            {
-                return ST_INVALID_STATE;
-            }
-            let phys = dma.saturating_add(ctxdma_offset & 0xfff);
+            let avail = mem.size - ctxdma_offset;
+            let max_lim = avail - 1;
+            let lim = if ctxdma_limit != 0 {
+                ctxdma_limit.min(max_lim)
+            } else {
+                max_lim
+            };
+            let phys = match sysmem_contiguous_dma(
+                gpu_id,
+                pages,
+                contiguous,
+                ctxdma_offset,
+                lim.saturating_add(1),
+            ) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
             if (phys & 0xfff) != 0 {
                 return 0x37;
             }
-            let avail = mem.size - ctxdma_offset;
-            let lim = if ctxdma_limit != 0 {
-                ctxdma_limit.min(avail.saturating_sub(1))
-            } else {
-                avail.saturating_sub(1)
-            };
             let bl = kind_mode == 1;
             // Host sysmem pages are WB (`PAGE_KERNEL`), so always program `SYS_COH` (`0x3`).
             (phys, lim, 0x3u32, bl)
@@ -4247,9 +4498,8 @@ fn disp_instmem_bind_raw(
         // Commit 5-dword descriptor at disp_instmem_pa + (idx << 5) (`instmemCommitContextDma_v03_00`).
         let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
         let end = phys_addr.saturating_add(limit);
-        let w0 = target
-            | if !read_only { 0x4 } else { 0 }
-            | if block_linear { 0x10_0000 } else { 0 };
+        let w0 =
+            target | if !read_only { 0x4 } else { 0 } | if block_linear { 0x10_0000 } else { 0 };
         let w1 = (phys_addr >> 8) as u32;
         let w2 = (phys_addr >> 40) as u32;
         let w3 = (end >> 8) as u32;
@@ -4340,16 +4590,14 @@ fn disp_instmem_unbind(
     if g.disp_instmem_pa == 0 {
         return 0;
     }
-    let chn_num = disp_channel_num(node, client, h_channel);
+    let Some(chn_num) = disp_channel_num(node, client, h_channel) else {
+        return ST_INVALID_ARGUMENT;
+    };
     let mut cleared = false;
     let hi = usize::from(g.disp_binds_hi);
     for i in 0..hi {
         let b = g.disp_binds[i];
-        if b.used
-            && b.client == client
-            && b.ctxdma == h_ctxdma
-            && chn_num.map_or(true, |cn| b.chn_num == cn)
-        {
+        if b.used && b.client == client && b.ctxdma == h_ctxdma && b.chn_num == chn_num {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -4406,26 +4654,32 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
     if g.disp_instmem_pa == 0 {
         return 0;
     }
-    let target_ctx = {
-        let h = rd(params, 0x14);
-        if h != 0 { h } else { h_ctxdma }
-    };
+    let embedded_h = rd(params, 0x14);
+    if embedded_h != 0 && embedded_h != h_ctxdma {
+        return ST_INVALID_ARGUMENT;
+    }
     let hi = usize::from(g.disp_binds_hi);
     let Some(idx) = g.disp_binds[..hi]
         .iter()
-        .find(|b| b.used && b.client == client && b.ctxdma == target_ctx)
+        .find(|b| b.used && b.client == client && b.ctxdma == h_ctxdma)
         .map(|b| b.inst_32b_idx)
     else {
         return 0;
     };
     let flags = rd(params, 0x20);
     let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
-    let mut base = (u64::from(g.mem.rd32(desc_pa + 4)) << 8)
-        | (u64::from(g.mem.rd32(desc_pa + 8)) << 40);
-    let mut end = (u64::from(g.mem.rd32(desc_pa + 12)) << 8)
-        | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
+    let old_base =
+        (u64::from(g.mem.rd32(desc_pa + 4)) << 8) | (u64::from(g.mem.rd32(desc_pa + 8)) << 40);
+    let old_end =
+        (u64::from(g.mem.rd32(desc_pa + 12)) << 8) | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
+    let mut base = old_base;
+    let mut end = old_end;
     if flags & 1 != 0 {
         base = u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32);
+        if flags & 2 == 0 {
+            let rel_lim = old_end.saturating_sub(old_base);
+            end = base.saturating_add(rel_lim);
+        }
     }
     if flags & 2 != 0 {
         let lim = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
@@ -4448,13 +4702,7 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
 /// GSP-RM (used before forwarding `NV_SEMAPHORE_SURFACE` `0x00da` allocations that reference
 /// client-allocated semaphore/max-submitted surfaces).
 #[inline(never)]
-fn mirror_node_memory_to_gsp(
-    node: &Node,
-    gpu_id: u32,
-    owner: u64,
-    client: u32,
-    h_mem: u32,
-) {
+fn mirror_node_memory_to_gsp(node: &Node, gpu_id: u32, owner: u64, client: u32, h_mem: u32) {
     if h_mem == 0 || find(client, h_mem).is_some() {
         return;
     }
@@ -4532,6 +4780,7 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 #[inline(never)]
 fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
     drop_mem_mapper_client(client);
+    clear_nonstall_actions_client(client);
     let roots: [Option<u32>; 8] = {
         let mut r = [None; 8];
         let mut n = 0;
@@ -4874,7 +5123,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         &mut []
     };
     let still_waiting = if !node.is_null() {
-        let (_, waiting) = poll_semsurf_waiters_and_queue(unsafe { &mut *(node as *mut Node) }, None);
+        let (_, waiting) =
+            poll_semsurf_waiters_and_queue(unsafe { &mut *(node as *mut Node) }, None);
         waiting
     } else {
         false
@@ -4947,7 +5197,11 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
             if mask & (1 << crate::ga10x_events::SLOT_GSP) != 0 {
                 let _ = g.drain_gsp_msgq();
             }
-            while let Some(pe) = g.take_gsp_posted_event() {
+            let mut kcb_ring_full = !flush_deferred_kcbs(g, gpu);
+            while !kcb_ring_full {
+                let Some(pe) = g.take_gsp_posted_event() else {
+                    break;
+                };
                 let idx = pe.notify_index & 0xffff;
                 // NV2080_NOTIFIERS_HOTPLUG (0x70) or explicit plug/unplug display masks.
                 if idx == 0x70 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
@@ -4956,9 +5210,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                 let _ = (pe.data, pe.info16, pe.notify_list);
                 for e in events.events.iter().flatten() {
                     let exact = pe.event != 0 && e.client == pe.client && e.handle == pe.event;
-                    let by_idx = pe.event == 0
-                        && e.client == pe.client
-                        && (e.notify_index & 0xffff) == idx;
+                    let by_idx =
+                        pe.event == 0 && e.client == pe.client && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
                         if e.callback_fn != 0 {
                             let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
@@ -4966,7 +5219,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                             } else {
                                 0
                             };
-                            g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                            let cb = crate::ga10x_events::PendingKernelCb {
                                 class: e.class,
                                 h_event: e.handle,
                                 data: pe.data,
@@ -4975,7 +5228,11 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                 callback_arg: e.callback_arg,
                                 ev_data: [pe.plug_mask, pe.unplug_mask],
                                 ev_data_words: ev_words,
-                            });
+                            };
+                            if kcb_ring_full || !g.ev.queue_kernel_cb(cb) {
+                                kcb_ring_full = true;
+                                let _ = defer_kcb(gpu, cb);
+                            }
                         } else if let Some(os) =
                             events.os.iter().flatten().find(|o| o.serial == e.record)
                         {
@@ -4983,6 +5240,12 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         }
                     }
                 }
+            }
+            if kcb_ring_full {
+                unsafe extern "C" {
+                    fn nv_rs_rmapi_engine_events_later();
+                }
+                nv_rs_rmapi_engine_events_later();
             }
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();
@@ -5025,9 +5288,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                             0xc370 | 0xc570 | 0xc670 | 0xc770 | 0xc970 | 0xca70 | 0xcb70
                         );
                         let awaken_hit = nidx == 0
-                            && ((is_win
-                                && src_inst < 32
-                                && (awaken_win & (1 << src_inst)) != 0)
+                            && ((is_win && src_inst < 32 && (awaken_win & (1 << src_inst)) != 0)
                                 || (is_core && awaken_core != 0));
                         if awaken_hit {
                             if e.callback_fn != 0 {
@@ -5100,14 +5361,16 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
             }
         }
         let engine_nonstall_mask = mask
-            & !((1u32 << crate::ga10x_events::SLOT_GSP)
-                | (1u32 << crate::ga10x_events::SLOT_DISP));
+            & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if !e.nonstall || e.gpu_id != gpu {
                 continue;
             }
             let nidx = e.notify_index & 0xffff;
+            if nonstall_action(e.client, e.source, nidx) == 0 {
+                continue;
+            }
             // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
             // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
             // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
@@ -5421,14 +5684,7 @@ fn record_modeset_mem(
     }
 }
 
-fn record_modeset_ctx(
-    client: u32,
-    h_ctxdma: u32,
-    h_mem: u32,
-    flags: u32,
-    offset: u64,
-    limit: u64,
-) {
+fn record_modeset_ctx(client: u32, h_ctxdma: u32, h_mem: u32, flags: u32, offset: u64, limit: u64) {
     unsafe {
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
         let idx = tbl
@@ -5449,7 +5705,10 @@ fn record_modeset_ctx(
     }
 }
 
-fn lookup_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<(bool, u64, u64, u32, u32)> {
+fn lookup_modeset_ctxdma(
+    client: u32,
+    h_ctxdma: u32,
+) -> Option<Result<(bool, u64, u64, u32, u32), u32>> {
     unsafe {
         let ctxs = &*core::ptr::addr_of!(MODESET_CTXS);
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
@@ -5459,13 +5718,19 @@ fn lookup_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<(bool, u64, u64, 
         let m = mems
             .iter()
             .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)?;
-        let phys = m.phys_addr.saturating_add(c.offset);
-        let lim = if c.limit != 0 {
-            c.limit
-        } else {
-            m.size.saturating_sub(1)
+        if m.size == 0 || c.offset >= m.size {
+            return Some(Err(ST_INVALID_ARGUMENT));
+        }
+        let remaining = m.size - c.offset;
+        let max_lim = remaining - 1;
+        if c.limit > max_lim {
+            return Some(Err(ST_INVALID_ARGUMENT));
+        }
+        let Some(phys) = m.phys_addr.checked_add(c.offset) else {
+            return Some(Err(ST_INVALID_ARGUMENT));
         };
-        Some((m.is_vidmem, phys, lim, m.pte_kind, c.flags))
+        let lim = if c.limit != 0 { c.limit } else { max_lim };
+        Some(Ok((m.is_vidmem, phys, lim, m.pte_kind, c.flags)))
     }
 }
 
@@ -5556,7 +5821,14 @@ pub(crate) fn modeset_gsp_register_mem(
     if r != Ok(0) {
         return status(r);
     }
-    record_modeset_mem(h_client, h_memory, rm_class == 0x0082, phys_addr, size, pte_kind);
+    record_modeset_mem(
+        h_client,
+        h_memory,
+        rm_class == 0x0082,
+        phys_addr,
+        size,
+        pte_kind,
+    );
     record(
         g,
         Mirror {
@@ -5658,9 +5930,11 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
         return ST_INVALID_ARGUMENT;
     }
     if g.disp_instmem_pa != 0 {
-        if let Some((is_vidmem, phys_addr, limit, pte_kind, ctxdma_flags)) =
-            lookup_modeset_ctxdma(h_client, h_ctxdma)
-        {
+        if let Some(res) = lookup_modeset_ctxdma(h_client, h_ctxdma) {
+            let (is_vidmem, phys_addr, limit, pte_kind, ctxdma_flags) = match res {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
             if let Some(m) = find(h_client, h_channel) {
                 let inst = unsafe { crate::rmapi_node::lookup_class_instance(h_client, h_channel) };
                 use nv_rs_core::gpu::display::display_channels::{
