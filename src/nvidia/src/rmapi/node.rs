@@ -823,11 +823,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 else {
                     return status::INVALID_BASE;
                 };
-                if seg_avail < length {
-                    return status::NOT_SUPPORTED;
-                }
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
-                let address = if phys_only {
+                let address = if seg_avail < length {
+                    if is_kernel {
+                        return status::NOT_SUPPORTED;
+                    }
+                    let extents = match self
+                        .classes
+                        .memory
+                        .collect_video_range_extents(&object, offset, length)
+                    {
+                        Ok(extents) => extents,
+                        Err(status) => return status,
+                    };
+                    match os.map_video_scatter(object.gpu, extents, descriptor) {
+                        Ok(address) => address,
+                        Err(status) => return status,
+                    }
+                } else if phys_only {
                     match os.kernel_video_phys(object.gpu, phys, length) {
                         Ok(address) => address,
                         Err(status) => return status,
@@ -996,11 +1009,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             range: Some(range), ..
         }) = dma_backing
         {
-            if in_va >= range.base && in_va <= range.last {
+            let resolved = if in_va >= range.base && in_va <= range.last {
                 in_va
             } else {
                 range.base.wrapping_add(in_va)
-            }
+            };
+            self.classes
+                .memory
+                .record_dma_va(client, space, dma, handle, resolved, map_len_for_va);
+            resolved
         } else if in_va != 0 {
             self.classes
                 .memory

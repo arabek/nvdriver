@@ -15,7 +15,7 @@ use nv_rs_core::rmapi::alloc_registry::{
     AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord,
     GpuSlotLedger,
 };
-use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
+use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
 use crate::kernel_vec::KernelVec;
@@ -64,6 +64,14 @@ unsafe extern "C" {
         gpu_id: u32,
         offset: u64,
         length: u64,
+        descriptor: i32,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_map_video_scatter(
+        gpu_id: u32,
+        bar1_base: u64,
+        extents: *const Extent,
+        count: usize,
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
@@ -243,6 +251,33 @@ impl OsMemory for KernelOs {
         // descriptor whose device node is not `gpu`.
         match unsafe {
             nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
+        } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    /// BAR1 scatter-gather video-memory mapping (`scatter_id != 0`).
+    fn map_video_scatter(
+        &mut self,
+        gpu: u32,
+        extents: &[Extent],
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_base = super::bar1_identity_base(gpu);
+        #[cfg(nv_rs_edu_guest)]
+        let bar1_base = 0u64;
+        // SAFETY: `extents` is a valid slice for the call duration; node mutex is held.
+        match unsafe {
+            nv_rs_rmapi_os_map_video_scatter(
+                gpu,
+                bar1_base,
+                extents.as_ptr(),
+                extents.len(),
+                descriptor,
+                &mut address,
+            )
         } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
@@ -603,10 +638,46 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_io(
     })
 }
 
+/// Inserts a scatter-gather BAR1 IO file mapping context for `owner`.
+/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_insert_io_scatter(
+    owner: u64,
+    scatter_ptr: *mut c_void,
+    io_bytes: u64,
+    protection: u32,
+    caching: u32,
+) -> i32 {
+    insert_file_map(|slots| {
+        FileMappingLedger::insert_io_scatter(
+            slots,
+            owner,
+            scatter_ptr as usize,
+            io_bytes,
+            protection,
+            caching,
+        )
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_get(owner: u64, out: *mut FileMappingRecord) -> bool {
     let slots = unsafe { &*ptr::addr_of!(FILE_MAP_SLOTS) };
     match FileMappingLedger::get(slots.as_slice(), owner) {
+        Some(rec) => {
+            if !out.is_null() {
+                unsafe { *out = rec };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRecord) -> bool {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
+    match FileMappingLedger::remove(slots.as_mut_slice(), owner) {
         Some(rec) => {
             if !out.is_null() {
                 unsafe { *out = rec };

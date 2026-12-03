@@ -224,9 +224,14 @@ impl Ga10xMem {
         }
     }
 
-    /// `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`): flushes PRAMIN/BAR0/BAR1-WC writes to VRAM so Display FE
-    /// and GPU engines observe updated instance memory and page tables immediately.
+    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
+    /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
+    /// updated instance memory and page tables immediately before `tlb_invalidate()`.
     pub fn fb_flush(&self) {
+        if self.pt_wc {
+            let mut dummy = 0u64;
+            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+        }
         self.regs.wr(0x7_0000, 1);
         for _ in 0..1000 {
             if self.regs.rd(0x7_0000) & 3 == 0 {
@@ -663,6 +668,7 @@ impl Ga10xMem {
             let index = (va >> SHIFT[i]) & if i == 0 { 0x3 } else { 0x1ff };
             self.wr64(pd[i] + 8 * index, pde_vid(pd[i + 1]));
         }
+        self.fb_flush();
         fw::zero(&mut params[..0xb8]);
         let w = |p: &mut [u8], o: usize, v: u64| fw::wr64(p, o, v).map_err(|_| EINVAL);
         w(params, 0x08, 0x20_0000)?;

@@ -368,6 +368,7 @@ fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> 
 }
 
 /// One allocated range of an address heap, inclusive.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub base: u64,
@@ -563,6 +564,74 @@ fn push_scatter_chain_extents<A: RmAlloc>(
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         id = seg.next;
+    }
+    Ok(())
+}
+
+fn visit_video_range_in_slab<A: RmAlloc>(
+    scatters: &Slab<ScatterSegment, 0, A>,
+    object: &Object,
+    start_off: u64,
+    length: u64,
+    mut visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+) -> Result<(), NvStatus> {
+    if length == 0 {
+        return Ok(());
+    }
+    let Backing::Video {
+        offset,
+        bytes,
+        scatter_id,
+        ..
+    } = object.backing
+    else {
+        return Err(status::INVALID_ARGUMENT);
+    };
+    let req_end = start_off.checked_add(length).ok_or(status::INVALID_BASE)?;
+    if req_end > bytes {
+        return Err(status::INVALID_BASE);
+    }
+    if scatter_id == 0 {
+        let phys = offset.checked_add(start_off).ok_or(status::INVALID_BASE)?;
+        return visit(0, phys, length);
+    }
+    let mut cur_off = start_off;
+    let mut id = scatter_id;
+    let mut guard = scatters.len();
+    while id != 0 && cur_off < req_end && guard > 0 {
+        guard -= 1;
+        let Some(seg) = scatters
+            .as_slice()
+            .get((id - 1) as usize)
+            .and_then(|s| s.as_ref())
+        else {
+            return Err(status::INVALID_STATE);
+        };
+        let seg_len = seg
+            .extent
+            .last
+            .checked_sub(seg.extent.base)
+            .and_then(|d| d.checked_add(1))
+            .ok_or(status::INVALID_STATE)?;
+        let seg_end = seg
+            .logical_offset
+            .checked_add(seg_len)
+            .ok_or(status::INVALID_STATE)?;
+        if cur_off >= seg.logical_offset && cur_off < seg_end {
+            let within = cur_off - seg.logical_offset;
+            let phys = seg
+                .extent
+                .base
+                .checked_add(within)
+                .ok_or(status::INVALID_STATE)?;
+            let chunk = (seg_end - cur_off).min(req_end - cur_off);
+            visit(cur_off - start_off, phys, chunk)?;
+            cur_off += chunk;
+        }
+        id = seg.next;
+    }
+    if cur_off != req_end {
+        return Err(status::INVALID_BASE);
     }
     Ok(())
 }
@@ -1526,6 +1595,16 @@ pub trait OsMemory {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
+    /// Hardware: a CPU mapping of discontiguous (`scatter_id != 0`) video memory segments
+    /// through BAR1 into a single contiguous user VMA.
+    fn map_video_scatter(
+        &mut self,
+        _gpu: u32,
+        _extents: &[Extent],
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// Hardware: the end of such a mapping.
     fn unmap_video(&mut self, gpu: u32, address: u64);
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
@@ -1887,68 +1966,37 @@ impl<A: RmAlloc> Table<A> {
         object: &Object,
         start_off: u64,
         length: u64,
-        mut visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+        visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
-        if length == 0 {
-            return Ok(());
-        }
-        let Backing::Video {
-            offset,
-            bytes,
-            scatter_id,
-            ..
-        } = object.backing
-        else {
-            return Err(status::INVALID_ARGUMENT);
-        };
-        let req_end = start_off.checked_add(length).ok_or(status::INVALID_BASE)?;
-        if req_end > bytes {
-            return Err(status::INVALID_BASE);
-        }
-        if scatter_id == 0 {
-            let phys = offset.checked_add(start_off).ok_or(status::INVALID_BASE)?;
-            return visit(0, phys, length);
-        }
-        let mut cur_off = start_off;
-        let mut id = scatter_id;
-        let mut guard = self.scatter_segments.len();
-        while id != 0 && cur_off < req_end && guard > 0 {
-            guard -= 1;
-            let Some(seg) = self
-                .scatter_segments
-                .as_slice()
-                .get((id - 1) as usize)
-                .and_then(|s| s.as_ref())
-            else {
-                return Err(status::INVALID_STATE);
-            };
-            let seg_len = seg
-                .extent
-                .last
-                .checked_sub(seg.extent.base)
-                .and_then(|d| d.checked_add(1))
-                .ok_or(status::INVALID_STATE)?;
-            let seg_end = seg
-                .logical_offset
-                .checked_add(seg_len)
-                .ok_or(status::INVALID_STATE)?;
-            if cur_off >= seg.logical_offset && cur_off < seg_end {
-                let within = cur_off - seg.logical_offset;
-                let phys = seg
-                    .extent
-                    .base
-                    .checked_add(within)
-                    .ok_or(status::INVALID_STATE)?;
-                let chunk = (seg_end - cur_off).min(req_end - cur_off);
-                visit(cur_off - start_off, phys, chunk)?;
-                cur_off += chunk;
-            }
-            id = seg.next;
-        }
-        if cur_off != req_end {
-            return Err(status::INVALID_BASE);
-        }
-        Ok(())
+        visit_video_range_in_slab(&self.scatter_segments, object, start_off, length, visit)
+    }
+
+    /// Collects every physical sub-range of `object` overlapping `[start_off, start_off + length)`
+    /// into `self.scratch` as inclusive physical `Extent`s and returns the slice.
+    pub fn collect_video_range_extents(
+        &mut self,
+        object: &Object,
+        start_off: u64,
+        length: u64,
+    ) -> Result<&[Extent], NvStatus> {
+        self.scratch.clear();
+        let scratch = &mut self.scratch;
+        visit_video_range_in_slab(
+            &self.scatter_segments,
+            object,
+            start_off,
+            length,
+            |_delta, phys, chunk| {
+                let last = phys
+                    .checked_add(chunk.checked_sub(1).ok_or(status::INVALID_ARGUMENT)?)
+                    .ok_or(status::INVALID_BASE)?;
+                if !scratch.try_push(Extent { base: phys, last }) {
+                    return Err(status::INSUFFICIENT_RESOURCES);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(self.scratch.as_slice())
     }
 
     /// Visits every physical extent of a video allocation in logical order.
@@ -2158,10 +2206,11 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
             DYN_VA_LIMIT,
-            self.scratch.as_slice(),
+            &self.scratch.as_slice()[..merged_len],
             false,
             |gap_lo, gap_hi| {
                 let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
@@ -3215,6 +3264,23 @@ mod tests {
             &[
                 (0, 0x0020_0000, 0x0020_0000),
                 (0x0020_0000, 0x0080_0000, 0x0040_0000),
+            ]
+        );
+        // collect_video_range_extents produces the exact physical Extent slice for scatter BAR1 mmap.
+        let collected = table
+            .collect_video_range_extents(&scatter_obj, 0x0020_0000, 0x0060_0000)
+            .unwrap();
+        assert_eq!(
+            collected,
+            &[
+                Extent {
+                    base: 0x0020_0000,
+                    last: 0x003f_ffff,
+                },
+                Extent {
+                    base: 0x0080_0000,
+                    last: 0x00bf_ffff,
+                },
             ]
         );
 

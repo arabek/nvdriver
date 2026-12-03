@@ -134,11 +134,27 @@ struct nv_rs_file_map_record {
     u32 caching;
     bool is_io;
 };
+struct nv_rs_io_scatter_seg {
+    u64 io_phys;
+    u64 io_bytes;
+};
+struct nv_rs_io_scatter {
+    u32 count;
+    u32 pad;
+    struct nv_rs_io_scatter_seg segs[];
+};
+struct nv_rs_extent {
+    u64 base;
+    u64 last;
+};
 extern int nv_rs_file_map_insert_alloc(u64 owner, void *alloc_ptr, u64 page_index,
                                        u32 protection, u32 caching);
 extern int nv_rs_file_map_insert_io(u64 owner, u64 io_phys, u64 io_bytes,
                                     u32 protection, u32 caching);
+extern int nv_rs_file_map_insert_io_scatter(u64 owner, void *scatter_ptr, u64 io_bytes,
+                                            u32 protection, u32 caching);
 extern bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out);
+extern bool nv_rs_file_map_take(u64 owner, struct nv_rs_file_map_record *out);
 extern void *nv_rs_file_map_remove(u64 owner);
 extern u32 nv_rs_gpu_slot_activate(u32 minor, u32 gpu_id, u64 bar0, u64 bar0_size,
                                    u64 bar1, u64 bar1_size);
@@ -696,6 +712,9 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address);
+u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
+                                     const struct nv_rs_extent *extents, size_t count,
+                                     s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
@@ -1473,6 +1492,104 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     return status;
 }
 
+/* Attaches a scatter-gather BAR1 video-memory IO mapping context (multi-segment
+ * NONCONTIGUOUS/ALLOW_NONCONTIGUOUS 0x40 video memory) so mmap() maps all physical BAR1
+ * segments contiguously into a single user VMA via per-segment remap_pfn_range(). */
+u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
+                                     const struct nv_rs_extent *extents, size_t count,
+                                     s32 descriptor, u64 *address)
+{
+    struct file *target;
+    struct nv_rs_rmapi_file *context;
+    struct nv_rs_io_scatter *sc = NULL;
+    u64 total_aligned = 0, first_user_addr = 0;
+    u32 status = 0;
+    size_t i;
+
+    if (!address || !extents || count == 0 || count > 65536)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    target = fget(descriptor);
+    if (!target)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    context = target->private_data;
+    if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
+        context->gpu >= NV_RS_RMAPI_MAX_GPUS || !nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
+        fput(target);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    sc = kvzalloc(struct_size(sc, segs, count), GFP_KERNEL);
+    if (!sc) {
+        fput(target);
+        return NV_RS_STATUS_NO_MEMORY;
+    }
+    sc->count = (u32)count;
+    for (i = 0; i < count; i++) {
+        u64 base = extents[i].base;
+        u64 last = extents[i].last;
+        u64 seg_len, raw_off, aligned_off, aligned_len, io_phys = 0, user_addr = 0;
+        if (last < base || (base == 0 && last == U64_MAX)) {
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+            break;
+        }
+        seg_len = (last - base) + 1;
+        if (bar1_base > U64_MAX - base) {
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+            break;
+        }
+        raw_off = bar1_base + base;
+        if (seg_len > U64_MAX - raw_off) {
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+            break;
+        }
+        /* Internal segment boundaries must be page-aligned for contiguous remap_pfn_range. */
+        if (count > 1) {
+            if (i > 0 && (raw_off & ~PAGE_MASK)) {
+                status = NV_RS_STATUS_NOT_SUPPORTED;
+                break;
+            }
+            if (i + 1 < count && ((raw_off + seg_len) & ~PAGE_MASK)) {
+                status = NV_RS_STATUS_NOT_SUPPORTED;
+                break;
+            }
+        }
+        aligned_off = raw_off & PAGE_MASK;
+        aligned_len = PAGE_ALIGN((raw_off & ~PAGE_MASK) + seg_len);
+        if (!aligned_len || aligned_len > U64_MAX - total_aligned) {
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+            break;
+        }
+        if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
+                                          aligned_off, aligned_len, raw_off,
+                                          &io_phys, &user_addr)) {
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+            break;
+        }
+        sc->segs[i].io_phys = io_phys;
+        sc->segs[i].io_bytes = aligned_len;
+        total_aligned += aligned_len;
+        if (i == 0)
+            first_user_addr = user_addr;
+    }
+    if (status == 0) {
+        int rc;
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        rc = nv_rs_file_map_insert_io_scatter(context->owner, sc, total_aligned, 3, 2);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (rc == 0) {
+            *address = first_user_addr;
+            sc = NULL; /* ownership transferred to FileMappingLedger */
+        } else if (rc == 1) {
+            status = NV_RS_STATUS_STATE_IN_USE;
+        } else {
+            status = NV_RS_STATUS_NO_MEMORY;
+        }
+    }
+    if (sc)
+        kvfree(sc);
+    fput(target);
+    return status;
+}
+
 /* Kernel-mode NvRmMapMemory (NVOS33, caller.is_kernel()) for system memory:
  * lazily vmaps the pages and returns the kernel virtual address + offset. */
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address)
@@ -1725,7 +1842,8 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
-    struct nv_rs_rmapi_alloc *mapped_alloc;
+    struct nv_rs_file_map_record removed;
+    bool had_map;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
@@ -1734,10 +1852,14 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
     /* No mapping of this file is left (a mapping holds the file): its context goes. */
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    mapped_alloc = nv_rs_file_map_remove(context->owner);
+    had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (mapped_alloc)
-        nv_rs_rmapi_alloc_put(mapped_alloc);
+    if (had_map && removed.alloc_ptr) {
+        if (removed.is_io)
+            kvfree(removed.alloc_ptr);
+        else
+            nv_rs_rmapi_alloc_put(removed.alloc_ptr);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (context->control)
         fput(context->control);
@@ -2062,6 +2184,16 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165)
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x\n", cmd, st);
+        } else if (request.command == 0x4e && request.size >= 0x38) {
+            u32 st = *(u32 *)(top + 40);
+            if (st != 0)
+                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x\n",
+                                    *(u32 *)(top + 8), st);
+        } else if (request.command == 0x57 && request.size >= 0x40) {
+            u32 st = *(u32 *)(top + 56);
+            if (st != 0)
+                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY_DMA handle=0x%x status=0x%x\n",
+                                    *(u32 *)(top + 12), st);
         }
     }
     for (index = 0; index < write_count; index++) {
@@ -2185,8 +2317,27 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-        rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
-                             size, vma->vm_page_prot);
+        if (mapping.alloc_ptr) {
+            const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
+            unsigned long cur_addr = vma->vm_start;
+            unsigned long rem = size;
+            u32 seg_i;
+            rc = 0;
+            for (seg_i = 0; seg_i < sc->count && rem > 0; seg_i++) {
+                unsigned long take = (unsigned long)min_t(u64, rem, sc->segs[seg_i].io_bytes);
+                rc = remap_pfn_range(vma, cur_addr, sc->segs[seg_i].io_phys >> PAGE_SHIFT,
+                                     take, vma->vm_page_prot);
+                if (rc)
+                    break;
+                cur_addr += take;
+                rem -= take;
+            }
+            if (!rc && rem != 0)
+                rc = -ERANGE;
+        } else {
+            rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
+                                 size, vma->vm_page_prot);
+        }
         if (pci)
             nv_rs_pci_put(pci);
         if (pdev)

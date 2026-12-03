@@ -1759,10 +1759,10 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
         req_sz
     } else if let Some(m) = mem_obj {
         m.size
-    } else if range_sz != 0 {
-        range_sz
-    } else {
+    } else if node.classes.memory.last_unmap_dma_size != 0 {
         node.classes.memory.last_unmap_dma_size
+    } else {
+        range_sz
     };
     if (va & 0xfff) != 0 || va.checked_add(sz).is_none() {
         return;
