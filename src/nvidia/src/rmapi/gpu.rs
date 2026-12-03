@@ -3886,6 +3886,37 @@ pub const VA_SPACES: usize = 256;
 pub const P2P_OBJECTS: usize = 8;
 pub const P2P_LINKS: usize = 32;
 
+/// Selects the uncompressed Turing+ MMU v2 PTE kind matching 580.196.07
+/// `memmgrChooseKind_TU102` (`0x23d030`) / `memmgrChooseKindZ_TU102` (`0x23cf50`):
+/// depth/stencil (`alloc_kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses
+/// `0x06` (`NV_MMU_PTE_KIND_GENERIC_MEMORY`).
+pub(crate) fn choose_turing_vram_kind(alloc_kind: u32, attr: u32) -> u8 {
+    if matches!(alloc_kind, 1 | 16) {
+        let depth = attr & 0x7;
+        let zs_packing = ((attr >> 19) & 0x7) as usize;
+        let z_float = (attr & 0x4_0000) != 0;
+        let zk = if depth == 1 && zs_packing == 0 {
+            0x02u8 // NV_MMU_PTE_KIND_S8
+        } else if z_float {
+            match zs_packing {
+                2 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY (ZF32)
+                5 => 0x04, // NV_MMU_PTE_KIND_ZF32_X24S8
+                _ => 0x07, // NV_MMU_PTE_KIND_INVALID
+            }
+        } else {
+            const Z_KIND_FIXED: [u8; 8] = [0x05, 0x03, 0x07, 0x05, 0x03, 0x07, 0x07, 0x01];
+            Z_KIND_FIXED[zs_packing]
+        };
+        if zk == 0x07 {
+            0x06
+        } else {
+            zk
+        }
+    } else {
+        0x06
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct P2pLinkEntry {
     client: u32,
@@ -4981,20 +5012,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return scrub_status;
         }
         let mut pte_kind = granted.pte_kind;
-        // On Turing+ (GSP-RM) GPUs, map Fermi-Volta GENERIC_16BX2 (0xfe) to Turing+
-        // NV_MMU_PTE_KIND_GENERIC_MEMORY (0x06) for non-depth surfaces, matching
-        // `VID_HEAP_CONTROL` and 580.196.07 `memmgrChooseKind_TU102` (depth kinds 1|16
-        // use the Z-kind table in `VID_HEAP_CONTROL`).
-        let alloc_kind = get(&reply, 4);
-        if pte_kind == 0xfe
-            && !matches!(alloc_kind, 1 | 16)
+        // On Turing+ (GSP-RM) GPUs, select exact uncompressed VRAM PTE kind matching
+        // 580.196.07 `memmgrChooseKind_TU102` (0x23d030) / `memmgrChooseKindZ_TU102` (0x23cf50):
+        // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
+        // (`NV_MMU_PTE_KIND_GENERIC_MEMORY`, even when `attr` does not set block-linear).
+        if (pte_kind == 0 || pte_kind == 0xfe)
             && self
                 .gpus
                 .facts_mut(device.gpu_id)
                 .is_some_and(|f| f.uses_gsp_rm())
         {
-            pte_kind = 0x06;
-            reply[32..36].copy_from_slice(&0x06u32.to_le_bytes());
+            let alloc_kind = get(&reply, 4);
+            let out_attr = get(&reply, 24);
+            pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
         }
         let rc = self.memory_entry(
             object,
@@ -5168,12 +5199,28 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     backing: Backing::Virtual {
                         space: handle,
                         range: Some(range),
+                        pte_kind: 0,
                     },
                     p2p: 0,
                     duped: false,
                 });
                 return status::INSUFFICIENT_RESOURCES;
             }
+        }
+        let mut virt_kind = get(&reply, 32) as u8;
+        // On Turing+ (GSP-RM) GPUs, record the virtual surface's PTE kind (`memmgrChooseKind_TU102`)
+        // so Vulkan `NV_ESC_RM_MAP_MEMORY_DMA` with `flags & 0x8` (`virtmemMapTo_IMPL` 0x300210)
+        // programs the image's depth/generic kind instead of the backing slab's kind.
+        if (virt_kind == 0 || virt_kind == 0xfe)
+            && self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|f| f.uses_gsp_rm())
+        {
+            let alloc_kind = get(&reply, 4);
+            let out_attr = get(&reply, 24);
+            virt_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
@@ -5186,6 +5233,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 backing: Backing::Virtual {
                     space: handle,
                     range,
+                    pte_kind: virt_kind,
                 },
                 p2p: 0,
                 duped: false,
@@ -6048,6 +6096,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         backing: Backing::Virtual {
                             space: h_vaspace,
                             range: None,
+                            pte_kind: 0,
                         },
                         p2p: 0,
                         duped: false,

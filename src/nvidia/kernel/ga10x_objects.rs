@@ -25,7 +25,7 @@ unsafe extern "C" {
 const MAX_TSG: usize = 128;
 const MAX_CHAN: usize = 512;
 const MAX_SHARE: usize = 256;
-const MAX_VAS: usize = 64;
+const MAX_VAS: usize = 256;
 const CHIDS: usize = 2048;
 const CHID_MIN: usize = 8;
 

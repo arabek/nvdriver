@@ -892,11 +892,18 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Maps a slice of 4 KiB coherent system-memory DMA addresses starting at `va`, demoting any
-    /// overlapping 2 MiB / 64 KiB VRAM entries and writing PTEs via BAR1 WC (or BAR0 fallback).
+    /// Maps a slice of 4 KiB coherent system-memory DMA addresses starting at `va` with MMU v2
+    /// PTE `kind` (bits 63:56), demoting any overlapping 2 MiB / 64 KiB entries and writing PTEs
+    /// via BAR1 WC (or BAR0 fallback).
     #[inline(never)]
-    pub fn map4k_range_sysmem(&mut self, root: u64, va: u64, dmas: &[u64]) -> Result<(), i32> {
-        let flags = 1u64 | (2 << 1) | (1 << 3);
+    pub fn map4k_range_sysmem(
+        &mut self,
+        root: u64,
+        va: u64,
+        dmas: &[u64],
+        kind: u8,
+    ) -> Result<(), i32> {
+        let flags = 1u64 | (2 << 1) | (1 << 3) | (u64::from(kind) << 56);
         let total = dmas.len() as u64;
         let mut done = 0u64;
         while done < total {

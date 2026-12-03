@@ -1766,8 +1766,13 @@ pub enum Backing {
         kernel_mapped: bool,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
-    /// original made the object without one.
-    Virtual { space: u32, range: Option<Extent> },
+    /// original made the object without one. `pte_kind` records the virtual surface's
+    /// PTE kind (`memmgrChooseKind_TU102` / `NVOS32_ATTR_FORMAT`) for `NVOS46_FLAGS` bit 3.
+    Virtual {
+        space: u32,
+        range: Option<Extent>,
+        pte_kind: u8,
+    },
     /// Pinned user pages.
     UserPages {
         lock: OsToken,
@@ -2141,6 +2146,7 @@ impl<A: RmAlloc> Table<A> {
             if let Backing::Virtual {
                 space: owner,
                 range: Some(ext),
+                ..
             } = object.backing
             {
                 if object.client == client && owner == space && !self.scratch.try_push(ext) {
@@ -2187,6 +2193,7 @@ impl<A: RmAlloc> Table<A> {
             if let Backing::Virtual {
                 space: owner,
                 range: Some(ext),
+                ..
             } = object.backing
             {
                 if object.client == client && owner == space && !self.scratch.try_push(ext) {
@@ -2543,6 +2550,7 @@ impl<A: RmAlloc> Table<A> {
                 Backing::Virtual {
                     space: owner,
                     range,
+                    ..
                 } if object.client == client && owner == space => range,
                 _ => None,
             })
@@ -3658,6 +3666,7 @@ mod tests {
                 Backing::Virtual {
                     space: 9,
                     range: None,
+                    pte_kind: 0,
                 },
                 false,
             ),

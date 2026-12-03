@@ -1020,9 +1020,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .saturating_mul(0x1000)
         }
         .max(0x1000);
-        let space = match dma_backing {
-            Some(Backing::Virtual { space, .. }) => space,
-            _ => 0,
+        // Match 580.196.07 `virtmemMapTo_IMPL` (0x2ffd00..0x30026d):
+        // bit 19 (`NVOS46_FLAGS_PTE_KIND_OVERRIDE`) and bit 3 (use `hDma` virtual PTE kind)
+        // are mutually exclusive.
+        const FLAG_USE_VIRTUAL_PTE_KIND: u32 = 0x8;
+        if (flags & (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND))
+            == (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let (space, dma_pte_kind) = match dma_backing {
+            Some(Backing::Virtual {
+                space, pte_kind, ..
+            }) => (space, pte_kind),
+            _ => (0, 0),
         };
         let va = if let Some(Backing::Virtual {
             range: Some(range), ..
@@ -1099,6 +1110,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Backing::Video { pte_kind, .. } => {
                     let eff_kind = if (flags & FLAG_PTE_KIND_OVERRIDE) != 0 {
                         kind_override as u8
+                    } else if (flags & FLAG_USE_VIRTUAL_PTE_KIND) != 0 {
+                        dma_pte_kind
                     } else {
                         pte_kind
                     };
@@ -1520,35 +1533,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .find(h_root, h_parent)
             .and_then(|d| self.gpus.facts_mut(d.gpu_id))
             .is_some_and(|f| f.uses_gsp_rm());
-        if is_turing_plus && class == memory::CLASS_VIDEO && (out_fmt == 0 || out_fmt == 0xfe) {
-            let chosen = if matches!(kind, 1 | 16) {
-                let depth = out_attr & 0x7;
-                let zs_packing = ((out_attr >> 19) & 0x7) as usize;
-                let z_float = (out_attr & 0x4_0000) != 0;
-                let zk = if depth == 1 && zs_packing == 0 {
-                    0x02u32 // NV_MMU_PTE_KIND_S8
-                } else if z_float {
-                    match zs_packing {
-                        2 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY (ZF32)
-                        5 => 0x04, // NV_MMU_PTE_KIND_ZF32_X24S8
-                        _ => 0x07, // NV_MMU_PTE_KIND_INVALID
-                    }
-                } else {
-                    const Z_KIND_FIXED: [u32; 8] = [0x05, 0x03, 0x07, 0x05, 0x03, 0x07, 0x07, 0x01];
-                    Z_KIND_FIXED[zs_packing]
-                };
-                if zk == 0x07 {
-                    0x06
-                } else {
-                    zk
-                }
-            } else {
-                0x06
-            };
+        if is_turing_plus
+            && matches!(class, memory::CLASS_VIDEO | memory::CLASS_VIRTUAL)
+            && (out_fmt == 0 || out_fmt == 0xfe)
+        {
+            let chosen = u32::from(crate::rmapi::gpu::choose_turing_vram_kind(kind, out_attr));
             out_fmt = chosen;
             if let Some(obj) = self.classes.memory.find_mut(h_root, req.new) {
-                if let Backing::Video { pte_kind, .. } = &mut obj.backing {
-                    *pte_kind = chosen as u8;
+                match &mut obj.backing {
+                    Backing::Video { pte_kind, .. } | Backing::Virtual { pte_kind, .. } => {
+                        *pte_kind = chosen as u8;
+                    }
+                    _ => {}
                 }
             }
         }

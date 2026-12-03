@@ -1603,13 +1603,22 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
         return Some(ST_INVALID_ARGUMENT);
     }
     let va = raw_va & !0xfff;
-    let explicit_vas = match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. })
-            if space != 0 && objs::vas_root(g, client, space).is_some() =>
-        {
-            Some(space)
-        }
-        _ => None,
+    if (flags & 0x0008_0008) == 0x0008_0008 {
+        return Some(ST_INVALID_ARGUMENT);
+    }
+    let (explicit_vas, dma_pte_kind) = match node.classes.memory.find(client, h_dma).map(|m| m.backing)
+    {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual {
+            space, pte_kind, ..
+        }) => (
+            if space != 0 && objs::vas_root(g, client, space).is_some() {
+                Some(space)
+            } else {
+                None
+            },
+            pte_kind,
+        ),
+        _ => (None, 0),
     };
     let space = match explicit_vas {
         Some(s) => s,
@@ -1645,19 +1654,24 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     if pages_n == 0 {
         return Some(0);
     }
+    let resolve_kind = |default_kind: u8| -> u8 {
+        let raw_kind = if (flags & 0x0008_0000) != 0 {
+            kind_override as u8
+        } else if (flags & 0x8) != 0 {
+            dma_pte_kind
+        } else {
+            default_kind
+        };
+        match raw_kind {
+            0xfe => 0x06,
+            0xca => 0x0f,
+            k => k,
+        }
+    };
     let mut mapped_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
-            let raw_kind = if (flags & 0x0008_0000) != 0 {
-                kind_override as u8
-            } else {
-                pte_kind
-            };
-            let kind = match raw_kind {
-                0xfe => 0x06,
-                0xca => 0x0f,
-                k => k,
-            };
+            let kind = resolve_kind(pte_kind);
             let visit_res = node.classes.memory.visit_video_range(
                 &mem,
                 aligned_off,
@@ -1678,6 +1692,7 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. }
         | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
+            let kind = resolve_kind(0);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -1693,7 +1708,7 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
                 if g.mem
-                    .map4k_range_sysmem(root, va + (mapped_pages << 12), dmas)
+                    .map4k_range_sysmem(root, va + (mapped_pages << 12), dmas, kind)
                     .is_err()
                 {
                     r = Err(ST_NO_MEMORY);
@@ -1755,7 +1770,7 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
         return;
     };
     let (explicit_space, range_sz) = match dma_obj.map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range }) => (
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range, .. }) => (
             space,
             range.map_or(0, |r| r.last.saturating_sub(r.base).saturating_add(1)),
         ),

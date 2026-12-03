@@ -6161,4 +6161,97 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
         u32::from_le_bytes(bad_top[0x38..0x3c].try_into().unwrap()),
         status::INVALID_ARGUMENT.0
     );
+
+    // Turing+ CLASS_VIDEO (0x40) with attr=0 (PITCH) still chooses 0x06 (GENERIC_MEMORY),
+    // matching memmgrChooseKind_TU102 (required by Vulkan VkDeviceMemory slabs).
+    let mut slab_p = [0u8; memory::PARAMS];
+    slab_p[0..4].copy_from_slice(&0x564b_0000u32.to_le_bytes());
+    slab_p[64..72].copy_from_slice(&0x0001_0000u64.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x105u32.to_le_bytes());
+    top[12..16].copy_from_slice(&memory::CLASS_VIDEO.to_le_bytes());
+    top[24..28].copy_from_slice(&(slab_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut slab_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(slab_p[32..36].try_into().unwrap()), 0x06);
+
+    // Allocate a 0x90f1 VA space (0x107), then a Turing+ CLASS_VIRTUAL (0x50a0) DEPTH/Z24S8
+    // range (0x106) and verify pte_kind=0x03 is recorded on Backing::Virtual for Vulkan
+    // MAP_MEMORY_DMA with flags & 0x8 (virtmemMapTo_IMPL 0x300210).
+    let mut vas_p = [0u8; 56];
+    vas_p[0..4].copy_from_slice(&0u32.to_le_bytes()); // index
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x107u32.to_le_bytes());
+    top[12..16].copy_from_slice(&0x90f1u32.to_le_bytes());
+    top[24..28].copy_from_slice(&(vas_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut vas_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut vdepth_p = [0u8; memory::PARAMS];
+    vdepth_p[0..4].copy_from_slice(&0x564b_0000u32.to_le_bytes());
+    vdepth_p[4..8].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
+    vdepth_p[8..12].copy_from_slice(&memory::FLAG_VIRTUAL.to_le_bytes());
+    vdepth_p[24..28].copy_from_slice(&0x000a_0004u32.to_le_bytes()); // DEPTH_32 | Z24S8
+    vdepth_p[64..72].copy_from_slice(&0x0001_0000u64.to_le_bytes());
+    vdepth_p[108..112].copy_from_slice(&0x107u32.to_le_bytes()); // hVASpace
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x106u32.to_le_bytes());
+    top[12..16].copy_from_slice(&memory::CLASS_VIRTUAL.to_le_bytes());
+    top[24..28].copy_from_slice(&(vdepth_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut vdepth_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(vdepth_p[32..36].try_into().unwrap()),
+        0x03
+    );
+    assert!(matches!(
+        node.classes.memory.find(client, 0x106).map(|m| m.backing),
+        Some(Backing::Virtual { pte_kind: 0x03, .. })
+    ));
+
+    // MAP_MEMORY_DMA with mutually exclusive flags 0x0008_0008 fails with INVALID_ARGUMENT.
+    let mut conflict_top = [0u8; 0x40];
+    conflict_top[0..4].copy_from_slice(&client.to_le_bytes());
+    conflict_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    conflict_top[8..12].copy_from_slice(&0x106u32.to_le_bytes());
+    conflict_top[12..16].copy_from_slice(&0x105u32.to_le_bytes());
+    conflict_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    conflict_top[0x20..0x24].copy_from_slice(&0x0008_0008u32.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut conflict_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(conflict_top[0x38..0x3c].try_into().unwrap()),
+        status::INVALID_ARGUMENT.0
+    );
 }
