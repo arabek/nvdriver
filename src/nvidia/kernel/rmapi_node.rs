@@ -10,7 +10,6 @@
 #[path = "rmapi_memory.rs"]
 mod memory_os;
 
-use crate::protocol;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
 use core::{mem, ptr, slice};
@@ -33,6 +32,49 @@ const EINVAL: i32 = -22;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
+
+/// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
+pub(crate) struct VersionLockGuard;
+
+impl VersionLockGuard {
+    #[inline(always)]
+    pub(crate) fn acquire() -> Self {
+        #[cfg(not(test))]
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_version_lock();
+            }
+            nv_rs_version_lock();
+        }
+        Self
+    }
+}
+
+impl Drop for VersionLockGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_version_unlock();
+            }
+            nv_rs_version_unlock();
+        }
+    }
+}
+
+#[inline(always)]
+fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
+    if escape != 0x2a || top.len() < 12 {
+        return false;
+    }
+    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    matches!(
+        cmd,
+        nv_rs_core::rmapi::client::CMD_BUILD_VERSION
+            | nv_rs_core::rmapi::client::CMD_BUILD_VERSION_V2
+    )
+}
 
 mod kernel_alloc {
     use core::ffi::c_void;
@@ -249,15 +291,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     unsafe {
         #[cfg(not(test))]
         unsafe extern "C" {
-            fn nv_rs_hwmon_update(
+            fn nv_rs_hwmon_update_sample(
                 gpu_id: u32,
-                temp_c: u32,
-                power_mw: u32,
-                volt_uv: u32,
-                gpc_mhz: u32,
-                mem_mhz: u32,
-                gpu_util_pct: u32,
-                mem_util_pct: u32,
+                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
             );
             fn nv_rs_hwmon_set_limits(
                 gpu_id: u32,
@@ -271,6 +307,18 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
             #[cfg(not(test))]
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
         }
+        let sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
+            temp_c,
+            power_mw,
+            gpc_khz,
+            mclk_khz,
+            gpu_util_pct,
+            mem_util_pct,
+        );
+        if sample.valid_mask != 0 {
+            #[cfg(not(test))]
+            nv_rs_hwmon_update_sample(gpu_id, &sample);
+        }
         #[cfg(not(test))]
         nv_rs_hwmon_mark_polled(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
@@ -280,43 +328,23 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
             return;
         };
-        let mut updated = false;
         if let Some(c) = temp_c {
             f.temp_celsius = c as i32;
-            updated = true;
         }
         if let Some(mw) = power_mw {
             f.live_power_mw = mw;
-            updated = true;
         }
         if let Some(khz) = gpc_khz {
             f.live_gpc_khz = khz;
-            updated = true;
         }
         if let Some(khz) = mclk_khz {
             f.live_mclk_khz = khz;
-            updated = true;
         }
         if let Some(pct) = gpu_util_pct {
             f.live_gpu_util_pct = pct;
-            updated = true;
         }
         if let Some(pct) = mem_util_pct {
             f.live_mem_util_pct = pct;
-            updated = true;
-        }
-        if updated {
-            #[cfg(not(test))]
-            nv_rs_hwmon_update(
-                gpu_id,
-                f.temp_celsius.max(0) as u32,
-                f.live_power_mw,
-                f.live_volt_uv,
-                f.live_gpc_khz / 1000,
-                f.live_mclk_khz / 1000,
-                f.live_gpu_util_pct,
-                f.live_mem_util_pct,
-            );
         }
     }
 }
@@ -499,6 +527,21 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
             return None;
         }
         (&*ptr).gpus.gpu_id_of_minor(u32::from(minor))
+    }
+}
+
+/// Returns the `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` code for `minor` (0 if unknown).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_arch_of_minor(minor: u8) -> u32 {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        let Some(gpu_id) = (&*ptr).gpus.gpu_id_of_minor(u32::from(minor)) else {
+            return 0;
+        };
+        (&*ptr).gpus.facts(gpu_id).map_or(0, |f| f.arch()[0])
     }
 }
 
@@ -843,6 +886,46 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
 
 /// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
+/// Shared scratch buffer for BAR0 PROM InfoROM scans during GPU activation (protected by
+/// the RM API lock, keeping the scan buffers and `LiveInfoRom` completely off the kernel stack).
+#[cfg(not(nv_rs_edu_guest))]
+static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
+    nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
+
+#[cfg(not(nv_rs_edu_guest))]
+struct PciPromRegs {
+    pci: *mut core::ffi::c_void,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        unsafe extern "C" {
+            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+        }
+        let mut v = 0u32;
+        if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut v) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x25));
+        }
+        Ok(v)
+    }
+
+    fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Err(nv_rs_abi::NvStatus(0x56))
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn populate_live_inforom(
+    pci: *mut core::ffi::c_void,
+    props: &mut nv_rs_core::rmapi::gpu::GpuProps,
+) {
+    let mut regs = PciPromRegs { pci };
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    props.populate_inforom_from_prom(&mut regs, scratch);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
@@ -915,6 +998,7 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
+            populate_live_inforom(pci, &mut f.props);
             f.uuid = uuid;
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -945,6 +1029,9 @@ pub(crate) unsafe fn activate_runtime(
                 fault_ring_size,
             );
             crate::modeset_ffi::register_live_gpu(gpu_id);
+        }
+        if let Some(instance) = node.gpus.instance_of(gpu_id) {
+            node.cache.flush(instance as u8);
         }
     }
 }
@@ -1150,8 +1237,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
             }
+            populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
+        }
+        if let Some(instance) = node.gpus.instance_of(gpu_id) {
+            node.cache.flush(instance as u8);
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
@@ -1586,6 +1677,7 @@ pub(crate) fn take_hbm_instability_reasons(gpu_id: u32) -> u32 {
 struct PowerLimitSlot {
     gpu_id: AtomicU32,
     limit_mw: AtomicU32,
+    activity_epoch: AtomicU32,
 }
 
 impl PowerLimitSlot {
@@ -1593,6 +1685,7 @@ impl PowerLimitSlot {
         Self {
             gpu_id: AtomicU32::new(0),
             limit_mw: AtomicU32::new(0),
+            activity_epoch: AtomicU32::new(0),
         }
     }
 }
@@ -1634,6 +1727,20 @@ pub(crate) fn set_gpu_power_limit_mw(gpu_id: u32, limit_mw: u32) {
 pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.limit_mw.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn signal_gpu_activity(gpu_id: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        slot.activity_epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn gpu_activity_epoch(gpu_id: u32) -> u32 {
+    power_limit_slot(gpu_id, false)
+        .map(|slot| slot.activity_epoch.load(Ordering::Acquire))
         .unwrap_or(0)
 }
 
@@ -1756,6 +1863,8 @@ pub struct RmapiWrite {
     pub address: u64,
     pub data: *const u8,
     pub length: usize,
+    pub inline_data: [u8; 64],
+    pub use_inline: bool,
 }
 
 fn valid(node: *mut Node) -> bool {
@@ -2100,6 +2209,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             _ => &mut [],
         };
         let mut pending = UserWrites::default();
+        let _ver_guard = if is_build_version_escape(escape, top) {
+            Some(VersionLockGuard::acquire())
+        } else {
+            None
+        };
         #[cfg(not(nv_rs_edu_guest))]
         let _ = (&mut *node).execute_full(
             &mut KernelOs,
@@ -2120,10 +2234,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             nested,
             &mut pending,
         );
-        for write in &pending.writes[..pending.count] {
+        for (index, write) in pending.writes[..pending.count].iter().enumerate() {
+            let text = pending.text(index);
             let dst = write.address as *mut u8;
-            let src = write.text.as_ptr();
-            let len = write.text.len();
+            let src = text.as_ptr();
+            let len = text.len();
             if !dst.is_null() && len != 0 && (dst as usize) != (src as usize) {
                 let mut i = 0;
                 while i < len {
@@ -2146,6 +2261,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
 pub unsafe extern "C" fn nv_rs_rmapi_execute(
     node: *mut Node,
     owner: u64,
+    file_owner: u64,
     admin: bool,
     control_node: bool,
     gpu_access: u32,
@@ -2172,10 +2288,27 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         ptr::write(write_count, 0);
         let top = block(top, top_length);
+        #[cfg(not(nv_rs_edu_guest))]
+        let caller_pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let caller_pid = 0u32;
+        let caller = Caller {
+            owner,
+            pid: caller_pid,
+            admin,
+            gpu_access,
+            pinned: false,
+        };
         if escape == ESC_CHECK_VERSION_STR {
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
-                protocol::version_check(top)
+                let _ver_guard = VersionLockGuard::acquire();
+                (&mut *node).check_version_str(file_owner, top)
             } else {
                 EINVAL
             };
@@ -2203,7 +2336,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params_slice) {
+                    // Only the caller's own clients are forwarded; anything else falls through
+                    // to `execute_full`, which applies the client and share checks.
                     if crate::gsp_bringup::has_session_for(target_gpu)
+                        && (&*node).gsp_forward_allowed(&caller, escape, top)
                         && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params_slice)
                             .is_some()
                     {
@@ -2211,7 +2347,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     }
                 }
             }
-            if escape == 0x2a && top.len() >= 32 {
+            // Live PMU/MIG controls run before `execute_full`, so they get its client check
+            // here: the caller must own `hClient`.
+            if escape == 0x2a
+                && top.len() >= 32
+                && (&*node)
+                    .server
+                    .client_owned_by(u32::from_le_bytes([top[0], top[1], top[2], top[3]]), &caller)
+            {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
@@ -2235,32 +2378,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 }
             }
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
-        #[cfg(nv_rs_edu_guest)]
-        let caller_pid = 0u32;
         let call = Call {
-            caller: Caller {
-                owner,
-                pid: caller_pid,
-                admin,
-                gpu_access,
-                pinned: false,
-            },
+            caller,
             escape,
             control_node,
         };
         let mut pending = UserWrites::default();
+        let _ver_guard = if is_build_version_escape(escape, top) {
+            Some(VersionLockGuard::acquire())
+        } else {
+            None
+        };
         #[cfg(not(nv_rs_edu_guest))]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_with_file_owner(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             &call,
+            file_owner,
             top,
             block(params, params_length),
             block(nested, nested_length),
@@ -2270,6 +2404,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         if crate::ga10x::any_active() {
             crate::gsp_route::post(
                 &mut *node,
+                &mut KernelOs,
                 escape,
                 top,
                 block(params, params_length),
@@ -2277,52 +2412,74 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 value,
             );
         }
-        // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor (#136)
-        // on all architectures (including pure Pre-GSP / GV100 hosts where ga10x is inactive).
         #[cfg(not(nv_rs_edu_guest))]
-        if value == 0 && escape == 0x2a && top.len() >= 32 {
-            let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-            let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
-            if cmd == 0x2080_e61e && st == 0 {
+        if value == 0 {
+            // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor
+            // on ALL GPU paths (including Pre-GSP Volta/GV100 where `ga10x::any_active()` is false, #136).
+            if escape == 0x2a && top.len() >= 32 {
+                let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+                if st == 0 {
+                    if let Some(gid) =
+                        (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
+                    {
+                        if cmd == 0x2080_e61e {
+                            if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
+                                set_gpu_power_limit_mw(gid, f.power_limit_mw);
+                                unsafe extern "C" {
+                                    fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+                                }
+                                nv_rs_rmapi_set_power_cap_mw(gid, f.power_limit_mw);
+                            }
+                        } else if (cmd & 0xffff_0000) == 0xa06f_0000
+                            || (cmd & 0xffff_0000) == 0xc36f_0000
+                            || (cmd & 0xffff_0000) == 0xa06c_0000
+                        {
+                            // Channel/TSG schedule or kick control: wake idle P-state governor (#169).
+                            signal_gpu_activity(gid);
+                        }
+                    }
+                }
+            } else if escape == 0x2b {
+                // RM object/channel allocation targeting a GPU wakes idle P-state governor (#169).
                 if let Some(gid) =
                     (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
                 {
-                    if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
-                        set_gpu_power_limit_mw(gid, f.power_limit_mw);
-                    }
+                    signal_gpu_activity(gid);
                 }
             }
         }
         #[cfg(nv_rs_edu_guest)]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_with_file_owner(
             &mut KernelOs,
             &mut nv_rs_core::rmapi::channel::NoEngine,
             &call,
+            file_owner,
             top,
             block(params, params_length),
             block(nested, nested_length),
             &mut pending,
         );
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
-            let (data, length) = if write.text.as_ptr()
-                == nv_rs_core::rmapi::client::DRIVER_VERSION_Z.as_ptr()
-                && DRIVER_VERSION_Z_LEN != 0
-            {
-                (
-                    ptr::addr_of!(DRIVER_VERSION_Z_BUF).cast::<u8>(),
-                    DRIVER_VERSION_Z_LEN + 1,
-                )
-            } else {
-                (write.text.as_ptr(), write.text.len())
+            let mut out_write = RmapiWrite {
+                address: write.address,
+                data: write.text.as_ptr(),
+                length: write.text.len(),
+                inline_data: [0; 64],
+                use_inline: false,
             };
-            ptr::write(
-                writes.add(index),
-                RmapiWrite {
-                    address: write.address,
-                    data,
-                    length,
-                },
-            );
+            if write.is_driver_version && pending.driver_version_len != 0 {
+                let len = pending.driver_version_len.min(63);
+                let mut i = 0usize;
+                while i <= len {
+                    out_write.inline_data[i] = core::hint::black_box(pending.driver_version[i]);
+                    i += 1;
+                }
+                out_write.data = ptr::null();
+                out_write.length = len + 1;
+                out_write.use_inline = true;
+            }
+            ptr::write(writes.add(index), out_write);
         }
         ptr::write(write_count, pending.count as u32);
         value
@@ -2472,6 +2629,44 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
     }
 }
 
+/// Populates host CPU facts for `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
+///
+/// # Safety
+/// `node` was initialized and `info` points to a valid `HostCpuInfo` struct; called during
+/// `nv_rs_rmapi_node_init` or under the node mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_cpu_info(
+    node: *mut Node,
+    info: *const nv_rs_core::rmapi::client::HostCpuInfo,
+) -> i32 {
+    unsafe {
+        if !valid(node) || info.is_null() {
+            return EINVAL;
+        }
+        let src = &*info;
+        let props = &mut (&mut *node).gpus.props;
+        props.cpu_info.cpu_type = src.cpu_type;
+        props.cpu_info.capabilities = src.capabilities;
+        props.cpu_info.clock_mhz = src.clock_mhz;
+        props.cpu_info.l1_data_cache_kb = src.l1_data_cache_kb;
+        props.cpu_info.l2_data_cache_kb = src.l2_data_cache_kb;
+        props.cpu_info.data_cache_line_bytes = src.data_cache_line_bytes;
+        props.cpu_info.num_logical_cpus = src.num_logical_cpus;
+        props.cpu_info.num_physical_cpus = src.num_physical_cpus;
+        let mut i = 0usize;
+        while i < 52 {
+            props.cpu_info.name[i] = core::hint::black_box(src.name[i]);
+            i += 1;
+        }
+        props.cpu_info.family = src.family;
+        props.cpu_info.model = src.model;
+        props.cpu_info.stepping = src.stepping;
+        props.cpu_info.cores_on_die = src.cores_on_die;
+        props.cpu_info_valid = true;
+        0
+    }
+}
+
 /// PCI vendor and device id of the machine's first host bridge: the chipset inputs of the
 /// host capabilities (0x801402).
 ///
@@ -2510,33 +2705,88 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
-static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
-static mut DRIVER_VERSION_Z_LEN: usize = 0;
+fn auto_default_version_for_abi() -> &'static [u8] {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        match crate::gsp_bringup::gsp_abi() {
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        b"580.178.04"
+    }
+}
 
-/// Sets an optional runtime override for the reported NVIDIA driver version string
-/// (default `580.178.04`, e.g. `driver_version=580.196.07` on newer 580.x userspace).
+/// Configures strict stock `NV_ESC_CHECK_VERSION_STR` matching (`strict_version_check`
+/// module param; default `false`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_set_strict_version_check(strict: bool) {
+    let _ver_guard = VersionLockGuard::acquire();
+    nv_rs_core::rmapi::client::set_strict_version_check(strict);
+}
+
+/// Copies the active global/auto driver version string (NUL-terminated) into `out` and
+/// returns its byte length excluding NUL (`0` if `out` is null or `out_len == 0`).
+///
+/// # Safety
+/// `out` must be writable for `out_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: usize) -> usize {
+    unsafe {
+        if out.is_null() || out_len == 0 {
+            return 0;
+        }
+        let mut buf = [0u8; 64];
+        let len = {
+            let _ver_guard = VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::copy_driver_version(&mut buf)
+        };
+        let copy_len = len.min(out_len - 1);
+        let mut i = 0usize;
+        while i < copy_len {
+            ptr::write_volatile(out.add(i), buf[i]);
+            i += 1;
+        }
+        ptr::write_volatile(out.add(copy_len), 0);
+        copy_len
+    }
+}
+
+/// Sets an optional runtime override for the reported NVIDIA driver version string.
+/// Empty or `"auto"` enables auto-selection from `gsp_abi` (`620.73.04` / `580.178.04`)
+/// and adopts valid versions negotiated by userspace clients.
 ///
 /// # Safety
 /// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
     unsafe {
-        if ptr.is_null() || len == 0 {
-            nv_rs_core::rmapi::client::set_driver_version_override(&[]);
-            DRIVER_VERSION_Z_LEN = 0;
-            return;
+        let raw = if ptr.is_null() || len == 0 {
+            &[][..]
+        } else {
+            let s = slice::from_raw_parts(ptr, len.min(63));
+            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+            &s[..end]
+        };
+        let is_auto = raw.is_empty()
+            || (raw.len() == 4
+                && raw[0] == b'a'
+                && raw[1] == b'u'
+                && raw[2] == b't'
+                && raw[3] == b'o');
+        let _ver_guard = VersionLockGuard::acquire();
+        if is_auto {
+            let default_ver = auto_default_version_for_abi();
+            nv_rs_core::rmapi::client::set_auto_driver_version(true);
+            nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
+            nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
+        } else {
+            nv_rs_core::rmapi::client::set_auto_driver_version(false);
+            nv_rs_core::rmapi::client::set_configured_driver_version(raw);
+            nv_rs_core::rmapi::client::set_driver_version_override(raw);
         }
-        let bytes = slice::from_raw_parts(ptr, len.min(63));
-        nv_rs_core::rmapi::client::set_driver_version_override(bytes);
-        let mut buf = [0u8; 64];
-        let out_len = nv_rs_core::rmapi::client::copy_driver_version(&mut buf);
-        let dst = ptr::addr_of_mut!(DRIVER_VERSION_Z_BUF).cast::<u8>();
-        let mut i = 0usize;
-        while i <= out_len {
-            ptr::write_volatile(dst.add(i), buf[i]);
-            i += 1;
-        }
-        DRIVER_VERSION_Z_LEN = out_len;
     }
 }
 

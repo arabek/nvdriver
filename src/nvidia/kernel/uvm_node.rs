@@ -679,7 +679,8 @@ impl Backend for KernelUvmBackend {
         let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
-        Ok(Ok(GpuProperties::volta(minor, *uuid)))
+        let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
+        Ok(Ok(GpuProperties::for_arch(minor, *uuid, arch)))
     }
 
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
@@ -718,15 +719,15 @@ impl Backend for KernelUvmBackend {
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        let _st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
-        // GA10x: when GSP-RM refused the UNSET, its channels may still walk the tree: it is kept (a leak, not a reuse)
-        #[cfg(not(nv_rs_edu_guest))]
-        if _st != status::OK
-            && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_route::ga10x_gpu(t.gpu_id))
-        {
+        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
+        // When UNSET fails on any build (not only GA10x), GPU channels or deferred
+        // `vma_closed` drains may still rely on this tree to flush pending translations
+        // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
+        if st != status::OK {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             tree.destroy();
         }
         Ok(())
