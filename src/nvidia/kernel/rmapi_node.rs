@@ -1709,8 +1709,13 @@ pub(crate) unsafe fn activate_runtime(
         if gpu_id == u32::MAX {
             return;
         }
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(vram_usable);
+        let clamped_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            vram_usable,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.vram_total_bytes = clamped_vram;
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: video_last,
@@ -1721,7 +1726,7 @@ pub(crate) unsafe fn activate_runtime(
             pci,
             main_ctx_size,
             bar1_base,
-            vram_usable,
+            clamped_vram,
             golden,
             &node.classes.channels,
         );
@@ -1782,7 +1787,7 @@ pub(crate) unsafe fn activate_runtime(
                 gpu_id,
                 uuid,
                 f.pci_device_id,
-                vram_usable,
+                clamped_vram,
                 nv_rs_pci_pdev(pci) as usize,
                 bar0_mapped as usize,
                 fault_ring_cpu,
@@ -1959,13 +1964,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return;
         }
-        let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
+        let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes
         } else {
             16 * 1024 * 1024 * 1024
         };
-        let reserved = (total_vram / 8).min(512 * 1024 * 1024);
-        let user_top = total_vram.saturating_sub(reserved);
+        let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            raw_vram,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
+        let (_legacy_cursor, _legacy_floor, legacy_video_last) =
+            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -1983,8 +1992,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
-                last: user_top.saturating_sub(1),
+                last: legacy_video_last,
             });
+            facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
