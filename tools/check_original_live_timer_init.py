@@ -50,8 +50,22 @@ def main(argv=None):
             "address": address, "ip": "0x" + ip, "symbol": name,
             "registers": dict(re.findall(r"\b(AX|CX|DX|SI|DI):(0x[0-9a-f]+)", registers)),
         })
-    defaults = [e for e in events if e["symbol"] == "_nv059507rm"]
-    configs = [e for e in events if e["symbol"] == "_nv059487rm"]
+    defaults = []
+    for e in events:
+        if e["symbol"] != "_nv059507rm":
+            continue
+        if "DI" not in e["registers"] or "SI" not in e["registers"]:
+            rejected.append(f"incomplete registers on default sample at {e['perf_time_ns']}")
+            continue
+        defaults.append(e)
+    configs = []
+    for e in events:
+        if e["symbol"] != "_nv059487rm":
+            continue
+        if "DI" not in e["registers"] or "SI" not in e["registers"] or "DX" not in e["registers"]:
+            rejected.append(f"incomplete registers on config sample at {e['perf_time_ns']}")
+            continue
+        configs.append(e)
     loads = [e for e in events if e["symbol"] == "_nv059665rm"]
     groups = []
     for load in loads:
@@ -62,11 +76,8 @@ def main(argv=None):
         if gpu is None or timer is None or dx is None:
             rejected.append(f"incomplete registers on load sample at {load['perf_time_ns']}")
             continue
-        ds = [e for e in defaults if e["registers"].get("SI") == gpu and "DI" in e["registers"]]
-        cs = [
-            e for e in configs
-            if e["registers"].get("DI") == gpu and "SI" in e["registers"] and "DX" in e["registers"]
-        ]
+        ds = [e for e in defaults if e["registers"]["SI"] == gpu]
+        cs = [e for e in configs if e["registers"]["DI"] == gpu]
         groups.append({
             "gpu_owner": gpu, "timer_owner": timer,
             "load_flags": int(dx, 16),

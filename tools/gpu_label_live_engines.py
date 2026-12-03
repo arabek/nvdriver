@@ -13,7 +13,8 @@ import struct
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_SHA256 = '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
-DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
+EXPECTED_RELEASE = '580.178.04'
+DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 SLOTS = {'InitLocked': 0x50, 'InitUnlocked': 0x58, 'PreLoad': 0x60, 'Load': 0x68}
 NOOPS = {'_nv026842rm', '_nv026845rm', '_nv026851rm'}
 
@@ -39,19 +40,46 @@ def find_rm_object(explicit: Path | None = None) -> Path:
     raise SystemExit('Cannot find 580.178.04 nv-kernel.o_binary; set NV_RS_RM_OBJECT or NV_RS_KERNEL_SRC')
 
 
-def find_generated_dir(explicit: Path | None = None) -> Path | None:
-    candidates = []
+def detect_open_gpu_release(gen_dir: Path) -> str | None:
+    """Inspect parent directories of a generated/ dir for NVIDIA open-gpu-kernel-modules release metadata."""
+    cur = gen_dir.resolve()
+    for _ in range(5):
+        ver_mk = cur / 'version.mk'
+        if ver_mk.is_file():
+            m = re.search(r'^\s*NVIDIA_VERSION\s*[:?]?=\s*(\S+)', ver_mk.read_text(encoding='utf-8', errors='replace'), re.M)
+            if m:
+                return m.group(1).strip()
+        unix_ver = cur / 'src/common/sdk/nvidia/inc/nvUnixVersion.h'
+        if unix_ver.is_file():
+            m = re.search(r'#define\s+NV_VERSION_STRING\s+"([^"]+)"', unix_ver.read_text(encoding='utf-8', errors='replace'))
+            if m:
+                return m.group(1).strip()
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def find_generated_dir(explicit: Path | None = None, expected_release: str = EXPECTED_RELEASE) -> Path | None:
     if explicit is not None:
-        candidates.append(explicit)
+        if not explicit.is_dir():
+            raise SystemExit(f'generated directory not found: {explicit}')
+        detected = detect_open_gpu_release(explicit)
+        if detected != expected_release:
+            raise SystemExit(
+                f'generated source tree release mismatch at {explicit}: expected {expected_release!r}, detected {detected!r}'
+            )
+        return explicit
+    candidates = []
     for env_name in ('NV_RS_OPEN_GPU_SRC', 'OPEN_GPU_ROOT'):
         val = os.environ.get(env_name)
         if val:
             base = Path(val)
             candidates.extend([base / 'src/nvidia/generated', base / 'nvidia/generated', base])
     analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(DEFAULT_ANALYSIS_ROOT)))
-    candidates.append(analysis / 'reference/open-gpu-kernel-modules-580.178.04/src/nvidia/generated')
+    candidates.append(analysis / f'reference/open-gpu-kernel-modules-{expected_release}/src/nvidia/generated')
     for candidate in candidates:
-        if candidate.is_dir():
+        if candidate.is_dir() and detect_open_gpu_release(candidate) == expected_release:
             return candidate
     return None
 

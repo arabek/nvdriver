@@ -19,6 +19,51 @@ SITES = [
 ]
 
 
+EXPECTED_DRIVER_VERSION = '580.178.04'
+
+
+def extract_modinfo_version(raw: bytes, sections, by_name: dict[str, int]) -> str | None:
+    idx = by_name.get('.modinfo')
+    if idx is None:
+        return None
+    _, h = sections[idx]
+    blob = raw[h[4]:h[4] + h[5]]
+    for entry in blob.split(b'\x00'):
+        if entry.startswith(b'version='):
+            return entry.split(b'=', 1)[1].decode('utf-8', errors='replace').strip()
+    return None
+
+
+def verify_module_matches_capture(
+    raw: bytes,
+    sections,
+    by_name: dict[str, int],
+    symbols: dict,
+    lookup: dict[str, int],
+    target_fns: tuple[str, ...],
+    expected_version: str = EXPECTED_DRIVER_VERSION,
+) -> None:
+    mod_ver = extract_modinfo_version(raw, sections, by_name)
+    if mod_ver != expected_version:
+        raise SystemExit(
+            f'nvidia.ko version mismatch: expected {expected_version!r} to match capture, got {mod_ver!r}'
+        )
+    base_fn = target_fns[0]
+    if base_fn not in lookup:
+        raise SystemExit(f'kallsyms snapshot missing {base_fn!r}')
+    base_disk = symbols[base_fn][1]
+    base_live = lookup[base_fn]
+    for name in target_fns[1:]:
+        if name not in lookup:
+            raise SystemExit(f'kallsyms snapshot missing {name!r}')
+        disk_delta = symbols[name][1] - base_disk
+        live_delta = lookup[name] - base_live
+        if disk_delta != live_delta:
+            raise SystemExit(
+                f'nvidia.ko symbol layout mismatch for {name}: module delta {hex(disk_delta)} != capture delta {hex(live_delta)}'
+            )
+
+
 def find_nvidia_ko(explicit: Path | None = None) -> Path:
     candidates = []
     if explicit is not None:
@@ -131,6 +176,7 @@ def main(argv=None) -> None:
             raise SystemExit(f'symbol {name!r} not found in .text of {module_path}')
         _, st_value, st_size, _ = symbols[name]
         disk[name] = text[st_value:st_value + st_size]
+    verify_module_matches_capture(raw_mod, sections, by_name, symbols, lookup, target_fns)
     assembly = {name: subprocess.check_output(['objdump', '-d', '--disassemble=' + name, str(module_path)], text=True) for name in disk}
 
     with kcore_path.open('rb') as f:
