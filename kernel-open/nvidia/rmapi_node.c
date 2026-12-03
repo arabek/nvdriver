@@ -540,7 +540,8 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
  * touches a device. The pages are ordinary kernel pages. On x86 an allocation of the
  * uncached or write-combined cache type gets an uncached kernel mapping and user mappings
  * of its type, as the original's (nv_set_memory_type, nv_encode_caching); elsewhere it
- * stays cached.
+ * stays cached. Pinned user pages (0x71) whose range maps such an allocation get uncached
+ * kernel and user mappings.
  *
  * An allocation lives while it has users: the RM object (until nv_rs_rmapi_os_free_pages)
  * and every file that carries a mapping context of it (until the file is released; the
@@ -614,11 +615,15 @@ struct nv_rs_rmapi_alloc {
     bool writable;
     /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
      * (nv_rs_sysmem_make_uncached): user and kernel mappings carry `cache`, and the pages get their
-     * write-back attribute back before they are freed or pooled. */
+     * write-back attribute back before they are freed or pooled. For pinned user pages (`user_pinned`,
+     * nv_rs_rmapi_os_lock_user_pages): the range maps pages of such an allocation, `cache` is uncached and
+     * only the mappings follow it; the pages' attribute stays their allocation's. */
     bool kernel_uc;
     void *kernel;
     struct page *pages[];
 };
+/* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
+static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
@@ -1771,23 +1776,47 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
         nv_rs_rmapi_alloc_destroy(alloc);
 }
 
+/* NV_PIN_USER_PAGES (580.178.04 nv-mm.h:53-59): pin_user_pages lost its vmas argument in 6.5. */
+#if defined(NV_RS_PIN_USER_PAGES_HAS_VMAS)
+#define nv_rs_pin_user_pages(start, nr_pages, gup_flags, pages) \
+    pin_user_pages(start, nr_pages, gup_flags, pages, NULL)
+#else
+#define nv_rs_pin_user_pages pin_user_pages
+#endif
+
+/* Whether [start, end) of `mm` holds a user mapping (nv_rs_rmapi_mmap) of an allocation whose kernel mapping was
+ * made uncached. Called with the mmap lock held: the areas cannot change, and each holds its file, whose mapping
+ * context holds the allocation. */
+static bool nv_rs_rmapi_range_maps_uncached(struct mm_struct *mm, unsigned long start, unsigned long end)
+{
+    struct vm_area_struct *vma;
+
+    for (vma = find_vma(mm, start); vma && vma->vm_start < end; vma = find_vma(mm, vma->vm_end)) {
+        const struct nv_rs_rmapi_alloc *owner = vma->vm_private_data;
+        if (vma->vm_ops == &nv_rs_rmapi_vm_operations && owner && owner->kernel_uc)
+            return true;
+    }
+    return false;
+}
+
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
  * (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) so UVM/GPU page tables can reference their physical
  * addresses directly. */
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token)
 {
     struct nv_rs_rmapi_alloc *alloc;
+    struct mm_struct *mm = current->mm;
     u64 pinned = 0;
     u64 pool;
     u64 tok = 0;
-    bool ok;
+    bool ok, uncached = false;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
 #ifdef FOLL_LONGTERM
     /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
     gup_flags |= FOLL_LONGTERM;
 #endif
 
-    if (!count || !token || (address & (PAGE_SIZE - 1)))
+    if (!count || !token || !mm || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
     pool = nv_rs_sysmem_pool_len();
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -1801,22 +1830,35 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
 
+    /* As os_lock_user_pages (580.178.04 os-mlock.c:252-296): pinned under the mmap lock, which also keeps the areas
+     * the pages were pinned through for the check below. */
+    mmap_read_lock(mm);
     while (pinned < count) {
         u64 remain = count - pinned;
-        int chunk = remain > 1024 ? 1024 : (int)remain;
-        int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
-                                      chunk, gup_flags, &alloc->pages[pinned]);
-        if (got <= 0) {
-            if (pinned > 0)
-                unpin_user_pages(alloc->pages, pinned);
-            kvfree(alloc);
-            return NV_RS_STATUS_INVALID_ADDRESS;
-        }
+        unsigned long chunk = remain > 1024 ? 1024 : (unsigned long)remain;
+        long got = nv_rs_pin_user_pages((unsigned long)(address + (pinned << PAGE_SHIFT)),
+                                        chunk, gup_flags, &alloc->pages[pinned]);
+        if (got <= 0)
+            break;
         pinned += (u64)got;
+    }
+    if (pinned == count)
+        uncached = nv_rs_rmapi_range_maps_uncached(mm, (unsigned long)address,
+                                                   (unsigned long)(address + (count << PAGE_SHIFT)));
+    mmap_read_unlock(mm);
+    if (pinned < count) {
+        if (pinned > 0)
+            unpin_user_pages(alloc->pages, pinned);
+        kvfree(alloc);
+        return NV_RS_STATUS_INVALID_ADDRESS;
     }
 
     alloc->count = count;
-    alloc->cache = 0;
+    /* No write-back alias of uncached pages: a range that maps such an allocation gets uncached kernel and user
+     * mappings (NV_MEMORY_UNCACHED). The original gives every pinned range that type (nv_register_user_pages,
+     * 580.178.04 nv.c:3390; nv_alloc_kernel_mapping, nv.c:3762-3763); here other ranges stay cached. */
+    alloc->cache = uncached ? 1 : 0;
+    alloc->kernel_uc = uncached;
     alloc->user_pinned = true;
     alloc->writable = writable;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -3097,8 +3139,9 @@ static const struct vm_operations_struct nv_rs_rmapi_vm_operations = {
  *
  * Differences from the original: a private mapping is refused with EINVAL (the original
  * turns it into a shared one by setting VM_SHARED afterwards); the allocation's cache type
- * is applied only when its kernel mapping was made uncached, otherwise the pages are mapped
- * cached; a read-only context is applied before the pages are inserted, not after.
+ * is applied only when its kernel mapping was made uncached (for pinned user pages: when
+ * their range maps such an allocation), otherwise the pages are mapped cached; a read-only
+ * context is applied before the pages are inserted, not after.
  *
  * The context is immutable once valid and holds a use of the allocation until the file is
  * released, so nothing is locked here. */
@@ -3247,6 +3290,8 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
                                               : pgprot_noncached(vma->vm_page_prot);
     nv_rs_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
+    /* NV_VMA_PRIVATE(vma) = at (580.178.04 nv-mmap.c:706); read by nv_rs_rmapi_range_maps_uncached */
+    vma->vm_private_data = alloc;
     for (index = mapping.page_index; index < mapping.page_index + pages; index++) {
         /* On failure the caller removes the area and with it the pages inserted so far. */
         if (vm_insert_page(vma, address, alloc->pages[index]))

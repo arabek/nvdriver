@@ -7,6 +7,8 @@
 #include <linux/jiffies.h>
 #include <linux/iommu.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
+#include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/kthread.h>
 #include <linux/fs.h>
@@ -401,6 +403,28 @@ static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
  if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
  return e;
 }
+/* Pinned user pages (class 0x71) of anonymous memory, pinned under the mmap lock as os_lock_user_pages does: the
+ * kernel mapping of the pinned range writes the process's own pages; a range that is not mapped is refused with
+ * NV_ERR_INVALID_ADDRESS (0x1e). Module init runs in the insmod process, whose address space this borrows. */
+u32 nv_rs_rmapi_os_lock_user_pages(u64 address,u64 count,bool writable,u64 *token);
+void nv_rs_rmapi_os_unlock_user_pages(u64 token);
+static int rmapi_user_pages_check(void)
+{
+ unsigned long user=vm_mmap(NULL,0,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);
+ u64 token=0;u8 byte=0x3c;int e=0;
+ if(IS_ERR_VALUE(user)){pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %ld\n",(long)user);return (int)(long)user;}
+ if(nv_rs_rmapi_os_lock_user_pages(user,16,true,&token))e=-ENOMEM;
+ if(!e&&nv_rs_rmapi_os_kernel_write(token,9*PAGE_SIZE+1,&byte,1))e=-EIO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(user+9*PAGE_SIZE+1),1)||byte!=0x3c))e=-EPROTO;
+ if(token)nv_rs_rmapi_os_unlock_user_pages(token);
+ token=0;
+ vm_munmap(user,16*PAGE_SIZE);
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(user,16,true,&token)!=0x1e)e=-EFAULT;
+ if(token)nv_rs_rmapi_os_unlock_user_pages(token);
+ if(e)pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %d\n",e);
+ return e;
+}
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -412,6 +436,7 @@ static int rmapi_start(void)
  e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
+ if(!e)e=rmapi_user_pages_check();
  if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }
