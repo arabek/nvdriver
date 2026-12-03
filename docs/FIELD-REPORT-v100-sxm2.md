@@ -201,7 +201,8 @@ both off by default so the stock parity-suite guest is unchanged on any host:
 - `--extra-blk DEV[:MOUNTPOINT]` attaches a raw block device read-only as `virtio-blk` and
   mounts it in the guest (default mountpoints `/mnt/extra0`, `/mnt/extra1`, …). The guest
   loads `virtio_blk` and its dependencies first, staged into the initramfs only when a disk
-  is attached.
+  is attached. **The device must contain an ext4 filesystem** — the guest mount is hardcoded
+  `-t ext4 -o ro,noload`, so an XFS or btrfs partition attaches but does not mount.
 
 Plus `NV_RS_VM_RAM_MB` to override the guest RAM size, which the 4 GiB default cannot cover
 for a 45 GiB expert set.
@@ -213,9 +214,9 @@ to load over it versus ~90 s over `virtio-blk` with `cache=writeback`; `cache=no
 ## Reproduction
 
 ```sh
-git checkout field-report/v100-sxm2-hardening
+git clone https://github.com/QuixiAI/nvdriver && cd nvdriver   # master carries these changes
 PATH=/usr/sbin:$PATH make modules uvm-bridge modeset-bridge
-sudo ./install.sh            # patched: tolerates pinned stock modules
+sudo ./install.sh            # tolerates pinned stock modules and publishes /dev/char/195:*
 # add the tuning options to /etc/modprobe.d/nvdriver.conf, then reboot
 ```
 
