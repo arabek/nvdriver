@@ -1643,6 +1643,17 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
+        // Pascal's six-bit TSG length is checked before allocating a CHID
+        // or modifying any channel/runlist state.
+        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
+            63
+        } else {
+            MAX_GROUP_CHANNELS
+        };
+        if members >= max_members {
+            cleanup_rm_group(self, engine);
+            return status::INSUFFICIENT_RESOURCES;
+        }
         if members != 0 && group.legacy != (share_handle == 0) {
             cleanup_rm_group(self, engine);
             return status::INVALID_ARGUMENT;
@@ -1880,11 +1891,6 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INSUFFICIENT_RESOURCES;
         };
-        // kchangrpAddChannel.
-        if members == MAX_GROUP_CHANNELS {
-            cleanup_rm_group(self, engine);
-            return status::INSUFFICIENT_RESOURCES;
-        }
         let instance = match engine.instance_alloc(request.gpu, id) {
             Ok(instance) => instance,
             Err(status) => {

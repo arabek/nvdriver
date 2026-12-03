@@ -4150,6 +4150,31 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
+fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    let params = params.bytes();
+    for index in 0..63 {
+        assert_eq!(world.alloc(TSG, CH0 + index, channel::CLASS_CHANNEL_PASCAL, &params).0, 0);
+    }
+    world.engine.take();
+    assert_eq!(
+        world.alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    assert!(world.engine.take().is_empty());
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params).0, 0);
+}
+
+#[test]
 fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
