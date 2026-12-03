@@ -194,6 +194,7 @@ struct nv_rs_rmapi_gpu_node {
     int minor_index;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *proc_dir;
+    struct proc_dir_entry *caps_dir;
 #endif
 };
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
@@ -463,11 +464,20 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
     return 0;
 }
 
+/* Stock 580.178.04 also reports the mode nvidia-modprobe must give the node: mig/monitor is
+ * 292 (0444), every other capability 256 (0400). Without the line the helper falls back to its
+ * 438 (0666) default. DeviceFileModify stays 0: nvdriver never creates or chmods a device file,
+ * udev and tools/bind_dev_nodes.sh own the nodes (matching /proc/driver/nvidia/params). */
+#define NV_RS_CAP_MODE_DEFAULT 256u
+#define NV_RS_CAP_MODE_MONITOR 292u
+
 static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
 {
     unsigned int minor = (unsigned int)(uintptr_t)m->private;
+    unsigned int mode = minor == NV_RS_CAP_MINOR_MIG_MONITOR ? NV_RS_CAP_MODE_MONITOR
+                                                             : NV_RS_CAP_MODE_DEFAULT;
     (void)v;
-    seq_printf(m, "DeviceFileMinor: %u\nDeviceFileModify: 0\n", minor);
+    seq_printf(m, "DeviceFileMinor: %u\nDeviceFileMode: %u\nDeviceFileModify: 0\n", minor, mode);
     return 0;
 }
 
@@ -2135,6 +2145,16 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
             proc_create_single_data("registry", 0444, node->proc_dir,
                                     nv_rs_proc_gpu_registry_show, node);
         }
+        /* Stock creates capabilities/gpu<minor>/mig for every GPU; the gi/ci files appear only
+         * once MIG is enabled, which no Volta can do. */
+        if (nv_rs_proc_caps) {
+            char caps_name[16];
+
+            snprintf(caps_name, sizeof(caps_name), "gpu%d", node->minor_index);
+            node->caps_dir = proc_mkdir(caps_name, nv_rs_proc_caps);
+            if (node->caps_dir)
+                proc_mkdir("mig", node->caps_dir);
+        }
     }
 #endif
     return minor;
@@ -2284,6 +2304,10 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {
             proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);
             nv_rs_rmapi_gpu_nodes[minor].proc_dir = NULL;
+        }
+        if (nv_rs_rmapi_gpu_nodes[minor].caps_dir) {
+            proc_remove(nv_rs_rmapi_gpu_nodes[minor].caps_dir);
+            nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
         }
 #endif
         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
