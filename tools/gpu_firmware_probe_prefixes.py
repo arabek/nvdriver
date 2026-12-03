@@ -14,9 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def find_nvidia_ko(explicit: Path | None = None) -> Path:
-    candidates = []
     if explicit is not None:
-        candidates.append(explicit)
+        if explicit.is_file():
+            return explicit
+        raise SystemExit(f'Explicit --nvidia-ko not found: {explicit}')
+    candidates = []
     if os.environ.get('NV_RS_NVIDIA_KO'):
         candidates.append(Path(os.environ['NV_RS_NVIDIA_KO']))
     release = platform.release()
