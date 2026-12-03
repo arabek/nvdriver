@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools/gpu_stage_engine_worklist.py"
@@ -11,8 +12,9 @@ SCRIPT = ROOT / "tools/gpu_stage_engine_worklist.py"
 
 def _load_mod():
     spec = importlib.util.spec_from_file_location("gpu_stage_engine_worklist_test", SCRIPT)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module spec for {SCRIPT}")
     mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
     spec.loader.exec_module(mod)
     return mod
 
@@ -24,14 +26,26 @@ class TestGpuStageEngineWorklist(unittest.TestCase):
 
     def test_wrapper_slot_decoder_via_objdump(self):
         mod = _load_mod()
-        # mov rax, [rax + 0x30] -> 0x30
-        self.assertEqual(mod._wrapper_slot_from_bytes(bytes.fromhex("488b4030"), 4), 0x30)
-        # mov rax, [rax + 0x80] -> 0x80
-        self.assertEqual(mod._wrapper_slot_from_bytes(bytes.fromhex("488b8080000000"), 7), 0x80)
-        # mov rax, [rax] (no displacement) -> None
-        self.assertIsNone(mod._wrapper_slot_from_bytes(bytes.fromhex("488b00"), 3))
-        # > 48 bytes -> None
-        self.assertIsNone(mod._wrapper_slot_from_bytes(bytes.fromhex("488b4030"), 49))
+        real_check_output = mod.subprocess.check_output
+        objdump_calls = []
+
+        def spy_check_output(cmd, *args, **kwargs):
+            objdump_calls.append(cmd[0])
+            return real_check_output(cmd, *args, **kwargs)
+
+        with (
+            mock.patch.dict(sys.modules, {"capstone": None}),
+            mock.patch.object(mod.subprocess, "check_output", side_effect=spy_check_output),
+        ):
+            # mov rax, [rax + 0x30] -> 0x30
+            self.assertEqual(mod._wrapper_slot_from_bytes(bytes.fromhex("488b4030"), 4), 0x30)
+            # mov rax, [rax + 0x80] -> 0x80
+            self.assertEqual(mod._wrapper_slot_from_bytes(bytes.fromhex("488b8080000000"), 7), 0x80)
+            # mov rax, [rax] (no displacement) -> None
+            self.assertIsNone(mod._wrapper_slot_from_bytes(bytes.fromhex("488b00"), 3))
+            # > 48 bytes -> None (short-circuits before objdump)
+            self.assertIsNone(mod._wrapper_slot_from_bytes(bytes.fromhex("488b4030"), 49))
+        self.assertEqual(objdump_calls, ["objdump", "objdump", "objdump"])
 
     def test_missing_rm_object_fails_cleanly_without_touching_output(self):
         mod = _load_mod()

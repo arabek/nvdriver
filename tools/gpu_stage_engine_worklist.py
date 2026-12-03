@@ -188,8 +188,12 @@ def build_report(source_path: Path, rm_object_path: Path) -> dict:
                 "callbacks": callbacks,
             }
         )
+    try:
+        source_label = source_path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        source_label = str(source_path)
     report = {
-        "source": "reports/gpu-live-engine-labels.json",
+        "source": source_label,
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "scope": "Observed immediate engine callbacks on the first GV100 object group under the "
         "original driver. Callbacks are wrappers that may dispatch to a selected HAL "
