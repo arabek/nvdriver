@@ -257,6 +257,15 @@ class GuestCpuTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host,phys-bits=39"}, clear=False):
             self.assertEqual(vfio.guest_cpu(), "host,phys-bits=39")
 
+    def test_eight_gpu_window_expands_phys_bits_limit(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NV_RS_VM_CPU", None)
+            # 8 GPUs: 16 GiB RAM + 512 GiB 64-bit PCI hole cannot fit in 39 bits (512 GiB).
+            self.assertEqual(
+                vfio.guest_cpu(ram_mb=16384, hole64_gb=512),
+                "host,host-phys-bits=on,host-phys-bits-limit=40",
+            )
+
 
 class BuildQemuCmdTests(unittest.TestCase):
     """QEMU argument assembly is pure, so its shape can be asserted without a GPU."""

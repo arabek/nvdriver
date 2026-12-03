@@ -89,7 +89,13 @@ int main(void) {
     printf("SMOKE: sgemm %dx%d time=%.3f ms %.2f GFLOPS expect=%.0f got=%.0f\n",
            g, g, ms, gflops, (double)g, (double)h_C[0]);
     if (!(gflops >= 1e-9)) return 1;
-    if (!(fabs((double)h_C[12345] - (double)g) <= 0.5)) { printf("SMOKE: FAIL sgemm result\n"); return 1; }
+    for (int i = 0; i < g * g; ++i) {
+        if (!(fabs((double)h_C[i] - (double)g) <= 0.5)) {
+            printf("SMOKE: FAIL sgemm result at index %d (got=%g expect=%g)\n",
+                   i, (double)h_C[i], (double)g);
+            return 1;
+        }
+    }
 
     CK(cudaFree(d_a)); CK(cudaFree(d_b)); CK(cudaFree(d_c));
     CK(cudaFree(d_A)); CK(cudaFree(d_B)); CK(cudaFree(d_C));

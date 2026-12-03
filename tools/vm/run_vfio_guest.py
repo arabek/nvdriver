@@ -658,18 +658,43 @@ poweroff -f
     sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
 
 
-DEFAULT_GUEST_CPU = "host,host-phys-bits=on,host-phys-bits-limit=39"
+DEFAULT_PHYS_BITS_LIMIT = 39
+DEFAULT_GUEST_CPU = f"host,host-phys-bits=on,host-phys-bits-limit={DEFAULT_PHYS_BITS_LIMIT}"
 
 
-def guest_cpu() -> str:
+def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
+    """Minimum guest physical address width needed for RAM + aligned 64-bit PCI hole.
+
+    Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
+    host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
+    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits / 1024 GiB)."""
+    ram_gb = (max(0, ram_mb) + 1023) // 1024
+    hole = max(0, hole64_gb)
+    if hole > 0:
+        # QEMU aligns the 64-bit PCI hole above guest RAM + 4 GiB low MMIO.
+        hole_base = ((ram_gb + 4 + hole - 1) // hole) * hole
+        top_gb = hole_base + hole
+    else:
+        top_gb = max(1, ram_gb + 4)
+    bits = 30 + (top_gb - 1).bit_length()
+    return max(DEFAULT_PHYS_BITS_LIMIT, bits)
+
+
+def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64) -> str:
     """Guest CPU model for the FW/VM.
 
-    The physical address width is clamped to the host IOMMU aperture by default. With
-    host-phys-bits=on alone, q35 places the GPU's 64-bit BARs far above the aperture a
-    39-bit DMAR advertises, and every BAR map then fails with `VFIO_MAP_DMA ... EINVAL`.
+    The physical address width is clamped to the host IOMMU aperture by default (39 bits
+    for single/small-GPU guests), expanding only when the requested RAM + 64-bit PCI
+    window requires more address space (such as 8-GPU guests). With host-phys-bits=on
+    alone, q35 places the GPU's 64-bit BARs far above the aperture a 39-bit DMAR
+    advertises, and every BAR map then fails with `VFIO_MAP_DMA ... EINVAL`.
     `phys-bits=39` is not a substitute: QEMU only warns about the mismatch and leaves the
     64-bit hole where it was. Override with NV_RS_VM_CPU."""
-    return os.environ.get("NV_RS_VM_CPU", DEFAULT_GUEST_CPU)
+    override = os.environ.get("NV_RS_VM_CPU")
+    if override is not None:
+        return override
+    limit_bits = required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb)
+    return f"host,host-phys-bits=on,host-phys-bits-limit={limit_bits}"
 
 
 def build_qemu_cmd(
@@ -689,7 +714,7 @@ def build_qemu_cmd(
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
-        "-cpu", cpu or guest_cpu(),
+        "-cpu", cpu or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
         "-m", str(ram_mb),
         "-smp", "4",
         "-nodefaults",
