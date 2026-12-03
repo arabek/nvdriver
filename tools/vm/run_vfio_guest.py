@@ -220,6 +220,16 @@ def check_no_active_gpu_clients(
         )
 
 
+def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
+    """Name of the driver currently bound to `bdf`, or None when the device is unbound.
+
+    `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
+    link = sys_root / "bus/pci/devices" / bdf / "driver"
+    if not link.exists():
+        return None
+    return link.resolve().name
+
+
 def ensure_vfio_bound(bdf: str) -> None:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
@@ -228,17 +238,27 @@ def ensure_vfio_bound(bdf: str) -> None:
     if members != [bdf]:
         raise RuntimeError(f"{bdf} IOMMU group is not isolated: {members}")
 
-    drv_link = Path(f"/sys/bus/pci/devices/{bdf}/driver")
-    if drv_link.exists():
-        drv = drv_link.resolve().name
-        if drv == "vfio-pci":
-            return
+    drv = bound_driver(bdf)
+    if drv == "vfio-pci":
+        return
+    if drv is not None:
         if drv == "nvidia":
             check_no_active_gpu_clients(bdf)
         sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
+    if not Path("/sys/bus/pci/drivers/vfio-pci").exists():
+        # The driver directory this bind writes to does not exist until the module is
+        # loaded, and a host that has never used passthrough will not have it loaded.
+        sh("sudo -n modprobe vfio-pci")
     sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{bdf}/driver_override >/dev/null")
-    sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+    try:
+        sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+    except subprocess.CalledProcessError:
+        # Writing driver_override can make the driver core bind the device on its own, in
+        # which case the explicit bind returns EBUSY even though the device is where we
+        # want it. Only re-raise if it really did not end up on vfio-pci.
+        if bound_driver(bdf) != "vfio-pci":
+            raise
 
 
 def stage_busybox(fs: Path, src: Path | None = None) -> None:

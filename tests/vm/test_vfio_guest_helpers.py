@@ -196,6 +196,31 @@ class TestVfioGuestHelpers(unittest.TestCase):
                     )
 
 
+class BoundDriverTests(unittest.TestCase):
+    """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
+
+    The driver directory it writes to is created by the module load, so on a fresh host the
+    bind fails with a bare traceback unless the module is loaded first. The lookup is also
+    used to decide that an EBUSY from the explicit bind is success (driver_override can make
+    the driver core bind the device on its own).
+    """
+
+    def test_unbound_device_has_no_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bus/pci/devices/0000:01:00.0").mkdir(parents=True)
+            self.assertIsNone(vfio.bound_driver("0000:01:00.0", sys_root=root))
+
+    def test_bound_device_reports_the_driver_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dev = root / "bus/pci/devices/0000:01:00.0"
+            dev.mkdir(parents=True)
+            (root / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            (dev / "driver").symlink_to(root / "bus/pci/drivers/vfio-pci")
+            self.assertEqual(vfio.bound_driver("0000:01:00.0", sys_root=root), "vfio-pci")
+
+
 class GuestCpuTests(unittest.TestCase):
     """The guest must clamp its physical address width to the host IOMMU aperture.
 
