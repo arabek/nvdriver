@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
@@ -132,15 +133,74 @@ size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap)
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, v100_hbm_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
     pr_info("nvidia_rs: GV100 HBM2 clock unlocked: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",
+            from_khz / 1000, (from_khz % 1000) / 100,
+            to_khz / 1000, (to_khz % 1000) / 100,
+            from_ndiv, to_ndiv, lock_us);
+}
+static unsigned int p100_hbm_ndiv = 0;
+module_param(p100_hbm_ndiv, uint, 0644);
+MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
+u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
+static char p100_hbm_ndiv_map[256] = "";
+module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)");
+size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    size_t i;
+    if (!out || !cap)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)p100_hbm_ndiv_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+static unsigned int ga100_hbm_ndiv = 0;
+module_param(ga100_hbm_ndiv, uint, 0644);
+MODULE_PARM_DESC(ga100_hbm_ndiv, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=leave the device clock unchanged; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
+u32 nv_rs_ga100_hbm_ndiv(void) { return READ_ONCE(ga100_hbm_ndiv); }
+static char ga100_hbm_ndiv_map[256] = "";
+module_param_string(ga100_hbm_ndiv_map, ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(ga100_hbm_ndiv_map, "Optional per-PCI-BDF GA100 HBM2e NDIV overrides, e.g. '0000:01:00.0=70,02:00.0=0' (runtime-writable via sysfs, #170)");
+size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    size_t i;
+    if (!out || !cap)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)ga100_hbm_ndiv_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
+{
+    const char *name = (arch_id == 1) ? "GP100 HBM2" : (arch_id == 3) ? "GA100 HBM2e" : "GV100 HBM2";
+    pr_info("nvidia_rs: %s clock tuned: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",
+            name,
             from_khz / 1000, (from_khz % 1000) / 100,
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
@@ -184,10 +244,12 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, v100_p0_gpc_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 static unsigned int v100_p0_volt_uv = 0;
@@ -409,6 +471,14 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
     *dev = (u8)PCI_SLOT(pdev->devfn);
     *func = (u8)PCI_FUNC(pdev->devfn);
     return true;
+}
+
+u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    if (!device)
+        return 0;
+    return pci_get_dsn(to_pci_dev(device));
 }
 
 static int runtime_kthread_fn(void *data)
@@ -957,6 +1027,12 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+    {
+        int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
+        if (hbm_rc)
+            pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
+                   hbm_rc);
+    }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);

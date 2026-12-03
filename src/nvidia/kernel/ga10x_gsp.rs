@@ -66,6 +66,23 @@ unsafe extern "C" {
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
     fn nv_rs_vram_limit_mb() -> u32;
+    fn nv_rs_ga100_hbm_ndiv() -> u32;
+    fn nv_rs_ga100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_hbm_clock_arch_log(
+        arch_id: u32,
+        from_khz: u32,
+        to_khz: u32,
+        from_ndiv: u32,
+        to_ndiv: u32,
+        lock_us: u32,
+    );
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -433,6 +450,8 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
+    /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
+    ga100_hbm_baseline: u32,
     seq_mismatch: u32,
     pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
@@ -670,7 +689,10 @@ impl Ga10xGsp {
             return Err(E2BIG);
         }
         let img = unsafe { core::slice::from_raw_parts_mut(self.elem, len) };
-        fw::copy(img, fw::span(blob, bt.data_off as usize, len).map_err(fw_errno)?);
+        fw::copy(
+            img,
+            fw::span(blob, bt.data_off as usize, len).map_err(fw_errno)?,
+        );
         let idx = u.signature_index(0).map_err(fw_errno)?;
         let sig = fw::span(
             blob,
@@ -1023,8 +1045,10 @@ impl Ga10xGsp {
         }
         let r = (|| -> Result<(), i32> {
             let rom = rom_slice(self.vbios);
-            let code = fw::span(rom, f.rom_code as usize, f.imem_size as usize).map_err(fw_errno)?;
-            let data = fw::span(rom, f.rom_data as usize, f.dmem_size as usize).map_err(fw_errno)?;
+            let code =
+                fw::span(rom, f.rom_code as usize, f.imem_size as usize).map_err(fw_errno)?;
+            let data =
+                fw::span(rom, f.rom_data as usize, f.dmem_size as usize).map_err(fw_errno)?;
             let dbuf = unsafe { core::slice::from_raw_parts_mut(self.elem, data_len) };
             fw::zero(dbuf);
             fw::copy(&mut dbuf[f.dmem_pa as usize..], data);
@@ -1073,8 +1097,7 @@ impl Ga10xGsp {
             return self.booter_build_from_blob(which, blob, false);
         }
         let (load_name, unload_name) =
-            nv_rs_core::gpu::gsp_ucode::booter_firmware_names(self.fw_family)
-                .ok_or(EOPNOTSUPP)?;
+            nv_rs_core::gpu::gsp_ucode::booter_firmware_names(self.fw_family).ok_or(EOPNOTSUPP)?;
         let path = if which == 1 { unload_name } else { load_name };
         let (data, size, handle) = self.request_fw_path(path)?;
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
@@ -1097,7 +1120,13 @@ impl Ga10xGsp {
         unsafe { ptr::write_volatile(dst.add(raw.len()), 0) };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
         let rc = unsafe {
-            nv_rs_firmware_request(self.pci, dst.cast_const(), &mut data, &mut size, &mut handle)
+            nv_rs_firmware_request(
+                self.pci,
+                dst.cast_const(),
+                &mut data,
+                &mut size,
+                &mut handle,
+            )
         };
         if rc != 0 || data.is_null() {
             if !handle.is_null() {
@@ -1187,9 +1216,16 @@ impl Ga10xGsp {
         // `ga10x_gsp.rs` speaks the 580 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8, `GspStaticConfigInfo`
         // 0x700), shared by 580.178.04 and 580.196.07, so request that release's firmware for `self.fw_family`
         // directly (never cross-loading `gsp_ga10x.bin` on Turing/GA100/Hopper/Blackwell or R620).
-        let Some(name) = gsp_image::firmware_filename_cstr_for_release(self.fw_family, self.release)
+        let Some(name) =
+            gsp_image::firmware_filename_cstr_for_release(self.fw_family, self.release)
         else {
-            self.error(b"gsp firmware: no image of this release for the family\0", 0, 0, 0, 0);
+            self.error(
+                b"gsp firmware: no image of this release for the family\0",
+                0,
+                0,
+                0,
+                0,
+            );
             return Err(EOPNOTSUPP);
         };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
@@ -1212,7 +1248,13 @@ impl Ga10xGsp {
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         let elf = GspFirmware::parse(file).map_err(|_| EINVAL)?;
         if !elf.validate_version(self.release.fw_version()) {
-            self.error(b"gsp firmware: .fwversion is not the release booted\0", 0, 0, 0, 0);
+            self.error(
+                b"gsp firmware: .fwversion is not the release booted\0",
+                0,
+                0,
+                0,
+                0,
+            );
             return Err(EINVAL);
         }
         let image = elf.fwimage().ok_or(EINVAL)?;
@@ -1677,6 +1719,7 @@ impl Ga10xGsp {
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
+    #[allow(dead_code)]
     pub fn dma_closed(&self) -> bool {
         !self.dma_open
     }
@@ -1899,7 +1942,8 @@ impl Ga10xGsp {
         );
         r?;
         // kgspExecuteFwsec_TU102 (Turing to Ada): FRTS error code 0, WPR2 up, and WPR2 starting at the FRTS region
-        if err != 0 || (wpr2_hi >> 4) == 0 || u64::from(wpr2_lo >> 4) != self.layout.frts_addr >> 12 {
+        if err != 0 || (wpr2_hi >> 4) == 0 || u64::from(wpr2_lo >> 4) != self.layout.frts_addr >> 12
+        {
             return Err(EIO);
         }
         Ok(())
@@ -1943,7 +1987,13 @@ impl Ga10xGsp {
         // kgspIsDebugModeEnabled_TU102: NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS 0 needs the debug-signed Booter and FWSEC,
         // and only the production ones are bundled
         if self.turing() && self.rd(0x2_174c) & 1 == 0 {
-            self.error(b"GSP debug mode fused on: no debug Booter here\0", 0, 0, 0, 0);
+            self.error(
+                b"GSP debug mode fused on: no debug Booter here\0",
+                0,
+                0,
+                0,
+                0,
+            );
             return Err(EOPNOTSUPP);
         }
         self.note(
@@ -1981,12 +2031,9 @@ impl Ga10xGsp {
                 .unwrap_or(0)
         };
         let vram_lim = unsafe { nv_rs_vram_limit_mb() };
-        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(
-            u64::from(raw_fb_mb) << 20,
-            vram_lim,
-        ) >> 20) as u32;
-        let has_frts =
-            !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
+        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(u64::from(raw_fb_mb) << 20, vram_lim)
+            >> 20) as u32;
+        let has_frts = !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
         // kgspPopulateWprMeta_TU102 reads the VGA workspace on Turing only when gpuFuseSupportsDisplay_GM107 says
         // NV_FUSE_STATUS_OPT_DISPLAY (0x21c04) bit 0 is 0; otherwise the last MiB is reserved
         let vga = if self.turing() && self.rd(0x2_1c04) & 1 != 0 {
@@ -2359,8 +2406,7 @@ impl Ga10xGsp {
                 os_version: 0,
                 cc_scratch_val: 0,
             };
-            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args)
-                .map_err(|_| EIO)?;
+            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args).map_err(|_| EIO)?;
             let mut fmc_ok = false;
             let fmc_end = now_ns() + 5_000_000_000;
             loop {
@@ -2409,7 +2455,7 @@ impl Ga10xGsp {
                 return Err(EIO);
             }
             self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-            // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED)
+                                     // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED)
             if !self.riscv_active() && self.frd(GSP, 0x040) != 0x8000_0000 {
                 self.dump(b"RISC-V not active after booter-load\0");
                 return Err(EIO);
@@ -2451,7 +2497,70 @@ impl Ga10xGsp {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
             self.vbios = ptr::null_mut();
         }
+        // Opt-in GA100 (A100 / CMP 170HX) post-GSP HBM2e clock override (default 0=leave unchanged, #170).
+        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
+            self.apply_opt_in_ga100_hbm()?;
+        }
         Ok(())
+    }
+    #[inline(never)]
+    fn apply_opt_in_ga100_hbm(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::hbm_clock::{
+            effective_hbm_ndiv_for_bdf, set_hbm_ndiv_for_profile, HbmArch, HbmUnlockStatus,
+            PROFILE_GA100,
+        };
+        let global_ndiv = unsafe { nv_rs_ga100_hbm_ndiv() };
+        let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+        let map_len =
+            unsafe { nv_rs_ga100_hbm_ndiv_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
+                .min(256);
+        let mut dom = 0u16;
+        let mut bus = 0u8;
+        let mut dev = 0u8;
+        let mut func = 0u8;
+        let target = if map_len > 0
+            && unsafe { nv_rs_pci_bdf(self.pci, &mut dom, &mut bus, &mut dev, &mut func) }
+        {
+            let slice =
+                unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+            effective_hbm_ndiv_for_bdf(global_ndiv, slice, dom, bus, dev, func)
+        } else if global_ndiv > u32::from(u8::MAX) {
+            u8::MAX
+        } else {
+            global_ndiv as u8
+        };
+        if target == 0 {
+            return Ok(());
+        }
+        let mut io = PciRegIo(self.pci);
+        match set_hbm_ndiv_for_profile(&mut io, &PROFILE_GA100, target, busy_us) {
+            HbmUnlockStatus::Unlocked { from, to, lock_us } => {
+                self.ga100_hbm_baseline = from.0;
+                unsafe {
+                    nv_rs_hbm_clock_arch_log(
+                        HbmArch::Ga100.log_id(),
+                        from.khz(),
+                        to.khz(),
+                        u32::from(from.ndiv()),
+                        u32::from(to.ndiv()),
+                        lock_us,
+                    );
+                }
+                Ok(())
+            }
+            HbmUnlockStatus::FailedUnverified { from } => {
+                self.ga100_hbm_baseline = from.0;
+                self.error(
+                    b"load: GA100 HBM rollback unverified; failing boot and retaining baseline\0",
+                    u64::from(from.0),
+                    u64::from(target),
+                    0,
+                    0,
+                );
+                Err(EIO)
+            }
+            _ => Ok(()),
+        }
     }
     #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
@@ -2486,6 +2595,25 @@ impl Ga10xGsp {
             self.error(b"unload: BAR0 reads all-ones (device gone)\0", 0, 0, 0, 0);
             self.running = false;
             return true;
+        }
+        if self.ga100_hbm_baseline != 0 {
+            let mut io = PciRegIo(self.pci);
+            if nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+                &mut io,
+                &nv_rs_core::gpu::hbm_clock::PROFILE_GA100,
+                nv_rs_core::gpu::hbm_clock::HbmCoeff(self.ga100_hbm_baseline),
+                busy_us,
+            ) {
+                self.ga100_hbm_baseline = 0;
+            } else {
+                self.error(
+                    b"unload: GA100 HBM baseline restore failed (retaining baseline)\0",
+                    u64::from(self.ga100_hbm_baseline),
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
         if self.running {
             let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0
@@ -2637,8 +2765,10 @@ impl Ga10xGsp {
 
     /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped (otherwise it is
     /// kept: a leak rather than a device writing into reused pages), then bus mastering and the DMA context.
+    /// Reports both DMA closure and any unrestored GA100 HBM baseline so callers quarantine the slot rather
+    /// than silently dropping an unrestored clock state.
     #[inline(never)]
-    pub fn fini(&mut self) {
+    pub fn fini(&mut self) -> FiniStatus {
         let stopped = self.unload();
         if stopped {
             if self.bus_master {
@@ -2659,15 +2789,43 @@ impl Ga10xGsp {
             }
         }
         self.release_os();
+        FiniStatus {
+            dma_closed: !self.dma_open,
+            pending_hbm_baseline: self.ga100_hbm_baseline,
+        }
     }
 }
 
+/// Outcome of `Ga10xGsp::fini()` returned to teardown/boot error paths.
+#[derive(Clone, Copy)]
+pub(crate) struct FiniStatus {
+    pub dma_closed: bool,
+    pub pending_hbm_baseline: u32,
+}
+
+/// Retries restoring a pending GA100 HBMPLL stock baseline coefficient directly over BAR0
+/// and returns `true` only after silicon canary check, PLL lock, and readback verification.
+#[inline(never)]
+pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) -> bool {
+    if pci.is_null() || baseline == 0 {
+        return false;
+    }
+    let mut io = PciRegIo(pci);
+    nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+        &mut io,
+        &nv_rs_core::gpu::hbm_clock::PROFILE_GA100,
+        nv_rs_core::gpu::hbm_clock::HbmCoeff(baseline),
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    )
+}
+
 /// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
-/// hardware allows); returns `Err((errno, dma_still_open))` so the caller can quarantine the GPU slot
-/// whenever the falcons could not be confirmed stopped and system memory had to be retained.
-pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool)> {
+/// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
+/// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
+/// remains unrestored.
+pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
-    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false))?;
+    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false, 0))?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
@@ -2705,7 +2863,7 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool)> {
     };
     g.dma = dma.map_err(|e| {
         error(pci, b"DMA context\0", e.0 as u64, 0, 0, 0);
-        (e.0, false)
+        (e.0, false, 0)
     })?;
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
@@ -2718,13 +2876,13 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool)> {
     let r = g.init().and_then(|()| g.boot());
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
-        g.fini();
-        let still_open = g.dma_open;
-        if still_open {
+        let fini = g.fini();
+        let dma_leaked = !fini.dma_closed;
+        if dma_leaked {
             // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
             let _ = h.into_raw();
         }
-        return Err((e, still_open));
+        return Err((e, dma_leaked, fini.pending_hbm_baseline));
     }
     Ok(h)
 }
