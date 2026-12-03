@@ -16,7 +16,13 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
                 "CARGO_HOME": str(Path(empty_home) / "no-cargo"),
             }
             proc = subprocess.run(
-                ["make", "-f", str(MK), "RUSTC="],
+                [
+                    "make",
+                    "-f",
+                    str(MK),
+                    "RUSTC=",
+                    f"RUST_BUILD_PRODUCT_RECEIPT={Path(empty_home) / 'build-product' / 'config.json'}",
+                ],
                 cwd=empty_home,
                 env=env,
                 capture_output=True,
@@ -41,7 +47,13 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
                 "CARGO_HOME": tmp,
             }
             proc = subprocess.run(
-                ["make", "-n", "-f", str(MK)],
+                [
+                    "make",
+                    "-n",
+                    "-f",
+                    str(MK),
+                    f"RUST_BUILD_PRODUCT_RECEIPT={Path(tmp) / 'build-product' / 'config.json'}",
+                ],
                 cwd=tmp,
                 env=env,
                 capture_output=True,
