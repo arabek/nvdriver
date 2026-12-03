@@ -109,7 +109,7 @@ INSTALL = "for name, handler in HANDLERS.items():"
 CASES = "\nrows = []\n"
 source = SOURCE.read_text()
 require(source.count(INSTALL) == 1 and source.count(CASES) == 1)
-exec(compile(source[:source.index(INSTALL)], str(SOURCE), "exec"), globals())  # noqa: S102
+exec(compile(source[:source.index(INSTALL)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 # ------------------------------------------------------------ fixture replacements
 (base_fill, base_copy, base_bar2_access, base_map_descriptor, base_unmap_descriptor,
@@ -273,7 +273,7 @@ HANDLERS.update({  # noqa: F821
     "_nv059509rm": timeout_start})
 require(set(REPLACED) <= set(HANDLERS))  # noqa: F821
 
-exec(compile(source[source.index(INSTALL):source.index(CASES)], str(SOURCE), "exec"),  # noqa: S102
+exec(compile(source[source.index(INSTALL):source.index(CASES)], str(SOURCE), "exec", optimize=0),  # noqa: S102
      globals())
 
 # ------------------------------------------------------------ the Falcon environment

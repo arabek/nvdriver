@@ -23,7 +23,7 @@ SOURCE = HERE.with_name("check_gpu_lsfm_mask_binary.py")
 MARKER = "# ------------------------------------------------- A: OBJACR ConstructEngine"
 source = SOURCE.read_text()
 require(MARKER in source)
-exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec"), globals())  # noqa: S102
+exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 BYTES = (0x37b, 0x37c, 0x37f, 0x385, 0x386, 0x38b, 0x38e, 0x38f, 0x390, 0x391, 0x529)
 out_rows = []

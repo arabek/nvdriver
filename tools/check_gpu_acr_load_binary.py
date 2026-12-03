@@ -74,7 +74,7 @@ SOURCE = HERE.with_name("check_gpu_wpr_blob_binary.py")
 MARKER = "# ------------------------------------------------- the traced V100 case"
 source = SOURCE.read_text()
 require(MARKER in source)
-exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec"), globals())  # noqa: S102
+exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 from unicorn import UC_HOOK_MEM_WRITE as MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RSP as RSP  # noqa: E402
@@ -885,7 +885,11 @@ PHYSICAL_EXECUTED = sorted(executed - set(SETUP))
 # The image the original uploaded for the traced values, as it left the copy.
 HS_IMAGE = next(bytes(cpu.mem_read(backing, 0x4700)) for backing, size, base in state["ranges"]
                 if base == V100["image"])
-if Path(__file__).name == "check_gpu_acr_load_binary.py":
+if (
+    not globals().get("_PMU_ORIGINAL_ENV")
+    and sys.argv
+    and Path(sys.argv[0]).name == "check_gpu_acr_load_binary.py"
+):
     write_or_check_bytes(
         ROOT / "target/gpu-stage/original-acr-hs-image-gv100.bin",
         HS_IMAGE,

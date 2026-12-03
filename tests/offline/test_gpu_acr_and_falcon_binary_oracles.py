@@ -49,8 +49,13 @@ class GpuAcrFalconBinaryOraclesTests(unittest.TestCase):
             "acr_load_for_falcon_ls_start",
             "exec",
         )
-        # Ensure HS_IMAGE binary write is gated on running acr_load directly.
-        self.assertIn('if Path(__file__).name == "check_gpu_acr_load_binary.py":', acr_load)
+        # Ensure HS_IMAGE binary write is gated on direct sys.argv[0] entry (not __file__, which PMU impersonates).
+        self.assertIn('Path(sys.argv[0]).name == "check_gpu_acr_load_binary.py"', acr_load)
+        self.assertNotIn('Path(__file__).name == "check_gpu_acr_load_binary.py"', acr_load)
+        for rel in SCRIPTS:
+            src = (ROOT / rel).read_text()
+            if "exec(compile(" in src:
+                self.assertIn("optimize=0", src, f"{rel} exec(compile(...)) must preserve assertions with optimize=0")
 
         falcon_va = (ROOT / "tools/check_gpu_falcon_vaspace_binary.py").read_text()
         f_update = "HANDLERS.update({  # noqa: F821"

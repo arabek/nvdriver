@@ -71,7 +71,7 @@ __file__ = str(ACR_HARNESS)
 _saved_argv = list(sys.argv)
 _arguments, sys.argv = sys.argv[1:], sys.argv[:1]
 try:
-    exec(compile(_acr, str(ACR_HARNESS), "exec"), globals())  # noqa: S102
+    exec(compile(_acr, str(ACR_HARNESS), "exec", optimize=0), globals())  # noqa: S102
 finally:
     sys.argv = _saved_argv
     __file__ = str(HERE)

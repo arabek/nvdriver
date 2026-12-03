@@ -77,7 +77,7 @@ SOURCE = HERE.with_name("check_gpu_acr_load_binary.py")
 MARKER = "# ------------------------------------------------------------------ InitLocked"
 source = SOURCE.read_text()
 require(MARKER in source and "--traced" not in sys.argv)
-exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec"), globals())  # noqa: S102
+exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 LOAD_IMAGE_SHA256 = hashlib.sha256(HS_IMAGE).hexdigest()
 BUNDLE_UNLOAD, BUNDLE_PMU_LOADER = 0x1141350, 0x11432e0
