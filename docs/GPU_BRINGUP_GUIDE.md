@@ -145,6 +145,21 @@ set -eu
 BDF=0000:01:00.0
 STAGE=0  # advance 0 -> 1 -> ... -> 9 only after confirming stage diagnostics in dmesg
 
+# Record the latest dmesg timestamp before loading so we only inspect lines from THIS run
+DMESG_START_TS=$(sudo dmesg | python3 -c "import re, sys; lines = sys.stdin.read().splitlines(); m = re.match(r'^\[\s*([0-9]+\.[0-9]+)\]', lines[-1]) if lines else None; print(m.group(1) if m else '0')")
+
+dmesg_since_start() {
+  sudo dmesg | python3 -c "
+import re, sys
+start = float(sys.argv[1])
+pat = re.compile(r'^\[\s*([0-9]+\.[0-9]+)\]')
+for line in sys.stdin:
+    m = pat.match(line)
+    if m and float(m.group(1)) > start and re.search(r'nvidia_rs|NVRM|bringup note', line):
+        sys.stdout.write(line)
+" "$DMESG_START_TS"
+}
+
 sudo insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
@@ -169,13 +184,13 @@ except OSError as exc:
         sys.exit(1)
 "; then
   echo "STOP: bringup=$STAGE first-open failed unexpectedly or timed out; inspect dmesg and report." >&2
-  dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
+  dmesg_since_start
   exit 1
 fi
 
-# Required: confirm bringup=$STAGE completed cleanly in dmesg (no error status / fault)
+# Required: confirm bringup=$STAGE completed cleanly in THIS run's dmesg (no error status / fault)
 # before advancing to STAGE+1 or Stage 3b.
-dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
+dmesg_since_start
 
 # Clean unload before advancing to the next stage
 echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
