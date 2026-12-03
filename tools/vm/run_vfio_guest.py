@@ -241,6 +241,38 @@ def ensure_vfio_bound(bdf: str) -> None:
     sh(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
 
 
+def stage_busybox(fs: Path) -> None:
+    """Copy busybox into the initramfs and, when it is dynamically linked (Debian's is),
+    stage its ELF interpreter and shared libraries too. Without this the kernel cannot exec
+    /init and panics with "Failed to execute /init (error -2)"."""
+    src = Path("/usr/bin/busybox")
+    if not src.exists():
+        src = Path("/bin/busybox")
+    dst = fs / "bin/busybox"
+    shutil.copy2(src, dst)
+    try:
+        ldd = subprocess.run(["ldd", str(src)], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return
+    out = ldd.stdout or ""
+    if "not a dynamic executable" in out or "statically linked" in out:
+        return
+    libs = []
+    for line in out.splitlines():
+        for tok in line.split():
+            if tok.startswith("/"):
+                libs.append(tok)
+    for lib in libs:
+        real = Path(lib)
+        if not real.exists():
+            raise RuntimeError(f"missing library required by busybox: {lib}")
+        target = fs / lib.lstrip("/")
+        # fs/lib and fs/lib64 are symlinks into usr/, so create the resolved parent.
+        Path(os.path.realpath(target.parent)).mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            shutil.copy2(Path(os.path.realpath(real)), target)
+
+
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
     fs = out_dir / "root"
     if fs.exists():
@@ -250,7 +282,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     for link_name, target in (("lib", "usr/lib"), ("lib64", "usr/lib64"), ("sbin", "usr/sbin")):
         (fs / link_name).symlink_to(target)
 
-    shutil.copy2("/usr/bin/busybox", fs / "bin/busybox")
+    stage_busybox(fs)
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
     kver = os.uname().release
@@ -281,7 +313,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         load_block = f"""
 STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 [ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
-insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko && \\
+insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
 echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
@@ -490,7 +522,7 @@ def main() -> int:
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
-        "-cpu", "host,host-phys-bits=on",
+        "-cpu", os.environ.get("NV_RS_VM_CPU", "host,host-phys-bits=on,host-phys-bits-limit=39"),
         "-m", str(ram_mb),
         "-smp", "4",
         "-nodefaults",
