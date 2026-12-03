@@ -50,6 +50,8 @@ from pathlib import Path
 import struct
 import warnings
 
+from _binary_path import resolve_580_binary
+
 warnings.filterwarnings("ignore", category=UserWarning)
 from elftools.elf.elffile import ELFFile  # noqa: E402
 from unicorn import (UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE,  # noqa: E402
@@ -61,12 +63,12 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10,  # 
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
+
+
 def _require(condition, message=None):
     if not condition:
         raise AssertionError(message if message is not None else "BAR2 setup oracle check failed")
-
-
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
