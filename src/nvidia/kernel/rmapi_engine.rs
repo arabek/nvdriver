@@ -3748,32 +3748,10 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
-        // 1. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
-        //    channel's VA space (`PDE3` at instance + 0x200).
-        let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
-            return status::NO_MEMORY;
-        };
-        self.pramin_zero(ctx_phys, 0x1000);
-        let pdb_lo = self.pramin_read32(instance.address + 0x200);
-        let pdb_hi = self.pramin_read32(instance.address + 0x204);
-        let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
-        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
-            let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
-            if let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) {
-                let pte_idx = (va >> 12) & 0x1ff;
-                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
-                self.flush_bus();
-                self.flush_tlb(pde3);
-                (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
-            } else {
-                ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
-            }
-        } else {
-            ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
-        };
-        // 2. `_nv028292rm`: disable & preempt the channel's runlist before updating
-        //    `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) and `NV_RAMFC_TARGET` (0xac |= 0x1_0000)
-        //    so PBDMA reloads the updated RAMFC with `ENG_CTX_VALID = 1`.
+        // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
+        //    page tables / `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) / `NV_RAMFC_TARGET`
+        //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
+        //    or leaves orphaned page-table entries.
         let rl_bit = 1u32 << (runlist & 31);
         let sched = self.rd32(SCHED_DISABLE_REG);
         if sched == u32::MAX {
@@ -3801,6 +3779,34 @@ impl Engine for LiveEngine {
             }
             return NvStatus(0x65); // NV_ERR_TIMEOUT
         }
+        // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
+        //    channel's VA space (`PDE3` at instance + 0x200).
+        let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                self.flush_bus();
+            }
+            return status::NO_MEMORY;
+        };
+        self.pramin_zero(ctx_phys, 0x1000);
+        let pdb_lo = self.pramin_read32(instance.address + 0x200);
+        let pdb_hi = self.pramin_read32(instance.address + 0x204);
+        let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
+            let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+            if let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) {
+                let pte_idx = (va >> 12) & 0x1ff;
+                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
+                self.flush_bus();
+                self.flush_tlb(pde3);
+                (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+            } else {
+                ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+            }
+        } else {
+            ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+        };
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
