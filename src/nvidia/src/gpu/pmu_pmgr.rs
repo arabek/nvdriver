@@ -174,9 +174,10 @@ pub enum IdlePstateMode {
 }
 
 /// Default GV100 low-power idle GPC NAFLL NDIV (`74 * 7.5 MHz = 555 MHz`, boot clock).
-pub const IDLE_PSTATE_DEFAULT_NDIV: u16 = 74;
-/// Safe lower/upper bounds for `idle_pstate_gpc_khz` -> GV100 GPC NAFLL NDIV (`405..=1290 MHz`).
-pub const IDLE_PSTATE_MIN_NDIV: u16 = 54;
+pub const IDLE_PSTATE_DEFAULT_NDIV: u16 = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
+/// Safe lower/upper bounds for `idle_pstate_gpc_khz` -> GV100 GPC NAFLL NDIV (`555..=1290 MHz`),
+/// aligned with `gv100_p0_boost::MIN_SAFE_GPC_NDIV` so every clamped idle NDIV is accepted.
+pub const IDLE_PSTATE_MIN_NDIV: u16 = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
 pub const IDLE_PSTATE_MAX_NDIV: u16 = 172;
 
 /// Converts `idle_pstate_gpc_khz` (`0` = safe architecture default) into a clamped
@@ -186,7 +187,7 @@ pub const fn idle_gpc_ndiv_for_khz(khz: u32) -> u16 {
     if khz == 0 {
         return IDLE_PSTATE_DEFAULT_NDIV;
     }
-    let ndiv = (khz + 3_750) / 7_500;
+    let ndiv = khz.saturating_add(3_750) / 7_500;
     if ndiv < IDLE_PSTATE_MIN_NDIV as u32 {
         IDLE_PSTATE_MIN_NDIV
     } else if ndiv > IDLE_PSTATE_MAX_NDIV as u32 {
@@ -202,6 +203,7 @@ pub struct IdlePstateGovernor {
     idle_secs: u32,
     transitions: u64,
     total_idle_secs: u64,
+    applied_idle_ndiv: Option<u16>,
 }
 
 impl IdlePstateGovernor {
@@ -211,6 +213,7 @@ impl IdlePstateGovernor {
             idle_secs: 0,
             transitions: 0,
             total_idle_secs: 0,
+            applied_idle_ndiv: None,
         }
     }
 
@@ -228,6 +231,10 @@ impl IdlePstateGovernor {
 
     pub const fn current_idle_secs(&self) -> u32 {
         self.idle_secs
+    }
+
+    pub const fn applied_idle_ndiv(&self) -> Option<u16> {
+        self.applied_idle_ndiv
     }
 
     /// Advances the governor by one 1 Hz tick; returns `Some(new_mode)` on state transitions.
@@ -250,10 +257,39 @@ impl IdlePstateGovernor {
         gpu_util_pct: u32,
         activity_seen: bool,
     ) -> Option<IdlePstateMode> {
+        self.tick_with_clock(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            IDLE_PSTATE_DEFAULT_NDIV,
+            IDLE_PSTATE_DEFAULT_NDIV,
+            |_, _| true,
+        )
+    }
+
+    /// Transactional 1 Hz tick: invokes `apply_clock(target_mode, target_ndiv)` before
+    /// committing any `Active <-> LowPower` transition, and re-applies `idle_ndiv` live if
+    /// `idle_pstate_gpc_khz` changes while already in `LowPower`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_clock<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        mut apply_clock: F,
+    ) -> Option<IdlePstateMode> {
         if !enabled || gpu_util_pct > 0 || activity_seen {
             self.idle_secs = 0;
             if self.mode != IdlePstateMode::Active {
+                if !apply_clock(IdlePstateMode::Active, active_ndiv) {
+                    return None;
+                }
                 self.mode = IdlePstateMode::Active;
+                self.applied_idle_ndiv = None;
                 self.transitions = self.transitions.saturating_add(1);
                 return Some(IdlePstateMode::Active);
             }
@@ -263,10 +299,19 @@ impl IdlePstateGovernor {
         self.idle_secs = self.idle_secs.saturating_add(1);
         if self.mode == IdlePstateMode::LowPower {
             self.total_idle_secs = self.total_idle_secs.saturating_add(1);
+            if self.applied_idle_ndiv != Some(idle_ndiv)
+                && apply_clock(IdlePstateMode::LowPower, idle_ndiv)
+            {
+                self.applied_idle_ndiv = Some(idle_ndiv);
+            }
             return None;
         }
         if self.idle_secs >= threshold {
+            if !apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
+                return None;
+            }
             self.mode = IdlePstateMode::LowPower;
+            self.applied_idle_ndiv = Some(idle_ndiv);
             self.transitions = self.transitions.saturating_add(1);
             self.total_idle_secs = self.total_idle_secs.saturating_add(1);
             return Some(IdlePstateMode::LowPower);
@@ -554,9 +599,12 @@ mod tests {
     fn idle_pstate_governor_stress_120_cycles_activity_wake_and_gpc_clamp() {
         assert_eq!(idle_gpc_ndiv_for_khz(0), IDLE_PSTATE_DEFAULT_NDIV);
         assert_eq!(idle_gpc_ndiv_for_khz(100_000), IDLE_PSTATE_MIN_NDIV);
+        assert_eq!(idle_gpc_ndiv_for_khz(405_000), IDLE_PSTATE_MIN_NDIV);
+        assert_eq!(IDLE_PSTATE_MIN_NDIV, crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV);
         assert_eq!(idle_gpc_ndiv_for_khz(555_000), 74);
         assert_eq!(idle_gpc_ndiv_for_khz(900_000), 120);
         assert_eq!(idle_gpc_ndiv_for_khz(3_000_000), IDLE_PSTATE_MAX_NDIV);
+        assert_eq!(idle_gpc_ndiv_for_khz(u32::MAX), IDLE_PSTATE_MAX_NDIV);
 
         let mut gov = IdlePstateGovernor::new();
         for _ in 0..120 {
@@ -587,5 +635,46 @@ mod tests {
             Some(IdlePstateMode::Active)
         );
         assert_eq!(gov.mode(), IdlePstateMode::Active);
+
+        // Failed clock programming must NOT commit LowPower; once it succeeds,
+        // live changes to idle_pstate_gpc_khz apply while staying in LowPower.
+        let mut tx = IdlePstateGovernor::new();
+        let mut applied = std::vec::Vec::new();
+        assert_eq!(
+            tx.tick_with_clock(true, 1, 0, false, 74, 172, |_, _| false),
+            None
+        );
+        assert_eq!(tx.mode(), IdlePstateMode::Active);
+        assert_eq!(tx.transitions(), 0);
+        assert_eq!(
+            tx.tick_with_clock(true, 1, 0, false, 74, 172, |m, n| {
+                applied.push((m, n));
+                true
+            }),
+            Some(IdlePstateMode::LowPower)
+        );
+        assert_eq!(tx.mode(), IdlePstateMode::LowPower);
+        assert_eq!(tx.applied_idle_ndiv(), Some(74));
+        // Updating idle floor to 100 while already in LowPower re-applies immediately.
+        assert_eq!(
+            tx.tick_with_clock(true, 1, 0, false, 100, 172, |m, n| {
+                applied.push((m, n));
+                true
+            }),
+            None
+        );
+        assert_eq!(tx.applied_idle_ndiv(), Some(100));
+        // Same idle floor on subsequent tick does not reprogram clock.
+        assert_eq!(
+            tx.tick_with_clock(true, 1, 0, false, 100, 172, |m, n| {
+                applied.push((m, n));
+                true
+            }),
+            None
+        );
+        assert_eq!(
+            applied.as_slice(),
+            &[(IdlePstateMode::LowPower, 74), (IdlePstateMode::LowPower, 100)]
+        );
     }
 }
