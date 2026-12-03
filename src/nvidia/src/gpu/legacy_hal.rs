@@ -1716,6 +1716,21 @@ pub mod fifo {
         [w0, w1]
     }
 
+    /// Pascal TSG identifier, timeslice and member count share word zero.
+    pub const fn encode_pascal_runlist_tsg(id: u32, length: u8, scale: u8, timeout: u8) -> Option<[u32; 2]> {
+        if id >= 4096 || length >= 64 || scale >= 16 { return None; }
+        let control = (1 << 13) | (scale as u32) << 14 | (timeout as u32) << 18;
+        Some([id | control | (length as u32) << 26, 0])
+    }
+
+    /// Pascal stores the CHID/runqueue and VRAM instance page in separate words.
+    pub const fn encode_pascal_runlist_channel(entry: [u32; 4]) -> Option<[u32; 2]> {
+        if entry[0] & 0x30 != 0 || entry[3] > 0xfff { return None; }
+        let channel = entry[2] & 0xfff;
+        let runqueue = (entry[0] >> 1) & 1;
+        Some([channel | (runqueue << 14), (entry[2] >> 12) | (entry[3] << 20)])
+    }
+
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
     pub const fn encode_runlist_submit_mmio(
         base_page: u32,
@@ -2374,6 +2389,13 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80), Some([0x2201_2007, 0]));
+        assert_eq!(fifo::encode_pascal_runlist_tsg(7, 64, 0, 0x80), None);
+        assert_eq!(
+            fifo::encode_pascal_runlist_channel([2, 0, 0x3fc0_0007, 3]),
+            Some([0x4007, 0x0033_fc00]),
+        );
+        assert_eq!(fifo::encode_pascal_runlist_channel([0x30, 0, 7, 0]), None);
         let rl = fifo::encode_runlist_submit_mmio(0x12345, 2, 16, 1);
         assert_eq!(
             rl[0],

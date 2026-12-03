@@ -3991,7 +3991,7 @@ impl Engine for LiveEngine {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
         } else {
             self.wr32(reg, cur | 0x400);
@@ -4100,7 +4100,14 @@ impl Engine for LiveEngine {
             let tsg_len = (header[1] & 0xff) as u8;
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
-            let v1 = legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout);
+            let v1 = if self.arch_mode.is_pascal() {
+                let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                words
+            } else {
+                legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout)
+            };
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
             self.runlist_write_pos += 8;
@@ -4122,7 +4129,14 @@ impl Engine for LiveEngine {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
             // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
             let chid = entry[2] & 0x0fff;
-            let v1 = legacy_fifo::encode_runlist_channel_v1(chid);
+            let v1 = if self.arch_mode.is_pascal() {
+                let Some(words) = legacy_fifo::encode_pascal_runlist_channel(entry) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                words
+            } else {
+                legacy_fifo::encode_runlist_channel_v1(chid)
+            };
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
             self.runlist_write_pos += 8;
@@ -4167,6 +4181,13 @@ impl Engine for LiveEngine {
         if cleared {
             status::OK
         } else {
+            if self.arch_mode.is_pascal() {
+                let pending = self.rd32(eng_rl_reg);
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
+                    nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
+                }
+            }
             NvStatus(0x65) // NV_ERR_TIMEOUT
         }
     }
