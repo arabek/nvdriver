@@ -85,7 +85,7 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2 ;;
     esac
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 "$timeout_s" -- "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
     rc=$?
     records=$(wc -l < "$out")
