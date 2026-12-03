@@ -94,6 +94,38 @@ class OracleMaxwellPascalTests(unittest.TestCase):
             self.assertTrue(any("NV_MMU_PDE_APERTURE_BIG" in d for d in gm_diffs))
             self.assertTrue(any("NV_MMU_VER2_PDE_IS_PDE" in d for d in gp_diffs))
 
+    def test_offline_success_with_analysis_root_and_blocked_unicorn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            kernel_root = td / "analysis" / "extracted/kernel"
+            gm107 = kernel_root / omp.GM107_DEV_MMU_REL
+            gp100 = kernel_root / omp.GP100_DEV_MMU_REL
+            gm107.parent.mkdir(parents=True)
+            gp100.parent.mkdir(parents=True)
+            gm107.write_text(
+                "".join(f"#define {m} {bits} /* RWXVF */\n" for m, bits in omp.GM107_EXPECTED_DEFS.items())
+            )
+            gp100.write_text(
+                "".join(f"#define {m} {bits} /* RWXVF */\n" for m, bits in omp.GP100_EXPECTED_DEFS)
+            )
+            # Shadow unicorn with an ImportError stub so this also proves --check-offline is unicorn-free.
+            blocker = td / "block_unicorn"
+            blocker.mkdir()
+            (blocker / "unicorn.py").write_text('raise ImportError("unicorn intentionally blocked")\n')
+            env = {k: v for k, v in os.environ.items() if k != "NV_RS_KERNEL_SRC"}
+            env["NV_RS_ANALYSIS_ROOT"] = str(td / "analysis")
+            env["PYTHONPATH"] = f"{blocker}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+            proc = subprocess.run(
+                [sys.executable, "-O", str(SCRIPT), "--check-offline", "--require-hwref", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["passed"], payload)
+            self.assertEqual(payload["passed_count"], 2)
+
     def test_live_shipped_headers_when_present(self) -> None:
         hdr_gm, _ = omp.discover_hwref_header(omp.GM107_DEV_MMU_REL)
         hdr_gp, _ = omp.discover_hwref_header(omp.GP100_DEV_MMU_REL)

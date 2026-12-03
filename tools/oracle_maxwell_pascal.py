@@ -89,7 +89,9 @@ def discover_hwref_header(relpath: str, kernel_src: str | Path | None = None) ->
     candidates: list[Path] = []
     analysis_root = os.environ.get("NV_RS_ANALYSIS_ROOT")
     if analysis_root:
-        candidates.append(Path(analysis_root).expanduser() / "sources/nvidia-580.178.04" / relpath)
+        ar = Path(analysis_root).expanduser()
+        candidates.append(ar / "extracted/kernel" / relpath)
+        candidates.append(ar / "sources/nvidia-580.178.04" / relpath)
     candidates.extend(
         (
             Path("/usr/src/nvidia-580.178.04") / relpath,
