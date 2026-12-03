@@ -919,9 +919,10 @@ mod tests {
             panic!("expected boost");
         };
         // Simulate idle governor having lowered live GPC to boot NDIV 74 at low duty 62.
-        gpu9.inner
-            .regs
-            .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | NAFLL_SW_OVERRIDE_NDIV);
+        gpu9.inner.regs.insert(
+            NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+            (74u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+        );
         gpu9.inner.regs.insert(VID0_PWM_1, 62);
         gpu9.max_gpc_written = 0;
         gpu9.fail_once = true;

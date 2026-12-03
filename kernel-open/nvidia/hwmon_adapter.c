@@ -278,6 +278,8 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_refresh(slot);
     if (!((u32)atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_GPC_CLK))
         return -ENODATA;
@@ -291,6 +293,8 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_refresh(slot);
     if (!((u32)atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_MEM_CLK))
         return -ENODATA;
@@ -304,6 +308,8 @@ static ssize_t gpu_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_refresh(slot);
     if (!((u32)atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_GPU_UTIL))
         return -ENODATA;
@@ -317,6 +323,8 @@ static ssize_t mem_util_pct_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_refresh(slot);
     if (!((u32)atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_MEM_UTIL))
         return -ENODATA;
@@ -330,6 +338,8 @@ static ssize_t pstate_show(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     (void)attr;
+    if (!slot)
+        return -EINVAL;
     nv_rs_hwmon_maybe_refresh(slot);
     if (!((u32)atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_PSTATE))
         return -ENODATA;
@@ -392,11 +402,13 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     atomic_set(&slot->mem_util_pct, 0);
     atomic_set(&slot->pstate, 0);
 
+    slot->in_use = true;
     hwmon = hwmon_device_register_with_info(&pdev->dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
                                             nv_rs_hwmon_extra_groups);
     if (IS_ERR(hwmon)) {
         int err = PTR_ERR(hwmon);
+        slot->in_use = false;
         slot->pdev = NULL;
         slot->gpu_id = 0;
         mutex_unlock(&nv_rs_hwmon_lock);

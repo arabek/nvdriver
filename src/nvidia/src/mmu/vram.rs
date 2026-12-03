@@ -186,21 +186,20 @@ pub const fn clamp_client_heap_last(
 }
 
 /// Computes the effective `vram_limit_bytes` cap for `NV2080_CTRL_CMD_FB_GET_INFO_V2`
-/// `RAM_SIZE` patching on GSP-RM GPUs: returns `0` when no limit is configured (`limit_mb == 0`),
-/// and otherwise bounds `limit_mb << 20` by the physical client heap size
-/// (`natural_last + 1 - heap_base`) so an oversized limit never inflates `RAM_SIZE` past
-/// installed VRAM.
+/// `RAM_SIZE` patching on GSP-RM GPUs: returns `0` when no limit is configured (`limit_mb == 0`)
+/// or physical framebuffer size is unknown, and otherwise bounds `limit_mb << 20` by the physical
+/// framebuffer size (`physical_fb_bytes`) so an oversized limit neither inflates `RAM_SIZE` past
+/// installed VRAM nor lowers a valid firmware `RAM_SIZE` to the smaller client-heap size.
 #[inline]
-pub const fn effective_vram_limit_bytes(heap_base: u64, natural_last: u64, limit_mb: u32) -> u64 {
-    if limit_mb == 0 || natural_last < heap_base {
+pub const fn effective_vram_limit_bytes(physical_fb_bytes: u64, limit_mb: u32) -> u64 {
+    if limit_mb == 0 || physical_fb_bytes == 0 {
         return 0;
     }
-    let physical_client = natural_last.saturating_sub(heap_base).saturating_add(1);
     let configured = (limit_mb as u64) << 20;
-    if configured < physical_client {
+    if configured < physical_fb_bytes {
         configured
     } else {
-        physical_client
+        physical_fb_bytes
     }
 }
 

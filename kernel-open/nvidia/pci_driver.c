@@ -201,6 +201,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+        nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
     pci_set_master(pdev);
@@ -208,6 +209,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
+        nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
@@ -221,6 +223,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
         }
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
+            nv_rs_gpu_pm_resume_finish(gpu);
             return -EIO;
         }
     }

@@ -749,7 +749,10 @@ mod tests {
         wr32(&mut st, 0x28 + 4, overflow_raw);
         assert_eq!(decode_thermal_channel_status(&st, Some(0)), None);
         let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
-        assert!(encode_thermal_event_temp_req(&mut ev, THERMAL_EVENT_SLOWDOWN));
+        assert!(encode_thermal_event_temp_req(
+            &mut ev,
+            THERMAL_EVENT_SLOWDOWN
+        ));
         wr32(&mut ev, 0x04, overflow_raw);
         assert_eq!(decode_thermal_event_temp(&ev), None);
     }
@@ -825,7 +828,10 @@ mod tests {
         assert_eq!(clk_only.temp_mc, 0);
         assert_eq!(clk_only.power_uw, 0);
         assert_eq!(clk_only.volt_mv, 0);
-        assert_eq!(clk_only.valid_mask & (VALID_TEMP | VALID_POWER | VALID_VOLT), 0);
+        assert_eq!(
+            clk_only.valid_mask & (VALID_TEMP | VALID_POWER | VALID_VOLT),
+            0
+        );
 
         // Zero util is valid when present; out-of-range temp/util clamp or reject safely.
         let full = HwmonSample::from_optional_readings(
