@@ -987,18 +987,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
+        let flags = word(top, 0x20);
+        let kind_override = word(top, 0x28);
         let in_va = quad(top, 0x30);
+        // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
+        // `virtmemMapTo_IMPL` (`0x2ffd1c`):
+        // - bit 29 (`0x2000_0000`): NVOS46_FLAGS_DMA_OFFSET_FIXED
+        // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED_ABSOLUTE
+        // - bit 19 (`0x0008_0000`): NVOS46_FLAGS_PTE_KIND_OVERRIDE
+        const FLAG_DMA_OFFSET_FIXED: u32 = 0x2000_0000;
+        const FLAG_DMA_OFFSET_FIXED_ABS: u32 = 0x0000_8000;
+        const FLAG_PTE_KIND_OVERRIDE: u32 = 0x0008_0000;
         let dma_backing = self.classes.memory.find(client, dma).map(|m| m.backing);
         let mem_info = self.classes.memory.find(client, handle);
+        let page_off = mem_offset & 0xfff;
+        let aligned_off = mem_offset & !0xfff;
         let map_len_for_va = if let Some(mem) = mem_info {
             let avail = mem.size.saturating_sub(mem_offset);
-            if req_len != 0 {
+            let raw_len = if req_len != 0 {
                 req_len.min(avail)
             } else {
                 avail
-            }
+            };
+            page_off
+                .saturating_add(raw_len)
+                .div_ceil(0x1000)
+                .saturating_mul(0x1000)
         } else {
-            req_len
+            page_off
+                .saturating_add(req_len)
+                .div_ceil(0x1000)
+                .saturating_mul(0x1000)
         }
         .max(0x1000);
         let space = match dma_backing {
@@ -1009,24 +1028,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             range: Some(range), ..
         }) = dma_backing
         {
-            let resolved = if in_va >= range.base && in_va <= range.last {
+            let resolved = if (flags & FLAG_DMA_OFFSET_FIXED_ABS) != 0
+                || (in_va >= range.base && in_va <= range.last)
+            {
                 in_va
             } else {
                 range.base.wrapping_add(in_va)
             };
-            self.classes
-                .memory
-                .record_dma_va(client, space, dma, handle, resolved, map_len_for_va);
+            self.classes.memory.record_dma_va(
+                client,
+                space,
+                dma,
+                handle,
+                resolved & !0xfff,
+                map_len_for_va,
+            );
             resolved
-        } else if in_va != 0 {
-            self.classes
-                .memory
-                .record_dma_va(client, space, dma, handle, in_va, map_len_for_va);
+        } else if (flags & FLAG_DMA_OFFSET_FIXED) != 0 && in_va != 0 {
+            self.classes.memory.record_dma_va(
+                client,
+                space,
+                dma,
+                handle,
+                in_va & !0xfff,
+                map_len_for_va,
+            );
             in_va
         } else {
-            // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle: allocate a
-            // real non-overlapping VA extent above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)`
-            // reserved range (no handle-hash collisions or 64 MiB overlaps).
+            // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
+            // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
+            // uninitialized stack bytes), so always allocate a fresh non-overlapping VA
+            // above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range.
             let Some(alloc_va) =
                 self.classes
                     .memory
@@ -1034,8 +1066,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             else {
                 return status::NO_MEMORY;
             };
-            alloc_va
+            alloc_va.wrapping_add(page_off)
         };
+        let aligned_va = va & !0xfff;
+        if (va & 0xfff) != 0 && (va & 0xfff) != page_off {
+            return status::INVALID_ARGUMENT;
+        }
         top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
         if let Some(mem) = mem_info {
             let (gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
@@ -1045,27 +1081,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else {
                 avail
             };
+            let aligned_len = page_off
+                .saturating_add(map_len)
+                .div_ceil(0x1000)
+                .saturating_mul(0x1000)
+                .min(size.saturating_sub(aligned_off));
             match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
                     return engine.map_default_sysmem(
                         gpu,
-                        va,
+                        aligned_va,
                         pages,
-                        mem_offset / 0x1000,
-                        map_len.div_ceil(0x1000),
+                        aligned_off / 0x1000,
+                        aligned_len / 0x1000,
                     );
                 }
                 Backing::Video { pte_kind, .. } => {
-                    if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || (map_len & 0xfff) != 0 {
-                        return status::INVALID_ARGUMENT;
-                    }
-                    if map_len != 0 && va.checked_add(map_len - 1).is_none() {
+                    let eff_kind = if (flags & FLAG_PTE_KIND_OVERRIDE) != 0 {
+                        kind_override as u8
+                    } else {
+                        pte_kind
+                    };
+                    if aligned_len != 0 && aligned_va.checked_add(aligned_len - 1).is_none() {
                         return status::NO_MEMORY;
                     }
                     if let Err(st) = self.classes.memory.visit_video_range(
                         &mem,
-                        mem_offset,
-                        map_len,
+                        aligned_off,
+                        aligned_len,
                         |cur, phys, chunk| {
                             if (cur & 0xfff) != 0 || (phys & 0xfff) != 0 || (chunk & 0xfff) != 0 {
                                 Err(status::INVALID_ARGUMENT)
@@ -1079,11 +1122,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let mut mapped_bytes = 0u64;
                     return match self.classes.memory.visit_video_range(
                         &mem,
-                        mem_offset,
-                        map_len,
+                        aligned_off,
+                        aligned_len,
                         |cur, phys, chunk| {
-                            let dst_va = va.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, pte_kind);
+                            let dst_va = aligned_va.checked_add(cur).ok_or(status::NO_MEMORY)?;
+                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind);
                             if st == status::OK {
                                 mapped_bytes = mapped_bytes.saturating_add(chunk);
                                 Ok(())
@@ -1095,7 +1138,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(()) => status::OK,
                         Err(st) => {
                             if mapped_bytes > 0 {
-                                engine.unmap_default_vram(gpu, va, mapped_bytes);
+                                engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
                             }
                             st
                         }
@@ -1114,7 +1157,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_CLIENT;
         }
         let dma = word(top, 8);
-        let va = quad(top, 0x18);
+        let va = quad(top, 0x18) & !0xfff;
         let space = match self.classes.memory.find(client, dma).map(|m| m.backing) {
             Some(Backing::Virtual { space, .. }) => space,
             _ => 0,
@@ -2151,6 +2194,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             watchdog: Default::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -2189,6 +2233,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 watchdog: Default::default(),
                 va_mode: 0,
                 va_plain: false,
+                ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
@@ -2484,6 +2529,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 watchdog: Default::default(),
                 va_mode: 0,
                 va_plain: false,
+                ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,

@@ -1589,12 +1589,20 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     let h_mem = rd(top, 12);
     let mem_offset = u64::from(rd(top, 0x10)) | (u64::from(rd(top, 0x14)) << 32);
     let req_len = u64::from(rd(top, 0x18)) | (u64::from(rd(top, 0x1c)) << 32);
-    let va = u64::from(rd(top, 0x30)) | (u64::from(rd(top, 0x34)) << 32);
+    let flags = rd(top, 0x20);
+    let kind_override = rd(top, 0x28);
+    let raw_va = u64::from(rd(top, 0x30)) | (u64::from(rd(top, 0x34)) << 32);
     let mem = node.classes.memory.find(client, h_mem)?;
     let g = ga10x::get(mem.gpu)?;
-    if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || mem_offset > mem.size {
+    if mem_offset > mem.size {
         return Some(ST_INVALID_ARGUMENT);
     }
+    let page_off = mem_offset & 0xfff;
+    let aligned_off = mem_offset & !0xfff;
+    if (raw_va & 0xfff) != 0 && (raw_va & 0xfff) != page_off {
+        return Some(ST_INVALID_ARGUMENT);
+    }
+    let va = raw_va & !0xfff;
     let explicit_vas = match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
         Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. })
             if space != 0 && objs::vas_root(g, client, space).is_some() =>
@@ -1624,25 +1632,35 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     };
     let root = objs::vas_root(g, client, space)?;
     let avail = mem.size - mem_offset;
-    let map_len = if req_len != 0 { req_len.min(avail) } else { avail };
+    let raw_len = if req_len != 0 { req_len.min(avail) } else { avail };
+    let map_len = page_off
+        .saturating_add(raw_len)
+        .div_ceil(0x1000)
+        .saturating_mul(0x1000)
+        .min(mem.size - aligned_off);
     if va.checked_add(map_len).is_none() {
         return Some(ST_INVALID_ARGUMENT);
     }
-    let pages_n = map_len.div_ceil(0x1000);
+    let pages_n = map_len >> 12;
     if pages_n == 0 {
         return Some(0);
     }
     let mut mapped_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
-            let kind = match pte_kind {
+            let raw_kind = if (flags & 0x0008_0000) != 0 {
+                kind_override as u8
+            } else {
+                pte_kind
+            };
+            let kind = match raw_kind {
                 0xfe => 0x06,
                 0xca => 0x0f,
                 k => k,
             };
             let visit_res = node.classes.memory.visit_video_range(
                 &mem,
-                mem_offset,
+                aligned_off,
                 map_len,
                 |delta, phys, chunk| {
                     let chunk_pages = chunk.div_ceil(0x1000);
@@ -1660,7 +1678,7 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. }
         | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-            let start_pg = mem_offset >> 12;
+            let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
             while mapped_pages < pages_n {
@@ -1715,7 +1733,9 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
     let raw_dev = rd(top, 4);
     let h_dma = rd(top, 8);
     let h_mem = rd(top, 12);
-    let va = u64::from(rd(top, 0x18)) | (u64::from(rd(top, 0x1c)) << 32);
+    let raw_va = u64::from(rd(top, 0x18)) | (u64::from(rd(top, 0x1c)) << 32);
+    let page_off = raw_va & 0xfff;
+    let va = raw_va & !0xfff;
     let req_sz = u64::from(rd(top, 0x20)) | (u64::from(rd(top, 0x24)) << 32);
     let dma_obj = node.classes.memory.find(client, h_dma);
     let mem_obj = if h_mem != 0 {
@@ -1756,7 +1776,7 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
         return;
     };
     let sz = if req_sz != 0 {
-        req_sz
+        page_off.saturating_add(req_sz)
     } else if let Some(m) = mem_obj {
         m.size
     } else if node.classes.memory.last_unmap_dma_size != 0 {
@@ -1764,7 +1784,7 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
     } else {
         range_sz
     };
-    if (va & 0xfff) != 0 || va.checked_add(sz).is_none() {
+    if va.checked_add(sz).is_none() {
         return;
     }
     let pages_n = sz.div_ceil(0x1000).min(0x40000);
@@ -2340,7 +2360,7 @@ fn set_disp_channel_pushbuf(
                     }
                     _ => return ST_INVALID_STATE,
                 }
-            } else if let Some((is_vidmem, phys_addr, limit, _pte_kind)) =
+            } else if let Some((is_vidmem, phys_addr, limit, _pte_kind, _flags)) =
                 lookup_modeset_ctxdma(client, h_ctxdma)
             {
                 if is_vidmem {
@@ -2446,29 +2466,90 @@ fn disp_instmem_bind(
     {
         return 0;
     }
-    let Some(h_mem) = node.classes.find(client, h_ctxdma).map(|e| e.instance) else {
+    let Some(entry) = node.classes.find(client, h_ctxdma) else {
         return ST_INVALID_ARGUMENT;
     };
+    let h_mem = entry.instance;
+    let ctxdma_flags = entry.ctxdma_flags;
+    let ctxdma_offset = entry.ctxdma_offset;
+    let ctxdma_limit = entry.ctxdma_limit;
     let Some(mem) = node.classes.memory.find(client, h_mem) else {
         return ST_INVALID_ARGUMENT;
     };
+    // Match 580.196.07 `instmemCommitContextDma_v03_00` (0x1aa1c5..0x1aa3c7):
+    // - (flags >> 16) & 3: 1 = force BLOCK_LINEAR, 2 = force PITCH, 0 = auto from PTE kind, 3 = INVALID_STATE.
+    // - (flags & 3) == 1: READ_ONLY (clears w0 bit 2).
+    let kind_mode = (ctxdma_flags >> 16) & 3;
+    if kind_mode == 3 {
+        return ST_INVALID_STATE;
+    }
+    let read_only = (ctxdma_flags & 3) == 1;
     let (phys_addr, limit, target, block_linear) = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video {
             offset,
             bytes,
             pte_kind,
+            scatter_id,
             ..
         } => {
-            let bl = pte_kind != 0 && pte_kind != 0xfe;
-            (offset, bytes.saturating_sub(1), 0x1u32, bl)
+            if scatter_id != 0 {
+                // NV_DISP ISO ContextDma hardware descriptors accept only a single contiguous
+                // [base, end] physical range; refuse scattered VRAM so NVKMS/compositor stays
+                // on GPU-MMU compositing instead of scanning out discontiguous memory.
+                trace(
+                    b"disp bind: non-contiguous vidmem refused (client, ctxdma, mem, scatter)\0",
+                    client,
+                    h_ctxdma,
+                    h_mem,
+                    scatter_id,
+                );
+                return ST_INVALID_ARGUMENT;
+            }
+            if ctxdma_offset >= bytes {
+                return ST_INVALID_ARGUMENT;
+            }
+            let phys = offset.saturating_add(ctxdma_offset);
+            if (phys & 0xfff) != 0 {
+                // Match `dispchnBindCtx_IMPL` (0x1a5c1d..0x1a5cb2): ISO ctx dmas must be 4K aligned.
+                return 0x37; // NV_ERR_INVALID_OBJECT_BUFFER
+            }
+            let avail = bytes - ctxdma_offset;
+            let lim = if ctxdma_limit != 0 {
+                ctxdma_limit.min(avail.saturating_sub(1))
+            } else {
+                avail.saturating_sub(1)
+            };
+            let bl = match kind_mode {
+                1 => true,
+                2 => false,
+                _ => pte_kind != 0,
+            };
+            (phys, lim, 0x1u32, bl)
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. } => {
+            if ctxdma_offset >= mem.size {
+                return ST_INVALID_ARGUMENT;
+            }
             let mut dma = 0u64;
-            if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, 0, &mut dma) } != 0 || dma == 0 {
+            let page_idx = ctxdma_offset >> 12;
+            if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, page_idx, &mut dma) } != 0
+                || dma == 0
+            {
                 return ST_INVALID_STATE;
             }
+            let phys = dma.saturating_add(ctxdma_offset & 0xfff);
+            if (phys & 0xfff) != 0 {
+                return 0x37;
+            }
+            let avail = mem.size - ctxdma_offset;
+            let lim = if ctxdma_limit != 0 {
+                ctxdma_limit.min(avail.saturating_sub(1))
+            } else {
+                avail.saturating_sub(1)
+            };
+            let bl = kind_mode == 1;
             // Host sysmem pages are WB (`PAGE_KERNEL`), so always program `SYS_COH` (`0x3`).
-            (dma, mem.size.saturating_sub(1), 0x3u32, false)
+            (phys, lim, 0x3u32, bl)
         }
         _ => return ST_INVALID_ARGUMENT,
     };
@@ -2482,6 +2563,7 @@ fn disp_instmem_bind(
         limit,
         target,
         block_linear,
+        read_only,
     )
 }
 
@@ -2497,6 +2579,7 @@ fn disp_instmem_bind_raw(
     limit: u64,
     target: u32,
     block_linear: bool,
+    read_only: bool,
 ) -> u32 {
     if g.disp_instmem_pa == 0 {
         return ST_NOT_SUPPORTED;
@@ -2535,7 +2618,9 @@ fn disp_instmem_bind_raw(
         // Commit 5-dword descriptor at disp_instmem_pa + (idx << 5) (`instmemCommitContextDma_v03_00`).
         let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
         let end = phys_addr.saturating_add(limit);
-        let w0 = target | 0x4 | if block_linear { 0x10_0000 } else { 0 };
+        let w0 = target
+            | if !read_only { 0x4 } else { 0 }
+            | if block_linear { 0x10_0000 } else { 0 };
         let w1 = (phys_addr >> 8) as u32;
         let w2 = (phys_addr >> 40) as u32;
         let w3 = (end >> 8) as u32;
@@ -3410,6 +3495,7 @@ struct ModesetCtxRec {
     client: u32,
     h_ctxdma: u32,
     h_mem: u32,
+    flags: u32,
     offset: u64,
     limit: u64,
 }
@@ -3420,6 +3506,7 @@ impl ModesetCtxRec {
         client: 0,
         h_ctxdma: 0,
         h_mem: 0,
+        flags: 0,
         offset: 0,
         limit: 0,
     };
@@ -3456,7 +3543,14 @@ fn record_modeset_mem(
     }
 }
 
-fn record_modeset_ctx(client: u32, h_ctxdma: u32, h_mem: u32, offset: u64, limit: u64) {
+fn record_modeset_ctx(
+    client: u32,
+    h_ctxdma: u32,
+    h_mem: u32,
+    flags: u32,
+    offset: u64,
+    limit: u64,
+) {
     unsafe {
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
         let idx = tbl
@@ -3469,6 +3563,7 @@ fn record_modeset_ctx(client: u32, h_ctxdma: u32, h_mem: u32, offset: u64, limit
                 client,
                 h_ctxdma,
                 h_mem,
+                flags,
                 offset,
                 limit,
             };
@@ -3476,7 +3571,7 @@ fn record_modeset_ctx(client: u32, h_ctxdma: u32, h_mem: u32, offset: u64, limit
     }
 }
 
-fn lookup_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<(bool, u64, u64, u32)> {
+fn lookup_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<(bool, u64, u64, u32, u32)> {
     unsafe {
         let ctxs = &*core::ptr::addr_of!(MODESET_CTXS);
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
@@ -3492,7 +3587,7 @@ fn lookup_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<(bool, u64, u64, 
         } else {
             m.size.saturating_sub(1)
         };
-        Some((m.is_vidmem, phys, lim, m.pte_kind))
+        Some((m.is_vidmem, phys, lim, m.pte_kind, c.flags))
     }
 }
 
@@ -3646,7 +3741,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if r != Ok(0) {
         return status(r);
     }
-    record_modeset_ctx(h_client, h_ctxdma, h_memory, offset, limit);
+    record_modeset_ctx(h_client, h_ctxdma, h_memory, flags, offset, limit);
     record(
         g,
         Mirror {
@@ -3683,7 +3778,7 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
         return ST_INVALID_ARGUMENT;
     }
     if g.disp_instmem_pa != 0 {
-        if let Some((is_vidmem, phys_addr, limit, pte_kind)) =
+        if let Some((is_vidmem, phys_addr, limit, pte_kind, ctxdma_flags)) =
             lookup_modeset_ctxdma(h_client, h_ctxdma)
         {
             if let Some(m) = find(h_client, h_channel) {
@@ -3693,8 +3788,20 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
                 };
                 if let Ok(dc) = DispChannelClass::from_rm_class(m.class) {
                     if let Ok(chn_num) = nvdisp_v0300_channel_num(dc, inst, 0xff, 0xffff_ffff) {
+                        if (phys_addr & 0xfff) != 0 {
+                            return 0x37;
+                        }
+                        let kind_mode = (ctxdma_flags >> 16) & 3;
+                        if kind_mode == 3 {
+                            return ST_INVALID_STATE;
+                        }
+                        let read_only = (ctxdma_flags & 3) == 1;
                         let target = if is_vidmem { 0x1u32 } else { 0x3u32 };
-                        let block_linear = is_vidmem && pte_kind != 0 && pte_kind != 0xfe;
+                        let block_linear = match kind_mode {
+                            1 => true,
+                            2 => false,
+                            _ => is_vidmem && pte_kind != 0,
+                        };
                         return disp_instmem_bind_raw(
                             g,
                             h_client,
@@ -3705,6 +3812,7 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
                             limit,
                             target,
                             block_linear,
+                            read_only,
                         );
                     }
                 }

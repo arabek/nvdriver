@@ -3869,8 +3869,9 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
-    /// Byte offset and limit for `0x0002` (`NV01_CONTEXT_DMA`, `NV_CONTEXT_DMA_ALLOCATION_PARAMS`
-    /// +0x10/+0x18); 0 for all other object kinds.
+    /// Byte offset, limit and flags for `0x0002` (`NV01_CONTEXT_DMA`,
+    /// `NV_CONTEXT_DMA_ALLOCATION_PARAMS` +0x04/+0x10/+0x18); 0 for all other object kinds.
+    pub ctxdma_flags: u32,
     pub ctxdma_offset: u64,
     pub ctxdma_limit: u64,
     /// True for BAR0 register-window objects that also implement `INotifier` (e.g. NvDisplay
@@ -4654,6 +4655,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: get(params, 48),
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -4689,6 +4691,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -4977,6 +4980,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.classes.memory.free_scatter_id(granted.scatter_id);
             return scrub_status;
         }
+        let mut pte_kind = granted.pte_kind;
+        // On Turing+ (GSP-RM) GPUs, map Fermi-Volta GENERIC_16BX2 (0xfe) to Turing+
+        // NV_MMU_PTE_KIND_GENERIC_MEMORY (0x06) for non-depth surfaces, matching
+        // `VID_HEAP_CONTROL` and 580.196.07 `memmgrChooseKind_TU102` (depth kinds 1|16
+        // use the Z-kind table in `VID_HEAP_CONTROL`).
+        let alloc_kind = get(&reply, 4);
+        if pte_kind == 0xfe
+            && !matches!(alloc_kind, 1 | 16)
+            && self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|f| f.uses_gsp_rm())
+        {
+            pte_kind = 0x06;
+            reply[32..36].copy_from_slice(&0x06u32.to_le_bytes());
+        }
         let rc = self.memory_entry(
             object,
             memory::Object {
@@ -4988,7 +5007,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     offset: granted.offset,
                     bytes: granted.size,
                     page: granted.page,
-                    pte_kind: granted.pte_kind,
+                    pte_kind,
                     scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
@@ -5686,6 +5705,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -5788,6 +5808,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -5943,6 +5964,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let st = self.child(object, Kind::ContextDma);
                 if st == status::OK && params.len() >= 12 {
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
+                        entry.ctxdma_flags = get(params, 4);
                         entry.instance = get(params, 8);
                         if params.len() >= 32 {
                             entry.ctxdma_offset = quad(params, 16);

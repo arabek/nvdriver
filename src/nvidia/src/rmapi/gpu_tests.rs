@@ -3533,6 +3533,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -3550,6 +3551,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -3582,6 +3584,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
             is_notifier: false,
@@ -5916,4 +5919,246 @@ fn semsurf_32bit_max_submitted_stride() {
         9
     );
     assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_0009));
+}
+
+#[test]
+fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::memory::{self, Backing, MappingContext, OsMemory, OsToken};
+    use crate::rmapi::status;
+    use nv_rs_abi::NvStatus;
+
+    struct DummyOs;
+    impl OsMemory for DummyOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Ok(1)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0x1000)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::OK
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    let mut node = Box::new(Node::new());
+    let mut g = gsp_gpu(0, 0x0100, 0x2208, 0x1720_00a1);
+    if let Some(ref mut facts) = g.facts {
+        facts.video = Some(super::memory::VideoRegion {
+            base: 0x0080_0000,
+            last: 0x2_dff0_0000,
+        });
+    }
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let mut os = DummyOs;
+    let mut engine = NoEngine;
+    let mut writes = UserWrites::default();
+    let user = caller(11, true, 1);
+    let client = root(&mut node, &user);
+    let exec = |n: &mut Node,
+                o: &mut DummyOs,
+                e: &mut NoEngine,
+                esc: u32,
+                top: &mut [u8],
+                p: &mut [u8],
+                w: &mut UserWrites| {
+        let call = Call {
+            caller: user,
+            escape: esc,
+            control_node: true,
+        };
+        assert_eq!(n.execute_full(o, e, &call, top, p, &mut [], w), 0);
+    };
+
+    // Allocate device (0x101), dynamic NV01_MEMORY_VIRTUAL (0x102),
+    // and Turing+ block-linear CLASS_VIDEO (0x103).
+    let mut dev_p = device_block(client);
+    let mut top = [0u8; 48];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&client.to_le_bytes());
+    top[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    top[24..28].copy_from_slice(&(dev_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut dev_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut virt_p = [0u8; 24];
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    top[12..16].copy_from_slice(&0x70u32.to_le_bytes());
+    top[24..28].copy_from_slice(&(virt_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut virt_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+
+    let mut vid_p = [0u8; memory::PARAMS];
+    vid_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+    // attr: FORMAT_BLOCK_LINEAR (bit 17 = 0x2_0000) | LOCATION_VIDMEM (0)
+    vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+    vid_p[64..72].copy_from_slice(&0x0001_0000u64.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+    top[12..16].copy_from_slice(&memory::CLASS_VIDEO.to_le_bytes());
+    top[24..28].copy_from_slice(&(vid_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut vid_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    // Turing+ CLASS_VIDEO normalizes 0xfe -> 0x06 (NV_MMU_PTE_KIND_GENERIC_MEMORY).
+    assert_eq!(u32::from_le_bytes(vid_p[32..36].try_into().unwrap()), 0x06);
+    assert!(matches!(
+        node.classes.memory.find(client, 0x103).map(|m| m.backing),
+        Some(Backing::Video { pte_kind: 0x06, .. })
+    ));
+
+    // NV01_CONTEXT_DMA (0x0002) stores ctxdma_flags, offset, and limit on Entry.
+    let mut ctx_p = [0u8; 32];
+    ctx_p[4..8].copy_from_slice(&0x2001_0000u32.to_le_bytes()); // BLOCKLINEAR
+    ctx_p[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+    ctx_p[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ctx_p[24..32].copy_from_slice(&0xefffu64.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x104u32.to_le_bytes());
+    top[12..16].copy_from_slice(&0x2u32.to_le_bytes());
+    top[24..28].copy_from_slice(&(ctx_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut ctx_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    let ctx_entry = node.classes.find(client, 0x104).unwrap();
+    assert_eq!(ctx_entry.ctxdma_flags, 0x2001_0000);
+    assert_eq!(ctx_entry.ctxdma_offset, 0x1000);
+    assert_eq!(ctx_entry.ctxdma_limit, 0xefff);
+
+    // MAP_MEMORY_DMA (0x57) without DMA_OFFSET_FIXED: ignores uninitialized garbage in
+    // dmaOffset, rounds unaligned (mem_offset=0x100, len=0x1234) up to page boundaries,
+    // and returns aligned_va + page_off.
+    let mut map_top = [0u8; 0x40];
+    map_top[0..4].copy_from_slice(&client.to_le_bytes());
+    map_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    map_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    map_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+    map_top[0x10..0x18].copy_from_slice(&0x100u64.to_le_bytes()); // mem_offset
+    map_top[0x18..0x20].copy_from_slice(&0x1234u64.to_le_bytes()); // unrounded len
+    map_top[0x20..0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes()); // PTE_KIND_OVERRIDE
+    map_top[0x28..0x2c].copy_from_slice(&0x00u32.to_le_bytes()); // kindOverride = PITCH (0)
+    map_top[0x30..0x38].copy_from_slice(&0xdead_beef_1234_5677u64.to_le_bytes()); // garbage stack VA
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut map_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(map_top[0x38..0x3c].try_into().unwrap()),
+        0
+    );
+    let out_va = u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap());
+    assert_eq!(out_va & 0xfff, 0x100);
+    assert_ne!(out_va & !0xfff, 0xdead_beef_1234_5000);
+
+    // MAP_MEMORY_DMA with DMA_OFFSET_FIXED and mismatched page offset fails with INVALID_ARGUMENT.
+    let mut bad_top = [0u8; 0x40];
+    bad_top[0..4].copy_from_slice(&client.to_le_bytes());
+    bad_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    bad_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+    bad_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+    bad_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    bad_top[0x20..0x24].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+    bad_top[0x30..0x38].copy_from_slice(&0x2_0000_0333u64.to_le_bytes()); // misaligned
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        0x57,
+        &mut bad_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(bad_top[0x38..0x3c].try_into().unwrap()),
+        status::INVALID_ARGUMENT.0
+    );
 }

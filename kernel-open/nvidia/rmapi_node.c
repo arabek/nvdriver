@@ -2191,9 +2191,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                                     *(u32 *)(top + 8), st);
         } else if (request.command == 0x57 && request.size >= 0x40) {
             u32 st = *(u32 *)(top + 56);
-            if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY_DMA handle=0x%x status=0x%x\n",
-                                    *(u32 *)(top + 12), st);
+            if (st != 0) {
+                u64 off = *(u64 *)(top + 16);
+                u64 len = *(u64 *)(top + 24);
+                u32 fl = *(u32 *)(top + 32);
+                u64 va = *(u64 *)(top + 48);
+                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY_DMA handle=0x%x fl=0x%x off=0x%llx len=0x%llx va=0x%llx status=0x%x\n",
+                                    *(u32 *)(top + 12), fl, off, len, va, st);
+            }
         }
     }
     for (index = 0; index < write_count; index++) {
