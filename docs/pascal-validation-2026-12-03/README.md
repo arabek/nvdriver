@@ -90,6 +90,19 @@ A separate inspect-only reset on P104-100 returned the same PCI identity and
 read zero from the VRAM-size register. The DEVINIT probe made zero PMU writes
 in that run.
 
+### P104 fault and trap check before bundle cleanup
+
+The follow-up build 0d5f77b read the PFIFO MMU-fault and PGRAPH-trap masks
+on the two reproduced GO_IDLE timeouts before closing the bundle port.
+The two masks were readable and zero in both attempts. cuInit returned 100.
+The samples establish the absence of a pending report at those checkpoints.
+
+The four fake-MMIO fixtures passed. This build also passed 1123 Rust tests
+with 167 skipped, module compilation, and the static checker. Its module
+SHA-256 was 09e9e03dadcf113a50a41d540133fa0bda1c239a106b4634c87f84d0e29c8f21.
+Apply the [fault/trap patch](p104-fault-trap-diagnostic.patch) after the warm
+graphics patch below to reproduce tree 3bc3932b90bc02b5631052d600accb7788d7102b.
+
 ## Reproducing the diagnostic source trees
 
 Apply each patch to the stated source in an isolated worktree with
