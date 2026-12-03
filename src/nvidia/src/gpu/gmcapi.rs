@@ -380,8 +380,10 @@ pub fn write_message(
     if out.len() < total {
         return Err(Error::Truncated);
     }
+    // `black_box` keeps LLVM from turning this into a `memset` once `gmcapi` is linked into
+    // `nv-rust.o_binary`, where the module gate forbids `memset`.
     for b in out[..HEADER_BYTES].iter_mut() {
-        *b = 0;
+        *b = core::hint::black_box(0);
     }
     out[0..4].copy_from_slice(&command.to_le_bytes());
     out[4..8].copy_from_slice(&payload_bytes.to_le_bytes());
@@ -511,7 +513,9 @@ where
             0x5 => count, // NVKV_OPCODE_ARRAY64
             _ => return Err(Error::Unsupported),
         };
-        if follow > 0 {
+        // Branch on the opcode, not on `follow`: a zero-count `SEQ*`/`ARRAY*` entry is a real
+        // entry with an empty value, and `nvkvDecode` reports it rather than skipping it.
+        if opcode != NVKV_OPCODE_IMM32 {
             let end = at.checked_add(follow).ok_or(Error::Truncated)?;
             if end > words.len() {
                 return Err(Error::Truncated);
@@ -889,6 +893,31 @@ mod tests {
         // A count that runs past the buffer.
         let instr = instruction(NVKV_OPCODE_SEQ64, sc_key::FB_LENGTH, 4);
         assert!(decode(&[instr, 1], |_, _, _| {}).is_err());
+    }
+
+    #[test]
+    fn zero_count_sequences_are_reported_not_skipped() {
+        let words = [
+            instruction(NVKV_OPCODE_SEQ32, sc_key::INTERNAL_CLIENT_HANDLE, 0),
+            instruction(NVKV_OPCODE_ARRAY8, sc_key::GPU_NAME_STRING, 0),
+        ];
+        let mut seen = [(0u16, 0usize); 2];
+        let mut n = 0usize;
+        let consumed = decode(&words, |key, _index, value| {
+            seen[n] = (
+                key,
+                match value {
+                    NvkvValue::Seq32 { count, .. } | NvkvValue::Array8 { count, .. } => count,
+                    _ => panic!("zero-count entry decoded as the wrong kind"),
+                },
+            );
+            n += 1;
+        })
+        .unwrap();
+        assert_eq!(consumed, 2);
+        assert_eq!(n, 2);
+        assert_eq!(seen[0], (sc_key::INTERNAL_CLIENT_HANDLE, 0));
+        assert_eq!(seen[1], (sc_key::GPU_NAME_STRING, 0));
     }
 
     #[test]

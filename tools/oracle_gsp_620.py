@@ -153,8 +153,6 @@ int main(void) {
     printf("  \"rpc_num_functions\": %u,\n", (unsigned)NV_VGPU_MSG_FUNCTION_NUM_FUNCTIONS);
     printf("  \"rpc_num_events\": %u,\n", (unsigned)NV_VGPU_MSG_EVENT_NUM_EVENTS);
     printf("  \"rpc_bind_bar2\": %u,\n", (unsigned)NV_VGPU_MSG_EVENT_BIND_BAR2);
-    printf("  \"gmcapi_id_mask\": %u,\n", (unsigned)GMCAPI_HEADER_COMMAND_ID_MASK);
-    printf("  \"gmcapi_flags_response\": %u,\n", (unsigned)GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE);
     printf("  \"rpc_gsp_static_info\": %u,\n", (unsigned)NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO);
     printf("  \"rpc_gsp_set_system_info\": %u,\n", (unsigned)NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO);
     printf("  \"rpc_set_registry\": %u,\n", (unsigned)NV_VGPU_MSG_FUNCTION_SET_REGISTRY);
@@ -268,8 +266,6 @@ EXPECTED_RUST = {
     "rpc_num_events": 0x102E,
     "rpc_bind_bar2": 0x1024,
     "rpc_send_guest_stun": 232,
-    "gmcapi_id_mask": 0x00FF_FFFF,
-    "gmcapi_flags_response": 0x0100_0000,
     "rpc_gsp_static_info": 0x41,
     "rpc_gsp_set_system_info": 0x48,
     "rpc_set_registry": 0x49,

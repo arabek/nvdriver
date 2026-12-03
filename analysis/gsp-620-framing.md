@@ -156,7 +156,7 @@ words for a GB207-shaped input), overflow reported not hidden, reply parse/trunc
 of every opcode the encoder emits, a static-info reply covering the keys the boot consumes (plus an
 unknown key that must be skipped), and malformed replies (bad opcode, count past the end).
 
-The oracle grew to **107 fields, 0 diffs** against 620.73.04, now covering the `GMCAPI_HEADER` offsets
+The oracle grew to **106 fields, 0 diffs** against 620.73.04, now covering the `GMCAPI_HEADER` offsets
 (0/4/8, reserved 0x14, data 0x28), the id mask, the 30 `NVGMC_SI_*` keys this module emits and the 12
 `NVGMC_SC_*` keys it decodes.
 

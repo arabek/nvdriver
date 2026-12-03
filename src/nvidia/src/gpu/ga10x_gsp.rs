@@ -1154,8 +1154,8 @@ pub fn frame_element(
 // ---- element framing per GSP-RM wire ABI ----
 //
 // R580 (Turing/GA100/GA10x/AD10x, `gsp_abi=580`) puts a 48-byte `GSP_MSG_QUEUE_ELEMENT` header in front of the RPC and
-// page-pads the element; R620 (`gsp_abi=620`, the default, and the only ABI 620.7x firmware speaks) uses an 18-byte
-// MCTP + NVDM header (`GspMsgQueueSendCommand`, `message_queue_cpu.c:483`) and is not page padded on the wire. The
+// page-pads the element; R620 (`gsp_abi=620`, the default, and the only ABI 620.7x firmware speaks) uses a 24-byte
+// (`0x18`) MCTP + NVDM header (`GspMsgQueueSendCommand`, `message_queue_cpu.c:483`) and is not page padded on the wire. The
 // queue advances by `div_ceil(length, 4 KiB)` pages in both cases.
 
 /// Element header bytes in front of the RPC header for `abi` (48 for R580, 24 for R620).
@@ -2225,7 +2225,7 @@ mod tests {
         let payload = vec![0xa5u8; 0x3a8];
         let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
         let len = frame_element_abi(&mut buf, 72, &payload, 5, 0, GspAbiVersion::R620).unwrap();
-        // 18-byte MCTP+NVDM header + 32-byte RPC header + payload, not page padded.
+        // 24-byte (0x18) MCTP+NVDM header + 32-byte RPC header + payload, not page padded.
         assert_eq!(
             len,
             MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + payload.len()
@@ -2276,7 +2276,11 @@ mod tests {
             max_rpc_payload(GspAbiVersion::R620),
             max_rpc_payload(GspAbiVersion::R580) + ELEMENT_HEADER_BYTES - MSG_ELEM_HDR_620_NO_ENC
         );
+        // The largest payload the 620 header allows must actually frame, and fill one 64 KiB element.
+        let max_payload = vec![0u8; max_rpc_payload(GspAbiVersion::R620)];
         let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let len = frame_element_abi(&mut buf, 76, &max_payload, 0, 0, GspAbiVersion::R620).unwrap();
+        assert_eq!(len, MAX_ELEMENT_BYTES);
         let too_big = vec![0u8; max_rpc_payload(GspAbiVersion::R620) + 1];
         assert!(frame_element_abi(&mut buf, 76, &too_big, 0, 0, GspAbiVersion::R620).is_err());
     }
