@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         padded_trace = c["trace"] + [[0, 0]] * (3 - len(c["trace"]))
         lines.append(
             f"Case {{ spec: {c['spec']}, queried: {c['queried']}, gpu929: {c['gpu929']}, "
-            f"initialized: {str(bool(c['initialized'])).lower()}, count: {len(c['trace'])}, "
+            f"initialized: {c['initialized']}, count: {len(c['trace'])}, "
             f"trace: {padded_trace} }},"
         )
     lines.append("];")

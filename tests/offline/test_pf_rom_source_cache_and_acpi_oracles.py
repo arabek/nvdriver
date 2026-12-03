@@ -95,6 +95,28 @@ class TestPfRomSourceCacheAndAcpiOracles(unittest.TestCase):
             self.assertGreater(len(text), 0)
             self.assertGreater(len(rodata), 0)
 
+    def test_live_check_mode_all_five_generators_match_checked_in_artifacts(self):
+        helper = _load("_pf_rom_sa_helper_live_check", "tools/_pf_rom_source_acpi_elf.py")
+        rm_obj = helper.discover_rm_object()
+        if not rm_obj.is_file():
+            self.skipTest("nv-kernel.o_binary not installed")
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            self.skipTest("unicorn not installed")
+        for rel in SCRIPTS:
+            proc = subprocess.run(
+                [sys.executable, "-O", str(ROOT / rel), "--check", "--rm-object", str(rm_obj)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"{rel} --check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
