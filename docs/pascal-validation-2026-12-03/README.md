@@ -157,3 +157,12 @@ Linux 7.0.0-44-generic and passed the kernel module static gate. The host
 configuration did not enforce IBT in that gate. Module SHA-256:
 354528f9ebd05465c2b55011489821ad8cb4347dafbe8c01293aa62ff2548290.
 The final review changes have no hardware test results.
+
+The Greptile follow-up waits for both BAR flush bits to clear and adds a
+30-second watchdog to the RM prepare-only probe. The probe built with
+`-Wall -Wextra -Werror` and passed its self-test. A fixture ran the same
+watchdog with a one-second limit and verified exit status 124 without
+opening GPU devices. The integrated driver at `09d2ec6f` built for Linux
+7.0.0-44-generic and passed the static gate. The unchanged Rust test
+sources passed 1286 tests, with 150 ignored. The USERD C fixture also
+passed after the final merge.
