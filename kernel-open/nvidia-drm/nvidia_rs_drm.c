@@ -962,3 +962,8 @@ module_init(nv_rs_drm_init);
 module_exit(nv_rs_drm_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("nvdriver DRM GEM/PRIME/Syncobj/KMS module");
+#if defined(NV_RS_HAVE_MODULE_IMPORT_NS_STR) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+MODULE_IMPORT_NS("DMA_BUF");
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0) || defined(RHEL_RELEASE_CODE)
+MODULE_IMPORT_NS(DMA_BUF);
+#endif
