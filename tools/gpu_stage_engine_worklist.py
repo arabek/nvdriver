@@ -39,8 +39,12 @@ SLOTS = {
     0x90: "StateDestroy",
     0x98: "IsPresent",
 }
-_MOV_RAX_LOAD_RE = re.compile(
-    r"\bmov\s+rax,\s*qword\s+ptr\s+\[rax(?:\s*\+\s*(0x[0-9a-f]+|\d+))?\]",
+_MOV_RAX_ANY_LOAD_RE = re.compile(
+    r"\bmov\s+rax,\s*qword\s+ptr\s+\[rax[^\]]*\]",
+    re.IGNORECASE,
+)
+_MOV_RAX_DISP_RE = re.compile(
+    r"\[rax\s*\+\s*(0x[0-9a-f]+|\d+)\]",
     re.IGNORECASE,
 )
 
@@ -132,13 +136,13 @@ def _wrapper_slot_from_bytes(code: bytes, sym_size: int) -> int | None:
 
         disassembler = Cs(CS_ARCH_X86, CS_MODE_64)
         loads = [
-            ins
+            f"{ins.mnemonic} {ins.op_str}"
             for ins in disassembler.disasm(code, 0)
-            if ins.mnemonic == "mov" and ins.op_str.startswith("rax, qword ptr [rax")
+            if _MOV_RAX_ANY_LOAD_RE.search(f"{ins.mnemonic} {ins.op_str}")
         ]
         if len(loads) != 1:
             return None
-        match = re.search(r"\[rax \+ (0x[0-9a-f]+|\d+)\]", loads[0].op_str)
+        match = _MOV_RAX_DISP_RE.search(loads[0])
         return int(match[1], 0) if match else None
     except ImportError:
         pass
@@ -150,14 +154,15 @@ def _wrapper_slot_from_bytes(code: bytes, sym_size: int) -> int | None:
             ["objdump", "-b", "binary", "-m", "i386:x86-64", "-D", "-M", "intel", tmp.name],
             text=True,
         )
-    loads = []
-    for line in out.splitlines():
-        m = _MOV_RAX_LOAD_RE.search(line)
-        if m:
-            loads.append(m.group(1))
-    if len(loads) != 1 or loads[0] is None:
+    loads = [
+        m.group(0)
+        for line in out.splitlines()
+        if (m := _MOV_RAX_ANY_LOAD_RE.search(line)) is not None
+    ]
+    if len(loads) != 1:
         return None
-    return int(loads[0], 0)
+    match = _MOV_RAX_DISP_RE.search(loads[0])
+    return int(match[1], 0) if match else None
 
 
 def build_report(source_path: Path, rm_object_path: Path) -> dict:
@@ -188,10 +193,11 @@ def build_report(source_path: Path, rm_object_path: Path) -> dict:
                 "callbacks": callbacks,
             }
         )
+    resolved_source = source_path.resolve()
     try:
-        source_label = source_path.resolve().relative_to(ROOT).as_posix()
+        source_label = resolved_source.relative_to(ROOT).as_posix()
     except ValueError:
-        source_label = str(source_path)
+        source_label = str(resolved_source)
     report = {
         "source": source_label,
         "source_sha256": hashlib.sha256(raw).hexdigest(),
@@ -260,10 +266,15 @@ def build_report(source_path: Path, rm_object_path: Path) -> dict:
         if key is not None:
             resolved[key] = target_name
 
+    stage_to_slot = {stage: slot for slot, stage in SLOTS.items()}
     defaults = {}
-    for slot, stage in SLOTS.items():
-        counts = Counter(resolved.get((base, slot)) for base in set(wanted.values()))
-        defaults[stage] = counts.most_common(1)[0][0]
+    if wanted:
+        for slot, stage in SLOTS.items():
+            counts = Counter(resolved.get((base, slot)) for base in set(wanted.values()))
+            defaults[stage] = counts.most_common(1)[0][0]
+    else:
+        for stage in SLOTS.values():
+            defaults[stage] = None
 
     static_attempts = Counter()
     for engine in report["engines"]:
@@ -281,10 +292,17 @@ def build_report(source_path: Path, rm_object_path: Path) -> dict:
         engine["static_slots"] = slots
         for stage in STAGES:
             observed = engine["callbacks"].get(stage)
-            if observed != slots.get(stage):
+            static_target = resolved.get((base, stage_to_slot[stage]))
+            if observed is None:
+                if slots.get(stage) is not None:
+                    raise SystemExit(
+                        f"Observed/static callback mismatch for engine {engine['engine_ordinal0']} "
+                        f"stage {stage}: observed={observed!r}, static={slots.get(stage)!r}"
+                    )
+            elif observed != static_target:
                 raise SystemExit(
                     f"Observed/static callback mismatch for engine {engine['engine_ordinal0']} "
-                    f"stage {stage}: observed={observed!r}, static={slots.get(stage)!r}"
+                    f"stage {stage}: observed={observed!r}, static={static_target!r}"
                 )
 
     report["static_scope"] = (
@@ -339,6 +357,35 @@ def build_report(source_path: Path, rm_object_path: Path) -> dict:
     return report
 
 
+def _canonical_json(obj: object) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_name, path)
+    except BaseException:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Derive or verify the per-engine stage callback work list."
@@ -356,10 +403,10 @@ def main(argv=None) -> int:
     if args.check:
         if not args.output.is_file():
             raise SystemExit(f"Missing worklist report: {args.output}")
-        if json.loads(args.output.read_text()) != report:
+        if _canonical_json(json.loads(args.output.read_text(encoding="utf-8"))) != _canonical_json(report):
             raise SystemExit(f"Stale worklist report: {args.output}")
     else:
-        args.output.write_text(encoded)
+        _atomic_write_text(args.output, encoded)
 
     print(
         f"{report['callback_attempts']} callback attempts, {report['unique_callbacks']} unique, "
