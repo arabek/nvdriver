@@ -294,6 +294,7 @@ impl LegacyObjectEntry {
 #[cfg(any(not(nv_rs_edu_guest), test))]
 struct LegacyObjectTable<const N: usize> {
     entries: [LegacyObjectEntry; N],
+    remove_queue: [u32; N],
 }
 
 #[cfg(any(not(nv_rs_edu_guest), test))]
@@ -302,6 +303,7 @@ impl<const N: usize> LegacyObjectTable<N> {
     const fn new() -> Self {
         Self {
             entries: [const { LegacyObjectEntry::empty() }; N],
+            remove_queue: [0u32; N],
         }
     }
 
@@ -313,18 +315,35 @@ impl<const N: usize> LegacyObjectTable<N> {
             e.object = 0;
             e.class = 0;
         }
+        for q in self.remove_queue.iter_mut() {
+            *q = core::hint::black_box(0);
+        }
     }
 
-    fn record(&mut self, client: u32, parent: u32, object: u32, class: u32) {
+    fn has_slot_for(&self, client: u32, object: u32) -> bool {
         if client == 0 || object == 0 || object == client {
-            return;
+            return true;
+        }
+        for e in self.entries.iter() {
+            if (e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object)
+                || e.state == LEGACY_OBJECT_EMPTY
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record(&mut self, client: u32, parent: u32, object: u32, class: u32) -> bool {
+        if client == 0 || object == 0 || object == client {
+            return true;
         }
         let mut free_slot = None;
         for (idx, e) in self.entries.iter_mut().enumerate() {
             if e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object {
                 e.parent = parent;
                 e.class = class;
-                return;
+                return true;
             }
             if e.state == LEGACY_OBJECT_EMPTY && free_slot.is_none() {
                 free_slot = Some(idx);
@@ -338,6 +357,9 @@ impl<const N: usize> LegacyObjectTable<N> {
                 object,
                 class,
             };
+            true
+        } else {
+            false
         }
     }
 
@@ -357,42 +379,62 @@ impl<const N: usize> LegacyObjectTable<N> {
     }
 
     #[inline(never)]
-    fn remove_subtree(&mut self, client: u32, root_obj: u32, mut on_remove: impl FnMut(u32, u32)) {
-        if client == 0 || root_obj == 0 {
-            return;
-        }
+    fn mark_subtree_bfs(&mut self, client: u32, root_obj: u32) -> (bool, Option<usize>, usize) {
         let mut root_found = false;
-        for e in self.entries.iter_mut() {
+        let mut root_slot = None;
+        let mut q_head = 0usize;
+        let mut q_tail = 0usize;
+        for (idx, e) in self.entries.iter_mut().enumerate() {
             if e.state == LEGACY_OBJECT_LIVE && e.client == client {
                 if e.object == root_obj {
                     e.state = LEGACY_OBJECT_REMOVING;
                     root_found = true;
+                    root_slot = Some(idx);
                 } else if e.parent == root_obj {
                     e.state = LEGACY_OBJECT_REMOVING;
+                    if q_tail < N {
+                        self.remove_queue[q_tail] = e.object;
+                        q_tail += 1;
+                    }
                 }
             }
         }
-        loop {
-            let mut changed = false;
-            for i in 0..N {
-                if self.entries[i].state != LEGACY_OBJECT_LIVE || self.entries[i].client != client {
-                    continue;
-                }
-                let parent = self.entries[i].parent;
-                if parent != 0
-                    && self.entries.iter().any(|p| {
-                        p.state == LEGACY_OBJECT_REMOVING
-                            && p.client == client
-                            && p.object == parent
-                    })
-                {
-                    self.entries[i].state = LEGACY_OBJECT_REMOVING;
-                    changed = true;
+        while q_head < q_tail {
+            let parent = self.remove_queue[q_head];
+            q_head += 1;
+            for e in self.entries.iter_mut() {
+                if e.state == LEGACY_OBJECT_LIVE && e.client == client && e.parent == parent {
+                    e.state = LEGACY_OBJECT_REMOVING;
+                    if q_tail < N {
+                        self.remove_queue[q_tail] = e.object;
+                        q_tail += 1;
+                    }
                 }
             }
-            if !changed {
-                break;
+        }
+        (root_found, root_slot, q_tail)
+    }
+
+    #[inline(never)]
+    fn remove_subtree(&mut self, client: u32, root_obj: u32, mut on_remove: impl FnMut(u32, u32)) {
+        if client == 0 || root_obj == 0 {
+            return;
+        }
+        let (root_found, root_slot, child_count) = self.mark_subtree_bfs(client, root_obj);
+        if child_count == 0 {
+            if let Some(idx) = root_slot {
+                let obj = self.entries[idx].object;
+                let cls = self.entries[idx].class;
+                self.entries[idx].state = core::hint::black_box(LEGACY_OBJECT_EMPTY);
+                self.entries[idx].client = 0;
+                self.entries[idx].parent = 0;
+                self.entries[idx].object = 0;
+                self.entries[idx].class = 0;
+                on_remove(obj, cls);
+            } else {
+                on_remove(root_obj, 0);
             }
+            return;
         }
         for e in self.entries.iter_mut() {
             if e.state == LEGACY_OBJECT_REMOVING && e.client == client {
@@ -408,6 +450,32 @@ impl<const N: usize> LegacyObjectTable<N> {
         }
         if !root_found {
             on_remove(root_obj, 0);
+        }
+    }
+
+    #[inline(never)]
+    fn for_each_subtree(&mut self, client: u32, root_obj: u32, mut on_visit: impl FnMut(u32, u32)) {
+        if client == 0 || root_obj == 0 {
+            return;
+        }
+        let (root_found, root_slot, child_count) = self.mark_subtree_bfs(client, root_obj);
+        if child_count == 0 {
+            if let Some(idx) = root_slot {
+                self.entries[idx].state = LEGACY_OBJECT_LIVE;
+                on_visit(self.entries[idx].object, self.entries[idx].class);
+            } else {
+                on_visit(root_obj, 0);
+            }
+            return;
+        }
+        for e in self.entries.iter_mut() {
+            if e.state == LEGACY_OBJECT_REMOVING && e.client == client {
+                e.state = LEGACY_OBJECT_LIVE;
+                on_visit(e.object, e.class);
+            }
+        }
+        if !root_found {
+            on_visit(root_obj, 0);
         }
     }
 }
@@ -994,6 +1062,7 @@ pub struct GspRpcEngine {
     pub last_nocat: Option<GspPostNocatRecord>,
     stale_requests: [StaleRequest; MAX_STALE_REQUESTS],
     stale_next: usize,
+    evicted_cont_seq: Option<u32>,
 }
 
 impl GspRpcEngine {
@@ -1006,6 +1075,7 @@ impl GspRpcEngine {
             last_nocat: None,
             stale_requests: [const { StaleRequest::empty() }; MAX_STALE_REQUESTS],
             stale_next: 0,
+            evicted_cont_seq: None,
         }
     }
 
@@ -1016,6 +1086,7 @@ impl GspRpcEngine {
         self.nocat_records_seen = 0;
         self.last_nocat = None;
         self.stale_next = 0;
+        self.evicted_cont_seq = None;
         let mut i = 0usize;
         while i < MAX_STALE_REQUESTS {
             self.stale_requests[i].active = core::hint::black_box(false);
@@ -1068,6 +1139,7 @@ impl GspRpcEngine {
             {
                 s.awaiting_cont = true;
                 s.next_cont_seq = s.start_seq.wrapping_add(1);
+                self.evicted_cont_seq = None;
                 return true;
             }
         }
@@ -1233,11 +1305,22 @@ impl GspRpcEngine {
                     if !asm.received_primary() && self.consume_stale_reply(&rpc) {
                         continue;
                     }
-                    if !asm.received_primary()
-                        && rpc.function != func::CONTINUATION_RECORD
-                        && (start_seq.wrapping_sub(rpc.sequence) as i32) > 0
-                    {
-                        continue;
+                    if !asm.received_primary() {
+                        if rpc.function == func::CONTINUATION_RECORD
+                            && self.evicted_cont_seq == Some(rpc.sequence)
+                        {
+                            self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+                            continue;
+                        }
+                        if rpc.function != func::CONTINUATION_RECORD
+                            && (start_seq.wrapping_sub(rpc.sequence) as i32) > 0
+                        {
+                            self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+                            continue;
+                        }
+                        if rpc.function != func::CONTINUATION_RECORD {
+                            self.evicted_cont_seq = None;
+                        }
                     }
                     let done = asm
                         .push(&rpc, &scratch[pstart..pstart + plen], &mut rx_out[..cap])
@@ -1418,9 +1501,48 @@ impl GspRpcEngine {
         Ok(st)
     }
 
-    /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`).
+    /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`), returning `Err((status, published))`
+    /// so callers can distinguish pre-publication errors from unknown post-publication timeouts.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    pub fn rm_free_staged<H: SequencerHost>(
+        &mut self,
+        host: &mut H,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        let payload = FreePayload {
+            client,
+            parent: 0,
+            object,
+            status: 0,
+        };
+        let n = payload
+            .encode(tx_buf)
+            .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let (st, _) = self.rpc_call_with_abi_staged(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            func::FREE,
+            &tx_buf[..n],
+            rx_buf,
+            FREE_PAYLOAD_BYTES,
+            gsp_abi(),
+        )?;
+        Ok(st)
+    }
+
+    /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`).
+    #[cfg(test)]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn rm_free<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1432,26 +1554,8 @@ impl GspRpcEngine {
         client: u32,
         object: u32,
     ) -> Result<NvStatus, NvStatus> {
-        let payload = FreePayload {
-            client,
-            parent: 0,
-            object,
-            status: 0,
-        };
-        let n = payload
-            .encode(tx_buf)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let (st, _) = self.rpc_call(
-            host,
-            cmdq,
-            msgq,
-            scratch,
-            func::FREE,
-            &tx_buf[..n],
-            rx_buf,
-            FREE_PAYLOAD_BYTES,
-        )?;
-        Ok(st)
+        self.rm_free_staged(host, cmdq, msgq, scratch, tx_buf, rx_buf, client, object)
+            .map_err(|(st, _)| st)
     }
 
     /// `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`).
@@ -1952,6 +2056,26 @@ pub(crate) fn is_live_subdevice(client: u32, gpu_id: u32, handle: u32) -> bool {
     pool.sessions
         .iter()
         .any(|s| s.active && s.gpu_id == gpu_id && s.has_subdevice(client, handle))
+}
+
+/// Removes all legacy subdevice and object tracking entries owned by `client` across active
+/// GSP sessions when the owning RMAPI file closes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn remove_client_tracking(client: u32) {
+    if client == 0 {
+        return;
+    }
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    for session in pool.sessions.iter_mut() {
+        if !session.active {
+            continue;
+        }
+        session.remove_client_subdevices(client);
+        if !session.workspace.is_null() {
+            let ws = unsafe { &mut *session.workspace };
+            ws.legacy_objects.remove_client(client);
+        }
+    }
 }
 
 /// Legacy GSP-RM channel (GPFIFO) class check for `forward_escape`.
@@ -2461,6 +2585,56 @@ pub(crate) fn apply_gpu_nice_sync(
         queue,
     };
     let ws = unsafe { &mut *session.workspace };
+    if action.free_pending {
+        let mut probe = [0u8; 8];
+        let probe_res = session.engine.rm_control_staged(
+            &mut host,
+            &mut ws.cmdq,
+            &mut ws.msgq,
+            &mut ws.scratch,
+            &mut ws.tx_payload,
+            &mut ws.rx_payload,
+            action.client,
+            action.handle,
+            nv_rs_core::gpu_nice::CMD_TSG_GET_TIMESLICE,
+            &mut probe,
+        );
+        match probe_res {
+            Ok(NvStatus::OK) => {
+                gpu_nice.clear_tsg_free_pending(action.client, action.handle);
+            }
+            Ok(st) if st != NvStatus(0x65) => {
+                ws.legacy_objects
+                    .remove_subtree(action.client, action.handle, |obj, _| {
+                        session.remove_subdevice(action.client, obj);
+                        gpu_nice.remove_object(action.client, obj);
+                        unsafe { crate::rmapi_node::on_gsp_object_free(action.client, obj) };
+                    });
+                return (
+                    SchedSyncOutcome::Applied,
+                    PreemptSyncOutcome::Applied,
+                    true,
+                    false,
+                );
+            }
+            Ok(_) => {
+                return (
+                    SchedSyncOutcome::UnchangedFailed,
+                    PreemptSyncOutcome::Rejected,
+                    true,
+                    true,
+                );
+            }
+            Err((st, published)) => {
+                return (
+                    SchedSyncOutcome::UnchangedFailed,
+                    PreemptSyncOutcome::Rejected,
+                    true,
+                    st == NvStatus(0x65) || published,
+                );
+            }
+        }
+    }
     let (sched_outcome, preempt_outcome, timed_out) = if action.sched_now || action.preempt_now {
         apply_tsg_policy_gsp_session(
             &mut session.engine,
@@ -2596,32 +2770,42 @@ pub fn forward_escape(
         0x29 if top.len() >= 0x10 => {
             let client = rd_u32_le(top, 0);
             let object = rd_u32_le(top, 8);
-            let st = session
-                .engine
-                .rm_free(
-                    &mut host,
-                    &mut ws.cmdq,
-                    &mut ws.msgq,
-                    &mut ws.scratch,
-                    &mut ws.tx_payload,
-                    &mut ws.rx_payload,
-                    client,
-                    object,
-                )
-                .unwrap_or_else(|e| e);
+            let rpc_res = session.engine.rm_free_staged(
+                &mut host,
+                &mut ws.cmdq,
+                &mut ws.msgq,
+                &mut ws.scratch,
+                &mut ws.tx_payload,
+                &mut ws.rx_payload,
+                client,
+                object,
+            );
             #[cfg(not(nv_rs_edu_guest))]
-            if st == NvStatus::OK {
-                if object == client {
-                    session.remove_client_subdevices(client);
-                    ws.legacy_objects.remove_client(client);
-                    unsafe { crate::rmapi_node::on_gsp_client_free(client) };
-                } else {
-                    ws.legacy_objects.remove_subtree(client, object, |obj, _cls| {
-                        session.remove_subdevice(client, obj);
-                        unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
-                    });
+            match &rpc_res {
+                Ok(NvStatus::OK) => {
+                    if object == client {
+                        session.remove_client_subdevices(client);
+                        ws.legacy_objects.remove_client(client);
+                        unsafe { crate::rmapi_node::on_gsp_client_free(client) };
+                    } else {
+                        ws.legacy_objects.remove_subtree(client, object, |obj, _cls| {
+                            session.remove_subdevice(client, obj);
+                            unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
+                        });
+                    }
                 }
+                res if is_ambiguous_rm_control_result(res) => {
+                    if object == client {
+                        unsafe { crate::rmapi_node::on_gsp_client_free_pending(client) };
+                    } else {
+                        ws.legacy_objects.for_each_subtree(client, object, |obj, _cls| {
+                            unsafe { crate::rmapi_node::on_gsp_object_free_pending(client, obj) };
+                        });
+                    }
+                }
+                _ => {}
             }
+            let st = rpc_res.unwrap_or_else(|(e, _)| e);
             wr_u32_le(top, 12, st.0);
             Some(st)
         }
@@ -2862,6 +3046,12 @@ pub fn forward_escape(
                     )
                     .unwrap_or_else(|e| e)
             } else {
+                #[cfg(not(nv_rs_edu_guest))]
+                if !ws.legacy_objects.has_slot_for(client, object) {
+                    let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                    wr_u32_le(top, status_off, st.0);
+                    return Some(st);
+                }
                 let st = session
                     .engine
                     .rm_alloc(
@@ -2880,7 +3070,16 @@ pub fn forward_escape(
                     .unwrap_or_else(|e| e);
                 #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
-                    ws.legacy_objects.record(client, parent, object, class);
+                    let _ = ws.legacy_objects.record(client, parent, object, class);
+                    unsafe {
+                        crate::rmapi_node::on_gsp_legacy_object_alloc(
+                            session.gpu_id,
+                            client,
+                            parent,
+                            object,
+                            class,
+                        );
+                    }
                     if class == 0x2080 {
                         session.record_subdevice(client, object);
                     } else if class == 0xa06c {
@@ -2913,6 +3112,12 @@ pub fn forward_escape(
                                 if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
                                 {
                                     crate::rmapi_node::on_gsp_tsg_confirmed(client, object, policy);
+                                } else if sched_outcome
+                                    == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
+                                {
+                                    crate::rmapi_node::on_gsp_sync_partial_unknown(
+                                        client, object, policy,
+                                    );
                                 } else {
                                     crate::rmapi_node::on_gsp_sync_failed(client, object);
                                 }
@@ -2978,6 +3183,12 @@ pub fn forward_escape(
                 flags: rd_u32_le(top, 20),
                 status: 0,
             };
+            #[cfg(not(nv_rs_edu_guest))]
+            if !ws.legacy_objects.has_slot_for(payload.client, payload.object) {
+                let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                wr_u32_le(top, 24, st.0);
+                return Some(st);
+            }
             let st = session
                 .engine
                 .rm_dup_object(
@@ -2992,8 +3203,18 @@ pub fn forward_escape(
                 .unwrap_or_else(|e| e);
             #[cfg(not(nv_rs_edu_guest))]
             if st == NvStatus::OK {
-                ws.legacy_objects
+                let _ = ws
+                    .legacy_objects
                     .record(payload.client, payload.parent, payload.object, 0);
+                unsafe {
+                    crate::rmapi_node::on_gsp_legacy_object_alloc(
+                        session.gpu_id,
+                        payload.client,
+                        payload.parent,
+                        payload.object,
+                        0,
+                    );
+                }
             }
             wr_u32_le(top, 24, st.0);
             Some(st)
@@ -4249,5 +4470,162 @@ mod tests {
             bn += 1;
         });
         assert_eq!(&b_removed[..bn], &[0x2080]);
+    }
+
+    #[test]
+    fn evicted_multipart_late_reply_and_continuations_are_discarded() {
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut msgq_head = 0u32;
+
+        // 9 consecutive timeouts (seq 0..=8) evict seq 0 from the 8-slot stale_requests ring.
+        for _ in 0..9 {
+            let mut p = [0u8; 4];
+            let r = eng.rm_control_staged(
+                &mut host,
+                &mut cmdq,
+                &mut msgq,
+                &mut scratch,
+                &mut tx_buf,
+                &mut rx_buf,
+                0xc1d0_0001,
+                0x10,
+                nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+                &mut p,
+            );
+            assert_eq!(r, Err((NvStatus(0x65), true)));
+            host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+        }
+
+        // Request 0's late reply arrives as a 2-packet multipart reply (primary @ seq 0 +
+        // CONTINUATION_RECORD @ seq 1), followed by Request 9's valid reply @ seq 9.
+        let big_late = [0x5au8; 4500];
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            0,
+            0,
+            &big_late,
+        );
+        let mut cur_params = [0u8; RM_CONTROL_HEADER_BYTES + 8];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            status: 0,
+            params_size: 8,
+        }
+        .encode(&1024u64.to_le_bytes(), &mut cur_params)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            9,
+            0,
+            &cur_params,
+        );
+
+        let mut p_cur = [0u8; 8];
+        let r_cur = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            &mut p_cur,
+        );
+        assert_eq!(r_cur, Ok(NvStatus::OK));
+        assert_eq!(u64::from_le_bytes(p_cur), 1024);
+    }
+
+    #[test]
+    fn legacy_object_table_capacity_and_for_each_subtree() {
+        let mut tbl = LegacyObjectTable::<4>::new();
+        let client = 0xc1d0_0010;
+        assert!(tbl.has_slot_for(client, 0x8001));
+        assert!(tbl.record(client, client, 0x8001, 0x0080));
+        assert!(tbl.record(client, 0x8001, 0xa001, 0xa06c));
+        assert!(tbl.record(client, 0xa001, 0xc501, 0xc56f));
+        assert!(tbl.record(client, 0xc501, 0xc5c1, 0xc5c0));
+        // Table is now full: new object has no slot, existing object update still allowed.
+        assert!(!tbl.has_slot_for(client, 0x9999));
+        assert!(!tbl.record(client, 0x8001, 0x9999, 0xa06c));
+        assert!(tbl.has_slot_for(client, 0xa001));
+        assert!(tbl.record(client, 0x8001, 0xa001, 0xa06c));
+
+        // Non-destructive subtree traversal visits all 4 objects while keeping them live.
+        let mut visited = [0u32; 4];
+        let mut vn = 0usize;
+        tbl.for_each_subtree(client, 0x8001, |obj, _| {
+            visited[vn] = obj;
+            vn += 1;
+        });
+        assert_eq!(vn, 4);
+        for expected in [0x8001, 0xa001, 0xc501, 0xc5c1] {
+            assert!(visited[..vn].contains(&expected));
+        }
+
+        // Leaf removal frees one slot without touching ancestors.
+        let mut leaf_removed = [0u32; 4];
+        let mut ln = 0usize;
+        tbl.remove_subtree(client, 0xc5c1, |obj, _| {
+            leaf_removed[ln] = obj;
+            ln += 1;
+        });
+        assert_eq!(&leaf_removed[..ln], &[0xc5c1]);
+        assert!(tbl.has_slot_for(client, 0x9999));
+    }
+
+    #[test]
+    fn rm_free_staged_distinguishes_unpublished_vs_published_timeout() {
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+
+        // Ring full -> pre-publication failure (published == false).
+        let full_tail = (eng.indices.tx_head + 1) % eng.indices.ring_pages;
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, full_tail);
+        let res_unpub = eng.rm_free_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x8001,
+        );
+        assert_eq!(res_unpub, Err((NvStatus(0x1a), false)));
+
+        // Ring open, no reply -> post-publication timeout (published == true, 0x65).
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+        let res_pub_to = eng.rm_free_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x8001,
+        );
+        assert_eq!(res_pub_to, Err((NvStatus(0x65), true)));
     }
 }

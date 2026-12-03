@@ -134,7 +134,8 @@ struct nv_rs_gpu_nice_row {
     u8 compute_preempt;
     char comm[16];
     u8 interleave_fallback;
-    u8 pad[3];
+    u8 ambiguous_pid;
+    u8 pad[2];
 };
 extern int nv_rs_gpu_nice_set_policy(void *node, int auto_nice, int desktop_boost,
                                      int preempt_policy, bool drain);
@@ -287,12 +288,58 @@ static struct task_struct *nv_rs_live_tg_thread(struct task_struct *leader)
     return NULL;
 }
 
+/* Caller holds rcu_read_lock(). Resolves TGID-instance start time from `leader` and
+ * derives live task metadata (nice, uid, euid, desktop capability, comm) from the same
+ * `nv_rs_live_tg_thread(leader)` selector used by polling and ioctl paths. */
+static bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader,
+                                     u64 *start_time_out,
+                                     s32 *nice_out,
+                                     u32 *uid_out,
+                                     u32 *euid_out,
+                                     u8 *comm_out,
+                                     size_t comm_len,
+                                     bool *trusted_cap_out)
+{
+    struct task_struct *live = nv_rs_live_tg_thread(leader);
+    const struct cred *cred;
+
+    if (!live)
+        return false;
+    cred = __task_cred(live);
+    if (start_time_out)
+        *start_time_out = leader->start_boottime;
+    if (nice_out)
+        *nice_out = task_nice(live);
+    if (uid_out)
+        *uid_out = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
+    if (euid_out)
+        *euid_out = cred ? from_kuid_munged(&init_user_ns, cred->euid) : (u32)-1;
+    if (trusted_cap_out) {
+        *trusted_cap_out = cred && cred->user_ns == &init_user_ns &&
+            (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
+             cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
+    }
+    if (comm_out && comm_len) {
+        size_t n = min_t(size_t, comm_len - 1, TASK_COMM_LEN - 1);
+        task_lock(live);
+        memcpy(comm_out, live->comm, n);
+        task_unlock(live);
+        comm_out[n] = '\0';
+    }
+    return true;
+}
+
+static struct task_struct *nv_rs_current_tg_leader_rcu(void)
+{
+    struct task_struct *leader = READ_ONCE(current->group_leader);
+    return leader ? leader : current;
+}
+
 static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 *uid_out,
                           u32 *euid_out, u8 *comm_out, size_t comm_len, bool *trusted_cap_out)
 {
     struct pid *p;
     struct task_struct *leader;
-    struct task_struct *live;
     int rc = -ESRCH;
 
     if (!init_pid)
@@ -300,31 +347,9 @@ static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 
     rcu_read_lock();
     p = find_pid_ns((pid_t)init_pid, &init_pid_ns);
     leader = p ? pid_task(p, PIDTYPE_TGID) : NULL;
-    live = nv_rs_live_tg_thread(leader);
-    if (live) {
-        const struct cred *cred = __task_cred(live);
-        if (start_time_out)
-            *start_time_out = leader->start_boottime;
-        if (nice_out)
-            *nice_out = task_nice(live);
-        if (uid_out)
-            *uid_out = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
-        if (euid_out)
-            *euid_out = cred ? from_kuid_munged(&init_user_ns, cred->euid) : (u32)-1;
-        if (trusted_cap_out) {
-            *trusted_cap_out = cred && cred->user_ns == &init_user_ns &&
-                (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
-                 cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
-        }
-        if (comm_out && comm_len) {
-            size_t n = min_t(size_t, comm_len - 1, TASK_COMM_LEN - 1);
-            task_lock(live);
-            memcpy(comm_out, live->comm, n);
-            task_unlock(live);
-            comm_out[n] = '\0';
-        }
+    if (nv_rs_sample_tg_meta_rcu(leader, start_time_out, nice_out, uid_out, euid_out,
+                                 comm_out, comm_len, trusted_cap_out))
         rc = 0;
-    }
     rcu_read_unlock();
     return rc;
 }
@@ -959,9 +984,11 @@ static int nv_rs_proc_gpu_prio_show(struct seq_file *m, void *v)
     seq_puts(m, "PID     UID     COMM             LINUX_NICE GPU_NICE OVERRIDE CLASS    INTERLEAVE TIMESLICE_US TSGS_GR TSGS_CE TSGS_OTH PREEMPT    DESKTOP\n");
     while (nv_rs_gpu_nice_get_row(nv_rs_rmapi_state, idx, &row) == 1) {
         char comm_esc[64];
+        char pid_col[16];
         u32 disp_pid = row.pid;
+        bool has_live = false;
 
-        if (!in_init_ns || row.start_time != 0) {
+        if (!in_init_ns || row.start_time != 0 || row.ambiguous_pid) {
             struct pid *p;
             struct task_struct *leader = NULL;
             pid_t vnr = 0;
@@ -971,10 +998,13 @@ static int nv_rs_proc_gpu_prio_show(struct seq_file *m, void *v)
             if (p) {
                 leader = pid_task(p, PIDTYPE_TGID);
                 if (leader) {
-                    if (row.start_time != 0 && leader->start_boottime != row.start_time)
+                    if (row.start_time != 0 && leader->start_boottime != row.start_time) {
                         reused = true;
-                    else if (!in_init_ns)
-                        vnr = pid_vnr(p);
+                    } else {
+                        has_live = nv_rs_live_tg_thread(leader) != NULL;
+                        if (!in_init_ns)
+                            vnr = pid_vnr(p);
+                    }
                 } else {
                     struct task_struct *tid_task = pid_task(p, PIDTYPE_PID);
                     if (tid_task && !READ_ONCE(tid_task->exit_state))
@@ -989,9 +1019,13 @@ static int nv_rs_proc_gpu_prio_show(struct seq_file *m, void *v)
             if (!in_init_ns)
                 disp_pid = (u32)vnr;
         }
+        if (row.ambiguous_pid && !has_live)
+            snprintf(pid_col, sizeof(pid_col), "retired");
+        else
+            snprintf(pid_col, sizeof(pid_col), "%u", disp_pid);
         nv_rs_escape_comm((const u8 *)row.comm, sizeof(row.comm), comm_esc, sizeof(comm_esc));
-        seq_printf(m, "%-7u %-7u %-16s %-10d %-8d %-8s %-8s %-10s %-12llu %-7u %-7u %-7u %-10s %s\n",
-                   disp_pid,
+        seq_printf(m, "%-7s %-7u %-16s %-10d %-8d %-8s %-8s %-10s %-12llu %-7u %-7u %-7u %-10s %s\n",
+                   pid_col,
                    row.uid,
                    comm_esc[0] ? comm_esc : "?",
                    row.linux_nice,
@@ -1096,23 +1130,9 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         p_vpid = find_vpid((pid_t)vpid);
         task = p_vpid ? pid_task(p_vpid, PIDTYPE_TGID) : NULL;
         if (task) {
-            struct task_struct *live = nv_rs_live_tg_thread(task);
-            if (live) {
-                const struct cred *cred = __task_cred(live);
-                size_t n;
+            if (nv_rs_sample_tg_meta_rcu(task, &live_start_time, &live_nice, &live_uid,
+                                         &live_euid, live_comm, sizeof(live_comm), &live_cap)) {
                 init_pid = (u32)task_tgid_nr(task);
-                live_start_time = task->start_boottime;
-                live_nice = task_nice(live);
-                live_uid = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
-                live_euid = cred ? from_kuid_munged(&init_user_ns, cred->euid) : (u32)-1;
-                live_cap = cred && cred->user_ns == &init_user_ns &&
-                    (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
-                     cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
-                n = min_t(size_t, sizeof(live_comm) - 1, TASK_COMM_LEN - 1);
-                task_lock(live);
-                memcpy(live_comm, live->comm, n);
-                task_unlock(live);
-                live_comm[n] = '\0';
                 live_rc = 0;
             }
         } else if (p_vpid) {
@@ -2112,8 +2132,14 @@ u32 nv_rs_current_tgid(void)
 u64 nv_rs_current_start_time(void);
 u64 nv_rs_current_start_time(void)
 {
-    struct task_struct *leader = READ_ONCE(current->group_leader);
-    return leader ? leader->start_boottime : current->start_boottime;
+    u64 start_time = 0;
+
+    rcu_read_lock();
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), &start_time, NULL, NULL,
+                                  NULL, NULL, 0, NULL))
+        start_time = nv_rs_current_tg_leader_rcu()->start_boottime;
+    rcu_read_unlock();
+    return start_time;
 }
 
 bool nv_rs_os_capable_nice(void);
@@ -2125,18 +2151,16 @@ bool nv_rs_os_capable_nice(void)
 bool nv_rs_current_has_desktop_cap(void);
 bool nv_rs_current_has_desktop_cap(void)
 {
-    struct task_struct *leader;
-    const struct cred *cred;
-    bool has_cap;
+    bool has_cap = false;
 
     rcu_read_lock();
-    leader = READ_ONCE(current->group_leader);
-    if (!leader)
-        leader = current;
-    cred = __task_cred(leader);
-    has_cap = cred && cred->user_ns == &init_user_ns &&
-              (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
-               cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, NULL, NULL,
+                                  NULL, 0, &has_cap)) {
+        const struct cred *cred = __task_cred(current);
+        has_cap = cred && cred->user_ns == &init_user_ns &&
+                  (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
+                   cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
+    }
     rcu_read_unlock();
     return has_cap;
 }
@@ -2144,27 +2168,27 @@ bool nv_rs_current_has_desktop_cap(void)
 int nv_rs_current_nice(void);
 int nv_rs_current_nice(void)
 {
-    struct task_struct *leader;
-    int nice;
+    s32 nice = 0;
 
     rcu_read_lock();
-    leader = READ_ONCE(current->group_leader);
-    nice = task_nice(leader ? leader : current);
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, &nice, NULL, NULL,
+                                  NULL, 0, NULL))
+        nice = task_nice(current);
     rcu_read_unlock();
-    return nice;
+    return (int)nice;
 }
 
 u32 nv_rs_current_uid(void);
 u32 nv_rs_current_uid(void)
 {
-    struct task_struct *leader;
-    u32 uid;
+    u32 uid = (u32)-1;
 
     rcu_read_lock();
-    leader = READ_ONCE(current->group_leader);
-    if (!leader)
-        leader = current;
-    uid = from_kuid_munged(&init_user_ns, task_uid(leader));
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, &uid, NULL,
+                                  NULL, 0, NULL)) {
+        const struct cred *cred = __task_cred(current);
+        uid = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
+    }
     rcu_read_unlock();
     return uid;
 }
@@ -2172,20 +2196,18 @@ u32 nv_rs_current_uid(void)
 void nv_rs_current_comm(u8 *out, size_t len);
 void nv_rs_current_comm(u8 *out, size_t len)
 {
-    struct task_struct *leader;
-    size_t n;
-
     if (!out || !len)
         return;
     memset(out, 0, len);
-    n = min_t(size_t, len - 1, TASK_COMM_LEN - 1);
     rcu_read_lock();
-    leader = READ_ONCE(current->group_leader);
-    if (!leader)
-        leader = current;
-    task_lock(leader);
-    memcpy(out, leader->comm, n);
-    task_unlock(leader);
+    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, NULL, NULL,
+                                  out, len, NULL)) {
+        size_t n = min_t(size_t, len - 1, TASK_COMM_LEN - 1);
+        task_lock(current);
+        memcpy(out, current->comm, n);
+        task_unlock(current);
+        out[n] = '\0';
+    }
     rcu_read_unlock();
 }
 

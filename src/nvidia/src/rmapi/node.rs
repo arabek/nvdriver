@@ -3113,10 +3113,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .server
                 .free_object(device.client, device.handle, &mut bound)
             {
-                break;
+                // Forwarded GSP-RM devices live in `self.classes` without `self.server` entries.
+                let _ = self.classes.remove_entry(device.client, device.handle);
             }
             freed += 1;
         }
+        self.classes.remove_gpu(gpu_id);
+        self.classes
+            .channels
+            .recover_retired_channels(engine, gpu_id);
         freed
     }
 }
@@ -3697,5 +3702,42 @@ mod version_negotiation_tests {
         assert_eq!(node.gpu_nice.active_tsg_count(), 1);
         assert_eq!(node.gpu_nice.active_pid_count(), 1);
         assert_eq!(node.gpu_nice.pid_summary(0).unwrap().pid, 1002);
+    }
+
+    #[test]
+    fn legacy_forwarded_device_routes_child_tsg_and_cleans_up_on_close() {
+        let mut node = ControlNode::<0, 0>::new();
+        let owner = 0x1000u64;
+        let client = 0xc1d0_0001u32;
+        let dev = 0x0080_0001u32;
+        let tsg = 0xa06c_0001u32;
+        let gpu_id = 0x0000_0100u32;
+        alloc_root(&mut node, owner, client);
+
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client,
+                handle: dev,
+                parent: client,
+                kind: crate::rmapi::gpu::Kind::Device,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+                va_mode: 0,
+                va_plain: false,
+                ctx_dma_offset: 0,
+            })
+            .unwrap();
+
+        let mut top = [0u8; 48];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, dev);
+        set_word(&mut top, 8, tsg);
+        set_word(&mut top, 12, 0xa06c);
+        assert_eq!(node.escape_target_gpu_id(0x2b, &top, &[]), Some(gpu_id));
+
+        assert_eq!(node.close(owner), 1);
+        assert!(node.classes.find(client, dev).is_none());
     }
 }

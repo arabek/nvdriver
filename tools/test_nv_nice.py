@@ -524,6 +524,31 @@ PID     UID     COMM             LINUX_NICE GPU_NICE OVERRIDE CLASS    INTERLEAV
         self.assertEqual(writes, [(nv_nice.DEFAULT_PROC_PATH, "pid 9412 10")])
         self.assertIn("only GPU priority was updated", err_buf.getvalue())
 
+    def test_parse_and_format_retired_ambiguous_pid_rows(self) -> None:
+        proc_retired = """\
+# policy: auto=1 desktop_boost=1 preempt=1 tracked_pids=2 active_tsgs=2
+PID     UID     COMM             LINUX_NICE GPU_NICE OVERRIDE CLASS    INTERLEAVE TIMESLICE_US TSGS_GR TSGS_CE TSGS_OTH PREEMPT    DESKTOP
+retired 1000    worker_a         0          0        auto     normal   MED        1024         1       0       0        GFXP/CILP  no
+retired 1000    worker_b         19         19       auto     idle     LOW        256          1       0       0        GFXP/CILP  no
+"""
+        parsed = nv_nice.parse_gpu_prio_text(proc_retired)
+        self.assertEqual(len(parsed["rows"]), 2)
+        self.assertTrue(parsed["rows"][0]["retired"])
+        self.assertIsNone(parsed["rows"][0]["pid"])
+        tbuf = io.StringIO()
+        with redirect_stdout(tbuf):
+            rc = nv_nice.run(["--list"], read_fn=lambda _: parsed)
+        self.assertEqual(rc, 0)
+        self.assertIn("retired", tbuf.getvalue())
+
+        jbuf = io.StringIO()
+        with redirect_stdout(jbuf):
+            rc = nv_nice.run(["--json"], read_fn=lambda _: parsed)
+        self.assertEqual(rc, 0)
+        j = json.loads(jbuf.getvalue())
+        self.assertIsNone(j["rows"][0]["pid"])
+        self.assertTrue(j["rows"][0]["retired"])
+
 
 if __name__ == "__main__":
     unittest.main()

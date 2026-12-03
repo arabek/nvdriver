@@ -4119,6 +4119,51 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             _ => None,
         }
     }
+    pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
+        self.remove(client, handle)
+    }
+    pub fn remove_client(&mut self, client: u32) {
+        if client == 0 {
+            return;
+        }
+        for slot in self.spaces.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.p2p.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.p2p_links.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.entries.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+    }
+    pub fn remove_gpu(&mut self, gpu_id: u32) {
+        if gpu_id == 0 {
+            return;
+        }
+        for slot in self.entries.iter_mut() {
+            if slot.is_some_and(|entry| entry.gpu_id == gpu_id) {
+                if let Some(entry) = slot.take() {
+                    let (c, h) = (entry.client, entry.handle);
+                    for s in self.spaces.iter_mut() {
+                        if s.is_some_and(|e| e.client == c && e.handle == h) {
+                            *s = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
         for slot in self.spaces.iter_mut() {
             if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
@@ -5685,6 +5730,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
             }
+        }
+        if object.client == object.handle {
+            self.classes.remove_client(object.client);
+            return;
         }
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
             return;

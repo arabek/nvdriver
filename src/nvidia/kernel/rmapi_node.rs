@@ -1133,11 +1133,57 @@ pub(crate) unsafe fn on_gsp_interleave_request(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_legacy_object_alloc(
+    gpu_id: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+) {
+    if client == 0 || object == 0 || object == client {
+        return;
+    }
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        if (&*ptr).classes.find(client, object).is_some() {
+            return;
+        }
+        let kind = match class {
+            0x0080 => nv_rs_core::rmapi::gpu::Kind::Device,
+            0x2080 => nv_rs_core::rmapi::gpu::Kind::Subdevice,
+            _ => nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+        };
+        let instance = if class == 0x0080 || class == 0x2080 {
+            0
+        } else {
+            class
+        };
+        let _ = (&mut *ptr).classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
+            client,
+            handle: object,
+            parent,
+            kind,
+            gpu_id,
+            instance,
+            cache_instance: None,
+            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            ctx_dma_offset: 0,
+        });
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_object(client, object);
+            let _ = (&mut *ptr).classes.remove_entry(client, object);
         }
     }
 }
@@ -1153,11 +1199,48 @@ pub(crate) unsafe fn on_gsp_sync_failed(client: u32, tsg_handle: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_sync_partial_unknown(
+    client: u32,
+    tsg_handle: u32,
+    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr)
+                .gpu_nice
+                .mark_tsg_partial_unknown(client, tsg_handle, policy);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.mark_object_free_pending(client, object);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpu_nice.mark_client_free_pending(client);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_client(client);
+            (&mut *ptr).classes.remove_client(client);
         }
     }
 }
@@ -1168,6 +1251,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
+            (&mut *ptr).classes.remove_gpu(gpu_id);
         }
     }
 }
@@ -3322,6 +3406,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                         pol,
                                         il_mode == nv_rs_core::rmapi::channel::RunlistInterleaveMode::UniformFallback,
                                     );
+                                } else if st_sched == nv_rs_abi::NvStatus(0x65) {
+                                    (&mut *node)
+                                        .gpu_nice
+                                        .mark_tsg_partial_unknown(client, handle, pol);
                                 } else {
                                     (&mut *node).gpu_nice.mark_tsg_needs_sync(client, handle);
                                 }
@@ -3376,6 +3464,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                             pol,
                                             il_mode == nv_rs_core::rmapi::channel::RunlistInterleaveMode::UniformFallback,
                                         );
+                                    } else if st_sched == nv_rs_abi::NvStatus(0x65) {
+                                        (&mut *node)
+                                            .gpu_nice
+                                            .mark_tsg_partial_unknown(client, rm_group, pol);
                                     } else {
                                         (&mut *node).gpu_nice.mark_tsg_needs_sync(client, rm_group);
                                     }
@@ -3489,6 +3581,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         crate::gsp_route::close(&mut (*node).gpu_nice, owner);
         #[cfg(not(nv_rs_edu_guest))]
         {
+            (&*node).server.for_each_client_of_owner(owner, |client| {
+                crate::gsp_bringup::remove_client_tracking(client);
+            });
             (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner)
                 as i32
         }
@@ -3847,7 +3942,8 @@ pub struct GpuNiceRow {
     pub compute_preempt: u8,
     pub comm: [u8; 16],
     pub interleave_fallback: u8,
-    pub pad: [u8; 3],
+    pub ambiguous_pid: u8,
+    pub pad: [u8; 2],
 }
 
 /// Updates global GPU nice policy knobs (`>= 0` sets `!= 0`, `< 0` preserves existing).
@@ -3977,7 +4073,8 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_get_row(
                 compute_preempt: sum.policy.compute_preempt_mode as u8,
                 comm: sum.comm,
                 interleave_fallback: u8::from(sum.interleave_fallback),
-                pad: [0; 3],
+                ambiguous_pid: u8::from(sum.ambiguous_pid),
+                pad: [0; 2],
             },
         );
         1

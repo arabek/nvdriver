@@ -1806,6 +1806,11 @@ fn post_alloc(
                         apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
                     if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied {
                         node.gpu_nice.confirm_tsg_applied(client, object, policy);
+                    } else if sched_outcome
+                        == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
+                    {
+                        node.gpu_nice
+                            .mark_tsg_partial_unknown(client, object, policy);
                     } else {
                         node.gpu_nice.mark_tsg_needs_sync(client, object);
                     }

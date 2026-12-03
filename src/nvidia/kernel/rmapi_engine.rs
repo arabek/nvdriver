@@ -3360,6 +3360,45 @@ impl RegisterIo for LiveEngine {
     }
 }
 
+#[inline]
+fn runlist_wait_loop(mut read_eng_rl: impl FnMut() -> u32, mut delay_1us: impl FnMut()) -> bool {
+    for _ in 0..50_000 {
+        let v = read_eng_rl();
+        if v == u32::MAX {
+            return false;
+        }
+        if (v & (1 << 20)) == 0 {
+            return true;
+        }
+        delay_1us();
+    }
+    false
+}
+
+#[inline]
+fn preempt_wait_loop(
+    timeout_us: Option<u32>,
+    mut read_preempt: impl FnMut() -> u32,
+    mut delay_1us: impl FnMut(),
+) -> NvStatus {
+    let budget = timeout_us.unwrap_or(50_000);
+    let mut elapsed = 0u32;
+    loop {
+        let v = read_preempt();
+        if v == u32::MAX {
+            return NvStatus(0x65);
+        }
+        if (v & (1 << 20)) == 0 {
+            return status::OK;
+        }
+        if elapsed >= budget {
+            return NvStatus(0x65);
+        }
+        delay_1us();
+        elapsed += 1;
+    }
+}
+
 impl Engine for LiveEngine {
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
@@ -3621,6 +3660,27 @@ impl Engine for LiveEngine {
         let _ = self.rd32(0x2100);
     }
 
+    fn runlist_wait(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
+        if (runlist as usize) >= MAX_RUNLISTS {
+            return status::INVALID_ARGUMENT;
+        }
+        let rl = runlist as usize;
+        if !self.runlist_pending[rl][0] && !self.runlist_pending[rl][1] {
+            return status::OK;
+        }
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        let cleared = runlist_wait_loop(
+            || self.rd32(eng_rl_reg),
+            || unsafe { nv_rs_os_busy_us(1) },
+        );
+        if cleared {
+            self.runlist_pending[rl] = [false; 2];
+            status::OK
+        } else {
+            NvStatus(0x65)
+        }
+    }
+
     fn runlist_begin(&mut self, gpu: u32, runlist: u32) -> NvStatus {
         if (runlist as usize) >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
@@ -3821,7 +3881,7 @@ impl Engine for LiveEngine {
         _gpu: u32,
         group: u32,
         wait: bool,
-        _timeout_us: Option<u32>,
+        timeout_us: Option<u32>,
     ) -> NvStatus {
         // Video-engine runlists (NVDEC/NVENC/SEC2, runlists 1..=5) do not support hardware
         // TSG_PREEMPT (0x2634) without running decode/encode falcon firmware; writing
@@ -3843,22 +3903,13 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
-            let mut cleared = false;
-            for _ in 0..50_000 {
-                let v = self.rd32(TSG_PREEMPT_REG);
-                if v == u32::MAX {
-                    break;
-                }
-                if v & (1 << 20) == 0 {
-                    cleared = true;
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
+            let st = preempt_wait_loop(
+                timeout_us,
+                || self.rd32(TSG_PREEMPT_REG),
+                || unsafe { nv_rs_os_busy_us(1) },
+            );
             self.flush_bus();
-            if !cleared {
-                return NvStatus(0x65); // NV_ERR_TIMEOUT
-            }
+            return st;
         }
         status::OK
     }
@@ -5197,6 +5248,13 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn runlist_wait(&mut self, gpu: u32, runlist: u32) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.runlist_wait(gpu, runlist),
+            None => status::INVALID_STATE,
+        }
+    }
+
     fn runlist_prefix_entries(&self, gpu: u32, runlist: u32) -> usize {
         self.by_gpu(gpu)
             .map_or(0, |e| e.runlist_prefix_entries(gpu, runlist))
@@ -5411,5 +5469,52 @@ impl Engine for LiveEnginePool {
         if let Some(e) = self.by_gpu_mut(gpu) {
             e.unmap_default_vram(gpu, va, size);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn preempt_wait_honors_manual_timeout_budget_and_default() {
+        let mut sleeps = 0u32;
+        let st_5ms = preempt_wait_loop(Some(5_000), || 1 << 20, || sleeps += 1);
+        assert_eq!(st_5ms, NvStatus(0x65));
+        assert_eq!(sleeps, 5_000);
+
+        let mut zero_sleeps = 0u32;
+        let st_0 = preempt_wait_loop(Some(0), || 1 << 20, || zero_sleeps += 1);
+        assert_eq!(st_0, NvStatus(0x65));
+        assert_eq!(zero_sleeps, 0);
+
+        let ok_sleeps = Cell::new(0u32);
+        let st_ok = preempt_wait_loop(
+            Some(5_000),
+            || if ok_sleeps.get() >= 3 { 0 } else { 1 << 20 },
+            || ok_sleeps.set(ok_sleeps.get() + 1),
+        );
+        assert_eq!(st_ok, status::OK);
+        assert_eq!(ok_sleeps.get(), 3);
+
+        let mut def_sleeps = 0u32;
+        let st_def = preempt_wait_loop(None, || 1 << 20, || def_sleeps += 1);
+        assert_eq!(st_def, NvStatus(0x65));
+        assert_eq!(def_sleeps, 50_000);
+    }
+
+    #[test]
+    fn runlist_wait_loop_clears_or_times_out() {
+        let sleeps = Cell::new(0u32);
+        assert!(runlist_wait_loop(
+            || if sleeps.get() >= 2 { 0 } else { 1 << 20 },
+            || sleeps.set(sleeps.get() + 1),
+        ));
+        assert_eq!(sleeps.get(), 2);
+
+        let mut timeout_sleeps = 0u32;
+        assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
+        assert_eq!(timeout_sleeps, 50_000);
     }
 }

@@ -124,6 +124,9 @@ def parse_gpu_prio_text(text: str) -> Dict[str, Any]:
             continue
         parts = line.split()
         if len(parts) >= 14:
+            pid_tok = parts[0]
+            retired = pid_tok == "retired"
+            pid_val: Optional[int] = None if retired else int(pid_tok)
             comm = unescape_comm(" ".join(parts[2:-11]))
             tail = parts[-11:]
             raw_intlv = tail[4]
@@ -135,7 +138,8 @@ def parse_gpu_prio_text(text: str) -> Dict[str, Any]:
                 submitted_intlv = raw_intlv
             rows.append(
                 {
-                    "pid": int(parts[0]),
+                    "pid": pid_val,
+                    "retired": retired,
                     "uid": int(parts[1]),
                     "comm": comm,
                     "linux_nice": int(tail[0]),
@@ -194,6 +198,7 @@ def format_table(data: Dict[str, Any], use_color: bool = False) -> str:
     for r in rows:
         tsg_str = f"{r['tsgs_gr']}/{r['tsgs_ce']}/{r['tsgs_other']}"
         desk_str = "yes" if r["desktop"] else "no"
+        pid_disp = "retired" if r.get("retired") or r["pid"] is None else str(r["pid"])
         comm_disp = escape_control_chars(r["comm"])
         cls = r["class"]
         if use_color:
@@ -206,7 +211,7 @@ def format_table(data: Dict[str, Any], use_color: bool = False) -> str:
         else:
             cls_disp = f"{cls:<7}"
         lines.append(
-            f"{r['pid']:>7}  {r['uid']:>6}  {comm_disp:<16}  {r['linux_nice']:>5}  "
+            f"{pid_disp:>7}  {r['uid']:>6}  {comm_disp:<16}  {r['linux_nice']:>5}  "
             f"{r['gpu_nice']:>5}  {r['override']:<8}  {cls_disp}  {r['interleave']:<9}  "
             f"{r['timeslice_us']:>8}  {tsg_str:<9}  {r['preempt']:<9}  {desk_str}"
         )
@@ -407,7 +412,9 @@ def run(
             tracked_pids = {
                 r["pid"]
                 for r in proc_data.get("rows", [])
-                if (r.get("tsgs_gr", 0) + r.get("tsgs_ce", 0) + r.get("tsgs_other", 0)) > 0
+                if not r.get("retired")
+                and r.get("pid")
+                and (r.get("tsgs_gr", 0) + r.get("tsgs_ce", 0) + r.get("tsgs_other", 0)) > 0
             }
             for pgid in pgids:
                 members = pgid_resolver(pgid)

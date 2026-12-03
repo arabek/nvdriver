@@ -703,11 +703,17 @@ struct TsgEntry {
     needs_sync: bool,
     /// True if a demotion transition still requires `CMD_TSG_PREEMPT` (`0xa06c_0105`).
     preempt_needed: bool,
+    /// Desired scheduling policy that owns `preempt_needed`, kept separate from
+    /// `baseline_policy` so direct ioctl writes do not clear a pending preempt as a promotion.
+    preempt_owner_policy: Option<TsgSchedulePolicy>,
     /// True when a prior `CMD_TSG_PREEMPT` timed out or had an ambiguous transport error,
     /// meaning firmware may already have a nonblocking preempt in flight.
     preempt_ambiguous: bool,
     /// Remaining periodic poller ticks before retrying an ambiguous `CMD_TSG_PREEMPT`.
     preempt_backoff: u8,
+    /// True when a `FREE` RPC on this TSG or its ancestor had an unknown post-publication
+    /// outcome; scheduling writes are deferred until GSP-RM confirms the TSG is still live.
+    free_pending: bool,
     /// True when the backend supports per-channel `0x2080_1210` preemption mode controls.
     channel_preempt_supported: bool,
     /// True when runlist capacity forced an unweighted uniform interleave fallback on hardware.
@@ -731,8 +737,10 @@ impl TsgEntry {
             baseline_policy: None,
             needs_sync: false,
             preempt_needed: false,
+            preempt_owner_policy: None,
             preempt_ambiguous: false,
             preempt_backoff: 0,
+            free_pending: false,
             channel_preempt_supported: true,
             interleave_fallback: false,
         }
@@ -780,8 +788,10 @@ pub struct TsgSyncAction {
     pub prev_applied_policy: Option<TsgSchedulePolicy>,
     pub prev_policy: TsgSchedulePolicy,
     pub prev_preempt_needed: bool,
+    pub prev_preempt_owner_policy: Option<TsgSchedulePolicy>,
     pub prev_preempt_ambiguous: bool,
     pub prev_preempt_backoff: u8,
+    pub free_pending: bool,
     pub policy: TsgSchedulePolicy,
     pub sched_now: bool,
     pub preempt_now: bool,
@@ -804,6 +814,7 @@ pub struct PidSummary {
     pub is_desktop: bool,
     pub policy: TsgSchedulePolicy,
     pub interleave_fallback: bool,
+    pub ambiguous_pid: bool,
     pub gr_tsgs: u16,
     pub ce_tsgs: u16,
     pub other_tsgs: u16,
@@ -974,6 +985,21 @@ impl GpuNiceTable {
         }
     }
 
+    fn count_pid_instances(&self, pid: u32) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < MAX_TRACKED_PIDS {
+            if self.pids[i].pid == pid {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
     fn find_pid_instance_idx(&self, pid: u32, start_time: u64) -> Option<usize> {
         if pid == 0 {
             return None;
@@ -986,15 +1012,30 @@ impl GpuNiceTable {
                 }
                 i += 1;
             }
+            let mut j = 0usize;
+            while j < MAX_TRACKED_PIDS {
+                if self.pids[j].pid == pid && self.pids[j].start_time == 0 {
+                    return Some(j);
+                }
+                j += 1;
+            }
+            return None;
         }
+        // No-live-task path (`start_time == 0`): accept only when `pid` uniquely
+        // identifies one retained instance; reject ambiguous matches across multiple
+        // retired instances of the same PID.
+        let mut matched = None;
         let mut i = 0usize;
         while i < MAX_TRACKED_PIDS {
-            if self.pids[i].pid == pid && self.pids[i].same_instance(start_time) {
-                return Some(i);
+            if self.pids[i].pid == pid {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(i);
             }
             i += 1;
         }
-        None
+        matched
     }
 
     fn clear_pid_slot(&mut self, idx: usize) {
@@ -1080,6 +1121,9 @@ impl GpuNiceTable {
         for_active_gpu: bool,
     ) -> Option<usize> {
         if pid == 0 {
+            return None;
+        }
+        if start_time == 0 && self.count_pid_instances(pid) > 1 {
             return None;
         }
         self.retire_if_stale_pid(pid, start_time);
@@ -1274,8 +1318,10 @@ impl GpuNiceTable {
         tsg_slot.applied_policy = None;
         tsg_slot.baseline_policy = None;
         tsg_slot.preempt_needed = false;
+        tsg_slot.preempt_owner_policy = None;
         tsg_slot.preempt_ambiguous = false;
         tsg_slot.preempt_backoff = 0;
+        tsg_slot.free_pending = false;
         tsg_slot.channel_preempt_supported = true;
         tsg_slot.interleave_fallback = false;
         self.recompute_pid_tsg_counts();
@@ -2331,6 +2377,9 @@ impl GpuNiceTable {
                 idx
             }
             None => {
+                if start_time == 0 && self.count_pid_instances(pid) > 1 {
+                    return Err(-3); // -ESRCH: ambiguous retired PID instances
+                }
                 if ov.is_none() && admin_desktop != Some(true) {
                     return Ok(0);
                 }
@@ -2424,7 +2473,7 @@ impl GpuNiceTable {
         let sched_pending = self.tsgs[t].applied_policy != Some(new_pol);
         let chan_pending = self.tsg_has_pending_channel_preempt(t, new_pol);
         let preempt_pending = self.tsgs[t].preempt_needed && self.tsgs[t].preempt_backoff == 0;
-        let dirty = sched_pending || preempt_pending || chan_pending;
+        let dirty = sched_pending || preempt_pending || chan_pending || self.tsgs[t].free_pending;
         self.tsgs[t].needs_sync = dirty;
         dirty
     }
@@ -2488,39 +2537,58 @@ impl GpuNiceTable {
             .or(prev_applied_policy)
             .unwrap_or_else(TsgSchedulePolicy::default_normal);
         let prev_preempt_needed = self.tsgs[t].preempt_needed;
+        let prev_preempt_owner_policy = self.tsgs[t].preempt_owner_policy;
         let prev_preempt_ambiguous = self.tsgs[t].preempt_ambiguous;
         let prev_preempt_backoff = self.tsgs[t].preempt_backoff;
+        let free_pending = self.tsgs[t].free_pending;
         let preempt_backoff_active = prev_preempt_backoff > 0;
         let policy = self.compute_tsg_policy(&self.pids[pidx], &self.tsgs[t]);
         let sched_now = match prev_applied_policy {
             Some(prev) => !same_hw_scheduling(prev, policy),
             None => true,
         };
-        let want_preempt = if sched_now {
-            transition_needs_preempt(prev_policy, policy)
-                || (same_hw_scheduling(prev_policy, policy) && prev_preempt_needed)
+        let new_demotion = sched_now && transition_needs_preempt(prev_policy, policy);
+        let pending_still_applies = prev_preempt_needed
+            && prev_preempt_owner_policy.is_none_or(|owner| {
+                same_hw_scheduling(owner, policy) || transition_needs_preempt(owner, policy)
+            });
+        let want_preempt = new_demotion || pending_still_applies;
+        let next_preempt_owner = if !want_preempt {
+            None
+        } else if new_demotion {
+            Some(policy)
+        } else if let Some(owner) = prev_preempt_owner_policy {
+            if transition_needs_preempt(owner, policy) {
+                Some(policy)
+            } else {
+                Some(owner)
+            }
         } else {
-            prev_preempt_needed
+            Some(policy)
         };
         let preempt_now = want_preempt && !preempt_backoff_active;
         let preempt_wait = preempt_now && prev_preempt_ambiguous;
         let channel_preempt_now = self.tsg_has_pending_channel_preempt(t, policy);
         let policy_changed = prev_applied_policy != Some(policy);
-        if !sched_now && !preempt_now && !channel_preempt_now {
+        if !free_pending && !sched_now && !preempt_now && !channel_preempt_now {
             if policy_changed {
                 self.tsgs[t].applied_policy = Some(policy);
                 self.tsgs[t].baseline_policy = Some(policy);
             }
             self.tsgs[t].needs_sync = false;
-            if !want_preempt {
-                self.tsgs[t].preempt_needed = false;
-            }
+            self.tsgs[t].preempt_needed = want_preempt;
+            self.tsgs[t].preempt_owner_policy = next_preempt_owner;
             return None;
         }
         self.tsgs[t].needs_sync = false;
         self.tsgs[t].applied_policy = Some(policy);
         self.tsgs[t].baseline_policy = Some(policy);
         self.tsgs[t].preempt_needed = want_preempt && preempt_backoff_active;
+        self.tsgs[t].preempt_owner_policy = if want_preempt {
+            next_preempt_owner
+        } else {
+            None
+        };
         Some(TsgSyncAction {
             gpu_id: self.tsgs[t].gpu_id,
             client: self.tsgs[t].client,
@@ -2530,8 +2598,10 @@ impl GpuNiceTable {
             prev_applied_policy,
             prev_policy,
             prev_preempt_needed,
+            prev_preempt_owner_policy,
             prev_preempt_ambiguous,
             prev_preempt_backoff,
+            free_pending,
             policy,
             sched_now,
             preempt_now,
@@ -2690,27 +2760,37 @@ impl GpuNiceTable {
                             match preempt_outcome {
                                 PreemptSyncOutcome::Applied => {
                                     self.tsgs[t].preempt_needed = false;
+                                    self.tsgs[t].preempt_owner_policy = None;
                                     self.tsgs[t].preempt_ambiguous = false;
                                     self.tsgs[t].preempt_backoff = 0;
                                 }
                                 PreemptSyncOutcome::Rejected => {
                                     self.tsgs[t].preempt_needed = true;
+                                    if self.tsgs[t].preempt_owner_policy.is_none() {
+                                        self.tsgs[t].preempt_owner_policy = Some(action.policy);
+                                    }
                                     self.tsgs[t].preempt_ambiguous = action.prev_preempt_ambiguous;
                                     self.tsgs[t].preempt_backoff = 0;
                                     self.tsgs[t].needs_sync = true;
                                 }
                                 PreemptSyncOutcome::AmbiguousTimeout => {
                                     self.tsgs[t].preempt_needed = true;
+                                    if self.tsgs[t].preempt_owner_policy.is_none() {
+                                        self.tsgs[t].preempt_owner_policy = Some(action.policy);
+                                    }
                                     self.tsgs[t].preempt_ambiguous = true;
                                     self.tsgs[t].preempt_backoff = PREEMPT_AMBIGUOUS_BACKOFF;
                                 }
                             }
+                        } else if !self.tsgs[t].preempt_needed {
+                            self.tsgs[t].preempt_owner_policy = None;
                         }
                     }
                     SchedSyncOutcome::UnchangedFailed => {
                         self.tsgs[t].applied_policy = action.prev_applied_policy;
                         self.tsgs[t].baseline_policy = Some(action.prev_policy);
                         self.tsgs[t].preempt_needed = action.prev_preempt_needed;
+                        self.tsgs[t].preempt_owner_policy = action.prev_preempt_owner_policy;
                         self.tsgs[t].preempt_ambiguous = action.prev_preempt_ambiguous;
                         self.tsgs[t].preempt_backoff = action.prev_preempt_backoff;
                         self.tsgs[t].needs_sync = true;
@@ -2721,12 +2801,13 @@ impl GpuNiceTable {
                             Some(max_hw_scheduling(action.prev_policy, action.policy));
                         self.tsgs[t].interleave_fallback = false;
                         self.tsgs[t].preempt_needed = action.prev_preempt_needed;
+                        self.tsgs[t].preempt_owner_policy = action.prev_preempt_owner_policy;
                         self.tsgs[t].preempt_ambiguous = action.prev_preempt_ambiguous;
                         self.tsgs[t].preempt_backoff = action.prev_preempt_backoff;
                         self.tsgs[t].needs_sync = true;
                     }
                 }
-                if !channels_ok {
+                if !channels_ok || self.tsgs[t].free_pending {
                     self.tsgs[t].needs_sync = true;
                 }
                 return;
@@ -2794,6 +2875,85 @@ impl GpuNiceTable {
             if self.tsgs[t].active && self.tsgs[t].client == client && self.tsgs[t].handle == handle
             {
                 self.tsgs[t].needs_sync = true;
+                return;
+            }
+            t += 1;
+        }
+    }
+
+    /// Records an ambiguous post-publication `PartialUnknown` write at allocation time: leaves
+    /// `applied_policy` unconfirmed (`None`), retains a conservative `baseline_policy` including
+    /// `attempted` so a subsequent demotion/promotion still triggers preemption if needed, and
+    /// marks the TSG dirty for retry.
+    pub fn mark_tsg_partial_unknown(
+        &mut self,
+        client: u32,
+        handle: u32,
+        attempted: TsgSchedulePolicy,
+    ) {
+        let mut t = 0usize;
+        while t < MAX_TRACKED_TSGS {
+            if self.tsgs[t].active && self.tsgs[t].client == client && self.tsgs[t].handle == handle
+            {
+                let base = self.tsgs[t]
+                    .baseline_policy
+                    .or(self.tsgs[t].applied_policy)
+                    .unwrap_or_else(TsgSchedulePolicy::default_normal);
+                self.tsgs[t].baseline_policy = Some(max_hw_scheduling(base, attempted));
+                self.tsgs[t].applied_policy = None;
+                self.tsgs[t].interleave_fallback = false;
+                self.tsgs[t].needs_sync = true;
+                return;
+            }
+            t += 1;
+        }
+    }
+
+    /// Defers scheduling controls on `(client, object_handle)` after a published `FREE` RPC
+    /// returned an unknown/timed-out outcome until liveness is confirmed.
+    pub fn mark_object_free_pending(&mut self, client: u32, object_handle: u32) {
+        if client == 0 || object_handle == 0 {
+            return;
+        }
+        let mut t = 0usize;
+        while t < MAX_TRACKED_TSGS {
+            if self.tsgs[t].active
+                && self.tsgs[t].client == client
+                && self.tsgs[t].handle == object_handle
+            {
+                self.tsgs[t].free_pending = true;
+                self.tsgs[t].needs_sync = true;
+                return;
+            }
+            t += 1;
+        }
+    }
+
+    /// Defers scheduling controls on all TSGs of `client` after a published root-client `FREE`
+    /// timed out until liveness is confirmed.
+    pub fn mark_client_free_pending(&mut self, client: u32) {
+        if client == 0 {
+            return;
+        }
+        let mut t = 0usize;
+        while t < MAX_TRACKED_TSGS {
+            if self.tsgs[t].active && self.tsgs[t].client == client {
+                self.tsgs[t].free_pending = true;
+                self.tsgs[t].needs_sync = true;
+            }
+            t += 1;
+        }
+    }
+
+    /// Clears `free_pending` on `(client, tsg_handle)` after firmware confirms it is still live.
+    pub fn clear_tsg_free_pending(&mut self, client: u32, tsg_handle: u32) {
+        let mut t = 0usize;
+        while t < MAX_TRACKED_TSGS {
+            if self.tsgs[t].active
+                && self.tsgs[t].client == client
+                && self.tsgs[t].handle == tsg_handle
+            {
+                self.tsgs[t].free_pending = false;
                 return;
             }
             t += 1;
@@ -2979,6 +3139,7 @@ impl GpuNiceTable {
                         is_desktop: pe.is_desktop(),
                         policy,
                         interleave_fallback,
+                        ambiguous_pid: self.count_pid_instances(pe.pid) > 1,
                         gr_tsgs,
                         ce_tsgs,
                         other_tsgs,
@@ -5680,5 +5841,173 @@ mod tests {
         assert_eq!(tbl2.update_linux_nice(7302, 731, 19, None), 1);
         let d3 = tbl2.pop_next_sync().unwrap();
         assert!(d3.sched_now && d3.preempt_now && d3.preempt_wait);
+    }
+
+    #[test]
+    fn rejects_ambiguous_retired_pid_lookup_while_preserving_exact_start_time() {
+        let mut tbl = GpuNiceTable::new();
+        let _ = tbl
+            .register_tsg(
+                1234,
+                100,
+                1000,
+                b"old_a",
+                false,
+                0,
+                1,
+                0xc1d0_0010,
+                0x10,
+                0,
+                1,
+            )
+            .unwrap();
+        let _ = tbl
+            .register_tsg(
+                1234,
+                200,
+                1000,
+                b"old_b",
+                false,
+                19,
+                1,
+                0xc1d0_0020,
+                0x10,
+                0,
+                1,
+            )
+            .unwrap();
+
+        // Both instances retired (no live task -> start_time == 0): must reject ambiguous query/write.
+        assert_eq!(tbl.query_pid_access(1234, 0), None);
+        assert_eq!(
+            tbl.set_override_with_sample(
+                1234,
+                0,
+                1000,
+                None,
+                None,
+                0,
+                Some(GpuNice::clamp(10)),
+                None
+            ),
+            Err(-3)
+        );
+        // Both summaries are flagged as ambiguous_pid.
+        let s0 = tbl.pid_summary(0).unwrap();
+        let s1 = tbl.pid_summary(1).unwrap();
+        assert!(s0.ambiguous_pid);
+        assert!(s1.ambiguous_pid);
+
+        // Exact start_time matching still resolves the exact live/retired instance.
+        assert_eq!(tbl.query_pid_access(1234, 200), Some((1000, 19, 19, false)));
+        assert_eq!(
+            tbl.set_override_with_sample(
+                1234,
+                200,
+                1000,
+                None,
+                None,
+                19,
+                Some(GpuNice::clamp(5)),
+                None
+            ),
+            Ok(1)
+        );
+        assert_eq!(tbl.query_pid_access(1234, 100), Some((1000, 0, 0, false)));
+
+        // Once only one retained instance remains for that PID, start_time == 0 uniquely resolves it.
+        tbl.remove_client(0xc1d0_0010);
+        assert_eq!(tbl.query_pid_access(1234, 0), Some((1000, 5, 19, true)));
+        assert!(!tbl.pid_summary(0).unwrap().ambiguous_pid);
+    }
+
+    #[test]
+    fn direct_write_preserves_pending_preempt_until_desired_promotion_succeeds() {
+        let mut tbl = GpuNiceTable::new();
+        let init = tbl
+            .register_tsg(
+                9001,
+                900,
+                1000,
+                b"render",
+                false,
+                0,
+                1,
+                0xc1d0_0090,
+                0x10,
+                0,
+                1,
+            )
+            .unwrap();
+        tbl.confirm_tsg_applied(0xc1d0_0090, 0x10, init);
+
+        // Demote to nice +15 -> LOW / 352 us; scheduling succeeds, preempt is rejected.
+        assert_eq!(tbl.update_linux_nice(9001, 900, 15, None), 1);
+        let demote = tbl.pop_next_sync().unwrap();
+        assert!(demote.sched_now && demote.preempt_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
+        assert_eq!(demote.policy.timeslice_us, 352);
+        tbl.finish_tsg_sync_outcome(&demote, SchedSyncOutcome::Applied, false, true);
+
+        // Direct timeslice write sets 256 us (changes baseline/applied, NOT desired LOW/352 us).
+        tbl.reconcile_direct_timeslice_write(0xc1d0_0090, 0x10, 256);
+
+        // Next pop restores LOW/352 us and MUST retain preempt_now because 352 us's preempt never ran!
+        let restore = tbl.pop_next_sync().unwrap();
+        assert!(restore.sched_now);
+        assert_eq!(restore.policy.timeslice_us, 352);
+        assert!(restore.preempt_now);
+        tbl.finish_tsg_sync_outcome(&restore, SchedSyncOutcome::Applied, false, true);
+
+        // Unsuccessful promotion to MED/1024 must preserve the pending preempt.
+        assert_eq!(tbl.update_linux_nice(9001, 900, 0, None), 1);
+        let promote_fail = tbl.pop_next_sync().unwrap();
+        assert!(promote_fail.sched_now && !promote_fail.preempt_now);
+        tbl.finish_tsg_sync_outcome(
+            &promote_fail,
+            SchedSyncOutcome::UnchangedFailed,
+            false,
+            true,
+        );
+
+        // Successful promotion to MED/1024 cancels the superseded LOW/352 pending preempt.
+        let promote_ok = tbl.pop_next_sync().unwrap();
+        assert!(promote_ok.sched_now && !promote_ok.preempt_now);
+        tbl.finish_tsg_sync_outcome(&promote_ok, SchedSyncOutcome::Applied, true, true);
+        assert!(tbl.pop_next_sync().is_none());
+    }
+
+    #[test]
+    fn initial_partial_unknown_retains_attempted_baseline_for_subsequent_demotion_preempt() {
+        let mut tbl = GpuNiceTable::new();
+        let desk = tbl
+            .register_tsg(
+                9002,
+                902,
+                1000,
+                b"job",
+                false,
+                -5,
+                1,
+                0xc1d0_0091,
+                0x10,
+                0,
+                1,
+            )
+            .unwrap();
+        assert_eq!(desk.interleave, InterleaveLevel::High);
+        assert_eq!(desk.timeslice_us, 4000);
+
+        // Allocation-time sync hit PartialUnknown (e.g., HIGH interleave succeeded, 4000us timed out).
+        tbl.mark_tsg_partial_unknown(0xc1d0_0091, 0x10, desk);
+
+        // Process returns to nice 0 (MED/1024) before next drain: must still emit preempt_now
+        // because HIGH may already be active on hardware!
+        assert_eq!(tbl.update_linux_nice(9002, 902, 0, None), 1);
+        let sync = tbl.pop_next_sync().unwrap();
+        assert!(sync.sched_now);
+        assert_eq!(sync.policy.interleave, InterleaveLevel::Medium);
+        assert_eq!(sync.policy.timeslice_us, 1024);
+        assert!(sync.preempt_now);
     }
 }
