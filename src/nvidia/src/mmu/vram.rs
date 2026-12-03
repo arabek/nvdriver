@@ -185,6 +185,25 @@ pub const fn clamp_client_heap_last(
     })
 }
 
+/// Computes the effective `vram_limit_bytes` cap for `NV2080_CTRL_CMD_FB_GET_INFO_V2`
+/// `RAM_SIZE` patching on GSP-RM GPUs: returns `0` when no limit is configured (`limit_mb == 0`),
+/// and otherwise bounds `limit_mb << 20` by the physical client heap size
+/// (`natural_last + 1 - heap_base`) so an oversized limit never inflates `RAM_SIZE` past
+/// installed VRAM.
+#[inline]
+pub const fn effective_vram_limit_bytes(heap_base: u64, natural_last: u64, limit_mb: u32) -> u64 {
+    if limit_mb == 0 || natural_last < heap_base {
+        return 0;
+    }
+    let physical_client = natural_last.saturating_sub(heap_base).saturating_add(1);
+    let configured = (limit_mb as u64) << 20;
+    if configured < physical_client {
+        configured
+    } else {
+        physical_client
+    }
+}
+
 /// Computes `(vram_cursor, vram_floor, video_last)` for a GV100-class VRAM ceiling:
 /// - `vram_usable == 0` (unprobed fallback): assumes 32 GiB (`0x8_0000_0000`).
 /// - `vram_usable >= 1 GiB`: reserves top 48 MiB (`0x0300_0000`) for placement/PMU/WPR,

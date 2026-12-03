@@ -3760,6 +3760,28 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
         u32::from_le_bytes(gsp_fb[32..36].try_into().unwrap()),
         (gsp_free >> 10) as u32
     );
+
+    // 7. Oversized vram_limit_mb (40960 MiB) on a 12 GiB GPU with a zero firmware RAM_SIZE
+    //    must bound vram_limit_bytes by physical client VRAM and never inflate RAM_SIZE past 12 GiB.
+    let heap_base_12g = 2u64 << 20;
+    let natural_last_12g = (12u64 << 30) - (512u64 << 20) - 1;
+    let phys_client_12g = natural_last_12g - heap_base_12g + 1;
+    let bounded_limit =
+        crate::mmu::vram::effective_vram_limit_bytes(heap_base_12g, natural_last_12g, 40_960);
+    assert_eq!(bounded_limit, phys_client_12g);
+    let mut gsp_zero_ram = [0u8; 4 + 8];
+    gsp_zero_ram[0..4].copy_from_slice(&1u32.to_le_bytes());
+    gsp_zero_ram[4..8].copy_from_slice(&0x08u32.to_le_bytes()); // RAM_SIZE = 0 from FW
+    patch_fb_info_v2_gsp_reply(
+        &mut gsp_zero_ram,
+        bounded_limit,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+    );
+    let reported_kib = u32::from_le_bytes(gsp_zero_ram[8..12].try_into().unwrap());
+    assert_eq!(reported_kib, (phys_client_12g >> 10) as u32);
+    assert!(u64::from(reported_kib) << 10 <= 12u64 << 30);
 }
 
 #[test]
