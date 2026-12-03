@@ -610,7 +610,10 @@ mod tests {
         assert_eq!(idle_gpc_ndiv_for_khz(0), IDLE_PSTATE_DEFAULT_NDIV);
         assert_eq!(idle_gpc_ndiv_for_khz(100_000), IDLE_PSTATE_MIN_NDIV);
         assert_eq!(idle_gpc_ndiv_for_khz(405_000), IDLE_PSTATE_MIN_NDIV);
-        assert_eq!(IDLE_PSTATE_MIN_NDIV, crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV);
+        assert_eq!(
+            IDLE_PSTATE_MIN_NDIV,
+            crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
+        );
         assert_eq!(idle_gpc_ndiv_for_khz(555_000), 74);
         assert_eq!(idle_gpc_ndiv_for_khz(900_000), 120);
         assert_eq!(idle_gpc_ndiv_for_khz(3_000_000), IDLE_PSTATE_MAX_NDIV);
@@ -684,7 +687,10 @@ mod tests {
         );
         assert_eq!(
             applied.as_slice(),
-            &[(IdlePstateMode::LowPower, 74), (IdlePstateMode::LowPower, 100)]
+            &[
+                (IdlePstateMode::LowPower, 74),
+                (IdlePstateMode::LowPower, 100)
+            ]
         );
     }
 }

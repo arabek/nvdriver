@@ -531,6 +531,7 @@ pub(crate) unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
 }
 
 /// Returns the `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` code for `minor` (0 if unknown).
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_arch_of_minor(minor: u8) -> u32 {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
