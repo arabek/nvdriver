@@ -52,7 +52,7 @@ static mut NVOS61_VBLANK_CBS: [Nvos61VblankCb; MAX_NVOS61_VBLANK_CBS] = [Nvos61V
     p_parm2: 0,
 }; MAX_NVOS61_VBLANK_CBS];
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
-static mut VERSION_CSTR_BUF: [u8; 64] = *b"580.178.04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
 
 /// Configures the live `DisplayEngineState` when a GPU's `NV_FUSE_STATUS_OPT_DISPLAY`
 /// (`0x21c04`, REA `_nv030372rm`) reports display hardware is NOT fused off (`bit 0 == 0`).
@@ -994,8 +994,27 @@ pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbac
     }
 }
 
-/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the active
-/// `driver_version=` module parameter (default `"580.178.04"`).
+unsafe fn publish_modeset_version_cstr(ver: &[u8]) -> usize {
+    unsafe {
+        let len = ver.len().min(63);
+        let dst = ptr::addr_of_mut!(MODESET_VERSION_CSTR).cast::<u8>();
+        let mut i = 0usize;
+        while i < len {
+            ptr::write_volatile(dst.add(i), ver[i]);
+            i += 1;
+        }
+        ptr::write_volatile(dst.add(len), 0);
+        dst as usize
+    }
+}
+
+/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the exact
+/// in-kernel callback ABI implemented by this table (`NV_MODESET_VERSION_STRING`).
+///
+/// Permissive userspace RMAPI negotiation (`strict_version_check=0`) intentionally does NOT
+/// relax this kernel-to-kernel callback handshake: newer `nvidia-modeset.ko` releases (e.g.
+/// 610+/620+) declare incompatible `open_gpu`/`close_gpu` signatures (`reset_aware` arg) that
+/// this 580-ABI table does not implement.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -> u32 {
     unsafe {
@@ -1006,36 +1025,35 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         if ver_ptr.is_null() {
             return NvStatus(0x1f).0;
         }
-        let _guard = LockGuard::acquire();
-        let mut ver_buf = [0u8; 64];
-        let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
-        let expected = if ver_len > 0 {
-            &ver_buf[..ver_len]
-        } else {
-            NV_MODESET_VERSION_STRING.as_bytes()
-        };
-        let dst = &mut *ptr::addr_of_mut!(VERSION_CSTR_BUF);
-        let copy_len = expected.len().min(63);
-        let mut k = 0;
-        while k < copy_len {
-            ptr::write_volatile(&mut dst[k], expected[k]);
-            k += 1;
-        }
-        ptr::write_volatile(&mut dst[copy_len], 0);
-
-        let mut i = 0;
-        while i < copy_len {
-            if *ver_ptr.add(i) != dst[i] {
-                (*rm_ops).version_string = dst.as_ptr() as usize;
-                return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
+        let mut caller = [0u8; 64];
+        let mut caller_len = 0usize;
+        let mut found_nul = false;
+        while caller_len < caller.len() {
+            let b = *ver_ptr.add(caller_len);
+            caller[caller_len] = b;
+            if b == 0 {
+                found_nul = true;
+                break;
             }
-            i += 1;
+            caller_len += 1;
         }
-        if *ver_ptr.add(copy_len) != 0 {
-            (*rm_ops).version_string = dst.as_ptr() as usize;
-            return NvStatus(0xffff).0;
+        let _guard = LockGuard::acquire();
+        let expected = NV_MODESET_VERSION_STRING.as_bytes();
+        let mut matched = found_nul && caller_len == expected.len();
+        if matched {
+            let mut i = 0usize;
+            while i < caller_len {
+                if core::hint::black_box(caller[i]) != expected[i] {
+                    matched = false;
+                    break;
+                }
+                i += 1;
+            }
         }
-        (*rm_ops).version_string = dst.as_ptr() as usize;
+        (*rm_ops).version_string = publish_modeset_version_cstr(expected);
+        if !matched {
+            return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
+        }
         (*rm_ops).system_info = NvModesetSystemInfo {
             allow_write_combining: 1,
         };
