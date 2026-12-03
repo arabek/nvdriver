@@ -60,8 +60,8 @@ python3 tools/vm/run_guest.py --iommu
 python3 tests/vm/test_result_gate.py
 ```
 
-> [!NOTE]
-> `sh tools/validate_all.sh` runs the steps above **plus** a final host-kernel `live` step (`sudo -n python3 tools/run_live_control.py`, which loads `nvidia_rs.ko` with an empty `pci_target` to test `/dev/nvidia-rsctl`). Do **not** run `sh tools/validate_all.sh` if you want strictly offline validation without loading a kernel module on the host.
+> [!IMPORTANT]
+> Before any hardware run (Step 2 or Step 3), run the full 31/31 validation gate on a quiet tree (`sh tools/validate_all.sh`, which runs all offline checks, component suites, software QEMU EDU guests, and the empty-`pci_target` live control check via `sudo -n python3 tools/run_live_control.py`). Use the strictly offline commands above only while iterating locally before you are ready to run the full gate.
 
 Key kernel-module hygiene invariants enforced automatically by `tools/check_kernel_module.py`:
 - **0** unsupported GOT relocations (`R_X86_64_GOTPCREL`)
@@ -95,7 +95,8 @@ python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:b3:00.0 \
   --cmd 'timeout 15 nvidia-smi -q | head -n 60'
 
-# Example: Turing / Ampere / Ada / Blackwell card in an isolated single-device IOMMU group
+# Example: Turing card in an isolated single-device IOMMU group (sm_70 cubin is valid on Volta/Turing;
+# for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
 python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
   --modparams 'gsp_abi=580' \
@@ -122,38 +123,63 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 | `bringup=9` | Full LS PMU / SEC2 / FECS / GPCCS + golden GR context + reverse-order unload. |
 | `runtime_engines=1` | Full bring-up + persistent runtime engines for `nvidia-smi` / CUDA / UVM. |
 
-Example manual bare-metal staged bring-up on a single GPU (`0000:01:00.0`):
+### Stage 3a — Staged Bring-Up (`bringup=0..9`, one stage at a time)
+
+If the GPU was previously bound to `vfio-pci` (for example after running Step 2), release `vfio-pci` and clear its `driver_override` first so `nvidia_rs` can claim the device:
+
 ```bash
-# 1. Start with the software-only gate (zero hardware register writes),
-#    then step bringup=1..9 one stage at a time, unloading between stages:
+BDF=0000:01:00.0
+if [ -e "/sys/bus/pci/drivers/vfio-pci/$BDF" ]; then
+  echo "$BDF" | sudo tee /sys/bus/pci/drivers/vfio-pci/unbind >/dev/null
+fi
+echo "" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
+```
+
+Then run each stage one at a time, starting at `bringup=0` (software-only gate, zero hardware register writes) and advancing through `bringup=9`. **Stop immediately and report the failure if the `timeout 15` open fails or times out — do not advance stages or load `runtime_engines=1`.**
+
+```bash
+set -eu
+BDF=0000:01:00.0
+STAGE=0  # advance 0 -> 1 -> ... -> 9 only after each stage succeeds cleanly
+
 sudo insmod kernel-open/nvidia_rs.ko \
-  pci_target=0000:01:00.0 \
+  "pci_target=$BDF" \
   driver_version=580.178.04 \
-  bringup=0 runtime_engines=0
+  "bringup=$STAGE" runtime_engines=0
 
 # Trigger nv_rs_gpu_first_open() with a short timeout (with runtime_engines=0,
-# insmod only registers the GPU; stages execute on first open of the device node)
-sudo timeout 15 python3 -c 'import os; fd = os.open("/dev/nvidia-rs-0000:01:00.0", os.O_RDWR); os.close(fd)'
+# insmod only registers the GPU; stages execute on first open of the device node).
+# On non-zero exit or timeout, inspect dmesg and STOP (do not proceed to Stage 3b).
+if ! sudo timeout 15 python3 -c "import os; fd = os.open('/dev/nvidia-rs-$BDF', os.O_RDWR); os.close(fd)"; then
+  echo "STOP: bringup=$STAGE first-open failed or timed out; inspect dmesg and report." >&2
+  dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
+  exit 1
+fi
 
-# Inspect bring-up notes after each stage
 dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
 
 # Clean unload before advancing to the next stage
-sudo sh -c 'echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind'
+echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
+```
 
-# 2. Once staged bringup=1..9 succeeds, load persistent runtime engines:
+### Stage 3b — Persistent Runtime Engines (Only After `bringup=0..9` All Succeed)
+
+```bash
+set -eu
+BDF=0000:01:00.0
+
 sudo insmod kernel-open/nvidia_rs.ko \
-  pci_target=0000:01:00.0 \
+  "pci_target=$BDF" \
   driver_version=580.178.04 \
   runtime_engines=1
 
-# Test NVML and CUDA with short timeouts
+# Test NVML and CUDA with short timeouts (treat any timeout as a stop signal)
 timeout 15 nvidia-smi
 timeout 15 python3 -c 'import ctypes; cu=ctypes.CDLL("libcuda.so.1"); print("cuInit:", cu.cuInit(0))'
 
 # Clean unload
-sudo sh -c 'echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind'
+echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
 
