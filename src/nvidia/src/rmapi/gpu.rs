@@ -5017,6 +5017,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 Some(Backing::Virtual { .. }) => return status::INVALID_ARGUMENT,
                 None => return status::INVALID_STATE,
             },
+            Kind::Channel => {
+                let Some((gpu, _, aperture)) = self.classes.channels.channel_userd(client, handle)
+                else {
+                    return status::INVALID_STATE;
+                };
+                if aperture != Aperture::Video
+                    || !self
+                        .gpus
+                        .facts(gpu)
+                        .is_some_and(|facts| facts.arch()[0] == 0x130)
+                {
+                    return status::NOT_SUPPORTED;
+                }
+                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
+                memory::ADDR_SPACE_FBMEM
+            }
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
             _ => return status::NOT_SUPPORTED,
@@ -5691,6 +5707,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
+                if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
+                    let os = &mut *self.os;
+                    self.classes
+                        .memory
+                        .drop_mappings(object.client, object.handle, |mapping| {
+                            os.unmap_pascal_userd(mapping.userd_cookie);
+                        });
+                }
                 self.classes.channels.channel_free_with_memory(
                     &mut *self.engine,
                     &mut self.classes.memory,
@@ -5702,7 +5726,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video || channel.userd_memory == 0 {
+                    if channel.userd_aperture != Aperture::Video
+                        || (!channel.internal_userd && channel.userd_memory == 0)
+                    {
                         channel::release_userd_orphan(
                             &self.classes.channels,
                             &mut self.classes.memory,
