@@ -326,6 +326,17 @@ fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
         .map(|index| &METHODS[index])
 }
 
+/// The client's root object (`handle == client`), which has parent 0.
+const fn root_object(client: u32) -> ObjectRef {
+    ObjectRef {
+        client,
+        handle: client,
+        parent: 0,
+        class: ROOT_CLASS,
+        internal_class: CLIENT_CLASS_ID,
+    }
+}
+
 /// The object's class first, then its ancestors, as `resControlLookup` walks them.
 fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
     if let Some(method) = find_method(class, cmd) {
@@ -397,13 +408,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;
         if handle == client {
-            return Some(ObjectRef {
-                client,
-                handle,
-                parent: 0,
-                class: ROOT_CLASS,
-                internal_class: CLIENT_CLASS_ID,
-            });
+            return Some(root_object(client));
         }
         self.resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
@@ -627,10 +632,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             entry.is_some_and(|resource| resource.client == client && resource.handle == handle)
         })
     }
-    fn invalidated(&self, client: u32, handle: u32) -> bool {
-        self.resource_slot(client, handle)
-            .and_then(|slot| self.resources[slot])
-            .is_some_and(|resource| resource.invalidated)
+    /// The control target: [`Self::object`] plus the resource's `invalidated` flag, read
+    /// from one resource-slab scan (the control path used to scan twice for the same
+    /// `(client, handle)`). Fails with `OBJECT_NOT_FOUND`, then `RESOURCE_LOST`.
+    fn control_target(&self, client: u32, handle: u32) -> Result<ObjectRef, NvStatus> {
+        if self.client_slot(client).is_none() {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        let resource = self
+            .resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot]);
+        let object = if handle == client {
+            root_object(client)
+        } else {
+            match resource {
+                Some(resource) => resource.object(),
+                None => return Err(status::OBJECT_NOT_FOUND),
+            }
+        };
+        if resource.is_some_and(|resource| resource.invalidated) {
+            return Err(status::RESOURCE_LOST);
+        }
+        Ok(object)
     }
     fn object_exists(&self, client: u32, handle: u32) -> bool {
         handle == client || self.resource_slot(client, handle).is_some()
@@ -1315,12 +1338,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 negotiated_version,
             );
         }
-        let Some(object) = self.object(request.client, request.object) else {
-            return status::OBJECT_NOT_FOUND;
+        let object = match self.control_target(request.client, request.object) {
+            Ok(object) => object,
+            Err(status) => return status,
         };
-        if self.invalidated(request.client, request.object) {
-            return status::RESOURCE_LOST;
-        }
         let synth;
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
             method
