@@ -190,26 +190,33 @@ pub const fn is_copy_engine_class(class_id: u16) -> bool {
     )
 }
 
+/// Canonical `(compute_class, three_d_class, channel_class, copy_engine_class)` tuple
+/// for any discrete `(ArchFamily, boot42_impl)` pair. Shared by `profile_for()` and
+/// `rmapi::providers::class_db::map_class_for_arch()` so architecture class tables stay in sync.
+pub const fn arch_classes(family: ArchFamily, boot42_impl: u32) -> (u16, u16, u16, u16) {
+    match (family, boot42_impl) {
+        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
+        (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
+        (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
+        (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
+        (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
+        (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
+        (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
+        (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
+        (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
+        (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
+        (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
+        (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
+        (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
+    }
+}
+
 /// Resolves the static HAL profile for any discrete `(boot42_arch, boot42_impl)` pair
 /// supported by NVIDIA 580.178.04.
 pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let family = ArchFamily::from_boot42_arch(boot42_arch)?;
     let (compute_class, three_d_class, channel_class, copy_engine_class) =
-        match (family, boot42_impl) {
-            (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
-            (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
-            (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
-            (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
-            (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
-            (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
-            (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
-            (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
-            (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
-            (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
-            (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
-            (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
-            (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
-        };
+        arch_classes(family, boot42_impl);
     let usermode_class = match family {
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
         ArchFamily::Volta => Some(0xc361),

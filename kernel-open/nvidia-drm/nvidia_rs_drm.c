@@ -227,6 +227,8 @@ static int nv_rs_drm_register_slot(struct nv_rs_drm_slot *slot, struct device *p
 static int __init nv_rs_drm_init(void)
 {
     struct pci_dev *pdev = NULL;
+    unsigned int found_gpus = 0;
+    int last_err = 0;
     int ret;
 
     if (modeset)
@@ -239,6 +241,7 @@ static int __init nv_rs_drm_init(void)
 
         if (!nv_rs_drm_is_nvidia_gpu(pdev))
             continue;
+        found_gpus++;
         if (nv_rs_drm_slot_count >= NV_RS_DRM_MAX_GPUS) {
             pci_dev_put(pdev);
             break;
@@ -248,6 +251,7 @@ static int __init nv_rs_drm_init(void)
         slot->gpu_id = nv_rs_drm_gpu_id_for_pci(pdev);
         ret = nv_rs_drm_register_slot(slot, &pdev->dev);
         if (ret) {
+            last_err = ret;
             dev_warn(&pdev->dev,
                      "nvidia_rs_drm: failed to register DRM render node for gpu_id=0x%x: %d\n",
                      slot->gpu_id, ret);
@@ -264,6 +268,9 @@ static int __init nv_rs_drm_init(void)
 
     if (nv_rs_drm_slot_count == 0) {
         struct nv_rs_drm_slot *slot = &nv_rs_drm_slots[0];
+
+        if (found_gpus > 0)
+            return last_err ? last_err : -ENODEV;
 
         slot->pdev = platform_device_register_simple("nvidia-rs-drm", -1, NULL, 0);
         if (IS_ERR(slot->pdev)) {

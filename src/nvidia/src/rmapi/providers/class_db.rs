@@ -87,76 +87,39 @@ impl Stage {
 }
 
 /// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
-/// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), or Blackwell
-/// (`0x1a0`/`0x1b0`) class ID, or returns `None` when the class does not exist on that
-/// architecture (e.g. `0xc361` Volta doorbell / `0xc369` fault buffer on Maxwell).
+/// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), Blackwell
+/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::arch_classes`
+/// table, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
+/// Volta doorbell / `0xc369` fault buffer on Maxwell).
 ///
 /// 3D graphics classes (`0xc397` -> `0xb097`/`0xb197`/`0xc097`/`0xc197`/`0xc597`/`0xc697`/`0xc797`/
-/// `0xc997`/`0xcb97`/`0xcd97`) are attached to GR (`0xd334df00`), not `ENGINE_KERNEL_DISPLAY`,
-/// so headless and mining cards (`display_present == false`) continue to expose 3D render classes
-/// for PRIME offload (#172).
+/// `0xc997`/`0xcb97`/`0xcd97`/`0xce97`/`0xcf97`) are attached to GR (`0xd334df00`), not
+/// `ENGINE_KERNEL_DISPLAY`, so headless and mining cards (`display_present == false`) continue to
+/// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
-    match arch[0] {
-        // Maxwell (GM10x / GM20x)
-        0x110 | 0x120 => match class {
-            0xc36f => Some(0xb06f), // MAXWELL_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(if arch[0] == 0x110 { 0xb0c0 } else { 0xb1c0 }), // MAXWELL_COMPUTE_A/B
-            0xc397 => Some(if arch[0] == 0x110 { 0xb097 } else { 0xb197 }), // MAXWELL_A/B
-            0xc3b5 => Some(0xb0b5), // MAXWELL_DMA_COPY_A
-            0xc361 | 0xc369 => None, // No Volta doorbell or replayable fault buffer on Maxwell
-            other => Some(other),
+    use crate::gpu::chip_arch::{arch_classes, ArchFamily};
+    if (arch[0] & 0xf) != 0 {
+        return Some(class);
+    }
+    let Some(family) = ArchFamily::from_boot42_arch(arch[0] >> 4) else {
+        return Some(class);
+    };
+    let (compute, three_d, gpfifo, copy) = arch_classes(family, arch[1]);
+    match class {
+        0xc36f => Some(gpfifo as u32),
+        0xc3c0 => Some(compute as u32),
+        0xc397 => Some(three_d as u32),
+        0xc3b5 => Some(copy as u32),
+        0xc361 => match family {
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+            _ => Some(class),
         },
-        // Pascal (GP100 / GP102..GP108, P106-100 / P104-100 / P102-100)
-        0x130 => match class {
-            0xc36f => Some(0xc06f), // PASCAL_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(if arch[1] == 0 { 0xc0c0 } else { 0xc1c0 }), // PASCAL_COMPUTE_A/B
-            0xc397 => Some(if arch[1] == 0 { 0xc097 } else { 0xc197 }), // PASCAL_A/B
-            0xc3b5 => Some(if arch[1] == 0 { 0xc0b5 } else { 0xc1b5 }), // PASCAL_DMA_COPY_A/B
-            0xc369 => Some(0xb069), // MAXWELL_FAULT_BUFFER_A
-            0xc361 => None,         // No Volta doorbell on Pascal (`_nv040435rm` returns 0x56)
-            other => Some(other),
+        0xc369 => match family {
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
+            ArchFamily::Pascal => Some(0xb069),
+            _ => Some(class),
         },
-        // Turing (TU10x / TU11x, CMP 30HX / 40HX / 50HX)
-        0x160 => match class {
-            0xc36f => Some(0xc46f), // TURING_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(0xc5c0), // TURING_COMPUTE_A
-            0xc397 => Some(0xc597), // TURING_A
-            0xc3b5 => Some(0xc5b5), // TURING_DMA_COPY_A
-            other => Some(other),
-        },
-        // Ampere (GA100 / GA10x, CMP 70HX / 90HX / 170HX)
-        0x170 => match class {
-            0xc36f => Some(0xc56f), // AMPERE_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(if arch[1] == 0 { 0xc6c0 } else { 0xc7c0 }), // AMPERE_COMPUTE_A/B
-            0xc397 => Some(if arch[1] == 0 { 0xc697 } else { 0xc797 }), // AMPERE_A/B
-            0xc3b5 => Some(0xc6b5), // AMPERE_DMA_COPY_A
-            other => Some(other),
-        },
-        // Hopper (GH100)
-        0x180 => match class {
-            0xc36f => Some(0xc86f), // HOPPER_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(0xcbc0), // HOPPER_COMPUTE_A
-            0xc397 => Some(0xcb97), // HOPPER_A
-            0xc3b5 => Some(0xc8b5), // HOPPER_DMA_COPY_A
-            other => Some(other),
-        },
-        // Ada Lovelace (AD10x)
-        0x190 => match class {
-            0xc36f => Some(0xc56f), // AMPERE_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(0xc9c0), // ADA_COMPUTE_A
-            0xc397 => Some(0xc997), // ADA_A
-            0xc3b5 => Some(0xc7b5), // AMPERE_DMA_COPY_B
-            other => Some(other),
-        },
-        // Blackwell (GB10x / GB20x)
-        0x1a0 | 0x1b0 => match class {
-            0xc36f => Some(0xc96f), // BLACKWELL_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(0xcdc0), // BLACKWELL_COMPUTE_A
-            0xc397 => Some(0xcd97), // BLACKWELL_A
-            0xc3b5 => Some(0xc9b5), // BLACKWELL_DMA_COPY_A
-            other => Some(other),
-        },
-        _ => Some(class),
+        other => Some(other),
     }
 }
 
@@ -284,5 +247,51 @@ mod tests {
                 "display-fused headless board should not expose NV04_DISPLAY_COMMON"
             );
         }
+    }
+
+    #[test]
+    fn map_class_for_arch_matches_chip_profile_across_all_splits() {
+        use crate::gpu::chip_arch::profile_for;
+        let cases = [
+            (0x11, 7), // GM107 (Maxwell1)
+            (0x12, 4), // GM204 (Maxwell2)
+            (0x13, 0), // GP100
+            (0x13, 2), // GP102
+            (0x14, 0), // GV100
+            (0x16, 2), // TU102
+            (0x17, 0), // GA100 (copy 0xc6b5)
+            (0x17, 2), // GA102 (copy 0xc7b5)
+            (0x18, 0), // GH100
+            (0x19, 2), // AD102
+            (0x1a, 0), // GB100 (Blackwell1)
+            (0x1b, 2), // GB202 (Blackwell2)
+            (0x1c, 0), // GR100 (Rubin)
+        ];
+        for (boot42_arch, boot42_impl) in cases {
+            let profile = profile_for(boot42_arch, boot42_impl).expect("profile");
+            let arch = [boot42_arch << 4, boot42_impl, 0xa1];
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3c0),
+                Some(u32::from(profile.compute_class))
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc397),
+                Some(u32::from(profile.three_d_class))
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc36f),
+                Some(u32::from(profile.channel_class))
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3b5),
+                Some(u32::from(profile.copy_engine_class))
+            );
+        }
+        // Explicitly assert GA100 vs GA10x copy class split and Blackwell1 vs Blackwell2 split.
+        assert_eq!(map_class_for_arch([0x170, 0, 0], 0xc3b5), Some(0xc6b5));
+        assert_eq!(map_class_for_arch([0x170, 2, 0], 0xc3b5), Some(0xc7b5));
+        assert_eq!(map_class_for_arch([0x1a0, 0, 0], 0xc3c0), Some(0xcdc0));
+        assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3c0), Some(0xcec0));
+        assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3b5), Some(0xcab5));
     }
 }
