@@ -137,11 +137,12 @@ class TestOracleCheckAndPtDecoderTools(unittest.TestCase):
             syms.write_text("")
 
             class FakeProc:
-                def __init__(self):
+                def __init__(self, second_wait_status: int):
                     self.stdout = io.StringIO("sample line\n")
                     self.waits = 0
                     self.killed = False
                     self.signaled = False
+                    self.second_wait_status = second_wait_status
 
                 def send_signal(self, _sig):
                     self.signaled = True
@@ -150,20 +151,21 @@ class TestOracleCheckAndPtDecoderTools(unittest.TestCase):
                     self.waits += 1
                     if self.waits == 1:
                         raise subprocess.TimeoutExpired(["perf"], timeout or 10)
-                    return -9
+                    return self.second_wait_status
 
                 def kill(self):
                     self.killed = True
 
-            for extra_args in ([], ["--max-lines", "1"]):
-                fake = FakeProc()
-                with mock.patch.object(mod.subprocess, "Popen", return_value=fake):
-                    with self.assertRaises(SystemExit) as ctx:
-                        mod.main(["--input", str(inp), "--kallsyms", str(syms), "--output", str(out), *extra_args])
-                self.assertEqual(ctx.exception.code, 1)
-                self.assertTrue(fake.killed)
-                report = json.loads(out.with_suffix(".json").read_text())
-                self.assertEqual(report["stop"], "decoder_shutdown_timeout")
+            for second_status in (-9, 0):
+                for extra_args in ([], ["--max-lines", "1"]):
+                    fake = FakeProc(second_status)
+                    with mock.patch.object(mod.subprocess, "Popen", return_value=fake):
+                        with self.assertRaises(SystemExit) as ctx:
+                            mod.main(["--input", str(inp), "--kallsyms", str(syms), "--output", str(out), *extra_args])
+                    self.assertEqual(ctx.exception.code, 1)
+                    self.assertTrue(fake.killed)
+                    report = json.loads(out.with_suffix(".json").read_text())
+                    self.assertEqual(report["stop"], "decoder_shutdown_timeout")
 
 
 if __name__ == "__main__":
