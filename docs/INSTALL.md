@@ -180,10 +180,14 @@ Then expose the kernel module (and, optionally for pre-GSP GPUs only, the versio
 ```nix
 # In your NixOS module (pass `rust-overlay` and `nvdriver-src` via `specialArgs` / flake inputs;
 # pass `nvdriver-fw` ONLY on pre-GSP Maxwell/Pascal/Volta GPUs after extracting firmware above,
-# leaving it unset on GSP-RM Turing+ GPUs):
-{ config, pkgs, lib, rust-overlay, nvdriver-src, nvdriver-fw ? null, ... }:
+# or omit it on GSP-RM Turing+ GPUs):
+args@{ config, pkgs, lib, rust-overlay, nvdriver-src, ... }:
 let
   kernel = config.boot.kernelPackages.kernel;
+  # Read optional `nvdriver-fw` from `args` (`specialArgs`) / `_module.args` rather than a
+  # formal `? null` parameter, because NixOS's `applyModuleArgs` treats declared formal
+  # arguments as required.
+  nvdriverFw = args.nvdriver-fw or config._module.args.nvdriver-fw or null;
   rustTarget = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64-unknown-none" else "x86_64-unknown-none";
   rustToolchain = pkgs.rust-bin.stable."1.100.0".minimal.override {
     targets = [ rustTarget ];
@@ -202,16 +206,16 @@ let
     '';
   };
   # Pre-GSP GPUs (Maxwell/Pascal/Volta) only; preserves nvidia-rs/580.178.04/*.fw.
-  # Lazy evaluation skips this derivation when `nvdriver-fw` is null (GSP-RM hosts).
+  # Lazy evaluation skips this derivation when `nvdriverFw` is null (GSP-RM hosts).
   nvdriverFirmware = pkgs.runCommand "nvdriver-firmware" {} ''
     mkdir -p $out/lib/firmware/nvidia-rs
-    cp -r ${nvdriver-fw}/. $out/lib/firmware/nvidia-rs/
+    cp -r ${nvdriverFw}/. $out/lib/firmware/nvidia-rs/
   '';
 in {
   nixpkgs.overlays = [ rust-overlay.overlays.default ];
   boot.extraModulePackages = [ nvdriver ];
   boot.kernelModules = [ "nvidia_rs" ];
-  hardware.firmware = lib.optional (nvdriver-fw != null) nvdriverFirmware;
+  hardware.firmware = lib.optional (nvdriverFw != null) nvdriverFirmware;
   boot.blacklistedKernelModules = [ "nouveau" "nvidia" "nvidia_uvm" "nvidia_modeset" "nvidia_drm" ];
 }
 ```
