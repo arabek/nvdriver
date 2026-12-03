@@ -7,3 +7,17 @@ The [standalone patch](pascal-d01-upstream-9d327bf.patch) applies to upstream 9d
 The standalone build was subsequently tested on one physical PCIe Tesla P100 with NVIDIA 580.178.04 userspace. cuInit and cuDeviceGet succeeded. The framebuffer-backed channel query 0xd01 returned RM status 0 and FBMEM type 2 (trace sequence 125). The next request, RM_MAP_MEMORY 0x4e for 512 bytes of channel USERD, returned RM status 0x56 (sequence 126). cuDevicePrimaryCtxRetain returned 801. Both cards returned to the NVIDIA driver.
 
 This isolates the address-space fix and identifies a separate USERD mapping failure. Other fixes from the cumulative fork are outside this patch.
+
+## Retest with the BAR1 USERD mapping patch
+
+Apply the 0xd01 patch above, then the [USERD mapping patch](pascal-userd-upstream-9d327bf.patch) from 07d85c4. Applying the series to 9d327bf reproduces tree e453b03c3460b164bbabc17f17d683556c0101e9, tested as 5808555e27a9dd46e6efdc87ebbb1410dd160e0d.
+
+| Step | PCIe Tesla P100, NVIDIA 580.178.04 userspace |
+| --- | --- |
+| CUDA enumeration | cuInit and cuDeviceGet returned 0 |
+| RM_CONTROL 0xd01, sequence 125 | RM status 0, FBMEM type 2 |
+| RM_MAP_MEMORY 0x4e, sequence 126 | RM status 0 for 512 bytes of channel USERD. strace recorded a successful 4096-byte shared read/write mmap on the GPU device. |
+| First failing RM allocation, sequence 130 | Class 0xc0b5, copy engine instance 2, RM status 0x40 |
+| CUDA context | cuDevicePrimaryCtxRetain returned 401 |
+
+The module build and static module gate passed. Across the Rust test suites, 1,219 passed and 150 were ignored. Module SHA-256: 36d1699e891e8bf4285316bea2a0bc5df02f380371bae2c11c76baa18d650630. Both cards returned to the NVIDIA driver and Nextcloud was active after the run. The P104 was outside this retest. No CUDA context or model inference was achieved.
