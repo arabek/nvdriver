@@ -100,7 +100,11 @@ def main(argv=None) -> None:
     ti = by_name['.text']
     text_h = sections[ti][1]
     text = raw[text_h[4]:text_h[4] + text_h[5]]
-    byoff = {s[2]: s[0] for s in ss if s[1] == ti and s[4] == 2}  # STT_FUNC = 2
+    wanted_set = set(WANTED)
+    byoff: dict[int, list[str]] = {}
+    for s in ss:
+        if s[1] == ti and s[4] == 2:  # STT_FUNC = 2
+            byoff.setdefault(s[2], []).append(s[0])
 
     records = {name: {'present': name in defs, 'references': []} for name in WANTED}
     for name in WANTED:
@@ -117,30 +121,35 @@ def main(argv=None) -> None:
                 prefix16=text[s[2]:s[2] + 16].hex(),
             )
 
-    rel_h = sections[by_name['.rela.text']][1]
-    rel_entsize = rel_h[9] or 24
-    for i in range(rel_h[5] // rel_entsize):
-        off, r_info, r_addend = struct.unpack_from('<QQq', raw, rel_h[4] + i * rel_entsize)
-        r_sym = r_info >> 32
-        r_type = r_info & 0xFFFFFFFF
-        owners = [
-            name for name in WANTED
-            if name in defs and defs[name][1] == ti and defs[name][2] <= off < defs[name][2] + defs[name][3]
-        ]
-        if not owners:
-            continue
-        s = ss[r_sym]
-        target = s[0]
-        if s[1] == ti and s[4] != 2:
-            at = s[2] + r_addend + (4 if r_type in (2, 4) else 0)
-            target = byoff.get(at, 'text+' + hex(at))
-        for name in owners:
-            records[name]['references'].append({
-                'offset': hex(off - defs[name][2]),
-                'type': r_type,
-                'target': target,
-                'addend': r_addend,
-            })
+    if '.rela.text' in by_name:
+        rel_h = sections[by_name['.rela.text']][1]
+        rel_entsize = rel_h[9] or 24
+        for i in range(rel_h[5] // rel_entsize):
+            off, r_info, r_addend = struct.unpack_from('<QQq', raw, rel_h[4] + i * rel_entsize)
+            r_sym = r_info >> 32
+            r_type = r_info & 0xFFFFFFFF
+            owners = [
+                name for name in WANTED
+                if name in defs and defs[name][1] == ti and defs[name][2] <= off < defs[name][2] + defs[name][3]
+            ]
+            if not owners:
+                continue
+            s = ss[r_sym]
+            target = s[0]
+            if s[1] == ti and s[4] != 2:
+                at = s[2] + r_addend + (4 if r_type in (2, 4) else 0)
+                names = byoff.get(at)
+                if names:
+                    target = next((n for n in names if n in wanted_set), names[0])
+                else:
+                    target = 'text+' + hex(at)
+            for name in owners:
+                records[name]['references'].append({
+                    'offset': hex(off - defs[name][2]),
+                    'type': r_type,
+                    'target': target,
+                    'addend': r_addend,
+                })
 
     module_version = None
     if '.modinfo' in by_name:

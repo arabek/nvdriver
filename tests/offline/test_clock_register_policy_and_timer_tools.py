@@ -23,9 +23,11 @@ def _build_elf64_fixture(
     relocs: list[tuple[int, int, int, int]],
     modinfo: bytes = b"version=580.178.04\x00",
     undef_syms: list[str] = (),
+    include_rela: bool = True,
+    include_text_section_sym: bool = False,
 ) -> bytes:
     """Build a minimal valid 64-bit LE ELF with .text, .strtab, .symtab,
-    .symtab_shndx (SHT_SYMTAB_SHNDX=18), .rela.text, .modinfo, and .shstrtab.
+    .symtab_shndx (SHT_SYMTAB_SHNDX=18), optional .rela.text, .modinfo, and .shstrtab.
 
     `funcs` is [(name, offset, size, use_xindex), ...]; symbol 0 is STN_UNDEF.
     `relocs` is [(r_offset, sym_idx, r_type, r_addend), ...].
@@ -48,6 +50,10 @@ def _build_elf64_fixture(
         strtab.extend(name.encode("utf-8") + b"\x00")
         syms.append(struct.pack("<IBBHQQ", name_off, (1 << 4) | 0, 0, 0, 0, 0))
         shndx_ext.append(0)
+    if include_text_section_sym:
+        # STT_SECTION (3) for .text (shndx=1)
+        syms.append(struct.pack("<IBBHQQ", 0, 3, 0, 1, 0, 0))
+        shndx_ext.append(0)
     symtab = b"".join(syms)
     symtab_shndx = struct.pack(f"<{len(shndx_ext)}I", *shndx_ext)
     rela_text = b"".join(
@@ -60,13 +66,9 @@ def _build_elf64_fixture(
     off_symtab = off_strtab + len(strtab)
     off_shndx = off_symtab + len(symtab)
     off_rela = off_shndx + len(symtab_shndx)
-    off_modinfo = off_rela + len(rela_text)
+    off_modinfo = off_rela + (len(rela_text) if include_rela else 0)
     off_shstr = off_modinfo + len(modinfo)
     off_shdrs = off_shstr + len(shstr)
-
-    ehdr = bytearray(64)
-    ehdr[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
-    struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 1, 62, 1, 0, 0, off_shdrs, 0, 64, 0, 0, 64, 8, 7)
 
     def shdr(name_off, sh_type, flags, addr, offset, size, link, info, align, entsize):
         return struct.pack("<IIQQQQIIQQ", name_off, sh_type, flags, addr, offset, size, link, info, align, entsize)
@@ -74,17 +76,27 @@ def _build_elf64_fixture(
     def _name_off(sec_name: bytes) -> int:
         return shstr.index(b"\x00" + sec_name + b"\x00") + 1
 
-    shdrs = b"".join([
+    shdr_list = [
         shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         shdr(_name_off(b".text"), 1, 6, 0, off_text, len(text_bytes), 0, 0, 16, 0),
         shdr(_name_off(b".strtab"), 3, 0, 0, off_strtab, len(strtab), 0, 0, 1, 0),
         shdr(_name_off(b".symtab"), 2, 0, 0, off_symtab, len(symtab), 2, 1, 8, 24),
         shdr(_name_off(b".symtab_shndx"), 18, 0, 0, off_shndx, len(symtab_shndx), 3, 0, 4, 4),
-        shdr(_name_off(b".rela.text"), 4, 0, 0, off_rela, len(rela_text), 3, 1, 8, 24),
-        shdr(_name_off(b".modinfo"), 1, 0, 0, off_modinfo, len(modinfo), 0, 0, 1, 0),
-        shdr(_name_off(b".shstrtab"), 3, 0, 0, off_shstr, len(shstr), 0, 0, 1, 0),
-    ])
-    return bytes(ehdr) + text_bytes + bytes(strtab) + symtab + symtab_shndx + rela_text + modinfo + shstr + shdrs
+    ]
+    if include_rela:
+        shdr_list.append(shdr(_name_off(b".rela.text"), 4, 0, 0, off_rela, len(rela_text), 3, 1, 8, 24))
+    shdr_list.append(shdr(_name_off(b".modinfo"), 1, 0, 0, off_modinfo, len(modinfo), 0, 0, 1, 0))
+    shstr_idx = len(shdr_list)
+    shdr_list.append(shdr(_name_off(b".shstrtab"), 3, 0, 0, off_shstr, len(shstr), 0, 0, 1, 0))
+
+    ehdr = bytearray(64)
+    ehdr[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 1, 62, 1, 0, 0, off_shdrs, 0, 64, 0, 0, 64, len(shdr_list), shstr_idx)
+
+    body = bytes(ehdr) + text_bytes + bytes(strtab) + symtab + symtab_shndx
+    if include_rela:
+        body += rela_text
+    return body + modinfo + shstr + b"".join(shdr_list)
 
 
 def _load(name: str, rel: str):
@@ -180,17 +192,21 @@ class ClockRegisterPolicyAndTimerToolsTest(unittest.TestCase):
         alarm = _load("timer_alarm_context_os_evidence", "tools/timer-alarm-context-os-evidence.py")
 
         # Symbol 1 uses standard shndx=1; symbol 2 uses SHN_XINDEX (0xFFFF) resolved via SHT_SYMTAB_SHNDX -> 1.
+        # Include an alias at os_execute_work_item's offset (0x60) plus a .text STT_SECTION symbol (idx 6)
+        # to verify section-relative relocations prefer WANTED names over trailing aliases.
         raw = _build_elf64_fixture(
             funcs=[
                 ("nv_create_nano_timer", 0x00, 0x20, False),
                 ("nv_jiffy_timer_callback_typed_data", 0x20, 0x20, True),
                 ("os_queue_work_item", 0x40, 0x20, False),
                 ("os_execute_work_item", 0x60, 0x20, True),
+                ("os_execute_work_item_alias", 0x60, 0x20, False),
             ],
             relocs=[
-                (0x08, 2, 11, 0),  # nv_create_nano_timer -> nv_jiffy_timer_callback_typed_data
-                (0x48, 4, 11, 0),  # os_queue_work_item -> os_execute_work_item
+                (0x08, 2, 11, 0),    # nv_create_nano_timer -> nv_jiffy_timer_callback_typed_data
+                (0x48, 6, 11, 0x60), # os_queue_work_item -> .text+0x60 (must resolve to os_execute_work_item)
             ],
+            include_text_section_sym=True,
         )
 
         # Verify all 4 ELF readers parse sections and resolve SHN_XINDEX -> section 1 (.text).
@@ -232,13 +248,15 @@ class ClockRegisterPolicyAndTimerToolsTest(unittest.TestCase):
             self.assertTrue(rep_full["rm_work_queue_confirmed"])
             self.assertIn("confirms jiffy timer branch", rep_full["claim"])
 
-            # ...and does NOT overstate the claim when wanted timer/work symbols are absent or SHN_UNDEF.
+            # ...and does NOT overstate the claim when wanted symbols are absent, SHN_UNDEF,
+            # or when the ELF omits .rela.text altogether.
             ko_empty = t / "nvidia_empty.ko"
             ko_empty.write_bytes(
                 _build_elf64_fixture(
                     funcs=[("unrelated_fn", 0x0, 0x20, False)],
                     relocs=[],
                     undef_syms=["nv_create_nano_timer", "os_queue_work_item"],
+                    include_rela=False,
                 )
             )
             with mock.patch.object(alarm, "ROOT", t), contextlib.redirect_stdout(io.StringIO()):
