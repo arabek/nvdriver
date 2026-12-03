@@ -50,17 +50,17 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --nvflash)
-            [[ $# -ge 2 ]] || { echo "ERROR: --nvflash requires a value." >&2; usage; exit 2; }
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --nvflash requires a value." >&2; usage; exit 2; }
             NVFLASH="$2"; shift 2 ;;
         --rom)
-            [[ $# -ge 2 ]] || { echo "ERROR: --rom requires a value." >&2; usage; exit 2; }
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --rom requires a value." >&2; usage; exit 2; }
             ROM="$2"; shift 2 ;;
         --flash)      DO_FLASH=1; shift ;;
         --index)
-            [[ $# -ge 2 ]] || { echo "ERROR: --index requires a value." >&2; usage; exit 2; }
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --index requires a value." >&2; usage; exit 2; }
             ONLY_INDEX="$2"; shift 2 ;;
         --backup-dir)
-            [[ $# -ge 2 ]] || { echo "ERROR: --backup-dir requires a value." >&2; usage; exit 2; }
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --backup-dir requires a value." >&2; usage; exit 2; }
             BACKUP_DIR="$2"; shift 2 ;;
         --no-backup)  DO_BACKUP=0; shift ;;
         -h|--help)    usage; exit 0 ;;

@@ -43,10 +43,11 @@ unbind_one() {
     local dst="$1"
     if mountpoint -q "$dst" 2>/dev/null; then
         umount "$dst"
-        # Clean up empty regular-file stub created by bind_one (never delete real device nodes).
-        if [ -f "$dst" ] && [ ! -s "$dst" ]; then
-            rm -f "$dst"
-        fi
+    fi
+    # Clean up empty regular-file stub created by bind_one even if already unmounted
+    # (never delete real char device nodes, symlinks, or non-empty files).
+    if [ ! -L "$dst" ] && [ -f "$dst" ] && [ ! -s "$dst" ]; then
+        rm -f "$dst"
     fi
 }
 
