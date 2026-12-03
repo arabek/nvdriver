@@ -569,15 +569,39 @@ pub struct GspStaticInfo {
     pub entries: usize,
 }
 
+/// One scalar static-info value: index 0 and the key's width, at sequence position `at`.
+///
+/// `SEQ*` entries name successive keys, so `at` selects the position; an instance index or a shape
+/// of the wrong width is a malformed reply rather than a value to truncate to zero.
+fn scalar_u64(index: u16, at: usize, value: NvkvValue<'_>) -> Result<u64> {
+    if index != 0 {
+        return Err(Error::BadLayout);
+    }
+    value.u64_at(at).ok_or(Error::BadLayout)
+}
+
+/// `scalar_u64` for the 32-bit static-info keys.
+fn scalar_u32(index: u16, at: usize, value: NvkvValue<'_>) -> Result<u32> {
+    if index != 0 {
+        return Err(Error::BadLayout);
+    }
+    value.u32_at(at).ok_or(Error::BadLayout)
+}
+
 /// `_kgspDecodeGspStaticInfo`: parses a `GMCAPI_CMD_GSP_INIT` reply's NVKV payload.
 ///
 /// `name_out` receives `NVGMC_SC_GPU_NAME_STRING` (NUL-terminated on the wire); unknown keys are
-/// skipped, as the closed driver's handler does.
+/// skipped, as the closed driver's handler does. A key this driver consumes must be a scalar at
+/// index 0 with the right width; anything else is refused instead of decoding as zero.
 pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStaticInfo> {
     let mut info = GspStaticInfo::default();
     let mut entries = 0usize;
-    decode(words, |key, _index, value| {
+    let mut malformed = None;
+    decode(words, |key, index, value| {
         entries += 1;
+        if malformed.is_some() {
+            return;
+        }
         // `SEQ32`/`SEQ64` name a starting key: value `i` belongs to `key + i`. That is how the boot request
         // encodes the PCI ids, the physical address block and the timeouts, and how the reply carries the
         // internal client/device/subdevice handles. Array forms keep their single key.
@@ -590,32 +614,50 @@ pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStati
             let Some(k) = key.checked_add(offset) else {
                 break;
             };
-            match k {
-                sc_key::GPU_NAME_STRING => info.gpu_name_len = value.copy_bytes(name_out),
-                sc_key::FB_LENGTH => info.fb_length = value.u64_at(i).unwrap_or(0),
-                sc_key::BAR1_PDE_BASE => info.bar1_pde_base = value.u64_at(i).unwrap_or(0),
-                sc_key::BAR2_PDE_BASE => info.bar2_pde_base = value.u64_at(i).unwrap_or(0),
-                sc_key::VMMU_SEGMENT_SIZE => info.vmmu_segment_size = value.u64_at(i).unwrap_or(0),
+            let parsed = match k {
+                sc_key::GPU_NAME_STRING => {
+                    info.gpu_name_len = value.copy_bytes(name_out);
+                    Ok(())
+                }
+                sc_key::FB_LENGTH => scalar_u64(index, i, value).map(|v| info.fb_length = v),
+                sc_key::BAR1_PDE_BASE => {
+                    scalar_u64(index, i, value).map(|v| info.bar1_pde_base = v)
+                }
+                sc_key::BAR2_PDE_BASE => {
+                    scalar_u64(index, i, value).map(|v| info.bar2_pde_base = v)
+                }
+                sc_key::VMMU_SEGMENT_SIZE => {
+                    scalar_u64(index, i, value).map(|v| info.vmmu_segment_size = v)
+                }
                 sc_key::WPR_LAYOUT_NON_WPR_HEAP_OFFSET => {
-                    info.wpr_non_wpr_heap_offset = value.u64_at(i).unwrap_or(0)
+                    scalar_u64(index, i, value).map(|v| info.wpr_non_wpr_heap_offset = v)
                 }
                 sc_key::WPR_LAYOUT_FRTS_OFFSET => {
-                    info.wpr_frts_offset = value.u64_at(i).unwrap_or(0)
+                    scalar_u64(index, i, value).map(|v| info.wpr_frts_offset = v)
                 }
-                sc_key::VBIOS_REVISION => info.vbios_revision = value.u32_at(i).unwrap_or(0),
+                sc_key::VBIOS_REVISION => {
+                    scalar_u32(index, i, value).map(|v| info.vbios_revision = v)
+                }
                 sc_key::INTERNAL_CLIENT_HANDLE => {
-                    info.internal_client = value.u32_at(i).unwrap_or(0)
+                    scalar_u32(index, i, value).map(|v| info.internal_client = v)
                 }
                 sc_key::INTERNAL_DEVICE_HANDLE => {
-                    info.internal_device = value.u32_at(i).unwrap_or(0)
+                    scalar_u32(index, i, value).map(|v| info.internal_device = v)
                 }
                 sc_key::INTERNAL_SUBDEVICE_HANDLE => {
-                    info.internal_subdevice = value.u32_at(i).unwrap_or(0)
+                    scalar_u32(index, i, value).map(|v| info.internal_subdevice = v)
                 }
-                _ => {}
+                _ => Ok(()),
+            };
+            if let Err(e) = parsed {
+                malformed = Some(e);
+                break;
             }
         }
     })?;
+    if let Some(e) = malformed {
+        return Err(e);
+    }
     info.entries = entries;
     Ok(info)
 }
@@ -884,6 +926,46 @@ mod tests {
             (0x1, 0x2, 0x3)
         );
         assert_eq!((info.bar1_pde_base, info.bar2_pde_base), (0x1111, 0x2222));
+    }
+
+    #[test]
+    fn scalar_static_info_keys_reject_indexes_and_wrong_shapes() {
+        let mut name = [0u8; 8];
+
+        // A nonzero instance index on a scalar key (FB_LENGTH at index 1).
+        let mut words = [0u64; 2];
+        words[0] = instruction(NVKV_OPCODE_SEQ64, sc_key::FB_LENGTH, 1) | (1 << 16);
+        words[1] = 0x4000_0000;
+        assert_eq!(
+            decode_static_info(&words[..2], &mut name),
+            Err(Error::BadLayout)
+        );
+
+        // A 32-bit immediate where the 64-bit sequence belongs.
+        let mut words = [0u64; 1];
+        words[0] = instruction(NVKV_OPCODE_IMM32, sc_key::FB_LENGTH, 1);
+        assert_eq!(
+            decode_static_info(&words[..1], &mut name),
+            Err(Error::BadLayout)
+        );
+
+        // A 32-bit value where a 64-bit key belongs.
+        let mut words = [0u64; 4];
+        let mut kv = Nvkv::new(&mut words);
+        kv.seq32(sc_key::FB_LENGTH, &[1]);
+        let n = kv.len();
+        assert_eq!(
+            decode_static_info(&words[..n], &mut name),
+            Err(Error::BadLayout)
+        );
+
+        // The 32-bit keys are just as strict: an index of 1 is refused.
+        let mut words = [0u64; 1];
+        words[0] = instruction(NVKV_OPCODE_IMM32, sc_key::VBIOS_REVISION, 0xa1) | (1 << 16);
+        assert_eq!(
+            decode_static_info(&words[..1], &mut name),
+            Err(Error::BadLayout)
+        );
     }
 
     #[test]

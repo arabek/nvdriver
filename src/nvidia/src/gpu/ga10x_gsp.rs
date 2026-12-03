@@ -1214,7 +1214,12 @@ pub fn frame_element_abi(
 /// RPC header of a received element, read from the first byte of the element in the queue.
 pub fn parse_reply_abi(head: &[u8], abi: GspAbiVersion) -> Result<RpcReply> {
     match abi {
-        GspAbiVersion::R580 => RpcReply::parse(&head[ELEMENT_HEADER_BYTES..]),
+        GspAbiVersion::R580 => {
+            if head.len() < ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES {
+                return Err(Error::Truncated);
+            }
+            RpcReply::parse(&head[ELEMENT_HEADER_BYTES..])
+        }
         GspAbiVersion::R620 => {
             if head.len() < MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES {
                 return Err(Error::Truncated);
@@ -2268,6 +2273,20 @@ mod tests {
         let mut short_mctp = buf.clone();
         short_mctp[4..8].copy_from_slice(&(MSG_ELEM_HDR_620_NO_ENC as u32).to_le_bytes());
         assert!(parse_reply_abi(&short_mctp[..len], GspAbiVersion::R620).is_err());
+    }
+
+    #[test]
+    fn short_r580_replies_are_refused_not_panicking() {
+        // `RpcReply::parse` indexes from `ELEMENT_HEADER_BYTES`; a shorter head must be an error.
+        assert_eq!(
+            parse_reply_abi(&[], GspAbiVersion::R580).unwrap_err(),
+            Error::Truncated
+        );
+        let head = [0u8; ELEMENT_HEADER_BYTES + RPC_HEADER_BYTES - 1];
+        assert_eq!(
+            parse_reply_abi(&head, GspAbiVersion::R580).unwrap_err(),
+            Error::Truncated
+        );
     }
 
     #[test]
