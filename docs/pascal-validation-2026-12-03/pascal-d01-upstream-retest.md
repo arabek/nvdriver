@@ -4,4 +4,6 @@ An independent PCIe P100 retest in [issue #141](https://github.com/QuixiAI/nvdri
 
 The [standalone patch](pascal-d01-upstream-9d327bf.patch) applies to upstream 9d327bf57c698d16312d3070e8e5cf58c618902b. It contains only the channel USERD address-space response and its test from 9f44383. Application reproduces tree 4c1ee8f5dd47aeefee459fdfb4a0ff8871bd6754. The targeted regression, module build and static module gate passed. Module SHA-256: 659d5aba40cd6889b8eda8a4c3abc901f2d0cda5adb3ade0667931263333eaa9.
 
-The standalone build has not been run on hardware. The comparison target for an independent retest is the first 0xd01 reply and then the first subsequent error. Other fixes from the cumulative fork are outside this patch.
+The standalone build was subsequently tested on one physical PCIe Tesla P100 with NVIDIA 580.178.04 userspace. cuInit and cuDeviceGet succeeded. The framebuffer-backed channel query 0xd01 returned RM status 0 and FBMEM type 2 (trace sequence 125). The next request, RM_MAP_MEMORY 0x4e for 512 bytes of channel USERD, returned RM status 0x56 (sequence 126). cuDevicePrimaryCtxRetain returned 801. Both cards returned to the NVIDIA driver.
+
+This isolates the address-space fix and identifies a separate USERD mapping failure. Other fixes from the cumulative fork are outside this patch.
