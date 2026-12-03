@@ -106,13 +106,26 @@ graphics patch below to reproduce tree 3bc3932b90bc02b5631052d600accb7788d7102b.
 ## Reproducing the diagnostic source trees
 
 Apply each patch to the stated source in an isolated worktree with
-git apply --index and verify the resulting git write-tree hash. Both tree
+git apply --index and verify the resulting git write-tree hash. The tree
 hashes were reproduced from the published patch contents locally.
 
 | Patch | Base commit | Tested source commit | Expected tree |
 | --- | --- | --- | --- |
 | [P100 runtime](p100-runtime-diagnostic.patch) | ee935e18c401943bb84dc3dfee2afb62e79b841e | 6f1c3a1c6a511f7940158245aae4fc3fdc6bb7dd | 8c351e04d1724fceb8bbb8c8f3ad0c91248593d8 |
 | [P104 warm graphics](p104-warm-graphics-diagnostic.patch) | 38e29d9fef9b89203b972c561431a4137b97424e | be5641b059b4c4335fc5964be8e6a95c105b6c62 | dd06854df89122910bbb386c083bd78353ca584d |
+| [P104 deferred PFIFO](p104-defer-scratch-pfifo-diagnostic.patch) | cc4173bdd5ac4160bbc3018e932d491e469a2c4b | 9a972c69dfcb53a4b7f09d34847a1f0d40e9ad19 | cfbd6e8d45ddfa11e94fe2200300006655ba8244 |
+
+If the deferred-PFIFO base commit is unavailable, reconstruct its tree
+`ddfced80bc7e4746bcd3294204f346c893f4ae3d` from the exact PR #358
+commit `38e29d9fef9b89203b972c561431a4137b97424e` with these patches
+in order:
+
+1. [Warm graphics](p104-warm-graphics-diagnostic.patch)
+2. [Fault and trap](p104-fault-trap-diagnostic.patch)
+3. [FECS and GPCCS](p104-fecs-gpccs-diagnostic.patch)
+4. [Pre-GO_IDLE](p104-pre-go-idle-diagnostic.patch)
+5. [First bundle](p104-first-bundle-diagnostic.patch)
+6. [GR privileged pages](p104-gr-privileged-pages-diagnostic.patch)
 
 The P100 tree includes prior BAR1 and copy-engine work from the community,
 including [PR #246](https://github.com/QuixiAI/nvdriver/pull/246) and
