@@ -27,7 +27,7 @@ CANONICAL_580_SHA256 = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c62
 SYM_RE = re.compile(r"\b(_nv\d{6}rm)\b")
 GHIDRA_MARKER_RE = re.compile(r"====\s+(_nv\d{6}rm)\s+@\s+([0-9a-fA-F]+)")
 CALL_RE = re.compile(r"R_X86_64_PC32\s+(_nv\d{6}rm)")
-INSN_RE = re.compile(r"^\s+[0-9a-f]+:\s")
+INSN_RE = re.compile(r"^\s+[0-9a-f]+:\s+[a-zA-Z]")
 MMIO_IMM_RE = re.compile(r"\$(0x(?:1[01][0-9a-f]{4}|1fa[0-9a-f]{3}|9[08a][0-9a-f]{4}|8[0-9a-f]{5}|c[0-9a-f]{5}))")
 
 DEFAULT_BINARY_CANDIDATES = (
@@ -58,6 +58,8 @@ def find_binary(explicit: str | None) -> Path | None:
 
 
 def collect_citations(paths: list[Path], root: Path = ROOT) -> dict[str, list[str]]:
+    if not paths:
+        raise ValueError("no source paths provided")
     cited: dict[str, list[str]] = {}
     files: list[Path] = []
     for p in paths:
@@ -65,6 +67,10 @@ def collect_citations(paths: list[Path], root: Path = ROOT) -> dict[str, list[st
             files.append(p)
         elif p.is_dir():
             files.extend(sorted(p.rglob("*.rs")))
+        else:
+            raise FileNotFoundError(f"source path not found: {p}")
+    if not files:
+        raise ValueError("no source files found under requested paths")
     for f in files:
         try:
             rel = str(f.relative_to(root))
@@ -92,7 +98,7 @@ def load_defined_symbols(binary: Path) -> set[str]:
 
 def inspect_symbol(binary: Path, sym: str) -> dict[str, object]:
     out = subprocess.check_output(
-        ["objdump", "-dr", f"--disassemble={sym}", str(binary)],
+        ["objdump", "-dr", "--no-show-raw-insn", f"--disassemble={sym}", str(binary)],
         text=True,
         env=dict(os.environ, LC_ALL="C"),
     )
@@ -115,6 +121,11 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _check(cond: bool, msg: object) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
 def run_self_check() -> int:
     # 1. Verify Ghidra logger-prefixed markers parse identically to bare markers (Issue #60).
     sample_log = (
@@ -122,19 +133,37 @@ def run_self_check() -> int:
         "==== _nv041332rm @ 00717920\n"
     )
     markers = parse_ghidra_markers(sample_log)
-    assert markers == [("_nv041361rm", "06887400"), ("_nv041332rm", "00717920")], markers
+    _check(markers == [("_nv041361rm", "06887400"), ("_nv041332rm", "00717920")], markers)
 
-    # 2. Verify citation collector scans gsp_boot.rs + gsp_transport.rs without error.
+    # 2. Verify citation collector scans gsp_boot.rs + gsp_transport.rs without error,
+    #    and rejects nonexistent or empty scan targets.
     gsp_files = [
         ROOT / "src/nvidia/src/gpu/gsp_boot.rs",
         ROOT / "src/nvidia/src/gpu/gsp_transport.rs",
     ]
     cited = collect_citations(gsp_files)
-    assert "_nv041332rm" in cited and "_nv041222rm" in cited and "_nv041429rm" in cited, (
-        f"unexpected GSP citation set: {sorted(cited)[:10]}"
+    _check(
+        "_nv041332rm" in cited and "_nv041222rm" in cited and "_nv041429rm" in cited,
+        f"unexpected GSP citation set: {sorted(cited)[:10]}",
     )
+    try:
+        collect_citations([ROOT / "src/does_not_exist_typo.rs"])
+        raise AssertionError("expected nonexistent path to raise FileNotFoundError")
+    except FileNotFoundError:
+        pass
+    with tempfile.TemporaryDirectory() as empty_td:
+        try:
+            collect_citations([Path(empty_td)])
+            raise AssertionError("expected empty directory to raise ValueError")
+        except ValueError:
+            pass
 
-    # 3. Verify a noncanonical ELF defining every cited symbol is still rejected.
+    # 3. Verify INSN_RE matches real instructions and ignores wrapped byte continuation lines.
+    _check(INSN_RE.match("   0:\tmov    $0x1,%eax") is not None, "instruction line must match")
+    _check(INSN_RE.match("   7:\t00 00") is None, "wrapped raw bytes must not match")
+
+    # 4. Verify a noncanonical ELF defining every cited symbol is still rejected and
+    #    --paths with a missing file exits nonzero.
     cc = shutil.which("cc")
     nm = shutil.which("nm")
     if cc and nm:
@@ -151,11 +180,23 @@ def run_self_check() -> int:
                 capture_output=True,
                 text=True,
             )
-            assert proc.returncode == 1, f"expected rc=1 for noncanonical binary, got {proc.returncode}: {proc.stdout}"
+            _check(
+                proc.returncode == 1,
+                f"expected rc=1 for noncanonical binary, got {proc.returncode}: {proc.stdout}",
+            )
             payload = json.loads(proc.stdout)
-            assert payload["missing_count"] == 0, payload
-            assert payload["canonical_580_sha256_match"] is False, payload
-            assert payload["passed"] is False, payload
+            _check(payload["missing_count"] == 0, payload)
+            _check(payload["canonical_580_sha256_match"] is False, payload)
+            _check(payload["passed"] is False, payload)
+            missing_proc = subprocess.run(
+                [sys.executable, str(Path(__file__)), "--binary", str(obj), "--paths", str(td_path / "typo.rs")],
+                capture_output=True,
+                text=True,
+            )
+            _check(
+                missing_proc.returncode == 2,
+                f"expected rc=2 for missing path, got {missing_proc.returncode}: {missing_proc.stderr}",
+            )
 
     print(f"verify_580_citations self-check PASS ({len(cited)} distinct GSP symbols collected)")
     return 0
@@ -196,7 +237,11 @@ def main(argv: list[str] | None = None) -> int:
     sha256_match = digest == CANONICAL_580_SHA256
     defined = load_defined_symbols(binary)
     scan_paths = [Path(p) for p in args.paths]
-    cited = collect_citations(scan_paths)
+    try:
+        cited = collect_citations(scan_paths)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     missing = {sym: locs for sym, locs in sorted(cited.items()) if sym not in defined}
     inspected = [inspect_symbol(binary, sym) for sym in args.inspect]
 
