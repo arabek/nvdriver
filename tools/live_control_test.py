@@ -28,7 +28,6 @@ def root(checks, fd):
     check(checks, 'root allocation NV_OK', struct.unpack_from('<I', b, 40)[0] == 0)
     return struct.unpack_from('<I', b, 8)[0]
 
-
 def expect_errno(checks, name, fn, value):
     try:
         fn()
@@ -45,8 +44,23 @@ def _read_optional_text(path, default):
         return default
 
 
+def expected_default_version():
+    p = pathlib.Path('/sys/module/nvidia_rs/parameters')
+    dv = _read_optional_text(p / 'driver_version', '580.178.04')
+    if not dv or dv == 'auto':
+        abi = _read_optional_text(p / 'gsp_abi', '620')
+        return b'580.178.04' if abi == '580' else b'620.73.04'
+    return dv.encode()
+
+
+def is_strict_mode():
+    p = pathlib.Path('/sys/module/nvidia_rs/parameters/strict_version_check')
+    return _read_optional_text(p, '').lower() in ('y', '1', 'true')
+
+
 def main():
     checks = []
+    exp_ver = expected_default_version()
     fd = None
     other = None
     try:
@@ -55,11 +69,28 @@ def main():
         b = bytearray(72)
         struct.pack_into('<I', b, 0, ord('2'))
         call(fd, 210, b)
-        check(checks, 'version query', bytes(b[8:]).split(b'\0')[0] == b'580.178.04')
+        check(checks, 'version query', bytes(b[8:]).split(b'\0')[0] == exp_ver)
         bad = bytearray(72)
         bad[8:12] = b'bad\0'
         expect_errno(checks, 'mismatched version EINVAL', lambda: call(fd, 210, bad), errno.EINVAL)
-        check(checks, 'mismatch still copies correct version', bytes(bad[8:]).split(b'\0')[0] == b'580.178.04')
+        check(checks, 'mismatch still copies correct version', bytes(bad[8:]).split(b'\0')[0] == exp_ver)
+        if not is_strict_mode():
+            n1 = bytearray(72)
+            n1[8:19] = b'580.178.04\0'
+            call(fd, 210, n1)
+            check(checks, 'permissive negotiate fd', bytes(n1[8:]).split(b'\0')[0] == b'580.178.04')
+            n2 = bytearray(72)
+            n2[8:19] = b'570.124.06\0'
+            call(other, 210, n2)
+            check(checks, 'permissive negotiate other', bytes(n2[8:]).split(b'\0')[0] == b'570.124.06')
+            q1 = bytearray(72)
+            struct.pack_into('<I', q1, 0, ord('2'))
+            call(fd, 210, q1)
+            check(checks, 'per-file version query fd', bytes(q1[8:]).split(b'\0')[0] == b'580.178.04')
+            q2 = bytearray(72)
+            struct.pack_into('<I', q2, 0, ord('2'))
+            call(other, 210, q2)
+            check(checks, 'per-file version query other', bytes(q2[8:]).split(b'\0')[0] == b'570.124.06')
         h = root(checks, fd)
         g = root(checks, other)
         check(checks, 'per-file roots distinct', h != g)
