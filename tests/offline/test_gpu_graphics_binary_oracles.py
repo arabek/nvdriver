@@ -25,11 +25,14 @@ SCRIPTS = (
 
 class GpuGraphicsBinaryOraclesTests(unittest.TestCase):
     def test_no_elidable_asserts_and_check_flag_wired(self) -> None:
-        for rel in SCRIPTS:
+        for rel in ("tools/check_gpu_graphics_load_binary.py", *SCRIPTS):
             src = (ROOT / rel).read_text()
             tree = ast.parse(src, filename=rel)
             asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
             self.assertEqual(asserts, [], f"{rel} still contains assert at lines {asserts}")
+        for rel in SCRIPTS:
+            src = (ROOT / rel).read_text()
+            tree = ast.parse(src, filename=rel)
             self.assertIn("--check", src, f"{rel} missing --check flag")
             self.assertIn("write_or_check_text", src, f"{rel} missing write_or_check_text")
             self.assertIn("write_or_check_json", src, f"{rel} missing write_or_check_json")
