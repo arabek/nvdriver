@@ -99,7 +99,9 @@ def main(argv=None):
             events.append(e)
             counts[sym] += 1
             first.setdefault(sym, e)
-    truncated = bool(norm.get('messages_truncated', False))
+    truncated = norm.get('messages_truncated')
+    if type(truncated) is not bool:
+        raise SystemExit('evidence bundle missing boolean messages_truncated')
     result = {
         'scope': 'Observed source-body callsite markers, not complete function entry list or lossless call chain. Labels are prior static interpretations, execution/timing are live observations. No GPU object/register arguments captured by PT. cuInit enumerates all eight boards; markers cannot identify a particular GPU. Driver already PCI-bound; not boot/cold-probe capture.',
         'rea_evidence': [r.get('evidence_id'), 'ev_d9f5b3999e69f43b9cccb62d8a723c6c7feafe021dd09245f1ebb935c18ab963'],
