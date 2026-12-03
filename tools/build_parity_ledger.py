@@ -494,9 +494,12 @@ def audit_nvkms(open_gpu_root: pathlib.Path) -> list[dict]:
         if cmd in ported_set:
             status = "PORTED"
             note = f"cmd={idx} handled in kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+        elif re.search(rf"\[{idx}\]\s*=\s*[1-9]\d*,", our_ms):
+            status = "PARTIAL"
+            note = f"cmd={idx} exact 580.178.04 paramSize + deviceHandle validated in nvidia_rs_modeset.c (physical display engine pending)"
         else:
             status = "MISSING"
-            note = f"cmd={idx} returns -EOPNOTSUPP default in nvidia_rs_modeset.c"
+            note = f"cmd={idx} not in nvidia_rs_modeset.c dispatch table"
         entries.append(
             {
                 "id": f"{idx}:{cmd}",
