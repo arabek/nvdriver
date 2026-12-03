@@ -1332,9 +1332,13 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
             } else {
                 let mut local_timed_out = false;
                 let sched_outcome = if action.sched_now {
+                    let classes = &mut node.classes;
+                    let mut os = KernelOs;
                     let (st_sched, il_mode) = unsafe {
-                        node.classes.channels.set_scheduling_report(
+                        classes.channels.set_scheduling_report_with_memory(
                             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                            &mut classes.memory,
+                            &mut os,
                             action.client,
                             action.handle,
                             action.policy.timeslice_us,
@@ -3391,14 +3395,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 (&mut *node)
                                     .gpu_nice
                                     .set_tsg_channel_preempt_supported(client, handle, false);
-                                let (st_sched, il_mode) =
-                                    (&mut *node).classes.channels.set_scheduling_report(
+                                let (st_sched, il_mode) = {
+                                    let classes = &mut (&mut *node).classes;
+                                    let mut os = KernelOs;
+                                    classes.channels.set_scheduling_report_with_memory(
                                         &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                                        &mut classes.memory,
+                                        &mut os,
                                         client,
                                         handle,
                                         pol.timeslice_us,
                                         pol.interleave as u8,
-                                    );
+                                    )
+                                };
                                 if st_sched == nv_rs_core::rmapi::status::OK {
                                     (&mut *node).gpu_nice.confirm_tsg_applied_with_fallback(
                                         client,
@@ -3449,14 +3458,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     (&mut *node)
                                         .gpu_nice
                                         .set_tsg_channel_preempt_supported(client, rm_group, false);
-                                    let (st_sched, il_mode) =
-                                        (&mut *node).classes.channels.set_scheduling_report(
+                                    let (st_sched, il_mode) = {
+                                        let classes = &mut (&mut *node).classes;
+                                        let mut os = KernelOs;
+                                        classes.channels.set_scheduling_report_with_memory(
                                             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                                            &mut classes.memory,
+                                            &mut os,
                                             client,
                                             rm_group,
                                             pol.timeslice_us,
                                             pol.interleave as u8,
-                                        );
+                                        )
+                                    };
                                     if st_sched == nv_rs_core::rmapi::status::OK {
                                         (&mut *node).gpu_nice.confirm_tsg_applied_with_fallback(
                                             client,
@@ -4069,8 +4083,8 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_get_row(
                 is_desktop: u8::from(sum.is_desktop),
                 class_id: sum.policy.class as u8,
                 interleave: sum.policy.interleave as u8,
-                gfx_preempt: sum.policy.gfx_preempt_mode as u8,
-                compute_preempt: sum.policy.compute_preempt_mode as u8,
+                gfx_preempt: sum.applied_preempt.gfx as u8,
+                compute_preempt: sum.applied_preempt.compute as u8,
                 comm: sum.comm,
                 interleave_fallback: u8::from(sum.interleave_fallback),
                 ambiguous_pid: u8::from(sum.ambiguous_pid),

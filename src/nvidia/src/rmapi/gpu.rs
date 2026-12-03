@@ -5135,14 +5135,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 internal: scope.internal,
             },
         );
+        classes
+            .channels
+            .drain_retired_userds(&mut classes.memory, self.os);
         if result != status::OK {
             return result;
         }
         let result = self.child(object, Kind::Channel);
         if result != status::OK {
-            self.classes
-                .channels
-                .channel_free(&mut *self.engine, object.client, object.handle);
+            self.classes.channels.channel_free_with_memory(
+                &mut *self.engine,
+                &mut self.classes.memory,
+                self.os,
+                object.client,
+                object.handle,
+            );
         }
         result
     }
@@ -5315,46 +5322,62 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             device,
         };
         let (client, handle) = (object.client, object.handle);
-        let channels = &mut classes.channels;
-        match (entry.kind, cmd) {
-            (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
-                channels.schedule(&mut *self.engine, &view, client, handle, params)
-            }
-            (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
-                channels.set_timeslice(&mut *self.engine, client, handle, params)
-            }
-            (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
-                channels.preempt(&mut *self.engine, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
-                channels.class_engine_id(client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => {
-                channels.channel_schedule(&mut *self.engine, &view, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CHANNEL_BIND) => {
-                channels.channel_bind(&mut *self.engine, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_WORK_SUBMIT_TOKEN) => {
-                channels.work_submit_token(&mut *self.engine, &mut *self.os, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_SET_WORK_SUBMIT_TOKEN_NOTIF) => {
-                channels.set_work_submit_token_notif(client, handle, params)
-            }
-            (Kind::Device, channel::CMD_CHANNEL_LIST) => {
-                channels.channel_list(client, params, self.nested)
-            }
-            (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => {
-                channels.context_buffer_size(&mut *self.engine, &view, client, params)
-            }
-            (Kind::Subdevice, channel::CMD_PROMOTE_CTX) => {
-                channels.promote_ctx(&mut *self.engine, client, params)
-            }
-            (Kind::Subdevice, channel::CMD_EVICT_CTX) => {
-                channels.evict_ctx(&mut *self.engine, client, params)
-            }
-            _ => status::NOT_SUPPORTED,
-        }
+        let st =
+            match (entry.kind, cmd) {
+                (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
+                    classes
+                        .channels
+                        .schedule(&mut *self.engine, &view, client, handle, params)
+                }
+                (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
+                    classes
+                        .channels
+                        .set_timeslice(&mut *self.engine, client, handle, params)
+                }
+                (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
+                    classes
+                        .channels
+                        .preempt(&mut *self.engine, client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
+                    classes.channels.class_engine_id(client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => classes
+                    .channels
+                    .channel_schedule(&mut *self.engine, &view, client, handle, params),
+                (Kind::Channel, channel::CMD_CHANNEL_BIND) => {
+                    classes
+                        .channels
+                        .channel_bind(&mut *self.engine, client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_WORK_SUBMIT_TOKEN) => classes
+                    .channels
+                    .work_submit_token(&mut *self.engine, &mut *self.os, client, handle, params),
+                (Kind::Channel, channel::CMD_SET_WORK_SUBMIT_TOKEN_NOTIF) => classes
+                    .channels
+                    .set_work_submit_token_notif(client, handle, params),
+                (Kind::Device, channel::CMD_CHANNEL_LIST) => {
+                    classes.channels.channel_list(client, params, self.nested)
+                }
+                (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => classes
+                    .channels
+                    .context_buffer_size(&mut *self.engine, &view, client, params),
+                (Kind::Subdevice, channel::CMD_PROMOTE_CTX) => {
+                    classes
+                        .channels
+                        .promote_ctx(&mut *self.engine, client, params)
+                }
+                (Kind::Subdevice, channel::CMD_EVICT_CTX) => {
+                    classes
+                        .channels
+                        .evict_ctx(&mut *self.engine, client, params)
+                }
+                _ => status::NOT_SUPPORTED,
+            };
+        classes
+            .channels
+            .drain_retired_userds(&mut classes.memory, self.os);
+        st
     }
 
     fn child(&mut self, object: &ObjectRef, kind: Kind) -> NvStatus {
@@ -5609,41 +5632,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
-                self.classes
-                    .channels
-                    .channel_free(&mut *self.engine, object.client, object.handle);
+                self.classes.channels.channel_free_with_memory(
+                    &mut *self.engine,
+                    &mut self.classes.memory,
+                    self.os,
+                    object.client,
+                    object.handle,
+                );
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel {
-                    match channel.userd_aperture {
-                        Aperture::Video if channel.userd_memory == 0 => {
-                            if !self
-                                .classes
-                                .channels
-                                .userd_orphan(channel.gpu, channel.userd_base)
-                            {
-                                self.classes
-                                    .memory
-                                    .drop_video_orphan(channel.gpu, channel.userd_base);
-                            }
-                        }
-                        Aperture::SystemCoherent
-                            if !self.classes.channels.has_sysmem_userd(channel.userd_pages) =>
-                        {
-                            if let Some(orphan) =
-                                self.classes.memory.take_system_orphan(channel.userd_pages)
-                            {
-                                if !self
-                                    .classes
-                                    .memory
-                                    .has_backing_ref(orphan.gpu, orphan.backing)
-                                {
-                                    memory::release(&orphan, self.os);
-                                }
-                            }
-                        }
-                        _ => {}
+                    if channel.userd_aperture != Aperture::Video || channel.userd_memory == 0 {
+                        channel::release_userd_orphan(
+                            &self.classes.channels,
+                            &mut self.classes.memory,
+                            self.os,
+                            channel.gpu,
+                            channel.userd_aperture,
+                            channel.userd_base,
+                            channel.userd_pages,
+                        );
                     }
                 }
             }
@@ -5679,8 +5688,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         object.handle,
                     );
                 } else {
-                    self.classes.channels.internal_free(
+                    self.classes.channels.internal_free_with_memory(
                         &mut *self.engine,
+                        &mut self.classes.memory,
+                        self.os,
                         object.client,
                         object.handle,
                     );

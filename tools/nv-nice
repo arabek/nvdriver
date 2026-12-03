@@ -260,16 +260,22 @@ def parse_nice_value(raw: str) -> int:
     return val
 
 
-def resolve_target_level(args: argparse.Namespace) -> Tuple[Optional[int], bool]:
-    """Returns `(nice_value, is_auto)` from CLI flags/presets."""
+def resolve_target_spec(args: argparse.Namespace) -> Tuple[Optional[int], bool, bool]:
+    """Returns `(nice_value, is_auto, is_desktop)` from CLI flags/presets."""
     if args.auto:
-        return (None, True)
+        return (None, True, False)
     for preset_name, preset_val in PRESETS.items():
         if getattr(args, preset_name, False):
-            return (preset_val, False)
+            return (preset_val, False, preset_name == "desktop")
     if args.nice is not None:
-        return (parse_nice_value(str(args.nice)), False)
-    return (None, False)
+        return (parse_nice_value(str(args.nice)), False, False)
+    return (None, False, False)
+
+
+def resolve_target_level(args: argparse.Namespace) -> Tuple[Optional[int], bool]:
+    """Returns `(nice_value, is_auto)` from CLI flags/presets."""
+    target_nice, is_auto, _ = resolve_target_spec(args)
+    return (target_nice, is_auto)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -282,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  nv-nice -n 19 blender -b a.blend Launch blender at Linux+GPU nice +19\n"
             "  nv-nice --bg python train.py     Launch training job as background (nice +10)\n"
             "  nv-nice -p 1234 19               Live-renice running PID 1234 to +19\n"
-            "  nv-nice --desktop -p 890         Boost compositor PID 890 (GPU nice -5)\n"
+            "  nv-nice --desktop -p 890         Boost compositor PID 890 (desktop trust + GPU nice -5)\n"
             "  nv-nice --auto -p 1234           Revert PID 1234 to automatic Linux nice tracking\n"
             "  nv-nice --gpu-only -g 4567 15    Set GPU-only nice +15 for all GPU PIDs in PGID 4567\n"
         ),
@@ -395,7 +401,7 @@ def run(
         raise ValueError("invalid -g/--pgid target list: no valid PGIDs")
 
     if pids or pgids:
-        target_nice, is_auto = resolve_target_level(args)
+        target_nice, is_auto, is_desktop = resolve_target_spec(args)
         if not is_auto and target_nice is None:
             if not rest:
                 raise ValueError("specify a nice level (-20..19), preset (--bg/--idle/--desktop), or --auto")
@@ -446,8 +452,9 @@ def run(
                     except OSError as exc:
                         linux_failed = True
                         linux_err = exc
+                proc_arg = "desktop" if is_desktop else str(target_nice)
                 try:
-                    _proc_write(write_fn, args.proc_file, f"pid {pid} {target_nice}")
+                    _proc_write(write_fn, args.proc_file, f"pid {pid} {proc_arg}")
                 except (PermissionError, OSError) as exc:
                     if linux_changed:
                         msg = (
@@ -468,7 +475,7 @@ def run(
         return 1 if linux_failed else 0
 
     if rest and not args.list:
-        target_nice, is_auto = resolve_target_level(args)
+        target_nice, is_auto, is_desktop = resolve_target_spec(args)
         if is_auto:
             raise ValueError("--auto cannot be used when launching a new command")
         if target_nice is None:
@@ -476,15 +483,17 @@ def run(
             target_nice = max(-20, min(19, inherited + 10))  # Match POSIX nice(1) default increment (+10)
         self_pid = getpid_fn()
         if args.gpu_only:
-            _proc_write(write_fn, args.proc_file, f"pid {self_pid} {target_nice}")
+            proc_arg = "desktop" if is_desktop else str(target_nice)
+            _proc_write(write_fn, args.proc_file, f"pid {self_pid} {proc_arg}")
         else:
             setpriority_fn(0, target_nice)
             try:
                 proc_data = _proc_read(read_fn, args.proc_file)
             except OSError:
-                # Non-fatal if procfs node isn't readable yet; still attempt auto registration.
+                # Non-fatal if procfs node isn't readable yet; still attempt registration.
+                proc_arg = "desktop" if is_desktop else "auto"
                 try:
-                    _proc_write(write_fn, args.proc_file, f"pid {self_pid} auto")
+                    _proc_write(write_fn, args.proc_file, f"pid {self_pid} {proc_arg}")
                 except OSError as exc:
                     print(
                         f"warning: only Linux nice ({target_nice}) was set; GPU priority unavailable ({exc})",
@@ -496,6 +505,14 @@ def run(
                         f"warning: nvidia_rs gpu-prio is unavailable; only Linux nice ({target_nice}) was set",
                         file=sys.stderr,
                     )
+                elif is_desktop:
+                    try:
+                        _proc_write(write_fn, args.proc_file, f"pid {self_pid} desktop")
+                    except OSError as exc:
+                        print(
+                            f"warning: only Linux nice ({target_nice}) was set; GPU desktop trust failed ({exc})",
+                            file=sys.stderr,
+                        )
                 elif proc_data.get("policy", {}).get("auto", 1) == 0:
                     try:
                         _proc_write(write_fn, args.proc_file, f"pid {self_pid} {target_nice}")

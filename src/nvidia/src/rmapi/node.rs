@@ -3119,9 +3119,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             freed += 1;
         }
         self.classes.remove_gpu(gpu_id);
-        self.classes
-            .channels
-            .recover_retired_channels(engine, gpu_id);
+        self.classes.channels.recover_retired_channels_with_memory(
+            engine,
+            &mut self.classes.memory,
+            os,
+            gpu_id,
+        );
         freed
     }
 }

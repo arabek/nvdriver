@@ -813,6 +813,7 @@ pub struct PidSummary {
     pub has_override: bool,
     pub is_desktop: bool,
     pub policy: TsgSchedulePolicy,
+    pub applied_preempt: PreemptionHint,
     pub interleave_fallback: bool,
     pub ambiguous_pid: bool,
     pub gr_tsgs: u16,
@@ -3097,6 +3098,7 @@ impl GpuNiceTable {
                     let mut ce_tsgs = 0u16;
                     let mut other_tsgs = 0u16;
                     let mut rep_policy: Option<TsgSchedulePolicy> = None;
+                    let mut applied_preempt: Option<PreemptionHint> = None;
                     let mut interleave_fallback = false;
                     let mut t = 0usize;
                     while t < MAX_TRACKED_TSGS {
@@ -3106,6 +3108,43 @@ impl GpuNiceTable {
                         {
                             if rep_policy.is_none() {
                                 rep_policy = Some(self.compute_tsg_policy(pe, &self.tsgs[t]));
+                            }
+                            if self.tsgs[t].channel_preempt_supported {
+                                let mut c = 0usize;
+                                while c < MAX_TRACKED_CHANNELS {
+                                    let ch = &self.channels[c];
+                                    if ch.active
+                                        && ch.client == self.tsgs[t].client
+                                        && ch.tsg_handle == self.tsgs[t].handle
+                                        && (self.tsgs[t].engine_kind == EngineKind::Graphics
+                                            || ch.has_gr_object)
+                                    {
+                                        let ch_gfx = ch.applied_gfx.unwrap_or(GfxPreemptMode::Wfi);
+                                        let ch_compute =
+                                            ch.applied_compute.unwrap_or(ComputePreemptMode::Wfi);
+                                        applied_preempt = Some(match applied_preempt {
+                                            None => PreemptionHint {
+                                                gfx: ch_gfx,
+                                                compute: ch_compute,
+                                            },
+                                            Some(cur) => PreemptionHint {
+                                                gfx: if (cur.gfx as u32) <= (ch_gfx as u32) {
+                                                    cur.gfx
+                                                } else {
+                                                    ch_gfx
+                                                },
+                                                compute: if (cur.compute as u32)
+                                                    <= (ch_compute as u32)
+                                                {
+                                                    cur.compute
+                                                } else {
+                                                    ch_compute
+                                                },
+                                            },
+                                        });
+                                    }
+                                    c += 1;
+                                }
                             }
                             interleave_fallback |= self.tsgs[t].interleave_fallback;
                             match self.tsgs[t].engine_kind {
@@ -3138,6 +3177,7 @@ impl GpuNiceTable {
                         has_override: pe.has_override,
                         is_desktop: pe.is_desktop(),
                         policy,
+                        applied_preempt: applied_preempt.unwrap_or(PreemptionHint::WFI),
                         interleave_fallback,
                         ambiguous_pid: self.count_pid_instances(pe.pid) > 1,
                         gr_tsgs,
@@ -6009,5 +6049,137 @@ mod tests {
         assert_eq!(sync.policy.interleave, InterleaveLevel::Medium);
         assert_eq!(sync.policy.timeslice_us, 1024);
         assert!(sync.preempt_now);
+    }
+
+    #[test]
+    fn pid_summary_applied_preempt_reports_supported_and_applied_modes() {
+        let mut tbl = GpuNiceTable::new();
+
+        // 1. Local Pre-GSP graphics TSG (`channel_preempt_supported = false`) reports WFI,
+        //    even though requested policy has `Gfxp` / `Cilp`.
+        let local_pol = tbl
+            .register_tsg(
+                9101,
+                911,
+                1000,
+                b"gv100_gl",
+                false,
+                0,
+                1,
+                0xc1d0_9101,
+                0x10,
+                0,
+                1, // GR0
+            )
+            .unwrap();
+        assert_eq!(local_pol.gfx_preempt_mode, GfxPreemptMode::Gfxp);
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_9101, 0x10, false);
+        let _ = tbl.attach_channel(0xc1d0_9101, 0x10, 0x30, true).unwrap();
+        let s_local = tbl.pid_summary(0).unwrap();
+        assert_eq!(s_local.applied_preempt, PreemptionHint::WFI);
+
+        // 2. Background CE-only TSG (`nice +19`, Copy engine, no GR object) reports WFI.
+        let ce_pol = tbl
+            .register_tsg(
+                9102,
+                912,
+                1000,
+                b"h2d_copy",
+                false,
+                19,
+                1,
+                0xc1d0_9102,
+                0x11,
+                0x20,
+                9, // CE0
+            )
+            .unwrap();
+        assert_eq!(ce_pol.gfx_preempt_mode, GfxPreemptMode::Gfxp);
+        let _ = tbl.attach_channel(0xc1d0_9102, 0x11, 0x31, false).unwrap();
+        let s_ce = tbl.pid_summary(1).unwrap();
+        assert_eq!(s_ce.applied_preempt, PreemptionHint::WFI);
+
+        // 3. GSP-RM Graphics TSG + coexisting CE TSG:
+        //    - Before 0x2080_1210 succeeds -> WFI
+        //    - Partial apply (GFXP rejected, CILP applied) -> WFI/CILP
+        //    - Confirmed GFXP/CILP -> GFXP/CILP (and CE-only TSG does not drag it down)
+        //    - Adding a second unconfirmed GR channel -> conservative WFI until confirmed
+        let _ = tbl
+            .register_tsg(
+                9103,
+                913,
+                1000,
+                b"kwin_wayland",
+                true,
+                0,
+                1,
+                0xc1d0_9103,
+                0x12,
+                0x20,
+                9, // CE0 first in slot order
+            )
+            .unwrap();
+        let _ = tbl.attach_channel(0xc1d0_9103, 0x12, 0x32, false).unwrap();
+        let _ = tbl
+            .register_tsg(
+                9103,
+                913,
+                1000,
+                b"kwin_wayland",
+                true,
+                0,
+                1,
+                0xc1d0_9103,
+                0x13,
+                0x20,
+                1, // GR0
+            )
+            .unwrap();
+        let _ = tbl.attach_channel(0xc1d0_9103, 0x13, 0x33, true).unwrap();
+        assert_eq!(
+            tbl.pid_summary(2).unwrap().applied_preempt,
+            PreemptionHint::WFI
+        );
+
+        tbl.record_channel_preempt_result(
+            0xc1d0_9103,
+            0x33,
+            Some(ChannelModeWriteResult::Rejected),
+            Some(ChannelModeWriteResult::Applied(ComputePreemptMode::Cilp)),
+        );
+        assert_eq!(
+            tbl.pid_summary(2).unwrap().applied_preempt,
+            PreemptionHint {
+                gfx: GfxPreemptMode::Wfi,
+                compute: ComputePreemptMode::Cilp,
+            }
+        );
+
+        tbl.record_channel_preempt_result(
+            0xc1d0_9103,
+            0x33,
+            Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
+            None,
+        );
+        assert_eq!(
+            tbl.pid_summary(2).unwrap().applied_preempt,
+            PreemptionHint::FINE_GRAINED
+        );
+
+        let _ = tbl.attach_channel(0xc1d0_9103, 0x13, 0x34, true).unwrap();
+        assert_eq!(
+            tbl.pid_summary(2).unwrap().applied_preempt,
+            PreemptionHint::WFI
+        );
+        tbl.record_channel_preempt_result(
+            0xc1d0_9103,
+            0x34,
+            Some(ChannelModeWriteResult::Applied(GfxPreemptMode::Gfxp)),
+            Some(ChannelModeWriteResult::Applied(ComputePreemptMode::Cilp)),
+        );
+        assert_eq!(
+            tbl.pid_summary(2).unwrap().applied_preempt,
+            PreemptionHint::FINE_GRAINED
+        );
     }
 }

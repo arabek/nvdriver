@@ -4955,6 +4955,119 @@ fn gv100_rejects_sysmem_userd() {
     );
 }
 
+#[test]
+fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recovery() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
+
+    world.compute_group(TSG, SHARE);
+    let p0 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &p0).0, 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // Free USERD before channel teardown; orphan pages for token 1 stay retained.
+    assert_eq!(world.free(USERD), 0);
+    assert!(world.node.classes.memory.has_system_orphan(1));
+    assert!(!world.os.freed.contains(&1));
+
+    // Pending runlist blocks confirmation during channel teardown -> channel becomes retire_pending.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .any(|c| c.retire_pending && c.userd_pages == 1));
+    assert!(world.node.classes.memory.has_system_orphan(1));
+    assert!(!world.os.freed.contains(&1));
+
+    // Once pending runlist clears, reaping via subsequent control drains the orphaned USERD.
+    world.engine.fail = None;
+    let mut timeslice = [0u8; 8];
+    timeslice[..8].copy_from_slice(&1024u64.to_le_bytes());
+    assert_eq!(
+        world.control(TSG, channel::CMD_SET_TIMESLICE, &timeslice).0,
+        0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channels
+            .iter()
+            .flatten()
+            .count()
+            == 0
+    );
+    assert!(!world.node.classes.memory.has_system_orphan(1));
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+}
+
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
 /// exists this only checks that the path is given.
 #[test]

@@ -30,7 +30,7 @@
 use crate::fifo::{self, RamfcParameters, RamfcServices};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
-use crate::rmapi::memory::{Backing, OsMemory, OsToken};
+use crate::rmapi::memory::{self, Backing, OsMemory, OsToken};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::vaspace::VaSpace;
@@ -984,6 +984,47 @@ struct RunlistChannelScratch {
     entry: [u32; 4],
 }
 
+struct UserdReleaseTarget<'a, A: RmAlloc> {
+    memory: &'a mut memory::Table<A>,
+    os: &'a mut dyn OsMemory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetiredUserd {
+    gpu: u32,
+    aperture: Aperture,
+    base: u64,
+    pages: OsToken,
+}
+
+/// Releases an orphaned USERD backing (video or system-coherent) when no live or retired
+/// channel on the GPU still references it.
+pub fn release_userd_orphan<A: RmAlloc>(
+    channels: &Table<A>,
+    memory: &mut memory::Table<A>,
+    os: &mut dyn OsMemory,
+    gpu: u32,
+    userd_aperture: Aperture,
+    userd_base: u64,
+    userd_pages: OsToken,
+) {
+    match userd_aperture {
+        Aperture::Video => {
+            if !channels.userd_orphan(gpu, userd_base) {
+                memory.drop_video_orphan(gpu, userd_base);
+            }
+        }
+        Aperture::SystemCoherent if !channels.has_sysmem_userd(userd_pages) => {
+            if let Some(orphan) = memory.take_system_orphan(userd_pages) {
+                if !memory.has_backing_ref(orphan.gpu, orphan.backing) {
+                    memory::release(&orphan, os);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub groups: Slab<Group, 0, A>,
     pub shares: Slab<Share, 0, A>,
@@ -993,6 +1034,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
+    retired_userds: DynVec<RetiredUserd, A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1094,6 +1136,7 @@ impl<A: RmAlloc> Table<A> {
             objects: Slab::new(),
             unique: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
+            retired_userds: DynVec::new(),
         }
     }
 
@@ -3044,6 +3087,34 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
+        self.set_timeslice_internal(engine, None, client, handle, params)
+    }
+
+    pub fn set_timeslice_with_memory(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        client: u32,
+        handle: u32,
+        params: &[u8],
+    ) -> NvStatus {
+        let st = {
+            let mut target = UserdReleaseTarget { memory, os };
+            self.set_timeslice_internal(engine, Some(&mut target), client, handle, params)
+        };
+        self.drain_retired_userds(memory, os);
+        st
+    }
+
+    fn set_timeslice_internal(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        client: u32,
+        handle: u32,
+        params: &[u8],
+    ) -> NvStatus {
         if params.len() < 8 {
             return status::INVALID_PARAM_STRUCT;
         }
@@ -3052,7 +3123,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let (prev_timeslice, in_use, gpu, runlist) =
             (group.timeslice_us, group.in_use, group.gpu, group.runlist);
-        self.reap_retired_channels(engine, gpu, runlist);
+        self.reap_retired_channels_internal(engine, memory_os, gpu, runlist);
         let microseconds = quad(params, 0);
         if let Some(group) = self.group_mut(client, handle) {
             group.timeslice_us = microseconds;
@@ -3083,6 +3154,51 @@ impl<A: RmAlloc> Table<A> {
         timeslice_us: u64,
         interleave_level: u8,
     ) -> (NvStatus, RunlistInterleaveMode) {
+        self.set_scheduling_report_internal(
+            engine,
+            None,
+            client,
+            handle,
+            timeslice_us,
+            interleave_level,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scheduling_report_with_memory(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        client: u32,
+        handle: u32,
+        timeslice_us: u64,
+        interleave_level: u8,
+    ) -> (NvStatus, RunlistInterleaveMode) {
+        let res = {
+            let mut target = UserdReleaseTarget { memory, os };
+            self.set_scheduling_report_internal(
+                engine,
+                Some(&mut target),
+                client,
+                handle,
+                timeslice_us,
+                interleave_level,
+            )
+        };
+        self.drain_retired_userds(memory, os);
+        res
+    }
+
+    fn set_scheduling_report_internal(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        client: u32,
+        handle: u32,
+        timeslice_us: u64,
+        interleave_level: u8,
+    ) -> (NvStatus, RunlistInterleaveMode) {
         if interleave_level > 2 {
             return (status::INVALID_ARGUMENT, RunlistInterleaveMode::Uniform);
         }
@@ -3096,7 +3212,7 @@ impl<A: RmAlloc> Table<A> {
             group.gpu,
             group.runlist,
         );
-        self.reap_retired_channels(engine, gpu, runlist);
+        self.reap_retired_channels_internal(engine, memory_os, gpu, runlist);
         if let Some(group_mut) = self.group_mut(client, handle) {
             group_mut.timeslice_us = timeslice_us;
             group_mut.interleave_level = interleave_level;
@@ -3689,7 +3805,31 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn finalize_retired_on_runlist(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32) {
+    /// Releases any orphaned USERD backings queued by retired-channel finalization when the
+    /// caller had no `&mut memory::Table` / `&mut dyn OsMemory` in scope (for instance, `schedule`).
+    pub fn drain_retired_userds(&mut self, memory: &mut memory::Table<A>, os: &mut dyn OsMemory) {
+        for i in 0..self.retired_userds.len() {
+            let retired = self.retired_userds[i];
+            release_userd_orphan(
+                self,
+                memory,
+                os,
+                retired.gpu,
+                retired.aperture,
+                retired.base,
+                retired.pages,
+            );
+        }
+        self.retired_userds.clear();
+    }
+
+    fn finalize_retired_on_runlist_with(
+        &mut self,
+        engine: &mut dyn Engine,
+        mut memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        gpu: u32,
+        runlist: u32,
+    ) {
         for idx in 0..self.channels.len() {
             let Some(ch) = self.channels[idx] else {
                 continue;
@@ -3700,11 +3840,39 @@ impl<A: RmAlloc> Table<A> {
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
+                if ch.userd_aperture == Aperture::Video
+                    || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
+                {
+                    if let Some(target) = memory_os.as_deref_mut() {
+                        release_userd_orphan(
+                            self,
+                            target.memory,
+                            target.os,
+                            ch.gpu,
+                            ch.userd_aperture,
+                            ch.userd_base,
+                            ch.userd_pages,
+                        );
+                    } else {
+                        let _ = self.retired_userds.try_push(RetiredUserd {
+                            gpu: ch.gpu,
+                            aperture: ch.userd_aperture,
+                            base: ch.userd_base,
+                            pages: ch.userd_pages,
+                        });
+                    }
+                }
             }
         }
     }
 
-    pub fn reap_retired_channels(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32) {
+    fn reap_retired_channels_internal(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        gpu: u32,
+        runlist: u32,
+    ) {
         let has_retired = self
             .channels
             .iter()
@@ -3719,11 +3887,36 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, _) = self.submit_runlist_internal(engine, gpu, runlist);
         if st == status::OK {
             engine.runlist_flush(gpu);
-            self.finalize_retired_on_runlist(engine, gpu, runlist);
+            self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
         }
     }
 
+    pub fn reap_retired_channels(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32) {
+        self.reap_retired_channels_internal(engine, None, gpu, runlist);
+    }
+
     pub fn recover_retired_channels(&mut self, engine: &mut dyn Engine, gpu: u32) {
+        self.recover_retired_channels_internal(engine, None, gpu);
+    }
+
+    pub fn recover_retired_channels_with_memory(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+    ) {
+        let mut target = UserdReleaseTarget { memory, os };
+        self.recover_retired_channels_internal(engine, Some(&mut target), gpu);
+        self.drain_retired_userds(target.memory, target.os);
+    }
+
+    fn recover_retired_channels_internal(
+        &mut self,
+        engine: &mut dyn Engine,
+        mut memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        gpu: u32,
+    ) {
         loop {
             let next_rl = self
                 .channels
@@ -3740,7 +3933,7 @@ impl<A: RmAlloc> Table<A> {
                 .flatten()
                 .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
                 .count();
-            self.reap_retired_channels(engine, gpu, rl);
+            self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
             let after = self
                 .channels
                 .iter()
@@ -3753,7 +3946,12 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn stop_channel(&mut self, engine: &mut dyn Engine, index: usize) {
+    fn stop_channel(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        index: usize,
+    ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
         let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
@@ -3816,7 +4014,7 @@ impl<A: RmAlloc> Table<A> {
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
-                        self.finalize_retired_on_runlist(engine, gpu, runlist);
+                        self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
                     } else {
                         removal_confirmed = false;
                         if !submit_attempted {
@@ -3876,6 +4074,31 @@ impl<A: RmAlloc> Table<A> {
     /// An internal child went (the resource server destroyed its handle): the physical
     /// channel of a channel, or a legacy context share of a group.
     pub fn internal_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
+        self.internal_free_internal(engine, None, client, handle);
+    }
+
+    pub fn internal_free_with_memory(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        client: u32,
+        handle: u32,
+    ) {
+        {
+            let mut target = UserdReleaseTarget { memory, os };
+            self.internal_free_internal(engine, Some(&mut target), client, handle);
+        }
+        self.drain_retired_userds(memory, os);
+    }
+
+    fn internal_free_internal(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        client: u32,
+        handle: u32,
+    ) {
         if handle == 0 {
             return;
         }
@@ -3884,7 +4107,7 @@ impl<A: RmAlloc> Table<A> {
                 !channel.retire_pending && channel.client == client && channel.physical == handle
             })
         }) {
-            self.stop_channel(engine, index);
+            self.stop_channel(engine, memory_os, index);
             return;
         }
         if self.share(client, handle).is_some() {
@@ -3911,6 +4134,31 @@ impl<A: RmAlloc> Table<A> {
     /// `kchannelDestruct_IMPL` `_nv039971rm` once the engine objects and the physical
     /// channel are gone: the instance memory, the group membership and the channel id.
     pub fn channel_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
+        self.channel_free_internal(engine, None, client, handle);
+    }
+
+    pub fn channel_free_with_memory(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        client: u32,
+        handle: u32,
+    ) {
+        {
+            let mut target = UserdReleaseTarget { memory, os };
+            self.channel_free_internal(engine, Some(&mut target), client, handle);
+        }
+        self.drain_retired_userds(memory, os);
+    }
+
+    fn channel_free_internal(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
+        client: u32,
+        handle: u32,
+    ) {
         let Some(index) = self.channels.iter().position(|slot| {
             slot.is_some_and(|channel| {
                 !channel.retire_pending && channel.client == client && channel.handle == handle
@@ -3925,7 +4173,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if self.channels[index].is_some_and(|channel| channel.physical != 0) {
-            self.stop_channel(engine, index);
+            self.stop_channel(engine, memory_os, index);
         }
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
@@ -5383,5 +5631,400 @@ mod unit_tests {
         assert_eq!(eng.unbinds, 2);
         assert_eq!(eng.instance_frees, 2);
         assert!(table.channels.iter().flatten().count() == 0);
+    }
+
+    #[test]
+    fn recovery_releases_orphaned_video_and_sysmem_userd_backing() {
+        use crate::rmapi::memory::{MappingContext, NoOs, Object as MemObject, Table as MemTable};
+        extern crate std;
+        use std::vec::Vec;
+
+        struct TrackingOs {
+            freed: Vec<OsToken>,
+        }
+        impl OsMemory for TrackingOs {
+            fn alloc_pages(
+                &mut self,
+                g: u32,
+                c: u64,
+                p: u64,
+                contig: bool,
+                cache: u32,
+                node: i32,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.alloc_pages(g, c, p, contig, cache, node)
+            }
+            fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+                self.freed.push(pages);
+            }
+            fn kernel_map(&mut self, g: u32, p: OsToken, s: u64) -> Result<(), NvStatus> {
+                NoOs.kernel_map(g, p, s)
+            }
+            fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+            fn user_map(
+                &mut self,
+                p: OsToken,
+                pi: u64,
+                po: u32,
+                s: u64,
+                prot: u32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.user_map(p, pi, po, s, prot)
+            }
+            fn user_unmap(&mut self, _: OsToken, _: u64) {}
+            fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, ctx: &MappingContext) -> NvStatus {
+                NoOs.add_context(ctx)
+            }
+            fn lock_user_pages(&mut self, a: u64, c: u64, w: bool) -> Result<OsToken, NvStatus> {
+                NoOs.lock_user_pages(a, c, w)
+            }
+            fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, a: u64, c: u64) -> NvStatus {
+                NoOs.lookup_user_io(a, c)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: OsToken,
+                c: u64,
+                u: bool,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.register_user_pages(g, l, c, u)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
+                NoOs.reserve_page_tables(g, b, s)
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
+                NoOs.map_video(g, o, l, d)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+        }
+
+        struct PendingRecoveryEngine {
+            inner: ScheduleRetryEngine,
+            pending_blocked: bool,
+        }
+        impl Engine for PendingRecoveryEngine {
+            fn present(&self, g: u32) -> bool {
+                self.inner.present(g)
+            }
+            fn kernel_ids(&mut self, g: u32) -> KernelIds {
+                self.inner.kernel_ids(g)
+            }
+            fn engine_runlist(&mut self, g: u32, e: u32) -> Option<u32> {
+                self.inner.engine_runlist(g, e)
+            }
+            fn ramfc_policy(&mut self, g: u32) -> RamfcPolicy {
+                self.inner.ramfc_policy(g)
+            }
+            fn timestamp(&mut self, g: u32) -> [u32; 2] {
+                self.inner.timestamp(g)
+            }
+            fn dummy_page(&mut self, g: u32) -> Option<u64> {
+                self.inner.dummy_page(g)
+            }
+            fn method_buffers_alloc(
+                &mut self,
+                g: u32,
+                grp: u32,
+            ) -> Result<[u64; RUNQUEUES], NvStatus> {
+                self.inner.method_buffers_alloc(g, grp)
+            }
+            fn method_buffers_free(&mut self, g: u32, grp: u32) {
+                self.inner.method_buffers_free(g, grp);
+            }
+            fn instance_alloc(&mut self, g: u32, c: u32) -> Result<Instance, NvStatus> {
+                self.inner.instance_alloc(g, c)
+            }
+            fn instance_begin(&mut self, g: u32, inst: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_begin(g, inst, p)
+            }
+            fn instance_end(&mut self, g: u32, inst: Instance, p: Phase) {
+                self.inner.instance_end(g, inst, p);
+            }
+            fn instance_zero(&mut self, g: u32, inst: Instance, o: u32, b: u32) -> NvStatus {
+                self.inner.instance_zero(g, inst, o, b)
+            }
+            fn instance_write(&mut self, g: u32, inst: Instance, w: &[(u32, u32)]) -> NvStatus {
+                self.inner.instance_write(g, inst, w)
+            }
+            fn instance_write64(&mut self, g: u32, inst: Instance, o: u32, v: u64) -> NvStatus {
+                self.inner.instance_write64(g, inst, o, v)
+            }
+            fn instance_flush(&mut self, g: u32, inst: Instance) {
+                self.inner.instance_flush(g, inst);
+            }
+            fn instance_modify(
+                &mut self,
+                g: u32,
+                inst: Instance,
+                o: u32,
+                c: u32,
+                s: u32,
+            ) -> NvStatus {
+                self.inner.instance_modify(g, inst, o, c, s)
+            }
+            fn userd_clear(&mut self, g: u32, a: u64, b: u32) -> NvStatus {
+                self.inner.userd_clear(g, a, b)
+            }
+            fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
+                self.inner.bind(g, c, w)
+            }
+            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.enable(g, c)
+            }
+            fn disable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.disable(g, c)
+            }
+            fn channel_idle(&mut self, g: u32, c: u32) {
+                self.inner.channel_idle(g, c);
+            }
+            fn unbind(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.unbind(g, c)
+            }
+            fn channel_status(&mut self, g: u32, c: u32) -> u32 {
+                self.inner.channel_status(g, c)
+            }
+            fn bus_flush(&mut self, g: u32) {
+                self.inner.bus_flush(g);
+            }
+            fn runlist_flush(&mut self, g: u32) {
+                self.inner.runlist_flush(g);
+            }
+            fn runlist_wait(&mut self, _g: u32, _rl: u32) -> NvStatus {
+                if self.pending_blocked {
+                    NvStatus(0x65)
+                } else {
+                    status::OK
+                }
+            }
+            fn runlist_begin(&mut self, g: u32, rl: u32) -> NvStatus {
+                if self.pending_blocked {
+                    NvStatus(0x65)
+                } else {
+                    self.inner.runlist_begin(g, rl)
+                }
+            }
+            fn runlist_group(&mut self, g: u32, h: [u32; 4]) -> NvStatus {
+                self.inner.runlist_group(g, h)
+            }
+            fn runlist_channel(&mut self, g: u32, e: [u32; 4]) -> NvStatus {
+                self.inner.runlist_channel(g, e)
+            }
+            fn runlist_submit(&mut self, g: u32, rl: u32) -> NvStatus {
+                self.inner.runlist_submit(g, rl)
+            }
+            fn timeslice_fields(&mut self, g: u32, us: u64) -> Result<(u8, u8), NvStatus> {
+                self.inner.timeslice_fields(g, us)
+            }
+            fn set_timeslice(&mut self, g: u32, rl: Option<u32>, grp: u32, us: u64) -> NvStatus {
+                self.inner.set_timeslice(g, rl, grp, us)
+            }
+            fn preempt_group(&mut self, g: u32, grp: u32, w: bool, t: Option<u32>) -> NvStatus {
+                self.inner.preempt_group(g, grp, w, t)
+            }
+            fn gr_object_alloc(&mut self, g: u32, o: &GrObject) -> NvStatus {
+                self.inner.gr_object_alloc(g, o)
+            }
+            fn gr_object_free(&mut self, g: u32, o: &GrObject) {
+                self.inner.gr_object_free(g, o);
+            }
+            fn gr_context_buffers(
+                &mut self,
+                g: u32,
+                grp: u32,
+                b: &mut [ContextBuffer; CONTEXT_BUFFERS],
+            ) -> Result<usize, NvStatus> {
+                self.inner.gr_context_buffers(g, grp, b)
+            }
+            fn instance_free(&mut self, g: u32, c: u32, inst: Instance) {
+                self.inner.instance_free(g, c, inst);
+            }
+        }
+
+        let mut table = Table::new();
+        let mut memory = MemTable::new();
+        let mut os = TrackingOs { freed: Vec::new() };
+        let client = 0xc1d0_0001u32;
+        let group = 0xa06c_0001u32;
+        let g_slot = table.groups.alloc_slot().unwrap();
+        table.groups[g_slot] = Some(Group {
+            client,
+            handle: group,
+            gpu: 0,
+            space: None,
+            error_notifier: 0,
+            engine_param: 0,
+            id: 1,
+            unique_id: 1,
+            runlist: 0,
+            runlist_assigned: true,
+            timeslice_us: DEFAULT_TIMESLICE_US,
+            interleave_level: 1,
+            legacy: false,
+            subcontexts: 0,
+            method_buffers: [0x2000, 0x3000],
+            context: 0,
+            graphics_context: 0,
+            legacy_shares: [0; 2],
+            in_use: true,
+            schedule_pending: false,
+        });
+
+        // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
+        memory
+            .insert(MemObject {
+                client: 0,
+                handle: 0,
+                gpu: 0,
+                size: 0x1000,
+                p2p: 0,
+                duped: false,
+                backing: Backing::System {
+                    pages: 0x77,
+                    contiguous: false,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                },
+            })
+            .unwrap();
+        memory
+            .insert(MemObject {
+                client: 0,
+                handle: 0,
+                gpu: 0,
+                size: 0x1000,
+                p2p: 0,
+                duped: false,
+                backing: Backing::Video {
+                    offset: 0x88_0000,
+                    bytes: 0x1000,
+                    page: 0x1000,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+            })
+            .unwrap();
+
+        let sys_chan = 0xc56f_0001u32;
+        let vid_chan = 0xc56f_0002u32;
+        let c1 = table.channels.alloc_slot().unwrap();
+        table.channels[c1] = Some(Channel {
+            client,
+            handle: sys_chan,
+            physical: 0xc572_0001,
+            gpu: 0,
+            group,
+            share: 0,
+            space: 0,
+            veid: 0,
+            id: 7,
+            cid: 7,
+            runlist: 0,
+            runlist_set: true,
+            runqueue: 0,
+            flag_3b0: false,
+            instance: Instance {
+                address: 0x4000,
+                aperture: Aperture::Video,
+            },
+            userd_memory: 0,
+            userd_base: 0,
+            userd: 0x8100_0000,
+            userd_aperture: Aperture::SystemCoherent,
+            userd_pages: 0x77,
+            gpfifo: 0,
+            entries: 16,
+            notifier: None,
+            token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+            disables: 0,
+            bound: true,
+            enabled: true,
+            on_runlist: true,
+            enable_staged: true,
+            context_bound: false,
+            rm_group: 0,
+            retire_pending: false,
+        });
+        let c2 = table.channels.alloc_slot().unwrap();
+        table.channels[c2] = Some(Channel {
+            client,
+            handle: vid_chan,
+            physical: 0xc572_0002,
+            gpu: 0,
+            group,
+            share: 0,
+            space: 0,
+            veid: 0,
+            id: 8,
+            cid: 8,
+            runlist: 0,
+            runlist_set: true,
+            runqueue: 0,
+            flag_3b0: false,
+            instance: Instance {
+                address: 0x5000,
+                aperture: Aperture::Video,
+            },
+            userd_memory: 0,
+            userd_base: 0x88_0000,
+            userd: 0x88_0000,
+            userd_aperture: Aperture::Video,
+            userd_pages: 0,
+            gpfifo: 0,
+            entries: 16,
+            notifier: None,
+            token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+            disables: 0,
+            bound: true,
+            enabled: true,
+            on_runlist: true,
+            enable_staged: true,
+            context_bound: false,
+            rm_group: 0,
+            retire_pending: false,
+        });
+
+        let mut eng = PendingRecoveryEngine {
+            inner: ScheduleRetryEngine::new(None),
+            pending_blocked: true,
+        };
+        table.channel_free_with_memory(&mut eng, &mut memory, &mut os, client, sys_chan);
+        table.channel_free_with_memory(&mut eng, &mut memory, &mut os, client, vid_chan);
+        // Both channels are retire_pending; orphans must remain retained until recovery succeeds.
+        assert!(memory.has_system_orphan(0x77));
+        assert!(memory.has_backing_ref(
+            0,
+            Backing::Video {
+                offset: 0x88_0000,
+                bytes: 0x1000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            }
+        ));
+        assert!(os.freed.is_empty());
+
+        eng.pending_blocked = false;
+        table.recover_retired_channels_with_memory(&mut eng, &mut memory, &mut os, 0);
+        assert!(table.channels.iter().flatten().count() == 0);
+        assert!(!memory.has_system_orphan(0x77));
+        assert_eq!(os.freed, [0x77]);
+        assert!(!memory.has_backing_ref(
+            0,
+            Backing::Video {
+                offset: 0x88_0000,
+                bytes: 0x1000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            }
+        ));
     }
 }

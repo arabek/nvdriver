@@ -80,7 +80,18 @@ class TestNvNice(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(prios, [])
-        self.assertEqual(writes, [(nv_nice.DEFAULT_PROC_PATH, "pid 1842 -5")])
+        self.assertEqual(writes, [(nv_nice.DEFAULT_PROC_PATH, "pid 1842 desktop")])
+
+        writes.clear()
+        prios.clear()
+        rc = nv_nice.run(
+            ["--desktop", "-p", "1842"],
+            write_fn=lambda path, cmd: writes.append((path, cmd)),
+            setpriority_fn=lambda pid, val: prios.append((pid, val)),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(prios, [(1842, -5)])
+        self.assertEqual(writes, [(nv_nice.DEFAULT_PROC_PATH, "pid 1842 desktop")])
 
         writes.clear()
         rc = nv_nice.run(
@@ -548,6 +559,40 @@ retired 1000    worker_b         19         19       auto     idle     LOW      
         j = json.loads(jbuf.getvalue())
         self.assertIsNone(j["rows"][0]["pid"])
         self.assertTrue(j["rows"][0]["retired"])
+
+    def test_desktop_launch_sends_desktop_trust_command(self) -> None:
+        writes = []
+        prios = []
+        execs = []
+        sample_read = lambda _: nv_nice.parse_gpu_prio_text(SAMPLE_PROC)
+        rc = nv_nice.run(
+            ["--desktop", "--gpu-only", "my_compositor"],
+            write_fn=lambda path, cmd: writes.append((path, cmd)),
+            read_fn=sample_read,
+            setpriority_fn=lambda pid, val: prios.append((pid, val)),
+            exec_fn=lambda prog, argv: execs.append((prog, argv)),
+            getpid_fn=lambda: 8801,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(prios, [])
+        self.assertEqual(writes, [(nv_nice.DEFAULT_PROC_PATH, "pid 8801 desktop")])
+        self.assertEqual(execs, [("my_compositor", ["my_compositor"])])
+
+        writes.clear()
+        prios.clear()
+        execs.clear()
+        rc = nv_nice.run(
+            ["--desktop", "my_compositor", "--wayland"],
+            write_fn=lambda path, cmd: writes.append((path, cmd)),
+            read_fn=sample_read,
+            setpriority_fn=lambda pid, val: prios.append((pid, val)),
+            exec_fn=lambda prog, argv: execs.append((prog, argv)),
+            getpid_fn=lambda: 8802,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(prios, [(0, -5)])
+        self.assertEqual(writes, [(nv_nice.DEFAULT_PROC_PATH, "pid 8802 desktop")])
+        self.assertEqual(execs, [("my_compositor", ["my_compositor", "--wayland"])])
 
 
 if __name__ == "__main__":
