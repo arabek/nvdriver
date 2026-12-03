@@ -21,3 +21,12 @@ and one shared cookie for the next group of mappings. Both archived patches
 were reverse-checked against their respective source trees and both review
 patches passed a forward apply check against those same trees. These are
 offline source checks. The review builds have no hardware test results.
+
+## Historical PCI command read failure
+
+Apply the [flush retirement correction](p100-runtime-flush-review.patch)
+to the runtime diagnostic source at `6f1c3a1c6a511f7940158245aae4fc3fdc6bb7dd`.
+It is independent of the runtime USERD follow-up. By itself it produces
+tree `6d557bcae78d05208e0bd49eaed51ed4e5f584f8`. The correction checks the flush register write and readback
+before releasing the DMA backing on a failed PCI command read.
+The patch was checked against the exact historical tree.
