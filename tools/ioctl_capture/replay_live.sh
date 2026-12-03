@@ -35,9 +35,12 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
     name=${w%%:*}
     cmd=${w#*:}
     # Allow baselined failing workloads to be judged solely by replay_diff.py while
-    # still failing the gate if capture_stock.sh itself fails to compile or validate.
+    # skipping diff/baseline updates if capture_stock.sh fails (sudo/launch/timeout/empty).
     # shellcheck disable=SC2086
-    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null || rc=1
+    if ! CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null; then
+        rc=1
+        continue
+    fi
     python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
         "captures/ours/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done

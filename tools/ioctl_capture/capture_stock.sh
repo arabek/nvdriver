@@ -73,11 +73,18 @@ run)
     mkdir -p "$(dirname "$out")"
     : > "$out"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
+    if [ -n "${CAPTURE_SUDO:-}" ]; then
+        if ! ${CAPTURE_SUDO} true; then
+            echo "CAPTURE_SUDO (${CAPTURE_SUDO}) failed; refusing to run capture" >&2
+            exit 1
+        fi
+    fi
     timeout_s=${CAPTURE_TIMEOUT:-120}
     ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 "$timeout_s" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
     rc=$?
-    echo "exit=$rc records=$(wc -l < "$out")"
+    records=$(wc -l < "$out")
+    echo "exit=$rc records=$records"
     # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
     # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 125 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || [ "$rc" -ge 128 ]; then
@@ -85,6 +92,10 @@ run)
         exit "$rc"
     fi
     if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
+        if [ "$rc" -ne 0 ] && [ "$records" -eq 0 ]; then
+            echo "capture exited non-zero ($rc) with 0 ioctl records; refusing to accept empty capture" >&2
+            exit "$rc"
+        fi
         exit 0
     fi
     exit "$rc"

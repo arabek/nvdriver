@@ -107,16 +107,42 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(fail.returncode, 7, fail.stdout + fail.stderr)
             self.assertIn("exit=7", fail.stdout)
 
-            # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits,
-            # but must keep launch errors (126/127) and timeouts (124) fatal.
+            # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits when
+            # ioctl records were captured, but keeps sudo failures, empty captures (0 records),
+            # launch errors (126/127), and timeouts (124) fatal.
             allow_env = {**os.environ, "NV_CAPTURE_ALLOW_WORKLOAD_FAIL": "1"}
             allowed = subprocess.run(
-                ["sh", tmp_script, "run", "sub/allowed_fail", "--", "sh", "-c", "exit 7"],
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "sub/allowed_fail",
+                    "--",
+                    "sh",
+                    "-c",
+                    'printf "{}\\n" >> "$NV_CAPTURE_OUT"; exit 7',
+                ],
                 env=allow_env,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+
+            empty_fail = subprocess.run(
+                ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
+                env=allow_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(empty_fail.returncode, 7, empty_fail.stdout + empty_fail.stderr)
+
+            sudo_fail = subprocess.run(
+                ["sh", tmp_script, "run", "sub/sudo_fail", "--", "true"],
+                env={**allow_env, "CAPTURE_SUDO": "false"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sudo_fail.returncode, 1, sudo_fail.stdout + sudo_fail.stderr)
 
             missing = subprocess.run(
                 ["sh", tmp_script, "run", "sub/missing_bin", "--", "/nonexistent/capture_bin"],
