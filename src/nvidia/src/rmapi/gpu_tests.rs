@@ -5253,3 +5253,152 @@ fn gv100_get_pids_and_get_pid_info_report_processes_and_vram() {
         0
     );
 }
+
+#[test]
+fn deprecated_v1_nvdec_get_caps_and_perf_get_level_info_match_580_178_04() {
+    let mut node = Node::new();
+    let gpu = sample_gpu();
+    let id = gpu.gpu_id;
+    let minor = node.add_gpu(gpu).unwrap();
+    let c1 = Caller {
+        owner: 1,
+        admin: false,
+        gpu_access: 1 << minor,
+    };
+
+    // Allocate root, device (0x80), and subdevice (0x2080).
+    let mut top = [0u8; 48];
+    top[12..16].copy_from_slice(&0x00u32.to_le_bytes());
+    let (_, r) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &top,
+        &mut [],
+    );
+    let client = word(&r, 0);
+
+    let mut dev_p = [0u8; 32];
+    dev_p[0..4].copy_from_slice(&id.to_le_bytes());
+    top = [0u8; 48];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&client.to_le_bytes());
+    top[8..12].copy_from_slice(&0x10u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    top[24..28].copy_from_slice(&32u32.to_le_bytes());
+    let (_, r) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &top,
+        &mut dev_p,
+    );
+    assert_eq!(word(&r, 40), status::OK.0);
+
+    let mut sub_p = [0u8; 4];
+    top = [0u8; 48];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x20u32.to_le_bytes());
+    top[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    top[24..28].copy_from_slice(&4u32.to_le_bytes());
+    let (_, r) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &top,
+        &mut sub_p,
+    );
+    assert_eq!(word(&r, 40), status::OK.0);
+
+    // 1. 0x0080_1c01 NV0080_CTRL_CMD_NVDEC_GET_CAPS (`_nv012973rm`, 24 B):
+    //    capsTblSize == 8 with non-null capsTbl populates nested [0x01, 0, 0, 0, 0x16, 0, 0, 0].
+    let mut nvdec_p = [0u8; 24];
+    nvdec_p[0..4].copy_from_slice(&8u32.to_le_bytes());
+    nvdec_p[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut ctrl_top = [0u8; 32];
+    ctrl_top[0..4].copy_from_slice(&client.to_le_bytes());
+    ctrl_top[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+    ctrl_top[8..12].copy_from_slice(&0x0080_1c01u32.to_le_bytes());
+    ctrl_top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+    let nested = node.nested_plan(escape::RM_CONTROL, &ctrl_top, &nvdec_p);
+    assert_eq!(nested.map(|n| n.len), Some(8));
+    let mut caps_buf = [0xffu8; 8];
+    let mut writes = UserWrites::new();
+    let rc = node.execute(
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &mut ctrl_top,
+        &mut nvdec_p,
+        &mut caps_buf,
+        &mut writes,
+    );
+    assert_eq!((rc, word(&ctrl_top, 28)), (0, status::OK.0));
+    assert_eq!(caps_buf, [0x01, 0, 0, 0, 0x16, 0, 0, 0]);
+
+    // Invalid capsTblSize != 8 returns INVALID_ARGUMENT.
+    nvdec_p[0..4].copy_from_slice(&4u32.to_le_bytes());
+    ctrl_top[28..32].fill(0);
+    let rc = node.execute(
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &mut ctrl_top,
+        &mut nvdec_p,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&ctrl_top, 28)), (0, status::INVALID_ARGUMENT.0));
+
+    // 2. 0x2080_2002 NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B):
+    //    size > 32 -> INVALID_ARGUMENT; valid size -> delegates to 0x2080_200b (NOT_SUPPORTED).
+    let mut perf_p = [0u8; 24];
+    perf_p[16..20].copy_from_slice(&33u32.to_le_bytes());
+    ctrl_top = [0u8; 32];
+    ctrl_top[0..4].copy_from_slice(&client.to_le_bytes());
+    ctrl_top[4..8].copy_from_slice(&0x20u32.to_le_bytes());
+    ctrl_top[8..12].copy_from_slice(&0x2080_2002u32.to_le_bytes());
+    ctrl_top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &ctrl_top,
+        &mut perf_p,
+    );
+    assert_eq!((rc, word(&reply, 28)), (0, status::INVALID_ARGUMENT.0));
+
+    perf_p[16..20].copy_from_slice(&0u32.to_le_bytes());
+    let (rc, reply) = escape_call(
+        &mut node,
+        &Call {
+            caller: c1,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &ctrl_top,
+        &mut perf_p,
+    );
+    assert_eq!((rc, word(&reply, 28)), (0, status::NOT_SUPPORTED.0));
+}
