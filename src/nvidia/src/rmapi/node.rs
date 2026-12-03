@@ -934,6 +934,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !matches!(parent.kind, Kind::Device | Kind::Subdevice) {
             return status::INVALID_OBJECT_PARENT;
         }
+        let mut userd_block = None;
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -941,24 +942,44 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             },
             // Maxwell (`0xb06f`) / Pascal (`0xc06f`) pre-Volta CUDA maps the channel handle
             // directly via NV_ESC_RM_MAP_MEMORY to get its BAR1 USERD doorbell page.
-            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
-                Some((gpu, userd, Aperture::Video)) if userd != 0 => memory::Object {
+            Kind::Channel => {
+                let Some(channel) = self.classes.channels.channel(client, handle) else {
+                    return status::NOT_SUPPORTED;
+                };
+                if channel.gpu != parent.gpu_id {
+                    return status::INVALID_OBJECT_PARENT;
+                }
+                let size = if channel.pascal_bar1_userd {
+                    userd_block = Some(channel.id / channel::CHID_BLOCK);
+                    crate::fifo::USERD_BYTES as u64
+                } else {
+                    if channel.userd_aperture != Aperture::Video
+                        || channel.userd == 0
+                        || self.gpus.facts(channel.gpu).is_some_and(|gpu| {
+                            matches!(gpu.arch(), [0x130, 0 | 4, _])
+                        })
+                    {
+                        // Only the driver-owned Pascal pool has an established BAR1 route.
+                        return status::NOT_SUPPORTED;
+                    }
+                    0x1000
+                };
+                memory::Object {
                     client,
                     handle,
-                    gpu,
-                    size: 0x1000,
+                    gpu: channel.gpu,
+                    size,
                     backing: Backing::Video {
-                        offset: userd & !0x1ff,
-                        bytes: 0x1000,
+                        offset: channel.userd & !0x1ff,
+                        bytes: size,
                         page: 0x1000,
                         pte_kind: 0,
                         scatter_id: 0,
                     },
                     p2p: 0,
                     duped: false,
-                },
-                _ => return status::NOT_SUPPORTED,
-            },
+                }
+            }
             Kind::Device | Kind::Subdevice => return status::INVALID_OBJECT_PARENT,
             // A class without a CPU mapping.
             _ => return status::NOT_SUPPORTED,
@@ -1025,6 +1046,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: handle,
                     address,
                     video: false,
+                    userd_cookie: 0,
                 });
                 status::OK
             }
@@ -1036,20 +1058,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if seg_avail < length {
                     return status::NOT_SUPPORTED;
                 }
-                let address = match os.map_video(object.gpu, phys, length, descriptor) {
-                    Ok(address) => address,
+                let result = if let Some(block) = userd_block {
+                    os.map_pascal_userd(object.gpu, phys, length, descriptor, caller.owner, block)
+                } else {
+                    os.map_video(object.gpu, phys, length, descriptor)
+                        .map(|address| (address, 0))
+                };
+                let (address, userd_cookie) = match result {
+                    Ok(values) => values,
                     Err(status) => return status,
                 };
                 top[32..40].copy_from_slice(&address.to_le_bytes());
                 // A BAR1 mapping is reflected and write-combined (observed on the original:
                 // the workload's request 0xc0000 comes back as 0x010d0000).
                 set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
-                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
                     address,
                     video: true,
-                });
+                    userd_cookie,
+                }) {
+                    if userd_cookie != 0 {
+                        os.unmap_pascal_userd(userd_cookie);
+                    }
+                    return error;
+                }
                 status::OK
             }
             Backing::Register {
@@ -1076,6 +1110,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: handle,
                     address,
                     video: false,
+                    userd_cookie: 0,
                 });
                 status::OK
             }
@@ -1093,6 +1128,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(mapping) = self.classes.memory.take_mapping(client, handle, address) else {
             return status::OBJECT_NOT_FOUND;
         };
+        if mapping.userd_cookie != 0 {
+            os.unmap_pascal_userd(mapping.userd_cookie);
+            return status::OK;
+        }
         match self
             .classes
             .memory
@@ -1731,6 +1770,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             memory: new,
             address,
             video: false,
+            userd_cookie: 0,
         });
         status::OK
     }

@@ -5564,6 +5564,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
+                if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
+                    let os = &mut *self.os;
+                    self.classes
+                        .memory
+                        .drop_mappings(object.client, object.handle, |mapping| {
+                            os.unmap_pascal_userd(mapping.userd_cookie);
+                        });
+                }
                 self.classes
                     .channels
                     .channel_free(&mut *self.engine, object.client, object.handle);
@@ -5572,7 +5580,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // such channel.
                 if let Some(channel) = channel {
                     match channel.userd_aperture {
-                        Aperture::Video if channel.userd_memory == 0 => {
+                        Aperture::Video if !channel.internal_userd && channel.userd_memory == 0 => {
                             if !self
                                 .classes
                                 .channels
