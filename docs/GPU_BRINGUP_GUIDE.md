@@ -93,7 +93,7 @@ Key kernel-module hygiene invariants enforced automatically by `tools/check_kern
 # Example: Volta / Pascal headless card (single-device IOMMU group)
 python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:b3:00.0 \
-  --cmd 'timeout 15 nvidia-smi -q | head -n 60'
+  --cmd 'timeout 15 nvidia-smi -q > /tmp/smi.txt; s=$?; head -n 60 /tmp/smi.txt; [ "$s" -eq 0 ]'
 
 # Example: Turing card in an isolated single-device IOMMU group (sm_70 cubin is valid on Volta/Turing;
 # for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
@@ -135,12 +135,15 @@ fi
 echo "" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
 ```
 
-Then run each stage one at a time, starting at `bringup=0` (software-only gate, zero hardware register writes) and advancing through `bringup=9`. **Stop immediately and report the failure if the `timeout 15` open fails or times out — do not advance stages or load `runtime_engines=1`.**
+Then run each stage one at a time, starting at `bringup=0` (software-only gate, zero hardware register writes) and advancing through `bringup=9`.
+
+> [!NOTE]
+> On the GV100/pre-GSP path with `runtime_engines=0`, `finish_result` intentionally returns `-95` (`EOPNOTSUPP`) after tearing down a clean diagnostic stage (GSP-RM returns earlier from `boot_gsp_rm`). **However, `errno 95` alone does not prove success** because stage errors can also map to `-95`. Always treat any timeout or any errno other than `95` as an immediate failure, **and** verify the stage-specific `dmesg` diagnostics (`nvidia_rs` / `NVRM` / `bringup note`, confirming expected milestones and clean teardown with zero error statuses) before advancing to the next stage or loading `runtime_engines=1`.
 
 ```bash
 set -eu
 BDF=0000:01:00.0
-STAGE=0  # advance 0 -> 1 -> ... -> 9 only after each stage succeeds cleanly
+STAGE=0  # advance 0 -> 1 -> ... -> 9 only after confirming stage diagnostics in dmesg
 
 sudo insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
@@ -149,13 +152,29 @@ sudo insmod kernel-open/nvidia_rs.ko \
 
 # Trigger nv_rs_gpu_first_open() with a short timeout (with runtime_engines=0,
 # insmod only registers the GPU; stages execute on first open of the device node).
-# On non-zero exit or timeout, inspect dmesg and STOP (do not proceed to Stage 3b).
-if ! sudo timeout 15 python3 -c "import os; fd = os.open('/dev/nvidia-rs-$BDF', os.O_RDWR); os.close(fd)"; then
-  echo "STOP: bringup=$STAGE first-open failed or timed out; inspect dmesg and report." >&2
+# On GV100/pre-GSP with runtime_engines=0, errno 95 (EOPNOTSUPP) is returned on
+# clean teardown, so accept errno 95 here ONLY to proceed to dmesg verification;
+# treat timeouts and any other errno as an immediate STOP.
+if ! sudo timeout 15 python3 -c "
+import errno, os, sys
+try:
+    fd = os.open('/dev/nvidia-rs-$BDF', os.O_RDWR)
+    os.close(fd)
+    print('open returned 0')
+except OSError as exc:
+    if exc.errno == errno.EOPNOTSUPP:
+        print('open returned EOPNOTSUPP (95): verify stage milestones in dmesg below before advancing')
+    else:
+        print(f'unexpected open error: errno={exc.errno} ({exc})', file=sys.stderr)
+        sys.exit(1)
+"; then
+  echo "STOP: bringup=$STAGE first-open failed unexpectedly or timed out; inspect dmesg and report." >&2
   dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
   exit 1
 fi
 
+# Required: confirm bringup=$STAGE completed cleanly in dmesg (no error status / fault)
+# before advancing to STAGE+1 or Stage 3b.
 dmesg | grep -E 'nvidia_rs|NVRM|bringup note' | tail -n 80
 
 # Clean unload before advancing to the next stage
@@ -174,9 +193,9 @@ sudo insmod kernel-open/nvidia_rs.ko \
   driver_version=580.178.04 \
   runtime_engines=1
 
-# Test NVML and CUDA with short timeouts (treat any timeout as a stop signal)
+# Test NVML and CUDA with short timeouts (treat any timeout or nonzero status as a stop signal)
 timeout 15 nvidia-smi
-timeout 15 python3 -c 'import ctypes; cu=ctypes.CDLL("libcuda.so.1"); print("cuInit:", cu.cuInit(0))'
+timeout 15 python3 -c 'import ctypes, sys; cu=ctypes.CDLL("libcuda.so.1"); rc=cu.cuInit(0); print("cuInit:", rc); sys.exit(0 if rc == 0 else 1)'
 
 # Clean unload
 echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
