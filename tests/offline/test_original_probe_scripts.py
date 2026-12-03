@@ -3,6 +3,9 @@
 import importlib.util
 import os
 from pathlib import Path
+import struct
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -19,8 +22,9 @@ SCRIPTS = [
 
 def _load(name: str, rel: str):
     spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module spec for {rel}")
     mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
     spec.loader.exec_module(mod)
     return mod
 
@@ -48,6 +52,91 @@ class OriginalProbeScriptsTest(unittest.TestCase):
         with mock.patch("shutil.which", return_value=None):
             found = replay._find_modinfo()
             self.assertTrue(found.endswith("modinfo"))
+
+    def test_two_descriptor_probes_close_first_fd_when_second_open_fails(self):
+        two_fd_probes = [
+            ("tools/probe_original_clients.py", ["/dev/nvidiactl"]),
+            ("tools/probe_original_software_controls.py", None),
+            ("tools/probe_original_software_controls_followup.py", None),
+            ("tools/probe_original_software_controls_replay.py", None),
+        ]
+        for idx, (rel, argv) in enumerate(two_fd_probes):
+            with self.subTest(script=rel):
+                mod = _load(f"two_fd_probe_{idx}", rel)
+                closed = []
+                opens = []
+
+                def fake_open(path, flags):
+                    opens.append(path)
+                    if len(opens) == 1:
+                        return 77
+                    raise OSError("second open failed")
+
+                with (
+                    mock.patch.dict(os.environ, {"NV_RS_NODE": "/dev/nvidia-rsctl"}),
+                    mock.patch.object(Path, "read_text", return_value="580.178.04\n"),
+                    mock.patch.object(Path, "read_bytes", return_value=b"fake-ko"),
+                    mock.patch.object(mod.os, "open", side_effect=fake_open),
+                    mock.patch.object(mod.os, "close", side_effect=lambda fd: closed.append(fd)),
+                ):
+                    with self.assertRaisesRegex(OSError, "second open failed"):
+                        if argv is not None:
+                            mod.main(argv)
+                        else:
+                            mod.main()
+                self.assertEqual(closed, [77], f"{rel} leaked first descriptor")
+
+    def test_control_copies_enforces_alloc_and_cleanup_errors_under_python_O(self):
+        script = f"""
+import importlib.util, struct
+from unittest import mock
+spec = importlib.util.spec_from_file_location("pcc", {str(ROOT / "tools/probe_original_control_copies.py")!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. Non-zero root alloc status must raise RuntimeError even under -O and still close fd.
+closed = []
+def alloc_fail_ioctl(fd, req, buf, mutate=True):
+    struct.pack_into("<I", buf, 40, 0x56)
+    return 0
+with mock.patch.object(mod.os, "open", return_value=88), \\
+     mock.patch.object(mod.os, "close", side_effect=closed.append), \\
+     mock.patch.object(mod.fcntl, "ioctl", side_effect=alloc_fail_ioctl):
+    try:
+        mod.main()
+    except RuntimeError as e:
+        if "root allocation failed" not in str(e):
+            raise SystemExit(f"unexpected error: {{e}}")
+    else:
+        raise SystemExit("expected RuntimeError on failed root alloc under -O")
+if closed != [88]:
+    raise SystemExit(f"expected fd 88 closed, got {{closed}}")
+
+# 2. OSError during root free in finally must propagate AND still close fd.
+closed2 = []
+def free_fail_ioctl(fd, req, buf, mutate=True):
+    if req == 0xc030462b:
+        struct.pack_into("<I", buf, 8, 0xc1d00001)
+        struct.pack_into("<I", buf, 40, 0)
+        return 0
+    if req == 0xc0104629:
+        raise OSError("free ioctl failed")
+    return 0
+with mock.patch.object(mod.os, "open", return_value=99), \\
+     mock.patch.object(mod.os, "close", side_effect=closed2.append), \\
+     mock.patch.object(mod.fcntl, "ioctl", side_effect=free_fail_ioctl):
+    try:
+        mod.main()
+    except OSError as e:
+        if "free ioctl failed" not in str(e):
+            raise SystemExit(f"unexpected cleanup error: {{e}}")
+    else:
+        raise SystemExit("expected OSError from root free cleanup")
+if closed2 != [99]:
+    raise SystemExit(f"expected fd 99 closed, got {{closed2}}")
+"""
+        proc = subprocess.run([sys.executable, "-O", "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":
