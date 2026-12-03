@@ -36,7 +36,7 @@ index cf8e8017..84cf4dad 100644
          error = nv_rs_gpu_owner_runtime_start(owner);
          if (error) {
 diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
-index 19c1df08..68dee516 100644
+index 19c1df08..d3560d71 100644
 --- a/kernel-open/nvidia/rmapi_node.c
 +++ b/kernel-open/nvidia/rmapi_node.c
 @@ -156,6 +156,7 @@ struct nv_rs_rmapi_file {
@@ -119,7 +119,14 @@ index 19c1df08..68dee516 100644
              context->userd_pgoff = ++nv_rs_rmapi_userd_last_pgoff;
              list_add_tail(&context->userd_link, &nv_rs_rmapi_userd_files);
              *address = user_addr;
-@@ -1309,23 +1331,33 @@ put:
+@@ -1303,29 +1325,40 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
+         }
+         mutex_unlock(&nv_rs_rmapi_alloc_lock);
+     }
++unlock:
+     mutex_unlock(&nv_rs_rmapi_userd_lock);
+ put:
+     fput(target);
      return status;
  }
  
@@ -160,7 +167,7 @@ index 19c1df08..68dee516 100644
      mutex_lock(&nv_rs_rmapi_userd_lock);
      list_for_each_entry(context, &nv_rs_rmapi_userd_files, userd_link) {
          if (context->userd_pgoff == cookie) {
-@@ -1335,31 +1367,74 @@ void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie)
+@@ -1335,31 +1368,74 @@ void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie)
          }
      }
      mutex_unlock(&nv_rs_rmapi_userd_lock);
@@ -237,7 +244,7 @@ index 19c1df08..68dee516 100644
  }
  
  /* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
-@@ -1476,10 +1551,12 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
+@@ -1476,10 +1552,12 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
      if (context->gpu >= 0 &&
          nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
          nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
@@ -251,7 +258,7 @@ index 19c1df08..68dee516 100644
      mutex_lock(&nv_rs_rmapi_alloc_lock);
      mapped_alloc = nv_rs_file_map_remove(context->owner);
      mutex_unlock(&nv_rs_rmapi_alloc_lock);
-@@ -1891,18 +1968,8 @@ static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f
+@@ -1891,18 +1969,8 @@ static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f
  
  static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
  {
@@ -272,7 +279,7 @@ index 19c1df08..68dee516 100644
  }
  
  static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
-@@ -1913,10 +1980,8 @@ static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
+@@ -1913,10 +1981,8 @@ static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
      vm_fault_t result = VM_FAULT_SIGBUS;
      bool found;
  
@@ -285,7 +292,7 @@ index 19c1df08..68dee516 100644
      if (vmf->pgoff == context->userd_pgoff && nv_rs_rmapi_userd_live_locked(context)) {
          mutex_lock(&nv_rs_rmapi_alloc_lock);
          found = nv_rs_file_map_get(context->owner, &mapping);
-@@ -1941,17 +2006,39 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
+@@ -1941,17 +2007,39 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
      unsigned long address = vma->vm_start;
      u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT, index;
      bool has_map;
@@ -332,7 +339,7 @@ index 19c1df08..68dee516 100644
      if (mapping.is_io) {
          unsigned long size = vma->vm_end - vma->vm_start;
          struct nv_rs_pci *pci = NULL;
-@@ -1962,21 +2049,6 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
+@@ -1962,21 +2050,6 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
              pr_info_ratelimited("nvidia_rs: userd-mmap 203\n");
              return -ERANGE;
          }
@@ -354,7 +361,7 @@ index 19c1df08..68dee516 100644
          if (context->gpu < 0 || context->gpu >= NV_RS_RMAPI_MAX_GPUS)
              return -ENODEV;
          spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-@@ -2166,6 +2238,8 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+@@ -2166,6 +2239,8 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
          /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
          node->pascal_userd_gpu = (boot0 >> 20 & 0x1ff) == 0x130 ||
                                  (boot0 >> 20 & 0x1ff) == 0x134;
