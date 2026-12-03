@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 R = Path(__file__).resolve().parents[1]
-DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
+EXPECTED_RELEASE = '580.178.04'
+DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 
 REQUIRED_REL = (
     'nvidia/src/kernel/gpu/mmu/arch/pascal/kern_gmmu_gp100.c',
@@ -16,6 +18,27 @@ REQUIRED_REL = (
     'common/inc/swref/published/pascal/gp100/dev_ram.h',
     'common/inc/swref/published/volta/gv100/dev_ram.h',
 )
+
+
+def _detect_release(path: Path) -> str | None:
+    cur = path.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for _ in range(6):
+        ver_mk = cur / 'version.mk'
+        if ver_mk.is_file():
+            m = re.search(r'^\s*NVIDIA_VERSION\s*[:?]?=\s*(\S+)', ver_mk.read_text(encoding='utf-8', errors='replace'), re.M)
+            if m:
+                return m.group(1).strip()
+        unix_ver = cur / 'src/common/sdk/nvidia/inc/nvUnixVersion.h'
+        if unix_ver.is_file():
+            m = re.search(r'#define\s+NV_VERSION_STRING\s+"([^"]+)"', unix_ver.read_text(encoding='utf-8', errors='replace'))
+            if m:
+                return m.group(1).strip()
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
 
 
 def find_open_gpu_src() -> Path:
@@ -26,12 +49,12 @@ def find_open_gpu_src() -> Path:
             base = Path(val)
             candidates.extend([base / 'src', base])
     analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(DEFAULT_ANALYSIS_ROOT)))
-    candidates.append(analysis / 'reference/open-gpu-kernel-modules-580.178.04/src')
+    candidates.append(analysis / f'reference/open-gpu-kernel-modules-{EXPECTED_RELEASE}/src')
     for candidate in candidates:
-        if all((candidate / rel).is_file() for rel in REQUIRED_REL):
+        if all((candidate / rel).is_file() for rel in REQUIRED_REL) and _detect_release(candidate) == EXPECTED_RELEASE:
             return candidate.resolve()
     raise SystemExit(
-        'Cannot find open-gpu-kernel-modules-580.178.04 RAMIN sources. '
+        f'Cannot find open-gpu-kernel-modules-{EXPECTED_RELEASE} RAMIN sources (matching release metadata required). '
         'Set NV_RS_OPEN_GPU_SRC (or OPEN_GPU_ROOT / NV_RS_ANALYSIS_ROOT).'
     )
 

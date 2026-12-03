@@ -8,6 +8,8 @@ import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -17,15 +19,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def _load(name: str, rel: str):
     spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module spec for {rel}")
     mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
     spec.loader.exec_module(mod)
     return mod
 
 
 class NativeShaderAndAbiToolsTest(unittest.TestCase):
     def test_native_shader_fallback_elf_parser_detects_tampered_embedded_binary(self):
-        mod = _load("check_native_shader", "tools/check_native_shader.py")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checkpoint = Path("reports/checkpoints/native-hello-baseline-2da2fe783377")
@@ -39,21 +41,51 @@ class NativeShaderAndAbiToolsTest(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / rel, dst)
 
-            with (
-                mock.patch.object(mod, "ROOT", root),
-                mock.patch.object(mod, "BASELINE", root / checkpoint),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                # Real cubin passes via stdlib ELF64 fallback even under python3 -O.
-                mod.main()
+            child_code = f"""
+import importlib.util, io, sys, contextlib
+from pathlib import Path
+from unittest import mock
 
-                # Corrupting the embedded binary must fail even under python3 -O.
-                emb = root / "src/nvidia/src/compute/native_hello_sm70.bin"
-                data = bytearray(emb.read_bytes())
-                data[0] ^= 0xFF
-                emb.write_bytes(bytes(data))
-                with self.assertRaisesRegex(SystemExit, "differs from baseline cubin"):
-                    mod.main()
+# Block pyelftools so _FallbackELFFile is guaranteed to execute even when pyelftools is installed.
+sys.modules["elftools"] = None
+sys.modules["elftools.elf"] = None
+sys.modules["elftools.elf.elffile"] = None
+
+spec = importlib.util.spec_from_file_location("check_native_shader", {str(ROOT / "tools/check_native_shader.py")!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+fallback_calls = 0
+orig_cls = mod._FallbackELFFile
+class CountingFallback(orig_cls):
+    def __init__(self, stream):
+        global fallback_calls
+        fallback_calls += 1
+        super().__init__(stream)
+mod._FallbackELFFile = CountingFallback
+
+root = Path({str(root)!r})
+checkpoint = root / {str(checkpoint)!r}
+with mock.patch.object(mod, "ROOT", root), \\
+     mock.patch.object(mod, "BASELINE", checkpoint), \\
+     contextlib.redirect_stdout(io.StringIO()):
+    mod.main()
+    if fallback_calls < 1:
+        raise SystemExit("expected _FallbackELFFile to be invoked when pyelftools is blocked")
+    emb = root / "src/nvidia/src/compute/native_hello_sm70.bin"
+    data = bytearray(emb.read_bytes())
+    data[0] ^= 0xFF
+    emb.write_bytes(bytes(data))
+    try:
+        mod.main()
+    except SystemExit as exc:
+        if "differs from baseline cubin" not in str(exc):
+            raise SystemExit(f"unexpected SystemExit: {{exc}}")
+    else:
+        raise SystemExit("expected SystemExit on tampered embedded binary under -O")
+"""
+            proc = subprocess.run([sys.executable, "-O", "-c", child_code], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_system_memory_abi_portable_discovery(self):
         mod = _load("check_system_memory_abi", "tools/check_system_memory_abi.py")
@@ -61,16 +93,18 @@ class NativeShaderAndAbiToolsTest(unittest.TestCase):
             sdk_inc = Path(tmp) / "src/common/sdk/nvidia/inc"
             sdk_inc.mkdir(parents=True)
             (sdk_inc / "nvos.h").write_text("/* stub */\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"NV_RS_OPEN_GPU_SRC": tmp}, clear=True):
-                self.assertEqual(mod.find_sdk_include_dir(), sdk_inc)
-            missing = str(Path(tmp) / "missing")
-            with mock.patch.dict(
-                os.environ,
-                {"NV_RS_OPEN_GPU_SRC": missing, "NV_RS_ANALYSIS_ROOT": missing},
-                clear=True,
-            ):
+            # Unversioned or 620.70.06 checkout must be rejected.
+            with mock.patch.dict(os.environ, {"OPEN_GPU_ROOT": tmp, "NV_RS_ANALYSIS_ROOT": str(Path(tmp) / "none")}, clear=True):
                 with self.assertRaisesRegex(SystemExit, "nvos.h"):
                     mod.find_sdk_include_dir()
+            (Path(tmp) / "version.mk").write_text("NVIDIA_VERSION = 620.70.06\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"OPEN_GPU_ROOT": tmp, "NV_RS_ANALYSIS_ROOT": str(Path(tmp) / "none")}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "nvos.h"):
+                    mod.find_sdk_include_dir()
+            # Matching 580.178.04 checkout is accepted.
+            (Path(tmp) / "version.mk").write_text("NVIDIA_VERSION = 580.178.04\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"NV_RS_OPEN_GPU_SRC": tmp}, clear=True):
+                self.assertEqual(mod.find_sdk_include_dir(), sdk_inc.resolve())
 
     def test_ramin_and_root_migration_portable_discovery(self):
         ramin = _load("check_ramin_oracle", "tools/check_ramin_oracle.py")
@@ -81,20 +115,18 @@ class NativeShaderAndAbiToolsTest(unittest.TestCase):
                 p = src / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"NV_RS_OPEN_GPU_SRC": tmp}, clear=True):
-                self.assertEqual(ramin.find_open_gpu_src(), src)
-                self.assertEqual(root_mig.find_gpu_vaspace_source(), src / root_mig.VASPACE_REL)
-
-            missing = str(Path(tmp) / "missing")
-            with mock.patch.dict(
-                os.environ,
-                {"NV_RS_OPEN_GPU_SRC": missing, "NV_RS_ANALYSIS_ROOT": missing},
-                clear=True,
-            ):
+            # Wrong release (620.70.06) must be rejected by both helpers.
+            (Path(tmp) / "version.mk").write_text("NVIDIA_VERSION = 620.70.06\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"OPEN_GPU_ROOT": tmp, "NV_RS_ANALYSIS_ROOT": str(Path(tmp) / "none")}, clear=True):
                 with self.assertRaisesRegex(SystemExit, "RAMIN sources"):
                     ramin.find_open_gpu_src()
                 with self.assertRaisesRegex(SystemExit, "gpu_vaspace.c"):
                     root_mig.find_gpu_vaspace_source()
+            # Matching 580.178.04 release is accepted.
+            (Path(tmp) / "version.mk").write_text("NVIDIA_VERSION = 580.178.04\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"NV_RS_OPEN_GPU_SRC": tmp}, clear=True):
+                self.assertEqual(ramin.find_open_gpu_src(), src.resolve())
+                self.assertEqual(root_mig.find_gpu_vaspace_source(), (src / root_mig.VASPACE_REL).resolve())
 
     def test_generate_abi_portable_rustfmt_resolution(self):
         mod = _load("generate_abi", "tools/generate_abi.py")
