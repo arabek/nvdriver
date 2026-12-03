@@ -322,20 +322,34 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
     reply_len = p->size - NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET;
     zeros = kzalloc(reply_len, GFP_KERNEL);
     if (!zeros) {
+        mutex_lock(&nv_rs_modeset_owner_lock);
         mutex_lock(&f->lock);
-        if (slot->in_use && slot->handle == handle)
+        if (slot->in_use && slot->handle == handle) {
+            nv_rs_modeset_release_owner_locked(f, handle, false);
+            nv_rs_modeset_clear_swap_groups_locked(f, handle);
             slot->in_use = false;
+            slot->has_ownership = false;
+            slot->handle = 0;
+        }
         mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
         return -ENOMEM;
     }
     memcpy(zeros, &head, sizeof(head));
     if (copy_to_user((u8 __user *)(uintptr_t)p->address + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET,
                      zeros, reply_len)) {
         kfree(zeros);
+        mutex_lock(&nv_rs_modeset_owner_lock);
         mutex_lock(&f->lock);
-        if (slot->in_use && slot->handle == handle)
+        if (slot->in_use && slot->handle == handle) {
+            nv_rs_modeset_release_owner_locked(f, handle, false);
+            nv_rs_modeset_clear_swap_groups_locked(f, handle);
             slot->in_use = false;
+            slot->has_ownership = false;
+            slot->handle = 0;
+        }
         mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EFAULT;
     }
     kfree(zeros);
@@ -459,9 +473,7 @@ static long nv_rs_modeset_declare_event_interest(struct nv_rs_modeset_file *f,
 static long nv_rs_modeset_clear_unicast_event(const struct nv_rs_kms_ioctl_params *p)
 {
     s32 event_fd = -1;
-    u32 zero = 0;
     struct file *filp;
-    struct nv_rs_modeset_file *target_f;
 
     if (!p->address || p->size != NV_RS_KMS_SIMPLE_8B_SIZE)
         return -EINVAL;
@@ -477,14 +489,13 @@ static long nv_rs_modeset_clear_unicast_event(const struct nv_rs_kms_ioctl_param
         fput(filp);
         return -EINVAL;
     }
-    target_f = filp->private_data;
-    mutex_lock(&target_f->lock);
-    target_f->unicast_event_pending = false;
-    mutex_unlock(&target_f->lock);
     fput(filp);
-    if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, &zero, sizeof(zero)))
-        return -EFAULT;
-    return 0;
+    /*
+     * Stock 580.178.04 requires NvKmsPerOpenTypeUnicastEvent; ordinary modeset
+     * descriptors are not unicast-event descriptors. Return -EOPNOTSUPP until
+     * unicast-event descriptor registration is implemented.
+     */
+    return -EOPNOTSUPP;
 }
 
 static long nv_rs_modeset_fbcon_disabled(struct nv_rs_modeset_file *f,
