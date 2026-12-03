@@ -18,9 +18,12 @@ fi
 stage_elf_deps() {
     bin=$1
     root=$2
-    command -v ldd >/dev/null 2>&1 || return 0
+    if ! command -v ldd >/dev/null 2>&1; then
+        echo "error: ldd is required to stage executable dependencies" >&2
+        return 1
+    fi
     ldd_rc=0
-    ldd_out=$(ldd "$bin" 2>&1) || ldd_rc=$?
+    ldd_out=$(LC_ALL=C ldd "$bin" 2>&1) || ldd_rc=$?
     case "$ldd_out" in
         *"not found"*)
             echo "error: missing shared library for $bin:" >&2
