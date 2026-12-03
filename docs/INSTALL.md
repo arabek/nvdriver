@@ -175,11 +175,13 @@ python3 tools/extract_gv100_firmware.py --family all \
 # Produces target/firmware/nvidia-rs/580.178.04/*.fw
 ```
 
-Then expose both the kernel module and the versioned firmware directory to the kernel via `boot.extraModulePackages` and `hardware.firmware` in `configuration.nix`:
+Then expose the kernel module (and, optionally for pre-GSP GPUs only, the versioned firmware directory) in your NixOS module (`configuration.nix`):
 
 ```nix
-# In your NixOS module (with `rust-overlay` passed in via `specialArgs` / flake inputs):
-{ config, pkgs, rust-overlay, ... }:
+# In your NixOS module (pass `rust-overlay` and `nvdriver-src` via `specialArgs` / flake inputs;
+# pass `nvdriver-fw` ONLY on pre-GSP Maxwell/Pascal/Volta GPUs after extracting firmware above,
+# leaving it unset on GSP-RM Turing+ GPUs):
+{ config, pkgs, lib, rust-overlay, nvdriver-src, nvdriver-fw ? null, ... }:
 let
   kernel = config.boot.kernelPackages.kernel;
   rustTarget = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64-unknown-none" else "x86_64-unknown-none";
@@ -189,7 +191,7 @@ let
   nvdriver = pkgs.stdenv.mkDerivation {
     pname = "nvdriver";
     version = "0.1.0";
-    src = /path/to/nvdriver;
+    src = nvdriver-src; # flake input (or /path/to/nvdriver for non-flake / --impure rebuilds)
     nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.python3 rustToolchain ];
     buildPhase = ''
       make modules KERNEL_SOURCES=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
@@ -199,19 +201,23 @@ let
       cp kernel-open/nvidia_rs*.ko $out/lib/modules/${kernel.modDirVersion}/extra/
     '';
   };
-  # Required for pre-GSP GPUs (Maxwell/Pascal/Volta); preserves nvidia-rs/580.178.04/*.fw:
+  # Pre-GSP GPUs (Maxwell/Pascal/Volta) only; preserves nvidia-rs/580.178.04/*.fw.
+  # Lazy evaluation skips this derivation when `nvdriver-fw` is null (GSP-RM hosts).
   nvdriverFirmware = pkgs.runCommand "nvdriver-firmware" {} ''
     mkdir -p $out/lib/firmware/nvidia-rs
-    cp -r ${/path/to/nvdriver/target/firmware/nvidia-rs}/. $out/lib/firmware/nvidia-rs/
+    cp -r ${nvdriver-fw}/. $out/lib/firmware/nvidia-rs/
   '';
 in {
   nixpkgs.overlays = [ rust-overlay.overlays.default ];
   boot.extraModulePackages = [ nvdriver ];
   boot.kernelModules = [ "nvidia_rs" ];
-  hardware.firmware = [ nvdriverFirmware ];
+  hardware.firmware = lib.optional (nvdriver-fw != null) nvdriverFirmware;
   boot.blacklistedKernelModules = [ "nouveau" "nvidia" "nvidia_uvm" "nvidia_modeset" "nvidia_drm" ];
 }
 ```
+
+- **Flake-based NixOS (pure evaluation):** declare `nvdriver-src` (`flake = false;`) — and, for pre-GSP GPUs, `nvdriver-fw` (`url = "path:/path/to/nvdriver/target/firmware/nvidia-rs"; flake = false;`) — as flake inputs and pass them via `specialArgs`. Alternatively, if you substitute absolute host paths directly in `src` / `nvdriver-fw`, pass `--impure` when rebuilding (`sudo nixos-rebuild switch --impure`).
+- **Channel / non-flake `/etc/nixos/configuration.nix`:** absolute host paths (`/path/to/nvdriver` and `/path/to/nvdriver/target/firmware/nvidia-rs`) evaluate directly without `--impure` (replace `rust-overlay.overlays.default` with `import /path/to/rust-overlay` if not using a flake).
 
 ---
 
