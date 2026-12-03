@@ -19,6 +19,7 @@ import json
 import lzma
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,14 @@ VMLINUZ = ROOT / "target/vm/vmlinuz"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
+
+# Only needed when --extra-blk is used; missing (built-in) entries are skipped.
+OPTIONAL_KMODS = [
+    ("virtio", "kernel/drivers/virtio/virtio.ko"),
+    ("virtio_ring", "kernel/drivers/virtio/virtio_ring.ko"),
+    ("virtio_pci", "kernel/drivers/virtio/virtio_pci.ko"),
+    ("virtio_blk", "kernel/drivers/block/virtio_blk.ko"),
+]
 
 KMODS_ORDER = [
     ("netfs", "kernel/fs/netfs/netfs.ko", True),
@@ -72,22 +81,8 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str) -> Path:
 
 
 def check_clean_unload(out: str, driver: str) -> bool:
-    """Verify clean driver teardown for both pre-GSP (GV100) and GSP-RM (Turing–Blackwell) GPUs."""
-    if driver != "rust":
-        return True
-    for bad in (
-        "BUG:",
-        "Oops:",
-        "unload: falcon reset failed",
-        "unload: GSP mailbox0",
-        "unload: BAR0 reads all-ones",
-        "GSP-RM not confirmed stopped",
-    ):
-        if bad in out:
-            return False
-    if "ga10x: GSP-RM up" in out or "ga10x: booter-unload" in out:
-        return "NV_RS_VFIO_RMMOD_OK" in out
-    return "4752001a 00000000" in out
+    """Verify clean driver teardown for pre-GSP (GV100/Maxwell/Pascal) and GSP-RM GPUs."""
+    return evaluate_clean_unload(driver, out)
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -388,13 +383,23 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
         return False
     if driver != "rust":
         return True
+    for bad in (
+        "unload: falcon reset failed",
+        "unload: GSP mailbox0",
+        "unload: BAR0 reads all-ones",
+        "GSP-RM not confirmed stopped",
+    ):
+        if bad in serial_log:
+            return False
+    if "NV_RS_VFIO_RMMOD_OK" not in serial_log:
+        return False
     # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
     if "bringup note 475200" in serial_log:
         return "4752001a 00000000" in serial_log
-    return "NV_RS_VFIO_RMMOD_OK" in serial_log
+    return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -424,6 +429,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
         staged_kmods.append(ko_name)
+    if stage_virtio:
+        # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
+        # Absent on kernels that build these in, which is why each is best-effort.
+        for mod_name, rel in OPTIONAL_KMODS:
+            kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
+            if kind not in ("builtin", "missing") and src is not None:
+                stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
@@ -519,6 +531,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 {kmod_insmod_lines}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
+{mount_block}
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
@@ -571,14 +584,22 @@ poweroff -f
     sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
 
 
+def _check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
 def run_self_check() -> int:
-    """Offline unit test suite verifying VFIO runner helpers without touching any GPU."""
+    """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
-    assert validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"]
-    assert validate_iommu_group(
-        "0000:01:00.0",
-        ["0000:01:00.1", "0000:01:00.0", "0000:01:00.2", "0000:01:00.3"],
-    ) == ["0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3"]
+    _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
+    _check(
+        validate_iommu_group(
+            "0000:01:00.0",
+            ["0000:01:00.1", "0000:01:00.0", "0000:01:00.2", "0000:01:00.3"],
+        ) == ["0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3"],
+        "multifunction consumer GPU group",
+    )
     try:
         validate_iommu_group("0000:01:00.0", ["0000:01:00.0", "0000:02:00.0"])
         raise AssertionError("expected unrelated PCI device in IOMMU group to fail")
@@ -586,25 +607,48 @@ def run_self_check() -> int:
         pass
 
     # 2. QEMU vfio-pci device argument generation with --rombar-off and --romfile.
-    assert build_vfio_device_arg("0000:01:00.0", "rp0") == "vfio-pci,host=0000:01:00.0,bus=rp0"
-    assert (
+    _check(build_vfio_device_arg("0000:01:00.0", "rp0") == "vfio-pci,host=0000:01:00.0,bus=rp0", "basic vfio arg")
+    _check(
         build_vfio_device_arg("0000:01:00.0", "rp0", rombar_off=True)
-        == "vfio-pci,host=0000:01:00.0,bus=rp0,rombar=0"
+        == "vfio-pci,host=0000:01:00.0,bus=rp0,rombar=0",
+        "rombar=0 arg",
     )
-    assert (
+    _check(
         build_vfio_device_arg("0000:01:00.0", "sw_dn0", rombar_off=True, romfile="/tmp/vbios.rom")
-        == "vfio-pci,host=0000:01:00.0,bus=sw_dn0,rombar=0,romfile=/tmp/vbios.rom"
+        == "vfio-pci,host=0000:01:00.0,bus=sw_dn0,rombar=0,romfile=/tmp/vbios.rom",
+        "romfile arg",
     )
-    assert (
+    _check(
         build_vfio_device_arg("0000:01:00.0", "rp0", romfile="/tmp/gpu,backup.rom")
-        == "vfio-pci,host=0000:01:00.0,bus=rp0,romfile=/tmp/gpu,,backup.rom"
+        == "vfio-pci,host=0000:01:00.0,bus=rp0,romfile=/tmp/gpu,,backup.rom",
+        "comma-escaped romfile arg",
     )
 
-    # 3. Clean unload verification across GV100, GSP-RM/Pascal, and Oops detection.
-    assert evaluate_clean_unload("rust", "bringup note 47520001\nbringup note 4752001a 00000000\nNV_RS_VFIO_RMMOD_OK")
-    assert not evaluate_clean_unload("rust", "bringup note 47520001\nNV_RS_VFIO_RMMOD_OK")
-    assert evaluate_clean_unload("rust", "GSP-RM up\nNV_RS_VFIO_RMMOD_OK")
-    assert not evaluate_clean_unload("rust", "GSP-RM up\nBUG: unable to handle\nNV_RS_VFIO_RMMOD_OK")
+    # 3. Clean unload verification across GV100, Maxwell/Pascal, GSP-RM, and shutdown/Oops errors.
+    _check(
+        evaluate_clean_unload("rust", "bringup note 47520001\nbringup note 4752001a 00000000\nNV_RS_VFIO_RMMOD_OK"),
+        "GV100 clean unload",
+    )
+    _check(
+        not evaluate_clean_unload("rust", "bringup note 47520001\nNV_RS_VFIO_RMMOD_OK"),
+        "GV100 missing teardown sentinel must fail",
+    )
+    _check(
+        evaluate_clean_unload("rust", "Pascal GP102 ready\nNV_RS_VFIO_RMMOD_OK"),
+        "Maxwell/Pascal clean unload without GV100 sentinel",
+    )
+    _check(
+        check_clean_unload("Pascal GP102 ready\nNV_RS_VFIO_RMMOD_OK", "rust"),
+        "check_clean_unload delegates to unified evaluate_clean_unload",
+    )
+    _check(
+        not evaluate_clean_unload("rust", "ga10x: GSP-RM up\nunload: falcon reset failed\nNV_RS_VFIO_RMMOD_OK"),
+        "GSP shutdown error must fail",
+    )
+    _check(
+        not evaluate_clean_unload("rust", "GSP-RM up\nBUG: unable to handle\nNV_RS_VFIO_RMMOD_OK"),
+        "kernel BUG must fail",
+    )
 
     # 4. Compressed & built-in kmod resolution + staging.
     with tempfile.TemporaryDirectory() as td:
@@ -614,12 +658,18 @@ def run_self_check() -> int:
         with gzip.open(gz_src, "wb") as f:
             f.write(b"\x7fELFfake-kmod")
         kind, src = resolve_host_kmod_kind(kbase, "kernel/net/9p/9pnet.ko", set())
-        assert kind == "gz" and src == gz_src
+        _check(kind == "gz" and src == gz_src, "gz kmod resolution")
         out_ko = kbase / "9pnet.ko"
         stage_host_kmod(kind, src, out_ko)
-        assert out_ko.read_bytes() == b"\x7fELFfake-kmod"
-        assert resolve_host_kmod_kind(kbase, "kernel/fs/9p/9p.ko", {"kernel/fs/9p/9p.ko"}) == ("builtin", None)
-        assert resolve_host_kmod_kind(kbase, "kernel/fs/missing.ko", set()) == ("missing", None)
+        _check(out_ko.read_bytes() == b"\x7fELFfake-kmod", "gz kmod staging")
+        _check(
+            resolve_host_kmod_kind(kbase, "kernel/fs/9p/9p.ko", {"kernel/fs/9p/9p.ko"}) == ("builtin", None),
+            "builtin kmod resolution",
+        )
+        _check(
+            resolve_host_kmod_kind(kbase, "kernel/fs/missing.ko", set()) == ("missing", None),
+            "missing kmod resolution",
+        )
 
     # 5. Active /dev/nvidia* holder scan: detects holders, tolerates vanishing pids, fails closed on errors.
     with tempfile.TemporaryDirectory() as td:
@@ -629,13 +679,16 @@ def run_self_check() -> int:
         # Clean process with non-nvidia fd.
         (proc / "101/fd").mkdir(parents=True)
         os.symlink("/dev/null", proc / "101/fd/0")
-        assert find_nvidia_dev_holders(proc) == []
+        _check(find_nvidia_dev_holders(proc) == [], "clean proc has no holders")
 
         # Process holding /dev/nvidia0 is detected.
         (proc / "102/fd").mkdir(parents=True)
         (proc / "102/comm").write_text("python3\n")
         os.symlink("/dev/nvidia0", proc / "102/fd/3")
-        assert find_nvidia_dev_holders(proc) == [(102, "python3", "/dev/nvidia0")]
+        _check(
+            find_nvidia_dev_holders(proc) == [(102, "python3", "/dev/nvidia0")],
+            "detect /dev/nvidia0 holder",
+        )
 
         # Exited main thread (empty leader fd/) with live worker thread holding /dev/nvidia0.
         (proc / "104/fd").mkdir(parents=True)
@@ -643,10 +696,14 @@ def run_self_check() -> int:
         (proc / "104/task/104/fd").mkdir(parents=True)
         (proc / "104/task/105/fd").mkdir(parents=True)
         os.symlink("/dev/nvidia0", proc / "104/task/105/fd/4")
-        assert sorted(find_nvidia_dev_holders(proc)) == [
-            (102, "python3", "/dev/nvidia0"),
-            (104, "worker", "/dev/nvidia0"),
-        ]
+        _check(
+            sorted(find_nvidia_dev_holders(proc))
+            == [
+                (102, "python3", "/dev/nvidia0"),
+                (104, "worker", "/dev/nvidia0"),
+            ],
+            "detect worker thread holder",
+        )
 
         # Non-symlink or unreadable fd/ fails closed instead of silently skipping.
         (proc / "103").mkdir()
@@ -655,7 +712,7 @@ def run_self_check() -> int:
             find_nvidia_dev_holders(proc)
             raise AssertionError("expected unreadable fd entry to fail closed")
         except RuntimeError as exc:
-            assert "Incomplete /dev/nvidia* holder scan" in str(exc)
+            _check("Incomplete /dev/nvidia* holder scan" in str(exc), "fail closed error message")
 
         # Unreadable worker thread task/<tid>/fd also fails closed.
         (proc / "103/fd").unlink()
@@ -666,7 +723,7 @@ def run_self_check() -> int:
             find_nvidia_dev_holders(proc)
             raise AssertionError("expected unreadable worker fd entry to fail closed")
         except RuntimeError as exc:
-            assert "Incomplete /dev/nvidia* holder scan" in str(exc)
+            _check("Incomplete /dev/nvidia* holder scan" in str(exc), "worker fail closed error message")
 
     print(json.dumps({"self_check": "PASS", "checks": 5}, indent=2))
     return 0
@@ -683,6 +740,20 @@ def main() -> int:
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
+    ap.add_argument(
+        "--home-mount",
+        metavar="PATH",
+        help="also share PATH read-only into the guest as 9p tag 'hosthome' at the same path "
+        "(for large model/pack trees); off by default",
+    )
+    ap.add_argument(
+        "--extra-blk",
+        metavar="DEV[:MOUNTPOINT]",
+        action="append",
+        default=[],
+        help="attach a raw block device read-only as virtio-blk and mount it in the guest "
+        "(9p is single-threaded and far too slow for multi-GiB model loads); repeatable",
+    )
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
@@ -709,12 +780,35 @@ def main() -> int:
     log_out = ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"
 
+    mount_lines = []
+    extra_args = []
+    block_index = 0
+    if args.home_mount:
+        home = os.path.abspath(args.home_mount)
+        extra_args += ["-virtfs", f"local,path={home},mount_tag=hosthome,security_model=none,readonly=on"]
+        qhome = shlex.quote(home)
+        mount_lines += [f"mkdir -p {qhome}",
+                        f"mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome {qhome}"]
+    for spec in args.extra_blk:
+        dev, _, mp = spec.partition(":")
+        # Distinct default mountpoints: two disks both at /mnt/extra would hide each other.
+        mp = mp or f"/mnt/extra{block_index}"
+        qmp = shlex.quote(mp)
+        extra_args += ["-drive", f"file={dev},format=raw,if=virtio,readonly=on,cache=writeback"]
+        # virtio-blk enumerates in attach order as vda, vdb, ...; the guest needs the driver
+        # loaded first when the host kernel builds it as a module.
+        mount_lines += [f"insmod /kmods/virtio_blk.ko 2>/dev/null || true",
+                        f"mkdir -p {qmp}",
+                        f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + block_index)} {qmp}"]
+        block_index += 1
+    mount_block = "\n".join(mount_lines)
+
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path)
+    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = max(64, 64 * len(bdfs))
-    ram_mb = max(4096, 2048 * len(bdfs))
+    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
@@ -752,6 +846,7 @@ def main() -> int:
     qemu_cmd += [
         "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
+        *extra_args,
         "-kernel", str(VMLINUZ),
         "-initrd", str(initramfs_path),
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",

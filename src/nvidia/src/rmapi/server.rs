@@ -258,7 +258,7 @@ pub fn control_size_matches(cmd: u32, size: u32) -> bool {
 /// Static synthetic descriptors for controls handled outside the 580 class export table
 /// (`0x3d0f` OS-Unix 620 control, `0x20800802` BIOS info v1, `0x20801802` bus info v1).
 const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
-    class: 0,
+    class: CLIENT_CLASS_ID,
     id: 0x0000_3d0f,
     flags: 0x48,
     access_right: 0,
@@ -349,6 +349,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
+    }
+    /// Whether `caller` came through the file that allocated `handle`.
+    pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
+        self.client_owner(handle) == Some(caller.owner)
+    }
+    /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
+    /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
+    /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the
+    /// source object when this table holds it; without it only the client-level rules apply.
+    fn may_share_from(&self, caller: &Caller, src_client: u32, src: Option<&Resource>) -> bool {
+        let src_pid = self.client_pid(src_client).unwrap_or(0);
+        self.client_owned_by(src_client, caller)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || src.is_some_and(|r| {
+                r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
+            })
+    }
+    /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
+    /// this table holds it.
+    pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+        let src = self
+            .resource_slot(src_client, src_handle)
+            .and_then(|slot| self.resources[slot]);
+        self.may_share_from(caller, src_client, src.as_ref())
     }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
@@ -1230,6 +1255,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let synth;
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
             method
+        } else if request.cmd == 0x0000_3d0f
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 4
+        {
+            &SYNTH_CMD_3D0F
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO)
             && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
@@ -1292,6 +1322,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || left.iter().flatten().any(|c| c.handle == handle)
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
+            }
+            // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
+            // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).
+            0x0000_3d0f => {
+                if params.len() < 4 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                status::OK
             }
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
