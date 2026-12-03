@@ -29,3 +29,11 @@ In both physical P104-100 attempts on 9a972c6, the scratch CCSR was empty and th
 The patched test did not emit its internal BAR1/USERD restoration confirmation, and cuInit returned 101. Do not treat this experiment as a driver fix or evidence of complete internal cleanup. The external harness restored both cards to the NVIDIA driver and Nextcloud was active.
 
 Five offline fixture cases and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: b5dbd7f8bed6fb268df1a4cfed01fbbef671c2f738b50546f8d530cfc22960c0. The [deferred PFIFO diagnostic patch](p104-defer-scratch-pfifo-diagnostic.patch) applies after the previous six patches and reproduces tested tree cfbd6e8d45ddfa11e94fe2200300006655ba8244.
+
+## Verified teardown of the direct FECS probe
+
+Commit 349eec7 stops GR while keeping FIFO enabled and verifies that FIFO is idle before restoring USERD and BAR1. It checks the FB MMU, scratch VRAM, PRAMIN selector and saved PMC state before reporting completion. The previous probe had failed to confirm this sequence.
+
+Both physical P104-100 attempts still timed out after the first bundle record (2001 ms). Both recorded BAR1/USERD restoration (4c47006a), scratch VRAM verification (4c47006b) and successful teardown (4c470316). There were no teardown phase errors in those two attempts. cuInit returned 100. The external harness restored both cards to the NVIDIA driver.
+
+Six offline teardown checks and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 31a01fbd60b564588eb4b3a9db71d8567e525c3eb68b61220cf301cc530d08e7. The [teardown patch](p104-direct-teardown-diagnostic.patch) applies after the previous seven patches and reproduces tested tree f2002d70cb00d2ef57479848b517a0386ce5c071.
