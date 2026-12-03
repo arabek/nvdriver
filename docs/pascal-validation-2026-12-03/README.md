@@ -1,0 +1,80 @@
+# Pascal hardware validation — 2026-12-03
+
+This report covers one Tesla P100 PCIe 16 GB (GP100, 10de:15f8) and one P104-100
+(GP104, 10de:1b87). We tested one card at a time with IOMMU enabled.
+
+## P100 runtime and DMA flush
+
+On the isolated runtime branch, the stock driver released the IOMMU mapping
+while its address remained programmed in the P100 system-memory flush register.
+We gave the runtime its own coherent 4 KiB flush page. In the following runs,
+the programmed address matched the new allocation and the previous IOMMU read
+fault did not recur. CUDA initialization and device enumeration succeeded. The
+primary context still timed out after 30 seconds.
+
+Eight GPFIFO schedule calls returned RM status zero. On the instrumented build
+6f1c3a1, the PBDMA interrupt register read zero immediately after 25 of 28
+acknowledgements. In the other three observations the same graphics channel
+advanced its GET pointer and PBENTRY was present on immediate readback. The
+upper PFIFO interrupt remained pending after 11 of the 12 relevant calls. This
+establishes that the acknowledgement path runs. It leaves the source of the
+repeated events and the context timeout unresolved.
+
+Three controls on NVIDIA 580.178.04 created a context and verified a 4096-byte
+device round trip. None of the 562 BAR0 samples from those controls showed a
+pending PBDMA interrupt. Polling can miss events between samples.
+
+The same flush-page source change was ported to upstream e15765d in
+a5b1bd2fdc371a0156949f9c42f000daedde9cc3. Module compilation and the static
+module gate passed. The first hardware attempt on that build stopped at
+cuInit=803, before it could exercise the flush-page path. Its module SHA-256
+is 58dc788e7e20f6c35ec73ccf733e52c951507a08b4108193dcfbba61444922f8.
+
+## P104-100 warm graphics initialization
+
+The baseline is [PR #358](https://github.com/QuixiAI/nvdriver/pull/358) revision
+38e29d9, based on [PR #332](https://github.com/QuixiAI/nvdriver/pull/332).
+The author verified CUDA operations on a GTX 1070 (10de:1b81). The observations
+below are from a different GP104 board, the P104-100.
+
+With the warm diagnostic build be5641b the FECS BIND completed. We observed the
+same register snapshots on two attempts. GR was idle before BIND, before
+bundle enable and immediately after bundle enable. The first validated busy
+sample followed bundle record 0 (address 0x1000, data 2). All 17 samples through
+record 16 remained busy. The first GO_IDLE was record 17 (0x1e100). The snapshots
+identify the first observed busy state and leave the reason it persists open.
+
+| Checkpoint | GR_STATUS | GR_ACTIVITY | FIFO_ENGINE_STATUS |
+| --- | --- | --- | --- |
+| Before BIND, before and after bundle enable | 0x0 | 0x0 | 0x10071007 |
+| After first bundle record | 0x1 | 0x00200001 | 0x90071007 |
+| Before GO_IDLE | 0x1 | 0x00204001 | 0x90071007 |
+| GO_IDLE timeout | 0x1 | 0x01200021 | 0x90071007 |
+
+cuInit returned 100. The build passed 1123 Rust tests, with 167 skipped.
+Module compilation and the static gate passed. Its module SHA-256 is
+7c4580233d876ebfb6da2bed27a9759fd0a59bec0f59f827148633e2ee34a1f1.
+
+A separate inspect-only reset on P104-100 returned the same PCI identity and
+read zero from the VRAM-size register. The DEVINIT probe made zero PMU writes
+in that run.
+
+## Reproducing the diagnostic source trees
+
+Apply each patch to the stated source in an isolated worktree with
+git apply --index and verify the resulting git write-tree hash. Both tree
+hashes were reproduced from the published patch contents locally.
+
+| Patch | Base commit | Tested source commit | Expected tree |
+| --- | --- | --- | --- |
+| [P100 runtime](p100-runtime-diagnostic.patch) | ee935e18c401943bb84dc3dfee2afb62e79b841e | 6f1c3a1c6a511f7940158245aae4fc3fdc6bb7dd | 8c351e04d1724fceb8bbb8c8f3ad0c91248593d8 |
+| [P104 warm graphics](p104-warm-graphics-diagnostic.patch) | 38e29d9fef9b89203b972c561431a4137b97424e | be5641b059b4c4335fc5964be8e6a95c105b6c62 | dd06854df89122910bbb386c083bd78353ca584d |
+
+The P100 tree includes prior BAR1 and copy-engine work from the community,
+including [PR #246](https://github.com/QuixiAI/nvdriver/pull/246) and
+[PR #286](https://github.com/QuixiAI/nvdriver/pull/286). It also includes the
+USERD, channel and runlist changes used for this test. The P104 patch is
+relative to the contributor's exact PR #358 tree.
+
+Both PCI functions were returned to NVIDIA 580.178.04 after the hardware
+runs. CUDA context creation and model inference on nvdriver remain open.
