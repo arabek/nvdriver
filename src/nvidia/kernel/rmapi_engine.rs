@@ -2940,7 +2940,7 @@ impl LiveEngine {
         self.write_pascal_register(BUS_FLUSH_REG, 1)?;
         for _ in 0..10_000 {
             let value = self.read_pascal_register(BUS_FLUSH_REG as u32).ok_or(-5)?;
-            if value & 1 == 0 {
+            if value & 3 == 0 {
                 return Ok(());
             }
         }

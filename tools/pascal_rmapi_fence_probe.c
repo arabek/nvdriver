@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +31,7 @@ _Static_assert(sizeof(struct card)==72&&sizeof(struct version)==72,"RM identity 
 enum {
     DEV = 0x5c100001, SUB = 0x5c100002, VA_SPACE = 0x5c100003,
     MEMORY = 0x5c100010, GROUP = 0x5c100020, CHANNEL = 0x5c100021,
-    COPY = 0x5c100022, PAGE_BYTES = 4096,
+    COPY = 0x5c100022, PAGE_BYTES = 4096, PREPARE_TIMEOUT_SEC = 30,
 };
 static const uint32_t fence_packet[] = {
     0x20018000, 0xc0b5, 0x20038090, 0, 0x200200, 0x17, 0x200180c0, 0x0c,
@@ -233,6 +234,28 @@ out:
     return outcome;
 }
 
+static void prepare_timeout(int signum)
+{
+    (void)signum;
+    _exit(124);
+}
+
+static int arm_prepare_watchdog(unsigned seconds)
+{
+    struct sigaction action = {.sa_handler = prepare_timeout};
+    sigset_t alarms;
+
+    if (sigemptyset(&action.sa_mask) < 0 ||
+        sigaction(SIGALRM, &action, NULL) < 0 ||
+        sigemptyset(&alarms) < 0 ||
+        sigaddset(&alarms, SIGALRM) < 0 ||
+        sigprocmask(SIG_UNBLOCK, &alarms, NULL) < 0)
+        return -1;
+
+    alarm(seconds);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--self-test"))
@@ -240,8 +263,15 @@ int main(int argc, char **argv)
     if (argc == 4 && !strcmp(argv[1], "--prepare-only")) {
         char *end;
         unsigned long instance = strtoul(argv[3], &end, 0);
-        if (end != argv[3] && !*end && instance <= 31)
-            return prepare(argv[2], (uint32_t)instance);
+        if (end != argv[3] && !*end && instance <= 31) {
+            if (arm_prepare_watchdog(PREPARE_TIMEOUT_SEC) < 0) {
+                perror("arm preparation watchdog");
+                return 1;
+            }
+            int result = prepare(argv[2], (uint32_t)instance);
+            alarm(0);
+            return result;
+        }
     }
     fprintf(stderr, "usage: %s --self-test | --prepare-only BDF RM_DEVICE_INSTANCE\n", argv[0]);
     return 2;
