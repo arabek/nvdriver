@@ -147,14 +147,15 @@ make modules
 
 ### Option C: NixOS Build & Persistent Configuration
 
-After cloning the repository and installing Rust in Step 2 (inside the `nix-shell` from Step 1), build the modules against your Nix kernel dev tree using `KERNEL_SOURCES`:
+After cloning the repository and installing Rust in Step 2 (inside the `nix-shell` from Step 1), build the modules against the same configured Nix kernel dev tree selected in Step 1 using `KERNEL_SOURCES` (set `KPKG` to match your `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
 
 ```sh
-KDEV="$(nix-build '<nixpkgs>' -A linuxPackages.kernel.dev --no-out-link)"
+KPKG="linuxPackages" # replace with your configured boot.kernelPackages attribute (e.g. linuxPackages_latest)
+KDEV="$(nix-build '<nixpkgs>' -A "${KPKG}.kernel.dev" --no-out-link)"
 KERNEL_SOURCES="$KDEV/lib/modules/$(uname -r)/build" make modules
 ```
 
-For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`. Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` in `configuration.nix`:
+For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`. Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` (plus `boot.kernelModules`, since `nvidia_rs` has no PCI modalias table) in `configuration.nix`:
 
 ```nix
 let
@@ -163,7 +164,7 @@ let
     pname = "nvdriver";
     version = "0.1.0";
     src = /path/to/nvdriver; # pre-built or built with Rust toolchain in derivation
-    nativeBuildInputs = kernel.moduleBuildDependencies;
+    nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.python3 ];
     buildPhase = ''
       make modules KERNEL_SOURCES=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
     '';
@@ -174,6 +175,7 @@ let
   };
 in {
   boot.extraModulePackages = [ nvdriver ];
+  boot.kernelModules = [ "nvidia_rs" ];
   boot.blacklistedKernelModules = [ "nouveau" "nvidia" "nvidia_uvm" "nvidia_modeset" "nvidia_drm" ];
 }
 ```
@@ -289,8 +291,8 @@ sudo reboot
 ### NixOS Rollback
 
 If you installed `nvdriver` via `configuration.nix`:
-1. Remove the `nvdriver` derivation from `boot.extraModulePackages`.
-2. Remove `"nvidia"`, `"nvidia_uvm"`, `"nvidia_modeset"`, and `"nvidia_drm"` from `boot.blacklistedKernelModules`.
+1. Remove the `nvdriver` derivation from `boot.extraModulePackages` and `"nvidia_rs"` from `boot.kernelModules`.
+2. Remove `"nouveau"`, `"nvidia"`, `"nvidia_uvm"`, `"nvidia_modeset"`, and `"nvidia_drm"` from `boot.blacklistedKernelModules`.
 3. Rebuild and reboot:
    ```sh
    sudo nixos-rebuild boot
