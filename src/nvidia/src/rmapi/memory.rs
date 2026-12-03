@@ -1768,10 +1768,13 @@ pub enum Backing {
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one. `pte_kind` records the virtual surface's
     /// PTE kind (`memmgrChooseKind_TU102` / `NVOS32_ATTR_FORMAT`) for `NVOS46_FLAGS` bit 3.
+    /// `sparse` records `NVOS32_ALLOC_FLAGS_SPARSE` (`0x0400_0000`) so unmapped PDEs/PTEs
+    /// in the range use MMU v2 `VOL=1, VALID=0` (`0x8`) instead of faulting.
     Virtual {
         space: u32,
         range: Option<Extent>,
         pte_kind: u8,
+        sparse: bool,
     },
     /// Pinned user pages.
     UserPages {
@@ -3667,6 +3670,7 @@ mod tests {
                     space: 9,
                     range: None,
                     pte_kind: 0,
+                    sparse: false,
                 },
                 false,
             ),

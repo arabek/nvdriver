@@ -92,6 +92,14 @@ pub(crate) const fn pde_vid(pa: u64) -> u64 {
     (pa >> 4) | 0x2
 }
 
+/// MMU v2 sparse PDE (PD3/PD2/PD1) and PD0 `DUAL_PDE` low qword (`kgmmuFmtFamiliesInit_GM200`
+/// 0x290490..0x290624): `APERTURE = INVALID (0)`, `VOL = TRUE (1 << 3)`.
+pub(crate) const SPARSE_PDE: u64 = 0x8;
+
+/// MMU v2 sparse PTE (`make_sparse_pte_pascal` / `NV_MMU_VER2_PTE`): `VALID = FALSE (0)`,
+/// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
+pub(crate) const SPARSE_PTE: u64 = 0x8;
+
 /// MMU v2 PTE to video memory: valid, aperture 0, kind 0 (pitch).
 pub(crate) const fn pte_vid(pa: u64) -> u64 {
     (pa >> 4) | 0x1
@@ -685,14 +693,43 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// The child table an MMU v2 directory entry points to, made (zeroed, from the kernel-side area) when absent.
     #[inline(never)]
-    fn pde_child(&mut self, table: u64, off: u64) -> Option<u64> {
+    fn fill_ptes(&self, pt: u64, start_idx: u64, count: u64, val: u64) {
+        if count == 0 {
+            return;
+        }
+        if val == 0 {
+            self.zero_ptes(pt, start_idx, count);
+        } else {
+            let _ = self.write_vram_ptes(pt, start_idx, 0, 0, val, count);
+        }
+    }
+
+    #[inline(never)]
+    fn fill_sparse_table(&self, table: u64, is_pd0: bool) {
+        if is_pd0 {
+            // PD0 holds 256 × 16-byte DUAL_PDE entries; sparse pattern is (low = 0x8, high = 0x0)
+            // (`kgmmuFmtFamiliesInit_GM200` 0x2905be..0x290624). `table` is zeroed by `alloc`.
+            for i in 0..256u64 {
+                self.wr64(table + i * 16, SPARSE_PDE);
+            }
+        } else {
+            self.fill_ptes(table, 0, 512, SPARSE_PDE);
+        }
+    }
+
+    /// The child table an MMU v2 directory entry points to, made (zeroed, or initialized to
+    /// sparse entries when splitting a `SPARSE_PDE`) from the kernel-side area when absent.
+    #[inline(never)]
+    fn pde_child(&mut self, table: u64, off: u64, child_is_pd0: bool) -> Option<u64> {
         let e = self.rd64(table + off);
         if (e >> 1) & 3 != 0 {
             return Some(((e >> 8) & ((1 << 46) - 1)) << 12);
         }
         let child = self.alloc(0x1000, 0x1000)?;
+        if e == SPARSE_PDE {
+            self.fill_sparse_table(child, child_is_pd0);
+        }
         self.wr64(table + off, pde_vid(child));
         Some(child)
     }
@@ -705,19 +742,25 @@ impl Ga10xMem {
         self.map4k_kind(root, va, pa, sys, 0)
     }
 
+    /// Walks PD3 -> PD2 -> PD1 for `va`, creating missing directories (splitting sparse PDEs).
+    #[inline(never)]
+    fn ensure_pd1(&mut self, root: u64, va: u64) -> Result<u64, i32> {
+        let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8, false).ok_or(ENOMEM)?;
+        self.pde_child(pd2, ((va >> 38) & 0x1ff) * 8, false)
+            .ok_or(ENOMEM)
+    }
+
     /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va`, creating missing directories, and returns PD0 PA.
     #[inline(never)]
     fn ensure_pd0(&mut self, root: u64, va: u64) -> Result<u64, i32> {
-        let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
-        let pd1 = self
-            .pde_child(pd2, ((va >> 38) & 0x1ff) * 8)
-            .ok_or(ENOMEM)?;
-        self.pde_child(pd1, ((va >> 29) & 0x1ff) * 8).ok_or(ENOMEM)
+        let pd1 = self.ensure_pd1(root, va)?;
+        self.pde_child(pd1, ((va >> 29) & 0x1ff) * 8, true)
+            .ok_or(ENOMEM)
     }
 
-    /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va` without allocating; returns `None` if absent.
+    /// Walks PD3 -> PD2 -> PD1 for `va` without allocating; returns `None` if absent.
     #[inline(never)]
-    fn find_pd0(&self, root: u64, va: u64) -> Option<u64> {
+    fn find_pd1(&self, root: u64, va: u64) -> Option<u64> {
         let walk = |table: u64, off: u64| -> Option<u64> {
             let e = self.rd64(table + off);
             if (e >> 1) & 3 != 0 {
@@ -727,15 +770,26 @@ impl Ga10xMem {
             }
         };
         let pd2 = walk(root, ((va >> 47) & 3) * 8)?;
-        let pd1 = walk(pd2, ((va >> 38) & 0x1ff) * 8)?;
-        walk(pd1, ((va >> 29) & 0x1ff) * 8)
+        walk(pd2, ((va >> 38) & 0x1ff) * 8)
+    }
+
+    /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va` without allocating; returns `None` if absent.
+    #[inline(never)]
+    fn find_pd0(&self, root: u64, va: u64) -> Option<u64> {
+        let pd1 = self.find_pd1(root, va)?;
+        let e = self.rd64(pd1 + ((va >> 29) & 0x1ff) * 8);
+        if (e >> 1) & 3 != 0 {
+            Some(((e >> 8) & ((1 << 46) - 1)) << 12)
+        } else {
+            None
+        }
     }
 
     /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 4 KiB Small-PT at `pd0 + slot_off + 8`.
     #[inline(never)]
     fn demote_2m_to_4k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
-        let small_pt = self.pde_child(pd0, slot_off + 8).ok_or(ENOMEM)?;
+        let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let flags = low & !0x003f_ffff_ffff_ff00u64;
@@ -772,7 +826,8 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Ensures the Small-PT for `cur_va` exists and has no overlapping 2 MiB / 64 KiB entries in `[pt_idx .. pt_idx + chunk)`.
+    /// Ensures the Small-PT for `cur_va` exists and has no overlapping 2 MiB / 64 KiB entries
+    /// (including sparse entries) in `[pt_idx .. pt_idx + chunk)`.
     #[inline(never)]
     fn prepare_small_pt(
         &mut self,
@@ -787,13 +842,25 @@ impl Ga10xMem {
         if (low & 1) != 0 {
             return self.demote_2m_to_4k(pd0, slot_off);
         }
-        let small_pt = self.pde_child(pd0, slot_off + 8).ok_or(ENOMEM)?;
+        if low == SPARSE_PDE {
+            let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
+            self.fill_ptes(small_pt, 0, 512, SPARSE_PTE);
+            self.wr64(pd0 + slot_off, 0);
+            return Ok(small_pt);
+        }
+        let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
         if (low >> 1) & 3 != 0 {
             let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let b0 = pt_idx >> 4;
             let b1 = (pt_idx + chunk - 1) >> 4;
             for bi in b0..=b1 {
-                self.demote_64k_to_4k(big_pt, small_pt, bi)?;
+                let entry = self.rd64(big_pt + bi * 8);
+                if (entry & 1) != 0 {
+                    self.demote_64k_to_4k(big_pt, small_pt, bi)?;
+                } else if entry == SPARSE_PTE {
+                    self.fill_ptes(small_pt, bi * 16, 16, SPARSE_PTE);
+                    self.wr64(big_pt + bi * 8, 0);
+                }
             }
         }
         Ok(small_pt)
@@ -850,7 +917,7 @@ impl Ga10xMem {
                 && slot_rem == 512
                 && (cur_pa & 0x1f_ffff) == 0
                 && high == 0
-                && (low == 0 || (low & 1) != 0)
+                && (low == 0 || low == SPARSE_PDE || (low & 1) != 0)
             {
                 self.wr64(pd0 + slot_off, (cur_pa >> 4) | flags);
                 done += 512;
@@ -867,6 +934,9 @@ impl Ga10xMem {
                     ((low >> 8) & ((1 << 46) - 1)) << 12
                 } else {
                     let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+                    if low == SPARSE_PDE && high == 0 {
+                        self.fill_ptes(p, 0, 32, SPARSE_PTE);
+                    }
                     self.wr64(pd0 + slot_off, pde_vid(p));
                     p
                 };
@@ -918,10 +988,178 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
-    /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps).
+    /// Marks all unmapped entries in `[va, va + len)` as MMU v2 sparse (`SPARSE_PDE` / `SPARSE_PTE`,
+    /// `VOL = 1, VALID = 0`), using 512 MiB PD1 and 2 MiB PD0 sparse entries wherever aligned so
+    /// multi-gigabyte Vulkan sparse pools require only a handful of page-table writes.
     #[inline(never)]
-    pub fn unmap4k_range(&mut self, root: u64, va: u64, pages_n: u64) {
+    pub fn sparsify_range(&mut self, root: u64, va: u64, len: u64) -> Result<(), i32> {
+        let mut cur_va = va & !0xfff;
+        let mut rem = len.div_ceil(0x1000).saturating_mul(0x1000);
+        while rem > 0 {
+            // Fast path 1: 512 MiB aligned PD1 sparse entry.
+            if (cur_va & 0x1fff_ffff) == 0 && rem >= 0x2000_0000 {
+                let pd1 = self.ensure_pd1(root, cur_va)?;
+                let idx = (cur_va >> 29) & 0x1ff;
+                let e = self.rd64(pd1 + idx * 8);
+                if e == 0 {
+                    self.wr64(pd1 + idx * 8, SPARSE_PDE);
+                    cur_va += 0x2000_0000;
+                    rem -= 0x2000_0000;
+                    continue;
+                } else if e == SPARSE_PDE {
+                    cur_va += 0x2000_0000;
+                    rem -= 0x2000_0000;
+                    continue;
+                }
+            }
+
+            // Fast path 2: 2 MiB aligned PD0 sparse DUAL_PDE entry.
+            let pd0 = self.ensure_pd0(root, cur_va)?;
+            let slot_off = ((cur_va >> 21) & 0xff) * 16;
+            let low = self.rd64(pd0 + slot_off);
+            let high = self.rd64(pd0 + slot_off + 8);
+            if (cur_va & 0x1f_ffff) == 0 && rem >= 0x20_0000 {
+                if low == 0 && high == 0 {
+                    self.wr64(pd0 + slot_off, SPARSE_PDE);
+                    cur_va += 0x20_0000;
+                    rem -= 0x20_0000;
+                    continue;
+                } else if low == SPARSE_PDE && high == 0 {
+                    cur_va += 0x20_0000;
+                    rem -= 0x20_0000;
+                    continue;
+                }
+            }
+
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let slot_pages = (rem >> 12).min(512 - pt_idx);
+            if low == SPARSE_PDE && high == 0 {
+                let step = slot_pages << 12;
+                cur_va += step;
+                rem -= step;
+                continue;
+            }
+
+            // Fast path 3: 64 KiB aligned Big-PT sparse entries when no Small-PT is present.
+            if (pt_idx & 0xf) == 0 && slot_pages >= 16 && high == 0 && (low & 1) == 0 {
+                let n_big = slot_pages >> 4;
+                let big_idx = pt_idx >> 4;
+                let big_pt = if (low >> 1) & 3 != 0 {
+                    ((low >> 8) & ((1 << 46) - 1)) << 12
+                } else {
+                    let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+                    self.wr64(pd0 + slot_off, pde_vid(p));
+                    p
+                };
+                for bi in big_idx..big_idx + n_big {
+                    if self.rd64(big_pt + bi * 8) == 0 {
+                        self.wr64(big_pt + bi * 8, SPARSE_PTE);
+                    }
+                }
+                let step = (n_big * 16) << 12;
+                cur_va += step;
+                rem -= step;
+                continue;
+            }
+
+            // Path 4: 4 KiB Small-PT sparse entries (preserve any already-valid PTEs).
+            if (low & 1) != 0 {
+                let step = slot_pages << 12;
+                cur_va += step;
+                rem -= step;
+                continue;
+            }
+            let chunk = if (pt_idx & 0xf) != 0 && high == 0 {
+                slot_pages.min(16 - (pt_idx & 0xf))
+            } else {
+                slot_pages
+            };
+            let small_pt = self.prepare_small_pt(root, cur_va, pt_idx, chunk)?;
+            for i in pt_idx..pt_idx + chunk {
+                if self.rd64(small_pt + i * 8) == 0 {
+                    self.wr64(small_pt + i * 8, SPARSE_PTE);
+                }
+            }
+            let step = chunk << 12;
+            cur_va += step;
+            rem -= step;
+        }
+        Ok(())
+    }
+
+    /// Clears all sparse and valid entries in `[va, va + len)` back to `0` (`INVALID`) when a
+    /// `FLAG_SPARSE` virtual range is freed.
+    #[inline(never)]
+    pub fn unsparsify_range(&mut self, root: u64, va: u64, len: u64) {
+        let mut cur_va = va & !0xfff;
+        let mut rem = len.div_ceil(0x1000).saturating_mul(0x1000);
+        while rem > 0 {
+            let pd1_rem = 0x2000_0000 - (cur_va & 0x1fff_ffff);
+            let Some(pd1) = self.find_pd1(root, cur_va) else {
+                let step = rem.min(pd1_rem);
+                cur_va += step;
+                rem -= step;
+                continue;
+            };
+            let pd1_idx = (cur_va >> 29) & 0x1ff;
+            let pd1_e = self.rd64(pd1 + pd1_idx * 8);
+            if pd1_e == 0 {
+                let step = rem.min(pd1_rem);
+                cur_va += step;
+                rem -= step;
+                continue;
+            }
+            if pd1_e == SPARSE_PDE {
+                if (cur_va & 0x1fff_ffff) == 0 && rem >= 0x2000_0000 {
+                    self.wr64(pd1 + pd1_idx * 8, 0);
+                    cur_va += 0x2000_0000;
+                    rem -= 0x2000_0000;
+                    continue;
+                }
+                if self.ensure_pd0(root, cur_va).is_err() {
+                    let step = rem.min(pd1_rem);
+                    cur_va += step;
+                    rem -= step;
+                    continue;
+                }
+            }
+            let slot_rem_bytes = 0x20_0000 - (cur_va & 0x1f_ffff);
+            let step = rem.min(slot_rem_bytes);
+            if let Some(pd0) = self.find_pd0(root, cur_va) {
+                let slot_off = ((cur_va >> 21) & 0xff) * 16;
+                let low = self.rd64(pd0 + slot_off);
+                let high = self.rd64(pd0 + slot_off + 8);
+                if low == SPARSE_PDE && high == 0 {
+                    if (cur_va & 0x1f_ffff) == 0 && step == 0x20_0000 {
+                        self.wr64(pd0 + slot_off, 0);
+                    } else if let Ok(small_pt) =
+                        self.prepare_small_pt(root, cur_va, (cur_va >> 12) & 0x1ff, step >> 12)
+                    {
+                        self.zero_ptes(small_pt, (cur_va >> 12) & 0x1ff, step >> 12);
+                    }
+                    cur_va += step;
+                    rem -= step;
+                    continue;
+                }
+            }
+            self.unmap4k_range_opt(root, cur_va, step >> 12, false);
+            cur_va += step;
+            rem -= step;
+        }
+    }
+
+    /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
+    /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps). When
+    /// `restore_sparse` is true, unmapped entries revert to `SPARSE_PTE` (`0x8`) instead of `0`.
+    #[inline(never)]
+    pub fn unmap4k_range_opt(
+        &mut self,
+        root: u64,
+        va: u64,
+        pages_n: u64,
+        restore_sparse: bool,
+    ) {
+        let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         while done < pages_n {
             let cur_va = va + (done << 12);
@@ -933,9 +1171,9 @@ impl Ga10xMem {
                 let high = self.rd64(pd0 + slot_off + 8);
                 if (low & 1) != 0 {
                     if pt_idx == 0 && chunk == 512 {
-                        self.wr64(pd0 + slot_off, 0);
+                        self.wr64(pd0 + slot_off, fill_val);
                     } else if let Ok(small_pt) = self.demote_2m_to_4k(pd0, slot_off) {
-                        self.zero_ptes(small_pt, pt_idx, chunk);
+                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
                 } else {
                     if (low >> 1) & 3 != 0 {
@@ -948,11 +1186,30 @@ impl Ga10xMem {
                             let u_start = pt_idx.max(b_start);
                             let u_end = (pt_idx + chunk).min(b_end);
                             if u_start == b_start && u_end == b_end {
-                                self.wr64(big_pt + bi * 8, 0);
-                            } else if (self.rd64(big_pt + bi * 8) & 1) != 0 {
-                                if let Some(small_pt) = self.pde_child(pd0, slot_off + 8) {
-                                    let _ = self.demote_64k_to_4k(big_pt, small_pt, bi);
-                                    self.zero_ptes(small_pt, u_start, u_end - u_start);
+                                self.wr64(
+                                    big_pt + bi * 8,
+                                    if high == 0 { fill_val } else { 0 },
+                                );
+                            } else {
+                                let entry = self.rd64(big_pt + bi * 8);
+                                if (entry & 1) != 0 {
+                                    if let Some(small_pt) = self.pde_child(pd0, slot_off + 8, false)
+                                    {
+                                        let _ = self.demote_64k_to_4k(big_pt, small_pt, bi);
+                                        self.fill_ptes(
+                                            small_pt,
+                                            u_start,
+                                            u_end - u_start,
+                                            fill_val,
+                                        );
+                                    }
+                                } else if entry == SPARSE_PTE && !restore_sparse {
+                                    if let Some(small_pt) = self.pde_child(pd0, slot_off + 8, false)
+                                    {
+                                        self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE);
+                                        self.wr64(big_pt + bi * 8, 0);
+                                        self.zero_ptes(small_pt, u_start, u_end - u_start);
+                                    }
                                 }
                             }
                         }
@@ -964,12 +1221,18 @@ impl Ga10xMem {
                     };
                     if (cur_high >> 1) & 3 != 0 {
                         let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;
-                        self.zero_ptes(small_pt, pt_idx, chunk);
+                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
                 }
             }
             done += chunk;
         }
+    }
+
+    /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` to `0` (`INVALID`).
+    #[inline(never)]
+    pub fn unmap4k_range(&mut self, root: u64, va: u64, pages_n: u64) {
+        self.unmap4k_range_opt(root, va, pages_n, false);
     }
 
     /// Clears one 4 KiB PTE at `va` in the kernel-managed space `root` if mapped.

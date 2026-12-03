@@ -379,12 +379,13 @@ pub(crate) fn pre(
 ) -> Option<i32> {
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
-        let (client, object) = (rd(top, 0), rd(top, 8));
+        let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
         if object != client && find(client, object).is_none() {
             if let Some(st) = free_memory_users(client, owner, object) {
                 wr(top, 12, st);
                 return Some(0);
             }
+            pre_free_virtual_sparse(node, client, parent, object, owner);
         }
         return None;
     }
@@ -1516,6 +1517,16 @@ pub(crate) fn post(
                 }
             }
         }
+        0x4a if top.len() >= 0xb8 => {
+            if rd(top, 8) == 2 && rd(top, 0x14) == 0 {
+                let (client, parent, h_mem) = (rd(top, 0), rd(top, 4), rd(top, 0x2c));
+                if let Some(st) = post_alloc_virtual_sparse(node, client, parent, h_mem) {
+                    if st != 0 {
+                        wr(top, 0x14, st);
+                    }
+                }
+            }
+        }
         0x57 if top.len() >= 0x40 => {
             if rd(top, 0x38) == 0 {
                 if let Some(st) = post_map_memory_dma(node, top) {
@@ -1626,20 +1637,24 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     if (flags & 0x0008_0008) == 0x0008_0008 {
         return Some(ST_INVALID_ARGUMENT);
     }
-    let (explicit_vas, dma_pte_kind) = match node.classes.memory.find(client, h_dma).map(|m| m.backing)
-    {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual {
-            space, pte_kind, ..
-        }) => (
-            if space != 0 && objs::vas_root(g, client, space).is_some() {
-                Some(space)
-            } else {
-                None
-            },
-            pte_kind,
-        ),
-        _ => (None, 0),
-    };
+    let (explicit_vas, dma_pte_kind, dma_sparse) =
+        match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
+            Some(nv_rs_core::rmapi::memory::Backing::Virtual {
+                space,
+                pte_kind,
+                sparse,
+                ..
+            }) => (
+                if space != 0 && objs::vas_root(g, client, space).is_some() {
+                    Some(space)
+                } else {
+                    None
+                },
+                pte_kind,
+                sparse,
+            ),
+            _ => (None, 0, false),
+        };
     let space = match explicit_vas {
         Some(s) => s,
         None => {
@@ -1742,7 +1757,8 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     };
     if let Err(st) = res {
         if mapped_pages != 0 {
-            g.mem.unmap4k_range(root, va, mapped_pages);
+            g.mem
+                .unmap4k_range_opt(root, va, mapped_pages, dma_sparse);
             g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
         }
@@ -1789,12 +1805,18 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
     let Some(g) = ga10x::get(gpu) else {
         return;
     };
-    let (explicit_space, range_sz) = match dma_obj.map(|m| m.backing) {
-        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, range, .. }) => (
+    let (explicit_space, range_sz, dma_sparse) = match dma_obj.map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual {
+            space,
+            range,
+            sparse,
+            ..
+        }) => (
             space,
             range.map_or(0, |r| r.last.saturating_sub(r.base).saturating_add(1)),
+            sparse,
         ),
-        _ => (0, 0),
+        _ => (0, 0, false),
     };
     let space = if explicit_space != 0 && objs::vas_root(g, client, explicit_space).is_some() {
         explicit_space
@@ -1822,11 +1844,112 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
     if va.checked_add(sz).is_none() {
         return;
     }
-    let pages_n = sz.div_ceil(0x1000).min(0x40000);
+    let pages_n = sz.div_ceil(0x1000).min(0x10_0000);
     if pages_n == 0 {
         return;
     }
-    g.mem.unmap4k_range(root, va, pages_n);
+    g.mem.unmap4k_range_opt(root, va, pages_n, dma_sparse);
+    g.mem.fb_flush();
+    let _ = g.mem.tlb_invalidate(root);
+}
+
+/// Sparsifies the GPU page tables covering a newly allocated `FLAG_SPARSE` virtual range
+/// (`NVOS32_ALLOC_FLAGS_SPARSE`, `0x50a0` via `RM_ALLOC` or `VID_HEAP` `ALLOC_SIZE`).
+#[inline(never)]
+fn post_alloc_virtual_sparse(
+    node: &Node,
+    client: u32,
+    raw_parent: u32,
+    handle: u32,
+) -> Option<u32> {
+    let mem = node.classes.memory.find(client, handle)?;
+    let (explicit_space, range) = match mem.backing {
+        nv_rs_core::rmapi::memory::Backing::Virtual {
+            space,
+            range: Some(ext),
+            sparse: true,
+            ..
+        } => (space, ext),
+        _ => return None,
+    };
+    let g = ga10x::get(mem.gpu)?;
+    let space = if explicit_space != 0 && objs::vas_root(g, client, explicit_space).is_some() {
+        explicit_space
+    } else if let Some(dev) = find(client, raw_parent) {
+        let device = if dev.class == 0x2080 {
+            dev.parent
+        } else {
+            raw_parent
+        };
+        match objs::ensure_device_vas_kernel_side(g, client, device) {
+            Ok((0, _)) => device,
+            Ok((st, _)) => return Some(st),
+            Err(e) => return Some(status(Err(e))),
+        }
+    } else {
+        explicit_space
+    };
+    let root = objs::vas_root(g, client, space)?;
+    let len = range.last.saturating_sub(range.base).saturating_add(1);
+    if g.mem.sparsify_range(root, range.base, len).is_err() {
+        return Some(ST_NO_MEMORY);
+    }
+    g.mem.fb_flush();
+    let _ = g.mem.tlb_invalidate(root);
+    trace(
+        b"sparse virtual alloc -> GA10x PT (handle, va_hi, pages, space)\0",
+        handle,
+        (range.base >> 32) as u32,
+        (len >> 12) as u32,
+        space,
+    );
+    Some(0)
+}
+
+/// Clears sparse PDE/PTE entries back to `0` (`INVALID`) before freeing a `FLAG_SPARSE`
+/// `0x50a0` virtual range on a GA10x GPU.
+#[inline(never)]
+fn pre_free_virtual_sparse(
+    node: &Node,
+    client: u32,
+    raw_parent: u32,
+    handle: u32,
+    owner: u64,
+) {
+    let Some(mem) = node.classes.memory.find(client, handle) else {
+        return;
+    };
+    let (explicit_space, range) = match mem.backing {
+        nv_rs_core::rmapi::memory::Backing::Virtual {
+            space,
+            range: Some(ext),
+            sparse: true,
+            ..
+        } => (space, ext),
+        _ => return,
+    };
+    if find_root(mem.gpu, client).is_none_or(|r| r.owner != owner) {
+        return;
+    }
+    let Some(g) = ga10x::get(mem.gpu) else {
+        return;
+    };
+    let space = if explicit_space != 0 && objs::vas_root(g, client, explicit_space).is_some() {
+        explicit_space
+    } else if let Some(dev) = find(client, raw_parent) {
+        if dev.class == 0x2080 {
+            dev.parent
+        } else {
+            raw_parent
+        }
+    } else {
+        explicit_space
+    };
+    let Some(root) = objs::vas_root(g, client, space) else {
+        return;
+    };
+    let len = range.last.saturating_sub(range.base).saturating_add(1);
+    g.mem.unsparsify_range(root, range.base, len);
     g.mem.fb_flush();
     let _ = g.mem.tlb_invalidate(root);
 }
@@ -2071,6 +2194,9 @@ fn post_alloc(
             }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
+        // NV50_MEMORY_VIRTUAL (`0x50a0`): host-side in Node; sparsify GA10x page tables
+        // immediately when `NVOS32_ALLOC_FLAGS_SPARSE` (`0x0400_0000`) is set.
+        0x50a0 => post_alloc_virtual_sparse(node, client, parent, object),
         // NV01_CONTEXT_DMA (`0x0002`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
         // managed directly in `Node` + `disp_instmem_pa` with zero GSP-RM round-trips.
         0x0002 => None,

@@ -5200,6 +5200,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         space: handle,
                         range: Some(range),
                         pte_kind: 0,
+                        sparse: false,
                     },
                     p2p: 0,
                     duped: false,
@@ -5222,6 +5223,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             virt_kind = choose_turing_vram_kind(alloc_kind, out_attr);
             reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
+        let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
             object,
@@ -5234,6 +5236,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     space: handle,
                     range,
                     pte_kind: virt_kind,
+                    sparse,
                 },
                 p2p: 0,
                 duped: false,
@@ -6097,6 +6100,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             space: h_vaspace,
                             range: None,
                             pte_kind: 0,
+                            sparse: false,
                         },
                         p2p: 0,
                         duped: false,

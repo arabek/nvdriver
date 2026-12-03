@@ -6230,7 +6230,42 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
     );
     assert!(matches!(
         node.classes.memory.find(client, 0x106).map(|m| m.backing),
-        Some(Backing::Virtual { pte_kind: 0x03, .. })
+        Some(Backing::Virtual {
+            pte_kind: 0x03,
+            sparse: false,
+            ..
+        })
+    ));
+
+    // Allocate a FLAG_SPARSE | FLAG_VIRTUAL range (0x108) and verify sparse=true is recorded.
+    let mut vsparse_p = [0u8; memory::PARAMS];
+    vsparse_p[0..4].copy_from_slice(&0x564b_0000u32.to_le_bytes());
+    vsparse_p[8..12]
+        .copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_SPARSE).to_le_bytes());
+    vsparse_p[64..72].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+    vsparse_p[108..112].copy_from_slice(&0x107u32.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x108u32.to_le_bytes());
+    top[12..16].copy_from_slice(&memory::CLASS_VIRTUAL.to_le_bytes());
+    top[24..28].copy_from_slice(&(vsparse_p.len() as u32).to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_ALLOC,
+        &mut top,
+        &mut vsparse_p,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    assert!(matches!(
+        node.classes.memory.find(client, 0x108).map(|m| m.backing),
+        Some(Backing::Virtual {
+            pte_kind: 0x06,
+            sparse: true,
+            range: Some(_),
+            ..
+        })
     ));
 
     // MAP_MEMORY_DMA with mutually exclusive flags 0x0008_0008 fails with INVALID_ARGUMENT.
