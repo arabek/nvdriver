@@ -107,8 +107,13 @@ pub fn parse_vbios_pwr_devices(table: &[u8], out: &mut [VbiosPwrDevice; 8]) -> u
     }
     let mut n = 0usize;
     for idx in 0..ecnt.min(32) {
-        let off = hsz + idx * esz;
-        let Some(e) = table.get(off..off + esz) else {
+        let Some(off) = idx.checked_mul(esz).and_then(|d| hsz.checked_add(d)) else {
+            break;
+        };
+        let Some(end) = off.checked_add(esz) else {
+            break;
+        };
+        let Some(e) = table.get(off..end) else {
             break;
         };
         let dev_type = e[0];
@@ -142,8 +147,13 @@ pub fn parse_vbios_pwr_channels(table: &[u8], out: &mut [VbiosPwrChannel; 16]) -
     }
     let mut n = 0usize;
     for idx in 0..ecnt.min(32) {
-        let off = hsz + idx * esz;
-        let Some(e) = table.get(off..off + esz) else {
+        let Some(off) = idx.checked_mul(esz).and_then(|d| hsz.checked_add(d)) else {
+            break;
+        };
+        let Some(end) = off.checked_add(esz) else {
+            break;
+        };
+        let Some(e) = table.get(off..end) else {
             break;
         };
         let chan_type = e[0];

@@ -34,7 +34,7 @@ MODULE_PARM_DESC(fbdev, "Enable DRM fbdev emulation (default 0)");
 #define DRM_NVIDIA_DMABUF_SUPPORTED                0x0f
 #define DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID          0x18
 
-#define NV_RS_DRM_MAX_DEVICES                      8
+#define NV_RS_DRM_MAX_GPUS                         32
 
 struct drm_nvidia_gem_map_offset_params {
     u32 handle;
@@ -88,30 +88,40 @@ struct nv_rs_drm_slot {
 };
 
 static atomic64_t nv_rs_drm_file_id_gen = ATOMIC64_INIT(1);
-static struct nv_rs_drm_slot nv_rs_drm_slots[NV_RS_DRM_MAX_DEVICES];
-static unsigned int nv_rs_drm_count;
+static struct nv_rs_drm_slot nv_rs_drm_slots[NV_RS_DRM_MAX_GPUS];
+static unsigned int nv_rs_drm_slot_count;
 
-static struct nv_rs_drm_slot *nv_rs_drm_slot_for(struct drm_device *dev)
+static u32 nv_rs_drm_gpu_id_for_pci(const struct pci_dev *pdev)
 {
-    unsigned int i;
+    /* Match nv_rs_pci_gpu_id() in gpu_owner.c: (domain << 16) | (bus << 8) | slot. */
+    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+           ((u32)pdev->bus->number << 8) |
+           (u32)PCI_SLOT(pdev->devfn);
+}
 
-    for (i = 0; i < nv_rs_drm_count; i++) {
-        if (nv_rs_drm_slots[i].drm_dev == dev)
-            return &nv_rs_drm_slots[i];
-    }
-    return NULL;
+static bool nv_rs_drm_is_nvidia_gpu(const struct pci_dev *pdev)
+{
+    /* Match both VGA (0x0300) and headless/mining 3D controller (0x0302) GPUs,
+     * skipping HDA audio (0x0403), USB-C (0x0c03), and non-GPU NVIDIA functions (#172). */
+    u32 sub;
+
+    if (!pdev || pdev->vendor != 0x10de || (pdev->class >> 16) != PCI_BASE_CLASS_DISPLAY)
+        return false;
+    sub = (pdev->class >> 8) & 0xff;
+    return sub == 0x00 || sub == 0x02;
 }
 
 static int nv_rs_drm_get_dev_info(struct drm_device *dev, void *data,
                                   struct drm_file *file_priv)
 {
     struct drm_nvidia_get_dev_info_params *params = data;
-    struct nv_rs_drm_slot *slot = nv_rs_drm_slot_for(dev);
+    struct nv_rs_drm_slot *slot = dev ? dev->dev_private : NULL;
 
+    (void)file_priv;
     memset(params, 0, sizeof(*params));
     params->gpu_id = slot ? slot->gpu_id : 0;
     params->mig_device = 0;
-    params->primary_index = dev->primary ? (u32)dev->primary->index : 0;
+    params->primary_index = dev && dev->primary ? (u32)dev->primary->index : 0;
     params->supports_alloc = 0;
     params->supports_sync_fd = 1;
     params->supports_semsurf = 0;
@@ -123,6 +133,8 @@ static int nv_rs_drm_get_client_capability(struct drm_device *dev, void *data,
 {
     struct drm_nvidia_get_client_capability_params *params = data;
 
+    (void)dev;
+    (void)file_priv;
     /* Advertise atomic + timeline syncobj capability support. */
     params->value = modeset ? 1 : 0;
     return 0;
@@ -135,6 +147,7 @@ static int nv_rs_drm_gem_map_offset(struct drm_device *dev, void *data,
     struct drm_gem_object *obj;
     int ret;
 
+    (void)dev;
     obj = drm_gem_object_lookup(file_priv, params->handle);
     if (!obj)
         return -ENOENT;
@@ -171,6 +184,7 @@ static int nv_rs_drm_get_file_unique_id(struct drm_device *dev, void *data,
     struct drm_nvidia_get_drm_file_unique_id_params *params = data;
     void *cur = READ_ONCE(file_priv->driver_priv);
 
+    (void)dev;
     if (!cur) {
         void *fresh = (void *)(uintptr_t)atomic64_inc_return(&nv_rs_drm_file_id_gen);
         void *prev = cmpxchg(&file_priv->driver_priv, NULL, fresh);
@@ -215,102 +229,95 @@ static struct drm_driver nv_rs_drm_driver = {
     .patchlevel = 0,
 };
 
-static bool nv_rs_drm_is_nvidia_gpu(const struct pci_dev *pdev)
+static void nv_rs_drm_cleanup_slot(struct nv_rs_drm_slot *slot)
 {
-    u32 base = pdev->class >> 16;
-    u32 sub = (pdev->class >> 8) & 0xff;
-
-    return base == PCI_BASE_CLASS_DISPLAY && (sub == 0x00 || sub == 0x02);
-}
-
-static int nv_rs_drm_register_slot(struct nv_rs_drm_slot *slot, struct device *parent_dev)
-{
-    int ret;
-
-    slot->drm_dev = drm_dev_alloc(&nv_rs_drm_driver, parent_dev);
-    if (IS_ERR(slot->drm_dev)) {
-        ret = PTR_ERR(slot->drm_dev);
-        slot->drm_dev = NULL;
-        return ret;
-    }
-
-    if (modeset)
-        drm_mode_config_init(slot->drm_dev);
-
-    ret = drm_dev_register(slot->drm_dev, 0);
-    if (ret) {
+    if (slot->drm_dev) {
+        drm_dev_unregister(slot->drm_dev);
         if (modeset)
             drm_mode_config_cleanup(slot->drm_dev);
         drm_dev_put(slot->drm_dev);
         slot->drm_dev = NULL;
-        return ret;
     }
-
-    pr_info("nvidia_rs_drm: registered DRM GEM/PRIME/Syncobj/KMS driver (modeset=%u fbdev=%u gpu_id=0x%x)\n",
-            modeset ? 1u : 0u, fbdev ? 1u : 0u, slot->gpu_id);
-    return 0;
+    if (slot->pdev) {
+        platform_device_unregister(slot->pdev);
+        slot->pdev = NULL;
+    }
+    if (slot->pci_dev) {
+        pci_dev_put(slot->pci_dev);
+        slot->pci_dev = NULL;
+    }
+    slot->gpu_id = 0;
 }
 
-static void nv_rs_drm_cleanup_all(void)
+static int nv_rs_drm_register_slot(struct nv_rs_drm_slot *slot, struct device *parent_dev)
 {
-    unsigned int i;
+    struct drm_device *ddev;
+    int ret;
 
-    for (i = 0; i < nv_rs_drm_count; i++) {
-        struct nv_rs_drm_slot *slot = &nv_rs_drm_slots[i];
-
-        if (slot->drm_dev) {
-            drm_dev_unregister(slot->drm_dev);
-            if (modeset)
-                drm_mode_config_cleanup(slot->drm_dev);
-            drm_dev_put(slot->drm_dev);
-            slot->drm_dev = NULL;
-        }
-        if (slot->pdev) {
-            platform_device_unregister(slot->pdev);
-            slot->pdev = NULL;
-        }
-        if (slot->pci_dev) {
-            pci_dev_put(slot->pci_dev);
-            slot->pci_dev = NULL;
-        }
-        slot->gpu_id = 0;
+    ddev = drm_dev_alloc(&nv_rs_drm_driver, parent_dev);
+    if (IS_ERR(ddev))
+        return PTR_ERR(ddev);
+    ddev->dev_private = slot;
+    if (modeset)
+        drm_mode_config_init(ddev);
+    ret = drm_dev_register(ddev, 0);
+    if (ret) {
+        if (modeset)
+            drm_mode_config_cleanup(ddev);
+        drm_dev_put(ddev);
+        return ret;
     }
-    nv_rs_drm_count = 0;
+    slot->drm_dev = ddev;
+    return 0;
 }
 
 static int __init nv_rs_drm_init(void)
 {
     struct pci_dev *pdev = NULL;
+    unsigned int found_gpus = 0;
+    int last_err = 0;
     int ret;
 
     if (modeset)
         nv_rs_drm_driver.driver_features |= DRIVER_MODESET | DRIVER_ATOMIC;
 
-    /* Register one DRM device per NVIDIA display/3D PCI GPU (skipping HDA audio / USB functions). */
-    while (nv_rs_drm_count < NV_RS_DRM_MAX_DEVICES &&
-           (pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
+    /* Register a DRM GEM/PRIME render node (/dev/dri/renderD*) for every real
+     * NVIDIA VGA or 3D-controller (including headless/mining P10x & CMP cards, #172). */
+    while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
         struct nv_rs_drm_slot *slot;
 
         if (!nv_rs_drm_is_nvidia_gpu(pdev))
             continue;
-        slot = &nv_rs_drm_slots[nv_rs_drm_count];
+        found_gpus++;
+        if (nv_rs_drm_slot_count >= NV_RS_DRM_MAX_GPUS) {
+            pci_dev_put(pdev);
+            break;
+        }
+        slot = &nv_rs_drm_slots[nv_rs_drm_slot_count];
         slot->pci_dev = pci_dev_get(pdev);
-        slot->gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-                       ((u32)pdev->bus->number << 8) |
-                       (u32)PCI_SLOT(pdev->devfn);
-        nv_rs_drm_count++;
+        slot->gpu_id = nv_rs_drm_gpu_id_for_pci(pdev);
         ret = nv_rs_drm_register_slot(slot, &pdev->dev);
         if (ret) {
-            pci_dev_put(pdev);
-            nv_rs_drm_cleanup_all();
-            return ret;
+            last_err = ret;
+            dev_warn(&pdev->dev,
+                     "nvidia_rs_drm: failed to register DRM render node for gpu_id=0x%x: %d\n",
+                     slot->gpu_id, ret);
+            pci_dev_put(slot->pci_dev);
+            slot->pci_dev = NULL;
+            slot->gpu_id = 0;
+            continue;
         }
+        nv_rs_drm_slot_count++;
+        dev_info(&pdev->dev,
+                 "nvidia_rs_drm: registered DRM GEM/PRIME/Syncobj/KMS render node (modeset=%u fbdev=%u gpu_id=0x%x)\n",
+                 modeset ? 1u : 0u, fbdev ? 1u : 0u, slot->gpu_id);
     }
-    if (pdev)
-        pci_dev_put(pdev);
 
-    if (nv_rs_drm_count == 0) {
+    if (nv_rs_drm_slot_count == 0) {
         struct nv_rs_drm_slot *slot = &nv_rs_drm_slots[0];
+
+        if (found_gpus > 0)
+            return last_err ? last_err : -ENODEV;
 
         slot->pdev = platform_device_register_simple("nvidia-rs-drm", -1, NULL, 0);
         if (IS_ERR(slot->pdev)) {
@@ -319,20 +326,26 @@ static int __init nv_rs_drm_init(void)
             return ret;
         }
         slot->gpu_id = 0;
-        nv_rs_drm_count = 1;
         ret = nv_rs_drm_register_slot(slot, &slot->pdev->dev);
         if (ret) {
-            nv_rs_drm_cleanup_all();
+            platform_device_unregister(slot->pdev);
+            slot->pdev = NULL;
             return ret;
         }
+        nv_rs_drm_slot_count = 1;
+        pr_info("nvidia_rs_drm: registered fallback platform DRM GEM/PRIME/Syncobj/KMS node (modeset=%u fbdev=%u)\n",
+                modeset ? 1u : 0u, fbdev ? 1u : 0u);
     }
-
     return 0;
 }
 
 static void __exit nv_rs_drm_exit(void)
 {
-    nv_rs_drm_cleanup_all();
+    unsigned int i;
+
+    for (i = 0; i < nv_rs_drm_slot_count; i++)
+        nv_rs_drm_cleanup_slot(&nv_rs_drm_slots[i]);
+    nv_rs_drm_slot_count = 0;
     pr_info("nvidia_rs_drm: unloaded\n");
 }
 

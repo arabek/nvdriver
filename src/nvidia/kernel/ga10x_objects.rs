@@ -1312,12 +1312,24 @@ fn golden_run(
     Ok(())
 }
 
-/// Maps `[0..size)` of physical memory at `pa` into `root` at `va` in 4 KiB pages.
+/// Maps `[0..size)` of physical memory at `pa` into `root` at `va` in 4 KiB pages with explicit
+/// MMU v2 `PRIVILEGE` / `READ_ONLY` protection bits.
 #[inline(never)]
-fn map_ctx_buf(g: &mut Ga10xGpu, root: u64, va: u64, pa: u64, sz: u64, sys: bool) -> Result<(), i32> {
+#[allow(clippy::too_many_arguments)]
+fn map_ctx_buf(
+    g: &mut Ga10xGpu,
+    root: u64,
+    va: u64,
+    pa: u64,
+    sz: u64,
+    sys: bool,
+    priv_only: bool,
+    read_only: bool,
+) -> Result<(), i32> {
     let mut off = 0u64;
     while off < sz && pa != 0 {
-        g.mem.map4k(root, va + off, pa + off, sys)?;
+        g.mem
+            .map4k_flags(root, va + off, pa + off, sys, 0, priv_only, read_only)?;
         off += 0x1000;
     }
     Ok(())
@@ -1430,7 +1442,13 @@ pub(crate) fn gr_object_alloc(
                     KERNEL_CTX_VA_START + (slot_idx as u64) * STRIDE
                 };
                 if mapped {
-                    if let Err(err) = map_ctx_buf(g, root, va, buf_pa, buf_sz, sys) {
+                    // Kernel/shared GR context buffers must never be writable (or accessible) by
+                    // unprivileged GPU shaders (580.126.09 `kgrctxMapGlobalCtxBuffer`): mark all
+                    // GR context buffers privileged (`NV_MMU_VER2_PTE_PRIVILEGE_TRUE`), and mark
+                    // `PRIV_ACCESS_MAP` (7) / `UNRESTRICTED_PRIV_ACCESS_MAP` (9) read-only as well.
+                    let read_only = matches!(id, 7 | 9);
+                    if let Err(err) = map_ctx_buf(g, root, va, buf_pa, buf_sz, sys, true, read_only)
+                    {
                         if id < 3 {
                             // Unmap any partial pages of the failing buffer + previously mapped per-TSG buffers.
                             mapped_va[id as usize] = va;

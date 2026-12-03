@@ -212,6 +212,16 @@ const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
 /// to fit before they are read.
 pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
+    find_fwsec_inner(rom, None)
+}
+
+/// Like [`find_fwsec`], but filters BIT FWSEC entries to V2 (`want_v2 = true`, Turing) or V3
+/// (`want_v2 = false`, Ampere/Ada+) so a GA10x VBIOS carrying both descriptors never selects V2.
+pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
+    find_fwsec_inner(rom, Some(want_v2))
+}
+
+fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
     if rd16(rom, 0)? != ROM_SIG {
         return Err(Error::BadMagic);
     }
@@ -224,15 +234,26 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
         }
         let image = (|| -> Result<(u32, u8, bool)> {
             let p = b
-                .checked_add(usize::from(rd16(rom, b + 0x18)?))
+                .checked_add(usize::from(rd16(
+                    rom,
+                    b.checked_add(0x18).ok_or(Error::Truncated)?,
+                )?))
                 .ok_or(Error::Truncated)?;
-            let mut size = u32::from(rd16(rom, p + 0x10)?) * 512;
-            let kind = rd8(rom, p + 0x14)?;
-            let mut last = rd8(rom, p + 0x15)? & 0x80 != 0;
-            let n = (p + usize::from(rd16(rom, p + 0xa)?) + 0xf) & !0xf;
+            let mut size =
+                u32::from(rd16(rom, p.checked_add(0x10).ok_or(Error::Truncated)?)?) * 512;
+            let kind = rd8(rom, p.checked_add(0x14).ok_or(Error::Truncated)?)?;
+            let mut last = rd8(rom, p.checked_add(0x15).ok_or(Error::Truncated)?)? & 0x80 != 0;
+            let n = p
+                .checked_add(usize::from(rd16(
+                    rom,
+                    p.checked_add(0xa).ok_or(Error::Truncated)?,
+                )?))
+                .and_then(|v| v.checked_add(0xf))
+                .ok_or(Error::Truncated)?
+                & !0xf;
             if kind != 0x70 && rd32(rom, n).ok() == Some(NPDE) {
-                size = u32::from(rd16(rom, n + 8)?) * 512;
-                last = rd8(rom, n + 0xa)? & 0x80 != 0;
+                size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
+                last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
             }
             Ok((size, kind, last))
         })();
@@ -255,14 +276,17 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
         .windows(5)
         .position(|w| w[0] == 0xff && w[1] == 0xb8 && w[2] == b'B' && w[3] == b'I' && w[4] == b'T')
         .ok_or(Error::NotFound)?;
-    let entry_len = usize::from(rd8(rom, bit + 9)?);
-    let entries = usize::from(rd8(rom, bit + 10)?);
+    let entry_len = usize::from(rd8(rom, bit.checked_add(9).ok_or(Error::Truncated)?)?);
+    let entries = usize::from(rd8(rom, bit.checked_add(10).ok_or(Error::Truncated)?)?);
     if entry_len < 6 {
         return Err(Error::Unsupported);
     }
     let mut table = 0u32;
     for i in 0..entries {
-        let e = bit + 12 + i * entry_len;
+        let e = i
+            .checked_mul(entry_len)
+            .and_then(|d| bit.checked_add(12)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         let ent = span(rom, e, 6)?;
         if ent[0] == b'p' && ent[1] == 2 && rd16(ent, 2)? >= 4 {
             table = v.rd32(rom, u32::from(rd16(ent, 4)?))?;
@@ -271,26 +295,30 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
     if table == 0 {
         return Err(Error::NotFound);
     }
-    let header = u32::from(v.rd8(rom, table + 1)?);
-    let len = u32::from(v.rd8(rom, table + 2)?);
-    let count = u32::from(v.rd8(rom, table + 3)?);
+    let header = u32::from(v.rd8(rom, table.checked_add(1).ok_or(Error::Truncated)?)?);
+    let len = u32::from(v.rd8(rom, table.checked_add(2).ok_or(Error::Truncated)?)?);
+    let count = u32::from(v.rd8(rom, table.checked_add(3).ok_or(Error::Truncated)?)?);
     if len < 6 {
         return Err(Error::Unsupported);
     }
     for i in 0..count {
-        let e = table + header + i * len;
+        let e = i
+            .checked_mul(len)
+            .and_then(|d| table.checked_add(header)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         if !FALCON_APP_FWSEC.contains(&v.rd8(rom, e)?) {
             continue;
         }
         // s_vbiosParseFwsecUcodeDescFromBit: an entry whose fixed descriptor is unreadable, unversioned, or not a V2
         // of at least 60 bytes or a V3 of at least 44 is skipped
-        let desc = v.translate(v.rd32(rom, e + 2)?);
+        let data = v.rd32(rom, e.checked_add(2).ok_or(Error::Truncated)?)?;
+        let desc = v.translate(data);
         let Ok(hdr) = rd32(rom, desc as usize) else {
             continue;
         };
-        let fixed = match ((hdr >> 8) & 0xff, hdr >> 16) {
-            (2, 60..) => 60,
-            (3, 44..) => 44,
+        let fixed = match ((hdr >> 8) & 0xff, hdr >> 16, want_v2) {
+            (2, 60.., None | Some(true)) => 60,
+            (3, 44.., None | Some(false)) => 44,
             _ => continue,
         };
         if hdr & 1 != 0 && span(rom, desc as usize, fixed).is_ok() {
@@ -544,6 +572,7 @@ pub fn parse_fwsec_v2(rom: &[u8], v: &VbiosFwsec) -> Result<FwsecV2> {
         u64::from(pa) + u64::from(len) <= u64::from(room) && pa < room
     };
     if !fits(fw.imem_ns_pa, fw.imem_size, fw.code_bytes())
+        || !fits(fw.imem_sec_pa, fw.imem_sec_size, fw.code_bytes())
         || !fits(fw.dmem_pa, fw.dmem_size, fw.data_bytes())
         || interface >= dmem_load
     {
@@ -1350,25 +1379,83 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     wr64(out, 0x398, s.host_page_size)
 }
 
-/// The registry GSP-RM boots with (`PACKED_REGISTRY_TABLE`: size, count, then entries of nameOffset, type, data,
-/// length, then the names).
+/// Base registry keys GSP-RM always boots with (`PACKED_REGISTRY_TABLE`: size, count, then
+/// entries of nameOffset, type, data, length, then the NUL-terminated names).
 pub const REGISTRY: [(&[u8], u32); 3] = [
     (b"RMSecBusResetEnable\0", 1),
     (b"RMForcePcieConfigSave\0", 1),
     (b"RMDevidCheckIgnore\0", 1),
 ];
 
+/// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootRegistryOptions {
+    pub enable_resizable_bar: bool,
+    pub enable_dyn_bar1_p2p: bool,
+    pub unpriv_profiling: bool,
+    pub disable_ecc: bool,
+}
+
+impl Default for BootRegistryOptions {
+    fn default() -> Self {
+        Self {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: false,
+        }
+    }
+}
+
+/// Encodes only the 3 base [`REGISTRY`] keys into `out`.
 pub fn write_registry(out: &mut [u8]) -> Result<usize> {
-    let n = REGISTRY.len();
+    write_registry_entries(out, &REGISTRY)
+}
+
+/// Encodes [`REGISTRY`] plus opt-in/default feature-unlock keys (`EnableResizableBar`,
+/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
+/// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
+pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
+    let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
+    let mut n = 0usize;
+    for &(name, val) in REGISTRY.iter() {
+        entries[n] = (name, val);
+        n += 1;
+    }
+    if opts.enable_resizable_bar {
+        entries[n] = (b"EnableResizableBar\0", 1);
+        n += 1;
+    }
+    if opts.enable_dyn_bar1_p2p {
+        entries[n] = (b"RMDynBar1P2PEnable\0", 1);
+        n += 1;
+        entries[n] = (b"RMDisableFeatureDisablement\0", 1);
+        n += 1;
+        entries[n] = (b"RMForceP2PType\0", 2);
+        n += 1;
+    }
+    if opts.unpriv_profiling {
+        entries[n] = (b"RMRestrictProfilingToAdminUsers\0", 0);
+        n += 1;
+    }
+    if opts.disable_ecc {
+        entries[n] = (b"RMEnableEcc\0", 0);
+        n += 1;
+    }
+    write_registry_entries(out, &entries[..n])
+}
+
+fn write_registry_entries(out: &mut [u8], entries: &[(&[u8], u32)]) -> Result<usize> {
+    let n = entries.len();
     let mut size = 8 + n * 16;
-    for (name, _) in REGISTRY.iter() {
+    for (name, _) in entries.iter() {
         size += name.len();
     }
     span(out, 0, size)?;
     wr32(out, 0, size as u32)?;
     wr32(out, 4, n as u32)?;
     let mut str_off = 8 + n * 16;
-    for (i, (name, value)) in REGISTRY.iter().enumerate() {
+    for (i, (name, value)) in entries.iter().enumerate() {
         let e = 8 + i * 16;
         wr32(out, e, str_off as u32)?;
         wr8(out, e + 4, 1)?; // REGISTRY_TABLE_ENTRY_TYPE_DWORD
@@ -1378,6 +1465,32 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
         str_off += name.len();
     }
     Ok(size)
+}
+
+/// Classification of a non-FMC Booter Unload run (`kgspExecuteBooterUnloadIfNeeded_TU102`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooterUnloadOutcome {
+    /// Booter Unload returned `mbox0 == 0` and WPR2 is cleared (`(wpr2_hi >> 4) == 0`).
+    Clean,
+    /// Booter Unload halted with a non-zero error code in `NV_PFALCON_FALCON_MAILBOX0`.
+    MailboxError(u32),
+    /// Booter Unload returned `mbox0 == 0`, but WPR2 remained active in `NV_PFB_PRI_MMU_WPR2_ADDR_HI`.
+    Wpr2StillUp { lo: u32, hi: u32 },
+}
+
+/// Checks Booter Unload's mailbox status and post-unload WPR2 state against 580.178.04
+/// `s_executeBooterUcode_TU102` / `kgspExecuteBooterUnloadIfNeeded_TU102`.
+pub const fn classify_booter_unload(mbox0: u32, wpr2_lo: u32, wpr2_hi: u32) -> BooterUnloadOutcome {
+    if mbox0 != 0 {
+        return BooterUnloadOutcome::MailboxError(mbox0);
+    }
+    if (wpr2_hi >> 4) != 0 {
+        return BooterUnloadOutcome::Wpr2StillUp {
+            lo: wpr2_lo,
+            hi: wpr2_hi,
+        };
+    }
+    BooterUnloadOutcome::Clean
 }
 
 // ---- GspStaticConfigInfo (580.178.04: 0x700 bytes) ----
@@ -1813,6 +1926,12 @@ mod tests {
         for len in [0x206usize, 0x20f, 0x282, 0x305, 0x308] {
             assert!(find_fwsec(&rom[..len]).is_err(), "len {len:#x}");
         }
+        // Corrupt BIT falcon-table pointer near u32::MAX must return Err(Error::Truncated), not panic.
+        for bad_table in [u32::MAX, u32::MAX - 1, u32::MAX - 2] {
+            let mut bad_rom = rom.clone();
+            wr32(&mut bad_rom, 0x280, bad_table).unwrap();
+            assert_eq!(find_fwsec(&bad_rom), Err(Error::Truncated));
+        }
     }
 
     #[test]
@@ -1930,6 +2049,86 @@ mod tests {
         assert_eq!(main_ctx_buffer_size(0x15_6000, 64, true), 0x19_6000);
         // Without per-subcontext header support, keep the raw base size.
         assert_eq!(main_ctx_buffer_size(0x9_d800, 64, false), 0x9_d800);
+    }
+
+    #[test]
+    fn boot_registry_options_encode_unlocks_and_disable_ecc() {
+        let mut buf = [0u8; 512];
+        let base_len = write_registry(&mut buf).unwrap();
+        assert_eq!(rd32(&buf, 0).unwrap() as usize, base_len);
+        assert_eq!(rd32(&buf, 4).unwrap(), 3);
+
+        let opts = BootRegistryOptions {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: true,
+        };
+        let mut full = [0u8; 512];
+        let full_len = write_registry_with_options(&mut full, &opts).unwrap();
+        assert_eq!(rd32(&full, 0).unwrap() as usize, full_len);
+        assert_eq!(rd32(&full, 4).unwrap(), 9);
+        assert!(full_len <= 512);
+
+        // Decode every entry and confirm names + DWORD values match.
+        let mut found_ecc = false;
+        let mut found_p2p = false;
+        let mut found_prof = false;
+        for i in 0..9usize {
+            let e = 8 + i * 16;
+            let name_off = rd32(&full, e).unwrap() as usize;
+            let ty = rd8(&full, e + 4).unwrap();
+            let val = rd32(&full, e + 8).unwrap();
+            let len = rd32(&full, e + 12).unwrap();
+            assert_eq!(ty, 1);
+            assert_eq!(len, 4);
+            let nul = full[name_off..full_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            let name = &full[name_off..name_off + nul];
+            if name == b"RMEnableEcc" {
+                assert_eq!(val, 0);
+                found_ecc = true;
+            } else if name == b"RMDynBar1P2PEnable" {
+                assert_eq!(val, 1);
+                found_p2p = true;
+            } else if name == b"RMRestrictProfilingToAdminUsers" {
+                assert_eq!(val, 0);
+                found_prof = true;
+            }
+        }
+        assert!(found_ecc && found_p2p && found_prof);
+
+        // Buffer smaller than encoded size fails cleanly with Truncated.
+        let mut small = [0u8; 64];
+        assert_eq!(
+            write_registry_with_options(&mut small, &opts),
+            Err(Error::Truncated)
+        );
+    }
+
+    #[test]
+    fn classify_booter_unload_detects_mailbox_and_wpr2_failures() {
+        assert_eq!(classify_booter_unload(0, 0, 0), BooterUnloadOutcome::Clean);
+        // Low 4 bits of WPR2_ADDR_HI are not part of the address field (shifted >> 4).
+        assert_eq!(
+            classify_booter_unload(0, 0, 0xf),
+            BooterUnloadOutcome::Clean
+        );
+        // GA104M field report (#83): mbox0 = 0x88 with WPR2 still up.
+        assert_eq!(
+            classify_booter_unload(0x88, 0x3f3_5000, 0x3ff_ee00),
+            BooterUnloadOutcome::MailboxError(0x88)
+        );
+        // Zero mailbox but WPR2 still active -> Wpr2StillUp.
+        assert_eq!(
+            classify_booter_unload(0, 0x3f3_5000, 0x3ff_ee00),
+            BooterUnloadOutcome::Wpr2StillUp {
+                lo: 0x3f3_5000,
+                hi: 0x3ff_ee00,
+            }
+        );
     }
 
     #[test]

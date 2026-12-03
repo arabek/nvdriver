@@ -7,6 +7,7 @@
 //! is `-EINVAL` when the dispatcher refuses the request and 0 otherwise, with the NV status
 //! inside the escape block; the block is copied back in both cases.
 use crate::inventory;
+use crate::mmu::ramin::Aperture;
 use crate::resources;
 use crate::rmapi::cache::{self, ControlCache, SYSTEM_INSTANCE};
 use crate::rmapi::channel::{self, Engine, NoEngine};
@@ -371,6 +372,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Whether an escape that `escape_target_gpu_id` routes to a GSP-RM session may be
+    /// forwarded for `caller`. The forwarding path sends the caller's handles to GSP-RM
+    /// as-is and skips `execute_full`, so the client checks that `execute_full` makes come
+    /// first: the caller must own `hClient` (word 0), and for `NV_ESC_RM_DUP_OBJECT` the
+    /// source client must pass the share policy of `Server::dup_resource`. A refused escape
+    /// goes through `execute_full`, which returns the status for it.
+    pub fn gsp_forward_allowed(&self, caller: &Caller, escape: u32, top: &[u8]) -> bool {
+        if top.len() < 4 || !self.server.client_owned_by(word(top, 0), caller) {
+            return false;
+        }
+        match escape {
+            0x34 => {
+                top.len() >= 20
+                    && self
+                        .server
+                        .may_dup_from(caller, word(top, 12), word(top, 16))
+            }
+            _ => true,
+        }
+    }
+
     /// The cache key of a request the cache may answer or keep: the command is cacheable
     /// in the current mode and the request passed what `_nv015942rm` checks before the
     /// lookup (not a NULL command, `flags & 3` clear, an existing client, the table's size
@@ -713,29 +735,46 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(obj) => obj,
             Err(st) => return st,
         };
-        set_word(top, 8, dst_handle);
+        let mut inserted_mem = false;
         if let Some(mut mem) = src_mem {
             mem.client = obj.client;
             mem.handle = obj.handle;
             mem.duped = true;
             if self.classes.memory.insert(mem).is_err() {
+                self.server.remove_resource(obj.client, obj.handle);
                 return status::INSUFFICIENT_RESOURCES;
             }
+            inserted_mem = true;
         }
-        if src_entry.kind == Kind::VaSpace
-            && !self
+        let mut inserted_space = false;
+        if src_entry.kind == Kind::VaSpace {
+            if !self
                 .classes
                 .dup_space(src_client, src_handle, obj.client, obj.handle)
-        {
-            return status::INSUFFICIENT_RESOURCES;
+            {
+                if inserted_mem {
+                    let _ = self.classes.memory.remove(obj.client, obj.handle);
+                }
+                self.server.remove_resource(obj.client, obj.handle);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            inserted_space = true;
         }
         let mut dup_entry = src_entry;
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
         if self.classes.insert_entry(dup_entry).is_err() {
+            if inserted_space {
+                self.classes.remove_space(obj.client, obj.handle);
+            }
+            if inserted_mem {
+                let _ = self.classes.memory.remove(obj.client, obj.handle);
+            }
+            self.server.remove_resource(obj.client, obj.handle);
             return status::INSUFFICIENT_RESOURCES;
         }
+        set_word(top, 8, dst_handle);
         status::OK
     }
 
@@ -786,7 +825,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Maxwell (`0xb06f`) / Pascal (`0xc06f`) pre-Volta CUDA maps the channel handle
             // directly via NV_ESC_RM_MAP_MEMORY to get its BAR1 USERD doorbell page.
             Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
-                Some((gpu, userd)) if userd != 0 => memory::Object {
+                Some((gpu, userd, Aperture::Video)) if userd != 0 => memory::Object {
                     client,
                     handle,
                     gpu,
@@ -1072,17 +1111,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let mut mapped_bytes = 0u64;
                     return match self.classes.memory.visit_video_range(
                         &mem,
-                        mem_offset,
+                        eff_offset,
                         map_len,
                         |cur, phys, chunk| {
                             let dst_va = va.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                            let st = engine.map_default_vram(
-                                gpu,
-                                dst_va,
-                                phys,
-                                chunk,
-                                pte_kind,
-                            );
+                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, pte_kind);
                             if st == status::OK {
                                 mapped_bytes = mapped_bytes.saturating_add(chunk);
                                 Ok(())

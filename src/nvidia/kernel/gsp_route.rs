@@ -30,18 +30,10 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
     #[cfg(not(test))]
-    fn nv_rs_hwmon_update(
+    fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
-        temp_c: u32,
-        power_mw: u32,
-        volt_uv: u32,
-        gpc_mhz: u32,
-        mem_mhz: u32,
-        gpu_util_pct: u32,
-        mem_util_pct: u32,
+        sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
-    #[cfg(not(test))]
-    fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
 }
 
 const CLASS_ROOT: u32 = 0;
@@ -896,24 +888,24 @@ pub(crate) fn pre(
         );
         return None; // other controls with user pointers: nvdriver's own
     }
-    let r = g.rm_control(client, object, cmd, params);
+    let r = g.rm_control_with_copyback(client, object, cmd, params);
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
         object,
         cmd,
         params.len() as u32,
-        err(r),
+        err(r.map(|(st, _)| st)),
     );
     // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
     // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
-    match r {
-        Ok(0) => {}
-        Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
-        Ok(st) => {
+    let copied_back = match r {
+        Ok((0, copied_back)) => copied_back,
+        Ok((ST_NOT_SUPPORTED, _)) | Err(_) => return None,
+        Ok((st, _)) => {
             wr(top, 28, st);
             return Some(0);
         }
-    }
+    };
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
@@ -925,11 +917,31 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
-    } else if matches!(
-        cmd,
-        0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
-    ) {
+    } else if copied_back
+        && matches!(
+            cmd,
+            0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
+        )
+    {
         sync_hwmon_from_gsp_reply(node, m.gpu, cmd, params);
+    }
+    // Zero-extra-RPC hwmon mirroring: forward any telemetry reply already fetched by NVML
+    // (only when GSP-RM actually copied reply bytes back into `params`).
+    if copied_back {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if cmd == ht::CMD_THERMAL_CHANNEL_GET_INFO {
+            if let Some(ch) = ht::parse_thermal_channel_info(params) {
+                g.record_hwmon_therm_ch(ch);
+            }
+        }
+        let mut sample = ht::HwmonSample::default();
+        if ht::mirror_control_reply(cmd, params, g.primary_hwmon_therm_ch(), &mut sample) {
+            #[cfg(not(test))]
+            unsafe {
+                nv_rs_hwmon_update_sample(m.gpu, &sample);
+            }
+            let _ = (m.gpu, sample);
+        }
     }
     wr(top, 28, 0);
     Some(0)
@@ -945,7 +957,8 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    for m in table().iter() {
+    let mirrors = table();
+    for m in mirrors.iter() {
         if !m.used || m.gpu != gpu {
             continue;
         }
@@ -953,7 +966,12 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && find(m.client, m.parent).is_some_and(|p| is_gsp_channel_class(p.class))
+                    && mirrors.iter().any(|p| {
+                        p.used
+                            && p.client == m.client
+                            && p.object == m.parent
+                            && is_gsp_channel_class(p.class)
+                    })
             }
             pi::PidQuery::Nothing => false,
         };
@@ -992,94 +1010,104 @@ fn get_pid_info(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
 }
 
 /// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`
-/// and Linux `/sys/class/hwmon` without issuing extra RPCs.
+/// and Linux `/sys/class/hwmon` without issuing extra RPCs. Publishes ONLY the fields decoded
+/// from the current reply via a field-masked `HwmonSample` so partial replies (such as clocks)
+/// never republish stale cached fields or touch unrelated hwmon sensors.
 #[inline(never)]
 fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u8]) {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
     use nv_rs_core::rmapi::nvml_ctrl;
+    let mut sample = ht::HwmonSample::default();
     match cmd {
         0x2080_a61f => {
             if let Some(mw) = nvml_ctrl::parse_pmgr_pwr_limit_mw(params) {
-                #[cfg(not(test))]
-                unsafe {
-                    nv_rs_hwmon_set_limits(gpu_id, mw, 0, 0);
-                }
-                let _ = (gpu_id, mw);
+                sample.power_cap_uw = u64::from(mw) * 1000;
+                sample.valid_mask |= ht::VALID_POWER_CAP;
             }
-            return;
         }
         0x2080_8546 => {
             if let Some((ev, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(params) {
-                let (max_c, crit_c) = match ev {
-                    0x0d => (temp_c, 0),
-                    0x16 => (0, temp_c),
-                    _ => return,
-                };
-                #[cfg(not(test))]
-                unsafe {
-                    nv_rs_hwmon_set_limits(gpu_id, 0, max_c, crit_c);
+                match ev {
+                    0x0d => {
+                        sample.temp_max_mc = (temp_c as i32).saturating_mul(1000);
+                        sample.valid_mask |= ht::VALID_TEMP_MAX;
+                    }
+                    0x16 => {
+                        sample.temp_crit_mc = (temp_c as i32).saturating_mul(1000);
+                        sample.valid_mask |= ht::VALID_TEMP_CRIT;
+                    }
+                    _ => {}
                 }
-                let _ = (gpu_id, max_c, crit_c);
             }
-            return;
         }
-        _ => {}
-    }
-
-    let Some(f) = node.gpus.facts_mut(gpu_id) else {
-        return;
-    };
-    let mut updated = false;
-    match cmd {
         0x2080_0513 => {
             if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(params) {
-                f.temp_celsius = c as i32;
-                updated = true;
+                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                    f.temp_celsius = c as i32;
+                }
+                if (1..=150).contains(&c) {
+                    sample.temp_mc = (c as i32) * 1000;
+                    sample.valid_mask |= ht::VALID_TEMP;
+                }
             }
         }
         0x2080_a613 => {
             if let Some(mw) = nvml_ctrl::parse_pmgr_pwr_monitor_mw(params) {
-                f.live_power_mw = mw;
-                updated = true;
+                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                    f.live_power_mw = mw;
+                }
+                if mw > 0 {
+                    sample.power_uw = u64::from(mw) * 1000;
+                    sample.valid_mask |= ht::VALID_POWER;
+                }
             }
         }
         0x2080_9004 => {
             let (gpc, mclk) = nvml_ctrl::parse_clk_info_v2_khz(params);
             if let Some(khz) = gpc {
-                f.live_gpc_khz = khz;
-                updated = true;
+                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                    f.live_gpc_khz = khz;
+                }
+                if khz >= 1000 {
+                    sample.gpc_mhz = khz / 1000;
+                    sample.valid_mask |= ht::VALID_GPC_CLK;
+                }
             }
             if let Some(khz) = mclk {
-                f.live_mclk_khz = khz;
-                updated = true;
+                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                    f.live_mclk_khz = khz;
+                }
+                if khz >= 1000 {
+                    sample.mem_mhz = khz / 1000;
+                    sample.valid_mask |= ht::VALID_MEM_CLK;
+                }
             }
         }
         0x2080_a097 => {
             let (gpu_pct, mem_pct) = nvml_ctrl::parse_perf_util_v2_pct(params);
             if let Some(pct) = gpu_pct {
-                f.live_gpu_util_pct = pct;
-                updated = true;
+                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                    f.live_gpu_util_pct = pct;
+                }
+                sample.gpu_util_pct = pct.min(100);
+                sample.valid_mask |= ht::VALID_GPU_UTIL;
             }
             if let Some(pct) = mem_pct {
-                f.live_mem_util_pct = pct;
-                updated = true;
+                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                    f.live_mem_util_pct = pct;
+                }
+                sample.mem_util_pct = pct.min(100);
+                sample.valid_mask |= ht::VALID_MEM_UTIL;
             }
         }
         _ => {}
     }
-    if updated {
+    if sample.valid_mask != 0 {
         #[cfg(not(test))]
         unsafe {
-            nv_rs_hwmon_update(
-                gpu_id,
-                f.temp_celsius.max(0) as u32,
-                f.live_power_mw,
-                f.live_volt_uv,
-                f.live_gpc_khz / 1000,
-                f.live_mclk_khz / 1000,
-                f.live_gpu_util_pct,
-                f.live_mem_util_pct,
-            );
+            nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
+        let _ = (gpu_id, sample);
     }
 }
 

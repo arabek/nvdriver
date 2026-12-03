@@ -368,6 +368,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
     }
+    /// Whether `caller` came through the file that allocated `handle`.
+    pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
+        self.client_owner(handle) == Some(caller.owner)
+    }
+    /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
+    /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
+    /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the
+    /// source object when this table holds it; without it only the client-level rules apply.
+    fn may_share_from(&self, caller: &Caller, src_client: u32, src: Option<&Resource>) -> bool {
+        let src_pid = self.client_pid(src_client).unwrap_or(0);
+        self.client_owned_by(src_client, caller)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || src.is_some_and(|r| {
+                r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
+            })
+    }
+    /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
+    /// this table holds it.
+    pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+        let src = self
+            .resource_slot(src_client, src_handle)
+            .and_then(|slot| self.resources[slot]);
+        self.may_share_from(caller, src_client, src.as_ref())
+    }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;
@@ -478,6 +503,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.resources[slot] = Some(dup);
         Ok(dup.object())
+    }
+
+    /// Removes a freshly inserted resource handle on caller-side rollback (e.g. when a secondary
+    /// table insertion fails after [`Self::dup_resource`]).
+    pub fn remove_resource(&mut self, client: u32, handle: u32) {
+        if let Some(slot) = self.resource_slot(client, handle) {
+            self.resources[slot] = None;
+        }
     }
 
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
@@ -1283,7 +1316,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
-            client::CMD_SYSTEM_CPU_INFO => client::system_cpu_info(params),
+            client::CMD_SYSTEM_CPU_INFO => client::system_cpu_info(system, params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
             client::CMD_ID_INFO => client::id_info(system, params),

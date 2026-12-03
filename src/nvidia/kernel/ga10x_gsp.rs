@@ -59,7 +59,12 @@ unsafe extern "C" {
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
-    fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
+    fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
+    fn nv_rs_dyn_bar1_p2p() -> bool;
+    fn nv_rs_unpriv_profiling() -> bool;
+    fn nv_rs_disable_ecc() -> bool;
     fn nv_rs_vram_limit_mb() -> u32;
 }
 
@@ -884,7 +889,7 @@ impl Ga10xGsp {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
         }
         let rom: &[u8] = rom;
-        self.vb = fw::find_fwsec(rom).map_err(|e| {
+        self.vb = fw::find_fwsec_for_arch(rom, self.turing()).map_err(|e| {
             self.error(
                 b"VBIOS: no FWSEC (error)\0",
                 e as u64,
@@ -2062,8 +2067,23 @@ impl Ga10xGsp {
             );
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
-        let mut r = Bytes::zeroed(256)?;
-        let n = fw::write_registry(r.get()).map_err(fw_errno)?;
+        let reg_opts = fw::BootRegistryOptions {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+            unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
+            disable_ecc: unsafe { nv_rs_disable_ecc() },
+        };
+        if reg_opts.disable_ecc {
+            self.note(
+                b"SET_REGISTRY: RMEnableEcc=0 requested (disable_ecc=1)\0",
+                1,
+                0,
+                0,
+                0,
+            );
+        }
+        let mut r = Bytes::zeroed(512)?;
+        let n = fw::write_registry_with_options(r.get(), &reg_opts).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
     }
     #[inline]
@@ -2247,38 +2267,81 @@ impl Ga10xGsp {
 
         let t0 = now_ns();
         let meta_dma = self.wpr_meta.addr();
-        // Opt-in pre-GSP Ada SM Speed-Select FP32-accumulate Tensor unlock (#173) on default ga10x_gsp=1 path.
-        if unsafe { nv_rs_unlock_ada_tensor() } {
-            let mut io = PciRegIo(self.pci);
-            let st = nv_rs_core::gpu::ada_tensor_unlock::try_unlock_ada_tensor(&mut io);
-            let tag = match st {
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::Unlocked { .. } => 1u64,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::AlreadyUnlocked => 2,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::PlmLocked { .. } => 3,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::UnsupportedArch { .. } => 4,
-                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::BusError => 5,
+        // Read-only SM Speed-Select probe (detects workstation SKUs and pre-boot external unlockers)
+        // plus opt-in multi-gen (Turing/Ampere/Ada) pre-GSP FP32-accumulate Tensor unlock (#173).
+        {
+            use nv_rs_core::gpu::ada_tensor_unlock::{
+                probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus,
+                TensorFp32Rate,
             };
-            self.note(b"pre-GSP tensor speed-select (status)\0", tag, 0, 0, 0);
+            let mut io = PciRegIo(self.pci);
+            let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+            let probe = probe_tensor_speed_select(&mut io);
+            let mut final_rate = probe.rate;
+            if probe.rate != TensorFp32Rate::Unknown {
+                self.note(
+                    b"pre-GSP tensor speed-select probe (rate, plm, ss0, readout)\0",
+                    u64::from(probe.rate as u8),
+                    u64::from(probe.plm),
+                    u64::from(probe.ss0),
+                    u64::from(probe.readout),
+                );
+            }
+            if unsafe { nv_rs_unlock_ada_tensor() } {
+                let st = try_unlock_tensor_fp32_acc(&mut io);
+                let (tag, plm, ss0, ss1) = match st {
+                    AdaUnlockStatus::Unlocked {
+                        ss0_after,
+                        ss1_after,
+                        ..
+                    } => {
+                        final_rate = TensorFp32Rate::Full;
+                        (1u8, probe.plm, ss0_after, ss1_after)
+                    }
+                    AdaUnlockStatus::AlreadyUnlocked => {
+                        final_rate = TensorFp32Rate::Full;
+                        (2u8, probe.plm, probe.ss0, probe.ss1)
+                    }
+                    AdaUnlockStatus::PlmLocked { plm } => (3u8, plm, probe.ss0, probe.ss1),
+                    AdaUnlockStatus::UnsupportedArch { arch } => (4u8, arch, 0, 0),
+                    AdaUnlockStatus::BusError => {
+                        final_rate = TensorFp32Rate::Unknown;
+                        (5u8, 0, 0, 0)
+                    }
+                };
+                unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, tag, plm, ss0, ss1);
+                }
+                self.note(
+                    b"pre-GSP tensor speed-select (status, plm, ss0, ss1)\0",
+                    u64::from(tag),
+                    u64::from(plm),
+                    u64::from(ss0),
+                    u64::from(ss1),
+                );
+            }
+            unsafe {
+                nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
+            }
         }
         // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
-        let req_gen = unsafe { nv_rs_force_pcie_gen() };
-        if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
-            if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
-                let mut io = PciRegIo(self.pci);
-                let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+        {
+            let mut io = PciRegIo(self.pci);
+            if let Some((before, target, after)) =
+                crate::adapter_start::apply_opt_in_pcie_gen_override(
+                    self.pci,
+                    &mut io,
                     nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+                    sleep_us,
+                )
+            {
+                self.note(
+                    b"PCIe link speed override (before, target, after)\0",
+                    before as u64,
+                    target as u64,
+                    after as u64,
+                    0,
                 );
-                if let Ok((before, after)) =
-                    bif.force_link_speed_with_retrain(&mut io, target, target, sleep_us)
-                {
-                    self.note(
-                        b"PCIe link speed override (before, target, after)\0",
-                        before as u64,
-                        target as u64,
-                        after as u64,
-                        0,
-                    );
-                }
             }
         }
         if self.is_fmc_boot() {
@@ -2443,6 +2506,7 @@ impl Ga10xGsp {
         if self.turing() && !self.frts_started {
             return true;
         }
+        let mut booter_unload_ok = true;
         if !self.is_fmc_boot()
             && (self.rd(0x1f_a828) >> 4) != 0
             && (self.turing() || self.booter_unload.buf.live)
@@ -2459,23 +2523,51 @@ impl Ga10xGsp {
                 );
             }
             let r = self.run(1, SEC2, 0xff, Some(0xff));
-            self.note(
-                b"booter-unload: result, WPR2 lo, hi\0",
-                r.err().unwrap_or(0) as u64,
-                u64::from(self.rd(0x1f_a824)),
-                u64::from(self.rd(0x1f_a828)),
-                0,
-            );
-            // kgspExecuteBooterUnloadIfNeeded_TU102: mailbox 0 is 0 and WPR2 is down
-            let wpr2_hi = self.rd(0x1f_a828) >> 4;
-            if !matches!(r, Ok((0, _))) || wpr2_hi != 0 {
-                self.error(
-                    b"booter-unload failed (mbox0, WPR2 hi)\0",
-                    r.map(|(m0, _)| u64::from(m0)).unwrap_or(u64::MAX),
-                    u64::from(wpr2_hi),
-                    0,
-                    0,
-                );
+            let wpr2_lo = self.rd(0x1f_a824);
+            let wpr2_hi = self.rd(0x1f_a828);
+            // kgspExecuteBooterUnloadIfNeeded_TU102: mailbox 0 is 0 and WPR2 is down.
+            match r {
+                Err(e) => {
+                    booter_unload_ok = false;
+                    self.error(
+                        b"booter-unload: transport failed (errno, WPR2 lo, hi)\0",
+                        e as u64,
+                        u64::from(wpr2_lo),
+                        u64::from(wpr2_hi),
+                        0,
+                    );
+                }
+                Ok((m0, m1)) => match fw::classify_booter_unload(m0, wpr2_lo, wpr2_hi) {
+                    fw::BooterUnloadOutcome::Clean => {
+                        self.note(
+                            b"booter-unload: result, WPR2 lo, hi\0",
+                            0,
+                            u64::from(wpr2_lo),
+                            u64::from(wpr2_hi),
+                            0,
+                        );
+                    }
+                    fw::BooterUnloadOutcome::MailboxError(code) => {
+                        booter_unload_ok = false;
+                        self.error(
+                            b"booter-unload: failed (mbox0, mbox1, WPR2 lo, hi)\0",
+                            u64::from(code),
+                            u64::from(m1),
+                            u64::from(wpr2_lo),
+                            u64::from(wpr2_hi),
+                        );
+                    }
+                    fw::BooterUnloadOutcome::Wpr2StillUp { lo, hi } => {
+                        booter_unload_ok = false;
+                        self.error(
+                            b"booter-unload: WPR2 still up after unload (lo, hi)\0",
+                            u64::from(lo),
+                            u64::from(hi),
+                            0,
+                            0,
+                        );
+                    }
+                },
             }
         }
         if self.is_fmc_boot() {
@@ -2499,7 +2591,7 @@ impl Ga10xGsp {
             );
             return false;
         }
-        true
+        booter_unload_ok
     }
     #[inline(never)]
     fn free_all(&mut self) {
