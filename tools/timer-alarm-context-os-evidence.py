@@ -96,7 +96,7 @@ def main(argv=None) -> None:
     raw = module_path.read_bytes()
     sections, by_name = _parse_elf64(raw)
     ss = _load_symbols(raw, sections, by_name['.symtab'])
-    defs = {s[0]: s for s in ss}
+    defs = {s[0]: s for s in ss if s[1] != 0}
     ti = by_name['.text']
     text_h = sections[ti][1]
     text = raw[text_h[4]:text_h[4] + text_h[5]]

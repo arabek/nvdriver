@@ -22,6 +22,7 @@ def _build_elf64_fixture(
     funcs: list[tuple[str, int, int, bool]],
     relocs: list[tuple[int, int, int, int]],
     modinfo: bytes = b"version=580.178.04\x00",
+    undef_syms: list[str] = (),
 ) -> bytes:
     """Build a minimal valid 64-bit LE ELF with .text, .strtab, .symtab,
     .symtab_shndx (SHT_SYMTAB_SHNDX=18), .rela.text, .modinfo, and .shstrtab.
@@ -42,6 +43,11 @@ def _build_elf64_fixture(
         shndx = 0xFFFF if use_xindex else 1
         syms.append(struct.pack("<IBBHQQ", name_off, (1 << 4) | 2, 0, shndx, off, sz))
         shndx_ext.append(1 if use_xindex else 0)
+    for name in undef_syms:
+        name_off = len(strtab)
+        strtab.extend(name.encode("utf-8") + b"\x00")
+        syms.append(struct.pack("<IBBHQQ", name_off, (1 << 4) | 0, 0, 0, 0, 0))
+        shndx_ext.append(0)
     symtab = b"".join(syms)
     symtab_shndx = struct.pack(f"<{len(shndx_ext)}I", *shndx_ext)
     rela_text = b"".join(
@@ -226,12 +232,19 @@ class ClockRegisterPolicyAndTimerToolsTest(unittest.TestCase):
             self.assertTrue(rep_full["rm_work_queue_confirmed"])
             self.assertIn("confirms jiffy timer branch", rep_full["claim"])
 
-            # ...and does NOT overstate the claim when wanted timer/work symbols are absent.
+            # ...and does NOT overstate the claim when wanted timer/work symbols are absent or SHN_UNDEF.
             ko_empty = t / "nvidia_empty.ko"
-            ko_empty.write_bytes(_build_elf64_fixture(funcs=[("unrelated_fn", 0x0, 0x20, False)], relocs=[]))
+            ko_empty.write_bytes(
+                _build_elf64_fixture(
+                    funcs=[("unrelated_fn", 0x0, 0x20, False)],
+                    relocs=[],
+                    undef_syms=["nv_create_nano_timer", "os_queue_work_item"],
+                )
+            )
             with mock.patch.object(alarm, "ROOT", t), contextlib.redirect_stdout(io.StringIO()):
                 alarm.main(["--nvidia-ko", str(ko_empty)])
             rep_empty = json.loads((t / "reports/timer-alarm-context-os-evidence.json").read_text())
+            self.assertFalse(rep_empty["functions"]["nv_create_nano_timer"]["present"])
             self.assertFalse(rep_empty["jiffy_branch_confirmed"])
             self.assertFalse(rep_empty["rm_work_queue_confirmed"])
             self.assertIn("incomplete", rep_empty["claim"])
