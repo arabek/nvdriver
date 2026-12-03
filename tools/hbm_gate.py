@@ -41,6 +41,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import struct
@@ -56,6 +57,10 @@ SYSFS_PARAM_BY_ARCH = {
     "gp100": Path("/sys/module/nvidia_rs/parameters/p100_hbm_ndiv"),
     "gv100": Path("/sys/module/nvidia_rs/parameters/v100_hbm_ndiv"),
     "ga100": Path("/sys/module/nvidia_rs/parameters/ga100_hbm_ndiv"),
+}
+
+SYSFS_MAP_PARAM_BY_ARCH = {
+    "gv100": Path("/sys/module/nvidia_rs/parameters/v100_hbm_ndiv_map"),
 }
 
 DEFAULT_LADDERS = {
@@ -74,6 +79,8 @@ PATTERN_NAMES = ("zero", "ones", "aa55", "55aa", "addr_xor")
 DEFAULT_VERIFY_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB chunks across full allocation
 DEFAULT_LOCK_DIR = Path("/tmp")
 DEFAULT_WORKLOAD_TIMEOUT_S = 600.0
+DEFAULT_SWEEP_TIMEOUT_S = 300.0
+DEFAULT_TELEMETRY_POLL_INTERVAL_S = 1.0
 
 
 def clock_tolerance_mhz(arch: str) -> float:
@@ -408,6 +415,8 @@ def evaluate_gate(
     digests: Sequence[str] = (),
     fp16_digests: Sequence[str] = (),
     fp32_digests: Sequence[str] = (),
+    reference_fp16_digest: Optional[str] = None,
+    reference_fp32_digest: Optional[str] = None,
     workload_rc: int = 0,
     negative_control_ok: bool = True,
     clock_verified: Optional[bool] = None,
@@ -474,9 +483,18 @@ def evaluate_gate(
             effective_clock_note = all_clks_msg
 
     notes: List[str] = list(extra_notes)
-    fp16_drifted = len(set(fp16_digests)) > 1
-    fp32_drifted = len(set(fp32_digests)) > 1
+    fp16_drifted = len(set(fp16_digests)) > 1 or (
+        reference_fp16_digest is not None
+        and any(d != reference_fp16_digest for d in fp16_digests)
+    )
+    fp32_drifted = len(set(fp32_digests)) > 1 or (
+        reference_fp32_digest is not None
+        and any(d != reference_fp32_digest for d in fp32_digests)
+    )
     legacy_drifted = len(set(digests)) > 1
+    fp16_unverifiable = len(fp16_digests) == 1 and reference_fp16_digest is None
+    fp32_unverifiable = len(fp32_digests) == 1 and reference_fp32_digest is None
+    legacy_unverifiable = len(digests) == 1
     thermal_exceeded = (peak_gpu is not None and peak_gpu > max_temp_c) or (
         peak_mem is not None and peak_mem > max_temp_c
     )
@@ -511,15 +529,21 @@ def evaluate_gate(
         verdict = "FAIL_ECC_DELTA"
     elif fp16_drifted or fp32_drifted or legacy_drifted:
         if fp16_drifted:
-            notes.append(f"FP16 GEMM digest drifted across sweeps: {list(fp16_digests)}")
+            notes.append(f"FP16 GEMM digest drifted across sweeps or against baseline: {list(fp16_digests)}")
         if fp32_drifted:
-            notes.append(f"FP32 GEMM digest drifted across sweeps: {list(fp32_digests)}")
+            notes.append(f"FP32 GEMM digest drifted across sweeps or against baseline: {list(fp32_digests)}")
         if legacy_drifted:
             notes.append(f"GEMM digest drifted across sweeps: {list(digests)}")
         verdict = "FAIL_DIGEST"
     elif workload_rc != 0:
         notes.append(f"workload exited non-zero ({workload_rc})")
         verdict = "FAIL_WORKLOAD"
+    elif fp16_unverifiable or fp32_unverifiable or legacy_unverifiable:
+        notes.append(
+            "single GEMM sweep without a pre-tuning baseline reference digest cannot detect drift "
+            "(use --sweeps >= 2 or supply a baseline reference digest)"
+        )
+        verdict = "FAIL_DIGEST"
     elif require_workload_gpu_verified and workload_gpu_verified is not True:
         notes.append("required GPU compute activity was not verified for workload-only rung")
         verdict = "FAIL_WORKLOAD_UNVERIFIED"
@@ -653,6 +677,91 @@ def query_ecc_and_temp_nvidia_smi(gpu_id: Union[int, str]) -> EccSample:
     return parse_nvidia_smi_csv(proc.stdout.strip().splitlines()[0])
 
 
+_PCI_BDF_FULL_RE = re.compile(r"^([0-9a-fA-F]{1,8}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
+_PCI_BDF_SHORT_RE = re.compile(r"^([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
+
+
+def normalize_pci_bdf(raw: str) -> Optional[str]:
+    """Normalizes a PCI BDF (`00000000:81:00.0`, `0000:81:00.0`, or `81:00.0`) to `dddd:bb:dd.f`."""
+    text = raw.strip()
+    m = _PCI_BDF_FULL_RE.fullmatch(text)
+    if m:
+        dom = int(m.group(1), 16)
+        return f"{dom:04x}:{m.group(2).lower()}:{m.group(3).lower()}.{m.group(4)}"
+    m = _PCI_BDF_SHORT_RE.fullmatch(text)
+    if m:
+        return f"0000:{m.group(1).lower()}:{m.group(2).lower()}.{m.group(3)}"
+    return None
+
+
+def query_gpu_pci_bdf_nvidia_smi(gpu_id: Union[int, str]) -> Optional[str]:
+    """Queries the normalized PCI BDF for `gpu_id` via `nvidia-smi`."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    cmd = [smi, f"--id={gpu_id}", "--query-gpu=pci.bus_id", "--format=csv,noheader"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return normalize_pci_bdf(proc.stdout.strip().splitlines()[0])
+
+
+def parse_ndiv_map(raw: str) -> List[Tuple[str, int]]:
+    """Parses a comma-separated `bdf=ndiv` sysfs map preserving entry order."""
+    entries: List[Tuple[str, int]] = []
+    for token in raw.strip().split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            continue
+        bdf_raw, val_raw = tok.split("=", 1)
+        bdf_norm = normalize_pci_bdf(bdf_raw)
+        val = _parse_optional_int(val_raw)
+        if bdf_norm is None or val is None:
+            continue
+        entries.append((bdf_norm, val))
+    return entries
+
+
+def format_ndiv_map(entries: Sequence[Tuple[str, int]]) -> str:
+    return ",".join(f"{bdf}={ndiv}" for bdf, ndiv in entries)
+
+
+def update_ndiv_map_entry(raw: str, target_bdf: str, ndiv: Optional[int]) -> str:
+    """Returns updated `bdf=ndiv` map with `target_bdf` set (or removed when `ndiv is None`),
+    preserving all other GPUs' entries untouched."""
+    norm_target = normalize_pci_bdf(target_bdf)
+    if norm_target is None:
+        raise ValueError(f"invalid PCI BDF: {target_bdf!r}")
+    kept: List[Tuple[str, int]] = []
+    replaced = False
+    for bdf, val in parse_ndiv_map(raw):
+        if bdf == norm_target:
+            if ndiv is not None and not replaced:
+                kept.append((norm_target, ndiv))
+                replaced = True
+            continue
+        kept.append((bdf, val))
+    if ndiv is not None and not replaced:
+        kept.append((norm_target, ndiv))
+    return format_ndiv_map(kept)
+
+
+def read_sysfs_ndiv_map(map_path: Path) -> Optional[str]:
+    try:
+        return map_path.read_text().strip()
+    except OSError:
+        return None
+
+
+def write_sysfs_ndiv_map(map_path: Path, raw: str) -> None:
+    map_path.write_text(f"{raw}\n")
+
+
 def read_sysfs_ndiv(param_path: Path) -> Optional[int]:
     try:
         return int(param_path.read_text().strip())
@@ -755,6 +864,144 @@ def run_cuda_vram_and_gemm_sweep(
     return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples, False
 
 
+def _run_cuda_sweep_worker(gpu_index: int, chunk_mb: int, result_path: Path) -> int:
+    """Child-process entry point executing one isolated VRAM pattern + FP16/FP32 GEMM sweep."""
+    mm, fp16_list, fp32_list, done, _mids, _aborted = run_cuda_vram_and_gemm_sweep(
+        gpu_index,
+        chunk_mb,
+        1,
+        per_sweep_telemetry_fn=None,
+    )
+    payload = {
+        "mismatches": mm,
+        "fp16_digest": fp16_list[0] if fp16_list else "",
+        "fp32_digest": fp32_list[0] if fp32_list else "",
+        "sweeps_completed": done,
+    }
+    result_path.write_text(json.dumps(payload))
+    return 0
+
+
+def run_cuda_sweep_subprocess(
+    gpu_index: int,
+    chunk_mb: int,
+    sweeps: int,
+    *,
+    per_sweep_telemetry_fn: Optional[Callable[[int], Tuple[EccSample, bool]]] = None,
+    timeout_s: float = DEFAULT_SWEEP_TIMEOUT_S,
+    telemetry_poll_interval_s: float = DEFAULT_TELEMETRY_POLL_INTERVAL_S,
+    worker_cmd_fn: Optional[Callable[[int, Path], Sequence[str]]] = None,
+) -> Tuple[int, List[str], List[str], int, List[EccSample], bool]:
+    """Runs each built-in CUDA sweep in an isolated worker subprocess with a hard deadline
+    and live telemetry polling so a hung GPU kernel/sync or thermal spike never blocks
+    baseline clock restoration."""
+    if sweeps <= 0:
+        raise ValueError("sweeps must be positive")
+    if chunk_mb <= 0:
+        raise ValueError("chunk_mb must be positive")
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"timeout_s must be finite and positive, got {timeout_s}")
+
+    total_mismatches = 0
+    fp16_digests: List[str] = []
+    fp32_digests: List[str] = []
+    mid_samples: List[EccSample] = []
+    sweeps_completed = 0
+
+    for sweep_idx in range(sweeps):
+        with tempfile.TemporaryDirectory(prefix="nvdriver-hbm-sweep-") as td:
+            res_file = Path(td) / "sweep-result.json"
+            if worker_cmd_fn is not None:
+                cmd = list(worker_cmd_fn(sweep_idx, res_file))
+            else:
+                cmd = [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--_cuda-sweep-worker",
+                    "--gpu",
+                    str(gpu_index),
+                    "--chunk-mb",
+                    str(chunk_mb),
+                    "--_worker-out",
+                    str(res_file),
+                ]
+            proc = subprocess.Popen(
+                cmd,
+                stdout=sys.stderr,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            pgid = proc.pid
+            deadline = time.monotonic() + timeout_s
+            next_poll = time.monotonic() + max(0.05, telemetry_poll_interval_s)
+            aborted_live = False
+            timed_out = False
+            try:
+                while True:
+                    rc = proc.poll()
+                    now = time.monotonic()
+                    if rc is not None:
+                        break
+                    if now >= deadline:
+                        timed_out = True
+                        _reap_process_group(proc, pgid)
+                        break
+                    if per_sweep_telemetry_fn is not None and now >= next_poll:
+                        sample, should_abort = per_sweep_telemetry_fn(sweep_idx)
+                        mid_samples.append(sample)
+                        next_poll = time.monotonic() + max(0.05, telemetry_poll_interval_s)
+                        if should_abort:
+                            aborted_live = True
+                            _reap_process_group(proc, pgid)
+                            break
+                    sleep_for = min(0.1, max(0.0, deadline - time.monotonic()))
+                    if per_sweep_telemetry_fn is not None:
+                        sleep_for = min(sleep_for, max(0.0, next_poll - time.monotonic()))
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+            except BaseException:
+                _reap_process_group(proc, pgid)
+                raise
+
+            stderr_text = ""
+            if proc.stderr is not None:
+                try:
+                    stderr_text = proc.stderr.read().strip()
+                except OSError:
+                    stderr_text = ""
+            if aborted_live:
+                return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples, True
+            if timed_out:
+                raise TimeoutError(
+                    f"CUDA sweep worker timed out after {timeout_s:.1f}s on sweep #{sweep_idx + 1}"
+                )
+            if proc.returncode != 0:
+                detail = stderr_text or f"exit status {proc.returncode}"
+                raise RuntimeError(f"CUDA sweep worker failed (rc={proc.returncode}): {detail}")
+            if not res_file.is_file():
+                raise RuntimeError("CUDA sweep worker exited 0 without writing result payload")
+            data = json.loads(res_file.read_text())
+            mm = int(data.get("mismatches", 0))
+            total_mismatches += mm
+            if total_mismatches > 0:
+                return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples, False
+            fp16_d = str(data.get("fp16_digest", ""))
+            fp32_d = str(data.get("fp32_digest", ""))
+            if fp16_d:
+                fp16_digests.append(fp16_d)
+            if fp32_d:
+                fp32_digests.append(fp32_d)
+            sweeps_completed += 1
+            if per_sweep_telemetry_fn is not None:
+                sample, should_abort = per_sweep_telemetry_fn(sweep_idx)
+                mid_samples.append(sample)
+                if should_abort:
+                    return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples, True
+
+    return total_mismatches, fp16_digests, fp32_digests, sweeps_completed, mid_samples, False
+
+
 def parse_ladder_arg(raw: str) -> List[int]:
     """Parses and validates a comma-separated `--ladder` NDIV list."""
     tokens = raw.split(",")
@@ -778,6 +1025,11 @@ def parse_ladder_arg(raw: str) -> List[int]:
 def validate_cli_args(args: argparse.Namespace) -> Optional[str]:
     if args.sweeps <= 0:
         return f"--sweeps must be a positive integer (got {args.sweeps})"
+    if not getattr(args, "workload_only", False) and args.sweeps < 2:
+        return (
+            f"--sweeps must be >= 2 for built-in GEMM drift detection (got {args.sweeps}); "
+            "pass --workload-only to run a single external workload sweep"
+        )
     if args.chunk_mb <= 0:
         return f"--chunk-mb must be a positive integer (got {args.chunk_mb})"
     if args.gpu < 0:
@@ -796,6 +1048,9 @@ def validate_cli_args(args: argparse.Namespace) -> Optional[str]:
     wt = getattr(args, "workload_timeout_s", DEFAULT_WORKLOAD_TIMEOUT_S)
     if not isinstance(wt, (int, float)) or not math.isfinite(wt) or wt <= 0:
         return f"--workload-timeout-s must be a finite positive number (got {wt})"
+    st = getattr(args, "sweep_timeout_s", DEFAULT_SWEEP_TIMEOUT_S)
+    if not isinstance(st, (int, float)) or not math.isfinite(st) or st <= 0:
+        return f"--sweep-timeout-s must be a finite positive number (got {st})"
     return None
 
 
@@ -919,11 +1174,17 @@ def run_workload_command(
     timeout_s: float = DEFAULT_WORKLOAD_TIMEOUT_S,
     smi_id: Optional[str] = None,
     check_gpu_pids_fn: Optional[Callable[[], Sequence[int]]] = None,
+    live_telemetry_check_fn: Optional[Callable[[], Tuple[EccSample, bool]]] = None,
+    telemetry_poll_interval_s: float = DEFAULT_TELEMETRY_POLL_INTERVAL_S,
+    telemetry_samples_out: Optional[List[EccSample]] = None,
     stdout_stream: object = None,
 ) -> Tuple[int, bool]:
-    """Runs an external workload in its own process group with a strict timeout.
+    """Runs an external workload in its own process group with a strict timeout and live
+    telemetry polling.
 
     Redirects workload stdout to `sys.stderr` (or `stdout_stream`) so stdout stays pure JSON.
+    Polls `live_telemetry_check_fn()` while running and immediately reaps the process group
+    (returning rc 125) if thermal, ECC, or clock limits are tripped mid-run.
     Waits for both the leader and all same-group descendants to finish before returning so
     final telemetry/restoration never races background GPU workers.
     Returns `(returncode, gpu_exercised)` where `gpu_exercised` is True only if a PID in the
@@ -943,6 +1204,8 @@ def run_workload_command(
     )
     pgid = proc.pid
     deadline = time.monotonic() + timeout_s
+    poll_step = max(0.05, telemetry_poll_interval_s)
+    next_telemetry_poll = time.monotonic() + poll_step
     gpu_verified = False
     pid_query = check_gpu_pids_fn
     if pid_query is None and smi_id is not None:
@@ -964,13 +1227,26 @@ def run_workload_command(
                     gpu_verified = True
             if leader_rc is None:
                 leader_rc = proc.poll()
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 _reap_process_group(proc, pgid)
                 return 124, gpu_verified
+            if live_telemetry_check_fn is not None and now >= next_telemetry_poll:
+                sample, should_abort = live_telemetry_check_fn()
+                if telemetry_samples_out is not None:
+                    telemetry_samples_out.append(sample)
+                next_telemetry_poll = time.monotonic() + poll_step
+                if should_abort:
+                    _reap_process_group(proc, pgid)
+                    return 125, gpu_verified
             if leader_rc is not None and not _process_group_alive(pgid):
                 return leader_rc, gpu_verified
-            time.sleep(min(0.1, remaining))
+            sleep_for = min(0.1, remaining)
+            if live_telemetry_check_fn is not None:
+                sleep_for = min(sleep_for, max(0.0, next_telemetry_poll - time.monotonic()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
     except BaseException:
         try:
             os.killpg(pgid, signal.SIGKILL)
@@ -989,6 +1265,24 @@ def _normalize_workload_result(res: Union[int, Tuple[int, bool]]) -> Tuple[int, 
     return int(res), False
 
 
+def _invoke_workload(
+    run_workload_fn: Callable[..., Union[int, Tuple[int, bool]]],
+    cmd: str,
+    live_check: Callable[[], Tuple[EccSample, bool]],
+    samples_out: List[EccSample],
+) -> Tuple[int, bool]:
+    """Calls `run_workload_fn`, passing live telemetry hooks when supported by the callable."""
+    try:
+        res = run_workload_fn(
+            cmd,
+            live_telemetry_check_fn=live_check,
+            telemetry_samples_out=samples_out,
+        )
+    except TypeError:
+        res = run_workload_fn(cmd)
+    return _normalize_workload_result(res)
+
+
 def run_rung_probe(
     *,
     arch: str,
@@ -1000,6 +1294,8 @@ def run_rung_probe(
     no_sysfs: bool,
     workload: str = "",
     workload_only: bool = False,
+    reference_fp16_digest: Optional[str] = None,
+    reference_fp32_digest: Optional[str] = None,
     write_ndiv_fn: Callable[[int], None],
     sleep_fn: Callable[[float], None],
     query_telemetry_fn: Callable[[], EccSample],
@@ -1007,7 +1303,7 @@ def run_rung_probe(
         [int, int, int, Callable[[int], Tuple[EccSample, bool]]],
         Tuple[int, List[str], List[str], int, List[EccSample], bool],
     ],
-    run_workload_fn: Callable[[str], Union[int, Tuple[int, bool]]],
+    run_workload_fn: Callable[..., Union[int, Tuple[int, bool]]],
 ) -> SweepOutcome:
     """Executes one rung qualification probe with full pre/mid/post telemetry & clock checks."""
     clock_verified: Optional[bool] = None
@@ -1128,12 +1424,17 @@ def run_rung_probe(
     workload_rc = 0
     workload_gpu_verified: Optional[bool] = None
 
+    def _live_workload_check() -> Tuple[EccSample, bool]:
+        return _mid_sweep_check(len(mid_samples))
+
     if workload_only:
         checks_run.append("workload_only")
         extra_notes.append("--workload-only mode ran external workload with telemetry/clock/ECC checks (PyTorch sweeps skipped)")
         workload_gpu_verified = True
         for sweep_idx in range(sweeps):
-            workload_rc, gpu_used = _normalize_workload_result(run_workload_fn(workload))
+            workload_rc, gpu_used = _invoke_workload(
+                run_workload_fn, workload, _live_workload_check, mid_samples
+            )
             if not gpu_used:
                 workload_gpu_verified = False
             sweeps_done += 1
@@ -1163,7 +1464,9 @@ def run_rung_probe(
         )
         if workload and mismatches == 0 and not aborted_early:
             checks_run.append("workload")
-            workload_rc, workload_gpu_verified = _normalize_workload_result(run_workload_fn(workload))
+            workload_rc, workload_gpu_verified = _invoke_workload(
+                run_workload_fn, workload, _live_workload_check, mid_samples
+            )
 
     ecc_after = query_telemetry_fn()
     all_samples = [ecc_before, *mid_samples, ecc_after]
@@ -1183,6 +1486,8 @@ def run_rung_probe(
         byte_mismatches=mismatches,
         fp16_digests=fp16_digests,
         fp32_digests=fp32_digests,
+        reference_fp16_digest=reference_fp16_digest,
+        reference_fp32_digest=reference_fp32_digest,
         workload_rc=workload_rc,
         negative_control_ok=True,
         clock_verified=clock_verified,
@@ -1455,13 +1760,13 @@ def run_self_check() -> int:
     no_sysfs_ok = evaluate_gate(
         arch="gv100",
         ndiv=None,
-        sweeps=1,
+        sweeps=2,
         max_temp_c=85,
         ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=45, mem_clock_mhz=877.0),
         ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=52, mem_clock_mhz=877.0),
         byte_mismatches=0,
-        fp16_digests=["a"],
-        fp32_digests=["b"],
+        fp16_digests=["a", "a"],
+        fp32_digests=["b", "b"],
     )
     _check(no_sysfs_ok.verdict == "PASS" and no_sysfs_ok.ndiv is None and no_sysfs_ok.mhz == 877.0, "--no-sysfs must use measured clock and omit NDIV")
 
@@ -1525,13 +1830,13 @@ def run_self_check() -> int:
         evaluate_gate(
             arch="gp100",
             ndiv=62,
-            sweeps=1,
+            sweeps=2,
             max_temp_c=85,
             ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=None, mem_clock_mhz=837.0),
             ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=58, mem_temp_c=None, mem_clock_mhz=837.0),
             byte_mismatches=0,
-            fp16_digests=["a"],
-            fp32_digests=["b"],
+            fp16_digests=["a", "a"],
+            fp32_digests=["b", "b"],
             clock_verified=True,
         ).verdict
         == "PASS",
@@ -1613,6 +1918,8 @@ def run_self_check() -> int:
                 chunk_mb=64,
                 max_temp_c=85,
                 no_sysfs=False,
+                reference_fp16_digest="f16",
+                reference_fp32_digest="f32",
                 write_ndiv_fn=lambda _n: None,
                 sleep_fn=lambda _s: None,
                 query_telemetry_fn=lambda: next(samples),
@@ -1760,6 +2067,8 @@ def run_self_check() -> int:
             chunk_mb=64,
             max_temp_c=85,
             no_sysfs=True,
+            reference_fp16_digest="f16",
+            reference_fp32_digest="f32",
             write_ndiv_fn=lambda _n: None,
             sleep_fn=lambda _s: None,
             query_telemetry_fn=lambda: next(seq),
@@ -1870,11 +2179,177 @@ def run_self_check() -> int:
         raised = True
     _check(raised and len(partial_hist) == 1 and partial_hist[0].ndiv == 70, "partial history lost on probe exception")
 
+    # 27. Per-device NDIV map updates only target BDF and preserves other GPUs' overrides.
+    orig_map = "0000:81:00.0=67,82:00.0=82"
+    updated_map = update_ndiv_map_entry(orig_map, "00000000:82:00.0", 78)
+    _check(updated_map == "0000:81:00.0=67,0000:82:00.0=78", f"unexpected map update: {updated_map}")
+    added_map = update_ndiv_map_entry(orig_map, "0000:b3:00.0", 74)
+    _check(added_map == "0000:81:00.0=67,0000:82:00.0=82,0000:b3:00.0=74", f"unexpected map add: {added_map}")
+    removed_map = update_ndiv_map_entry(added_map, "0000:b3:00.0", None)
+    _check(removed_map == "0000:81:00.0=67,0000:82:00.0=82", f"unexpected map remove: {removed_map}")
+
+    # 28. Restore verification fails closed when hardware clock readback does not return to baseline.
+    with tempfile.TemporaryDirectory() as td:
+        fake_map = Path(td) / "v100_hbm_ndiv_map"
+        fake_map.write_text("0000:81:00.0=78\n")
+        stuck_err = restore_sysfs_ndiv_map(
+            fake_map,
+            "0000:81:00.0=65",
+            no_sysfs=False,
+            arch="gv100",
+            expected_baseline_mhz=877.5,
+            query_telemetry_fn=lambda: EccSample(sec_total=0, ded_total=0, gpu_temp_c=45, mem_clock_mhz=1053.0),
+            sleep_fn=lambda _s: None,
+            readback_attempts=2,
+            readback_delay_s=0.0,
+        )
+        _check(stuck_err is not None and "unconfirmed" in stuck_err, f"stuck clock must fail restore: {stuck_err}")
+        _check(fake_map.read_text().strip() == "0000:81:00.0=65", "map file should still be written back")
+        ok_err = restore_sysfs_ndiv_map(
+            fake_map,
+            "0000:81:00.0=65",
+            no_sysfs=False,
+            arch="gv100",
+            expected_baseline_mhz=877.5,
+            query_telemetry_fn=lambda: EccSample(sec_total=0, ded_total=0, gpu_temp_c=45, mem_clock_mhz=877.0),
+            sleep_fn=lambda _s: None,
+            readback_attempts=2,
+            readback_delay_s=0.0,
+        )
+        _check(ok_err is None, f"confirmed baseline clock restore must succeed, got {ok_err}")
+
+    # 29. Isolated CUDA sweep worker enforces timeout and kills hung child process groups.
+    hung_timed_out = False
+    try:
+        run_cuda_sweep_subprocess(
+            0,
+            64,
+            1,
+            timeout_s=0.15,
+            telemetry_poll_interval_s=0.05,
+            worker_cmd_fn=lambda _idx, _out: [sys.executable, "-c", "import time; time.sleep(30)"],
+        )
+    except TimeoutError:
+        hung_timed_out = True
+    _check(hung_timed_out, "hung CUDA sweep worker must raise TimeoutError")
+
+    # 30. Live telemetry polling kills an overheating external workload early (both workload-only and supplemental).
+    hot_polls = 0
+
+    def _overheat_poll() -> Tuple[EccSample, bool]:
+        nonlocal hot_polls
+        hot_polls += 1
+        return EccSample(sec_total=0, ded_total=0, gpu_temp_c=95, mem_temp_c=95, mem_clock_mhz=1053.0), True
+
+    live_samples: List[EccSample] = []
+    t_hot0 = time.monotonic()
+    rc_hot, _ = run_workload_command(
+        "sleep 30",
+        timeout_s=10.0,
+        live_telemetry_check_fn=_overheat_poll,
+        telemetry_poll_interval_s=0.05,
+        telemetry_samples_out=live_samples,
+        stdout_stream=subprocess.DEVNULL,
+    )
+    elapsed_hot = time.monotonic() - t_hot0
+    _check(
+        rc_hot == 125 and hot_polls >= 1 and len(live_samples) >= 1 and elapsed_hot < 5.0,
+        f"overheating workload must abort promptly with rc=125: rc={rc_hot}, polls={hot_polls}, elapsed={elapsed_hot:.2f}s",
+    )
+
+    # Supplemental workload path in run_rung_probe also receives live telemetry polling.
+    supp_samples = iter(
+        [
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=1890.0),
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=60, mem_clock_mhz=1890.0),
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=56, mem_temp_c=61, mem_clock_mhz=1890.0),
+            # Mid-workload transient thermal spike (caught live during supplemental workload)
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=93, mem_temp_c=94, mem_clock_mhz=1890.0),
+            # Cooled down by final post-workload sample
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=60, mem_temp_c=65, mem_clock_mhz=1890.0),
+        ]
+    )
+
+    def _clean_two_sweeps(
+        _gpu: int,
+        _chunk: int,
+        n_sweeps: int,
+        cb: Callable[[int], Tuple[EccSample, bool]],
+    ) -> Tuple[int, List[str], List[str], int, List[EccSample], bool]:
+        mids: List[EccSample] = []
+        for i in range(n_sweeps):
+            s, abort = cb(i)
+            mids.append(s)
+            if abort:
+                return 0, ["f16"] * (i + 1), ["f32"] * (i + 1), i + 1, mids, True
+        return 0, ["f16"] * n_sweeps, ["f32"] * n_sweeps, n_sweeps, mids, False
+
+    supp_out = run_rung_probe(
+        arch="ga100",
+        gpu=0,
+        ndiv=70,
+        sweeps=2,
+        chunk_mb=64,
+        max_temp_c=85,
+        no_sysfs=False,
+        workload="sleep 30",
+        write_ndiv_fn=lambda _n: None,
+        sleep_fn=lambda _s: None,
+        query_telemetry_fn=lambda: next(supp_samples),
+        run_sweep_fn=_clean_two_sweeps,
+        run_workload_fn=lambda cmd, **kw: run_workload_command(
+            cmd,
+            timeout_s=5.0,
+            telemetry_poll_interval_s=0.05,
+            stdout_stream=subprocess.DEVNULL,
+            **kw,
+        ),
+    )
+    _check(
+        supp_out.verdict == "FAIL_THERMAL" and supp_out.peak_gpu_temp_c == 93,
+        f"transient thermal spike during supplemental workload must trigger FAIL_THERMAL: {supp_out}",
+    )
+
+    # 31. Single-sweep GEMM without reference digest cannot pass drift check; CLI enforces --sweeps >= 2 unless --workload-only.
+    _check(validate_cli_args(parse_args(["--sweeps", "1"])) is not None, "--sweeps 1 must be rejected for GEMM sweeps")
+    _check(
+        validate_cli_args(parse_args(["--sweeps", "1", "--workload-only", "--workload", "true"])) is None,
+        "--sweeps 1 with --workload-only must be allowed",
+    )
+    single_unref = evaluate_gate(
+        arch="gv100",
+        ndiv=70,
+        sweeps=1,
+        max_temp_c=85,
+        ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=945.0),
+        ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=60, mem_clock_mhz=945.0),
+        byte_mismatches=0,
+        fp16_digests=["only-one"],
+        fp32_digests=["only-one"],
+        clock_verified=True,
+    )
+    _check(single_unref.verdict == "FAIL_DIGEST", f"single unreferenced GEMM sweep must FAIL_DIGEST, got {single_unref}")
+    single_ref_bad = evaluate_gate(
+        arch="gv100",
+        ndiv=70,
+        sweeps=1,
+        max_temp_c=85,
+        ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=945.0),
+        ecc_after=EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=60, mem_clock_mhz=945.0),
+        byte_mismatches=0,
+        fp16_digests=["wrong-fp16"],
+        fp32_digests=["good-fp32"],
+        reference_fp16_digest="good-fp16",
+        reference_fp32_digest="good-fp32",
+        clock_verified=True,
+    )
+    _check(single_ref_bad.verdict == "FAIL_DIGEST", f"mismatched baseline reference digest must FAIL_DIGEST, got {single_ref_bad}")
+
     print(
         json.dumps(
             {
                 "self_check": "PASS",
-                "checks": 38,
+                "checks": 43,
                 "highest_clean_gv100_mock": best,
                 "sample_outcome": asdict(ok),
             },
@@ -1907,9 +2382,57 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=DEFAULT_WORKLOAD_TIMEOUT_S,
         help="Per-invocation deadline in seconds for --workload before killing its process group",
     )
+    p.add_argument(
+        "--sweep-timeout-s",
+        type=float,
+        default=DEFAULT_SWEEP_TIMEOUT_S,
+        help="Per-sweep deadline in seconds for the isolated CUDA sweep worker subprocess",
+    )
     p.add_argument("--json-out", type=Path, help="Optional path to write JSON qualification report")
     p.add_argument("--no-sysfs", action="store_true", help="Skip writing sysfs NDIV (qualify current live clock)")
+    p.add_argument("--_cuda-sweep-worker", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--_worker-out", type=Path, help=argparse.SUPPRESS)
     return p.parse_args(argv)
+
+
+def verify_restored_clock(
+    arch: str,
+    expected_baseline_mhz: Optional[float],
+    query_telemetry_fn: Callable[[], EccSample],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    attempts: int = 4,
+    delay_s: float = 0.25,
+) -> Optional[str]:
+    """Confirms via live telemetry readback that the hardware memory clock returned to baseline."""
+    if expected_baseline_mhz is None or not math.isfinite(expected_baseline_mhz):
+        return "cannot confirm hardware clock restoration: initial baseline memory clock was unavailable"
+    tol = clock_tolerance_mhz(arch)
+    last_clk: Optional[float] = None
+    last_err = ""
+    for attempt in range(max(1, attempts)):
+        if attempt > 0:
+            sleep_fn(delay_s)
+        sample = query_telemetry_fn()
+        last_clk = sample.mem_clock_mhz
+        last_err = sample.error
+        if (
+            sample.available
+            and sample.mem_clock_mhz is not None
+            and math.isfinite(sample.mem_clock_mhz)
+            and abs(sample.mem_clock_mhz - expected_baseline_mhz) <= tol
+        ):
+            return None
+    if last_clk is None:
+        detail = last_err or "hardware memory clock readback unavailable"
+        return (
+            f"baseline clock restore unconfirmed ({expected_baseline_mhz:.1f} +/- {tol:.1f} MHz): "
+            f"{detail}"
+        )
+    return (
+        f"baseline clock restore unconfirmed: hardware memory clock readback is {last_clk:.1f} MHz, "
+        f"expected {expected_baseline_mhz:.1f} +/- {tol:.1f} MHz"
+    )
 
 
 def restore_sysfs_ndiv(
@@ -1917,8 +2440,15 @@ def restore_sysfs_ndiv(
     baseline_ndiv: Optional[int],
     *,
     no_sysfs: bool,
+    arch: str = "gv100",
+    expected_baseline_mhz: Optional[float] = None,
+    query_telemetry_fn: Optional[Callable[[], EccSample]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    readback_attempts: int = 4,
+    readback_delay_s: float = 0.25,
 ) -> Optional[str]:
-    """Restores the original NDIV sysfs parameter; returns an error string on failure."""
+    """Restores the original NDIV sysfs parameter and optionally verifies live hardware clock
+    readback; returns an error string on failure."""
     if no_sysfs:
         return None
     if baseline_ndiv is None:
@@ -1932,11 +2462,62 @@ def restore_sysfs_ndiv(
         write_sysfs_ndiv(param_path, baseline_ndiv)
     except OSError as exc:
         return f"failed to restore baseline NDIV {baseline_ndiv} to {param_path}: {exc}"
+    if query_telemetry_fn is not None:
+        sleep_fn(readback_delay_s)
+        return verify_restored_clock(
+            arch,
+            expected_baseline_mhz,
+            query_telemetry_fn,
+            sleep_fn=sleep_fn,
+            attempts=readback_attempts,
+            delay_s=readback_delay_s,
+        )
+    return None
+
+
+def restore_sysfs_ndiv_map(
+    map_path: Path,
+    baseline_map: Optional[str],
+    *,
+    no_sysfs: bool,
+    arch: str = "gv100",
+    expected_baseline_mhz: Optional[float] = None,
+    query_telemetry_fn: Optional[Callable[[], EccSample]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    readback_attempts: int = 4,
+    readback_delay_s: float = 0.25,
+) -> Optional[str]:
+    """Restores the original per-BDF NDIV map sysfs parameter and verifies hardware clock readback."""
+    if no_sysfs:
+        return None
+    if baseline_map is None:
+        return f"cannot restore {map_path}: initial baseline NDIV map was unavailable"
+    if not map_path.exists():
+        return f"sysfs map parameter {map_path} is no longer present during restore"
+    try:
+        write_sysfs_ndiv_map(map_path, baseline_map)
+    except OSError as exc:
+        return f"failed to restore baseline NDIV map to {map_path}: {exc}"
+    if query_telemetry_fn is not None:
+        sleep_fn(readback_delay_s)
+        return verify_restored_clock(
+            arch,
+            expected_baseline_mhz,
+            query_telemetry_fn,
+            sleep_fn=sleep_fn,
+            attempts=readback_attempts,
+            delay_s=readback_delay_s,
+        )
     return None
 
 
 def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
+    if getattr(args, "_cuda_sweep_worker", False):
+        if args._worker_out is None:
+            print("ERROR: --_cuda-sweep-worker requires --_worker-out", file=sys.stderr)
+            return 2
+        return _run_cuda_sweep_worker(args.gpu, args.chunk_mb, args._worker_out)
     if args.self_check:
         return run_self_check()
 
@@ -1964,7 +2545,24 @@ def main(argv: Sequence[str]) -> int:
         rungs = list(DEFAULT_LADDERS[args.arch])
 
     param_path = SYSFS_PARAM_BY_ARCH[args.arch]
+    map_path = SYSFS_MAP_PARAM_BY_ARCH.get(args.arch)
+    use_per_gpu_map = (not args.no_sysfs) and (map_path is not None)
+    lock_target = map_path if (use_per_gpu_map and map_path is not None) else param_path
+
+    target_bdf: Optional[str] = None
+    if use_per_gpu_map:
+        target_bdf = query_gpu_pci_bdf_nvidia_smi(smi_id)
+        if target_bdf is None:
+            print(
+                f"ERROR: could not resolve PCI BDF for GPU --id={smi_id} required for per-device "
+                f"override {map_path}; refusing to modify global {param_path}",
+                file=sys.stderr,
+            )
+            return 2
+
     baseline_ndiv: Optional[int] = None
+    baseline_map: Optional[str] = None
+    baseline_mhz: Optional[float] = None
     restore_error: Optional[str] = None
     probe_error: Optional[str] = None
     best: Optional[int] = None
@@ -1975,6 +2573,13 @@ def main(argv: Sequence[str]) -> int:
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
+
+    def _write_target_ndiv(n: int) -> None:
+        if use_per_gpu_map and map_path is not None and target_bdf is not None:
+            current_map = baseline_map if baseline_map is not None else ""
+            write_sysfs_ndiv_map(map_path, update_ndiv_map_entry(current_map, target_bdf, n))
+        else:
+            write_sysfs_ndiv(param_path, n)
 
     def _probe(ndiv: Optional[int]) -> SweepOutcome:
         return run_rung_probe(
@@ -1987,28 +2592,46 @@ def main(argv: Sequence[str]) -> int:
             no_sysfs=args.no_sysfs,
             workload=args.workload,
             workload_only=args.workload_only,
-            write_ndiv_fn=lambda n: write_sysfs_ndiv(param_path, n),
+            write_ndiv_fn=_write_target_ndiv,
             sleep_fn=time.sleep,
             query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
-            run_sweep_fn=lambda gpu_i, cmb, sw, cb: run_cuda_vram_and_gemm_sweep(
-                gpu_i, cmb, sw, per_sweep_telemetry_fn=cb
+            run_sweep_fn=lambda gpu_i, cmb, sw, cb: run_cuda_sweep_subprocess(
+                gpu_i,
+                cmb,
+                sw,
+                per_sweep_telemetry_fn=cb,
+                timeout_s=args.sweep_timeout_s,
             ),
-            run_workload_fn=lambda cmd: run_workload_command(
+            run_workload_fn=lambda cmd, **kw: run_workload_command(
                 cmd,
                 timeout_s=args.workload_timeout_s,
                 smi_id=smi_id,
+                **kw,
             ),
         )
 
-    with sysfs_param_lock(param_path, no_sysfs=args.no_sysfs):
-        baseline_ndiv = read_sysfs_ndiv(param_path) if not args.no_sysfs else None
-        if not args.no_sysfs and baseline_ndiv is None:
-            print(
-                f"ERROR: failed to read baseline NDIV from {param_path}; "
-                "pass --no-sysfs to qualify the current live clock without modifying sysfs",
-                file=sys.stderr,
-            )
-            return 2
+    with sysfs_param_lock(lock_target, no_sysfs=args.no_sysfs):
+        if not args.no_sysfs:
+            baseline_sample = query_ecc_and_temp_nvidia_smi(smi_id)
+            baseline_mhz = baseline_sample.mem_clock_mhz if baseline_sample.available else None
+            if use_per_gpu_map and map_path is not None:
+                baseline_map = read_sysfs_ndiv_map(map_path)
+                if baseline_map is None:
+                    print(
+                        f"ERROR: failed to read baseline NDIV map from {map_path}; "
+                        "pass --no-sysfs to qualify the current live clock without modifying sysfs",
+                        file=sys.stderr,
+                    )
+                    return 2
+            else:
+                baseline_ndiv = read_sysfs_ndiv(param_path)
+                if baseline_ndiv is None:
+                    print(
+                        f"ERROR: failed to read baseline NDIV from {param_path}; "
+                        "pass --no-sysfs to qualify the current live clock without modifying sysfs",
+                        file=sys.stderr,
+                    )
+                    return 2
 
         try:
             if args.no_sysfs:
@@ -2021,9 +2644,24 @@ def main(argv: Sequence[str]) -> int:
             probe_error = f"{type(exc).__name__}: {exc}"
             print(f"ERROR: probe failed: {probe_error}", file=sys.stderr)
         finally:
-            restore_error = restore_sysfs_ndiv(
-                param_path, baseline_ndiv, no_sysfs=args.no_sysfs
-            )
+            if use_per_gpu_map and map_path is not None:
+                restore_error = restore_sysfs_ndiv_map(
+                    map_path,
+                    baseline_map,
+                    no_sysfs=args.no_sysfs,
+                    arch=args.arch,
+                    expected_baseline_mhz=baseline_mhz,
+                    query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
+                )
+            else:
+                restore_error = restore_sysfs_ndiv(
+                    param_path,
+                    baseline_ndiv,
+                    no_sysfs=args.no_sysfs,
+                    arch=args.arch,
+                    expected_baseline_mhz=baseline_mhz,
+                    query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
+                )
             if restore_error is not None:
                 print(f"ERROR: {restore_error}", file=sys.stderr)
 
