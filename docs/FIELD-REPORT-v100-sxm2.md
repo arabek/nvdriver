@@ -214,9 +214,13 @@ to load over it versus ~90 s over `virtio-blk` with `cache=writeback`; `cache=no
 ## Reproduction
 
 ```sh
-git clone https://github.com/QuixiAI/nvdriver && cd nvdriver   # master carries these changes
+git clone https://github.com/QuixiAI/nvdriver && cd nvdriver
+git checkout cbaa0fe         # the revision every number in this report was measured on
 PATH=/usr/sbin:$PATH make modules uvm-bridge modeset-bridge
-sudo ./install.sh            # tolerates pinned stock modules and publishes /dev/char/195:*
+# NB: ./install.sh at cbaa0fe predates the two installer fixes (they landed in 627e607, which is
+# newer): it aborts on a pinned stock module and does not publish /dev/char/195:*. Either run the
+# install step from 627e607 or later, or apply those two changes by hand before installing.
+sudo ./install.sh
 # add the tuning options to /etc/modprobe.d/nvdriver.conf, then reboot
 ```
 
