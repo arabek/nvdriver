@@ -92,6 +92,45 @@ class TestSummarizeNativeHello(unittest.TestCase):
                 mod.main([str(bad), str(td_path / "out.json")])
             self.assertIn("Rejected capture", str(ctx.exception))
 
+            expected = [
+                "cuInit", "cuDeviceGetByPCIBusId", "cuCtxCreate_v2", "cuModuleLoad",
+                "cuMemAlloc_v2", "cuMemsetD8_v2", "cuLaunchKernel", "cuCtxSynchronize",
+                "cuMemcpyDtoH_v2", "cuMemFree_v2", "cuModuleUnload", "cuCtxDestroy_v2",
+            ]
+            base_leaves = [
+                {"type": "send", "payload": {"kind": "cuda_leave", "name": name, "result": 0}}
+                for name in expected
+            ]
+
+            null_stdout = td_path / "null_stdout.json"
+            null_stdout.write_text(json.dumps({
+                "normalized_result": {
+                    "state": "detached",
+                    "cleanup_error": None,
+                    "messages_truncated": False,
+                    "messages": base_leaves + [{"type": "send", "payload": {"kind": "stdout", "text": None}}],
+                }
+            }))
+            with self.assertRaises(SystemExit) as ctx:
+                mod.main([str(null_stdout), str(td_path / "out.json")])
+            self.assertIn("non-string text", str(ctx.exception))
+
+            bad_sync_api = td_path / "bad_sync_api.json"
+            bad_sync_api.write_text(json.dumps({
+                "normalized_result": {
+                    "state": "detached",
+                    "cleanup_error": None,
+                    "messages_truncated": False,
+                    "messages": base_leaves + [
+                        {"type": "send", "payload": {"kind": "stdout", "text": json.dumps({"passed": True, "verified_words": 64, "context_destroyed": True})}},
+                        {"type": "send", "payload": {"request": 0x1, "synchronous_api": ["unhashable"]}},
+                    ],
+                }
+            }))
+            with self.assertRaises(SystemExit) as ctx:
+                mod.main([str(bad_sync_api), str(td_path / "out.json")])
+            self.assertIn("non-string synchronous_api", str(ctx.exception))
+
 
 class TestVmTools(unittest.TestCase):
     def test_run_guest_helpers(self) -> None:
@@ -119,6 +158,63 @@ class TestCaptureOriginalInitKernel(unittest.TestCase):
             mod.main(["--pid", "0", "--output", "/tmp/unused"])
         with self.assertRaises(SystemExit):
             mod.main(["--pid", str(os.getpid()), "--output", "/tmp/unused", "--timeout", "0"])
+
+    def test_cleanup_disables_all_probes_before_removal_on_trace_and_disable_errors(self) -> None:
+        from unittest import mock
+
+        mod = load_module("capture_original_init_kernel", "tools/capture_original_init_kernel.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            trace_root = root / "tracing"
+            (trace_root / "instances").mkdir(parents=True)
+            (trace_root / "kprobe_events").write_text("")
+            kallsyms = root / "kallsyms"
+            sym0, sym1 = mod.SYMBOLS[0], mod.SYMBOLS[1]
+            kallsyms.write_text(f"ffffffffc0000000 t {sym0}\t[nvidia]\nffffffffc0000100 t {sym1}\t[nvidia]\n")
+            out_dir = root / "out"
+            out_dir.mkdir()
+            # Stop immediately once ready so the test finishes fast.
+            (out_dir / "stop-kernel-trace").write_text("")
+
+            ops: list[tuple[str, str]] = []
+
+            def fake_write(path: Path, text: str) -> None:
+                rel = str(path.relative_to(trace_root))
+                if rel.endswith("/enable") and text == "0":
+                    ops.append(("disable", path.parent.name))
+                    if path.parent.name == "e00":
+                        raise OSError("simulated disable EBUSY")
+                    return
+                if rel.endswith("/enable") and text == "1":
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                    return
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+
+            def fake_event_cmd(base: Path, cmd: str) -> None:
+                if cmd.startswith("-:"):
+                    ops.append(("remove", cmd.split("/")[-1]))
+
+            with (
+                mock.patch.object(mod, "TRACE_ROOT", trace_root),
+                mock.patch.object(mod, "KALLSYMS_PATH", kallsyms),
+                mock.patch.object(mod, "bindings", return_value={}),
+                mock.patch.object(mod, "write", side_effect=fake_write),
+                mock.patch.object(mod, "event_command", side_effect=fake_event_cmd),
+            ):
+                # Do NOT create instance/trace so reading trace raises OSError.
+                mod.main(["--pid", str(os.getpid()), "--output", str(out_dir), "--timeout", "5"])
+
+            # Every probe must be disabled (attempting e01 even after e00 fails) before any removal.
+            self.assertEqual(
+                ops,
+                [("disable", "e00"), ("disable", "e01"), ("remove", "e00"), ("remove", "e01")],
+            )
+            report = json.loads((out_dir / "kernel-capture.json").read_text())
+            cleanups = [e.get("cleanup") for e in report["errors"]]
+            self.assertIn("read_trace", cleanups)
+            self.assertIn("disable:e00", cleanups)
 
 
 if __name__ == "__main__":

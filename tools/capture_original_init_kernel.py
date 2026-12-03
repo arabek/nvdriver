@@ -9,6 +9,8 @@ import time
 
 # GPU argument is independently verified for these original routines. Raw args
 # are retained as well; no unverified pointer chains or memory writes are used.
+TRACE_ROOT = Path('/sys/kernel/tracing')
+KALLSYMS_PATH = Path('/proc/kallsyms')
 SYMBOLS = [
     'nv_open_device', 'nv_close_device', 'rm_init_adapter', 'rm_shutdown_adapter',
     '_nv000790rm', '_nv031364rm', '_nv030235rm', '_nv030241rm', '_nv033663rm',
@@ -92,7 +94,7 @@ def main(argv=None):
 
     out = a.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    base = Path('/sys/kernel/tracing')
+    base = TRACE_ROOT
     group = f'nv_rs_init_{os.getpid()}'
     instance = base / 'instances' / group
     added = []
@@ -134,7 +136,7 @@ def main(argv=None):
         write(instance / 'options/event-fork', '1')
         available = {
             parts[2]
-            for line in Path('/proc/kallsyms').read_text().splitlines()
+            for line in KALLSYMS_PATH.read_text().splitlines()
             if len(parts := line.split()) >= 4 and parts[3] == '[nvidia]'
         }
         for i, symbol in enumerate(SYMBOLS):

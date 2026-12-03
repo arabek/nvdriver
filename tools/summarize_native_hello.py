@@ -65,7 +65,12 @@ def main(argv=None):
                     "completed CUDA calls differ from the expected sequence")
     require_capture(all(message.get("result") == 0 for message in completed),
                     "a CUDA call failed")
-    stdout = "".join(message.get("text", "") for message in messages if message.get("kind") == "stdout")
+    stdout_msgs = [message for message in messages if message.get("kind") == "stdout"]
+    require_capture(
+        all(isinstance(message.get("text", ""), str) for message in stdout_msgs),
+        "stdout message has non-string text field",
+    )
+    stdout = "".join(message.get("text", "") for message in stdout_msgs)
     try:
         workload = json.loads(stdout)
     except json.JSONDecodeError as error:
@@ -75,6 +80,13 @@ def main(argv=None):
                     "CUDA workload did not verify all 64 words")
     require_capture(workload.get("context_destroyed") is True, "CUDA context was not destroyed")
     calls = [message for message in messages if "request" in message]
+    require_capture(
+        all(
+            call.get("synchronous_api") is None or isinstance(call.get("synchronous_api"), str)
+            for call in calls
+        ),
+        "ioctl call has non-string synchronous_api field",
+    )
 
     allocations = [call for call in calls if call["request"] == 0xc030462b]
     controls = [call for call in calls if call["request"] == 0xc020462a]
