@@ -45,3 +45,11 @@ Commit bd96bed adds a BAR flush after writing and verifying the golden-context h
 On the same physical P104-100, both attempts confirmed the BAR flush (4c470327=1). Both still waited 2000 ms after the first bundle record (4c4702f0=1), with GR_ACTIVITY 0x00200001. Both confirmed teardown (4c470316=1). The flush alone did not clear the stall. cuInit returned 100. Both cards returned to the NVIDIA driver and Nextcloud was active after the run.
 
 Four offline MMIO fixture cases and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 58fe0d925f610f2692f3d53bf536c1309dd8277bf1163aaa562b3e42de162760. The [BAR flush patch](p104-golden-header-flush-diagnostic.patch) applies after the previous eight patches and reproduces tested tree 1e94a9815d7709f9a8a81631069d378c1070fdc7.
+
+## Complete first bundle group
+
+The prior probes added GR idle waits between records. Commit ffa1bb2 submits the complete first group and checks the port between ordinary records, then checks GR idle after GO_IDLE. This follows the ordering in [Nouveau's bundle submission](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c#L1095).
+
+Both P104-100 attempts logged 4c470329=0x1e100 after submitting GO_IDLE. Both then timed out at index 0x11 on GR status register 0x40060c, about two seconds after that write. Thus the GR stall persists with the full first group submitted. Neither attempt reached GOLDEN_SAVE. Both logged successful teardown (4c470316=1). cuInit returned 100, both cards returned to the NVIDIA driver, and Nextcloud was active.
+
+Four bundle-order fixture checks and 1123 Rust tests passed, with 167 skipped. Module build and the static gate passed. Module SHA-256: 85e6c2c9acb88a3d7a933df52cad4bfc650d7c3dc6862d7c22daed702e3f2c23. The [full-group patch](p104-full-bundle-group-diagnostic.patch) applies after the previous nine patches and reproduces tested tree 4e499077d84aa1d017c15c2a507c8953c963430d.
