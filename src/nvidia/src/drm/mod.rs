@@ -149,18 +149,31 @@ pub const fn validate_gem_export_dmabuf(
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_USERSPACE_MEMORY` parameters matching
-/// stock `nv_drm_gem_import_userspace_memory_ioctl` (`nvidia-drm-gem-user-memory.c:187`).
-pub const fn validate_gem_import_userspace(address: u64, size: u64) -> Result<u64, i32> {
-    if (address & (PAGE_SIZE - 1)) != 0 {
+/// stock `nv_drm_gem_import_userspace_memory_ioctl` (`nvidia-drm-gem-user-memory.c:187`),
+/// using the caller's host kernel `page_size` (4 KiB on x86_64, 4/16/64 KiB on ARM64).
+pub const fn validate_gem_import_userspace_with_page_size(
+    address: u64,
+    size: u64,
+    page_size: u64,
+) -> Result<u64, i32> {
+    if page_size == 0 || !page_size.is_power_of_two() {
         return Err(EINVAL);
     }
-    if size == 0 || (size & (PAGE_SIZE - 1)) != 0 || size > MAX_GEM_ALLOC_BYTES {
+    if (address & (page_size - 1)) != 0 {
+        return Err(EINVAL);
+    }
+    if size == 0 || (size & (page_size - 1)) != 0 || size > MAX_GEM_ALLOC_BYTES {
         return Err(EINVAL);
     }
     if address.checked_add(size).is_none() {
         return Err(EINVAL);
     }
-    Ok(size / PAGE_SIZE)
+    Ok(size / page_size)
+}
+
+/// Convenience 4 KiB-page wrapper around [`validate_gem_import_userspace_with_page_size`].
+pub const fn validate_gem_import_userspace(address: u64, size: u64) -> Result<u64, i32> {
+    validate_gem_import_userspace_with_page_size(address, size, PAGE_SIZE)
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_PRIME_FENCE_CONTEXT_CREATE` parameters matching
@@ -369,6 +382,15 @@ mod tests {
             Err(EINVAL)
         );
         assert_eq!(validate_gem_import_userspace(0x7000_0000, 16384), Ok(4));
+        // ARM64 64 KiB page size support
+        assert_eq!(
+            validate_gem_import_userspace_with_page_size(0x7000_0000, 65536, 65536),
+            Ok(1)
+        );
+        assert_eq!(
+            validate_gem_import_userspace_with_page_size(0x7000_1000, 65536, 65536),
+            Err(EINVAL)
+        );
     }
 
     #[test]

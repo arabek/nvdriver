@@ -19,7 +19,8 @@ extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
                                               u64 memory_size, u64 *out_aligned_size);
-extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 *out_pages_count);
+extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
+                                                   u64 *out_pages_count);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);

@@ -551,14 +551,15 @@ pub unsafe extern "C" fn nv_rs_drm_validate_gem_alloc_nvkms(
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_USERSPACE_MEMORY`
-/// via the unit-tested `nv_rs_core::drm::validate_gem_import_userspace` implementation.
+/// via the unit-tested `nv_rs_core::drm::validate_gem_import_userspace_with_page_size`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_userspace(
     address: u64,
     size: u64,
+    page_size: u64,
     out_pages_count: *mut u64,
 ) -> i32 {
-    match nv_rs_core::drm::validate_gem_import_userspace(address, size) {
+    match nv_rs_core::drm::validate_gem_import_userspace_with_page_size(address, size, page_size) {
         Ok(pages_count) => {
             if !out_pages_count.is_null() {
                 unsafe { *out_pages_count = pages_count };

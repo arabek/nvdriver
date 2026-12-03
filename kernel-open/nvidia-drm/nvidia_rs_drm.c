@@ -27,7 +27,8 @@
 
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
                                               u64 memory_size, u64 *out_aligned_size);
-extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 *out_pages_count);
+extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
+                                                   u64 *out_pages_count);
 
 static bool modeset = true;
 module_param(modeset, bool, 0444);
@@ -157,6 +158,11 @@ static struct sg_table *nv_rs_drm_gem_get_sg_table(struct drm_gem_object *obj)
     return ERR_PTR(-ENOSYS);
 }
 
+static const struct vm_operations_struct nv_rs_drm_gem_vm_ops = {
+    .open = drm_gem_vm_open,
+    .close = drm_gem_vm_close,
+};
+
 static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
@@ -165,25 +171,13 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
     if (req_len == 0 || req_len > obj->size)
         return -EINVAL;
 
-    if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY) {
-        if (!obj->filp)
-            return -EINVAL;
-        vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_clear(vma, VM_PFNMAP);
-#else
-        vma->vm_flags &= ~VM_PFNMAP;
-#endif
-        vma_set_file(vma, obj->filp);
-        return call_mmap(obj->filp, vma);
-    }
-
     if (nv_gem->kind == NV_RS_GEM_KIND_USER_MEMORY) {
         unsigned long npages = req_len >> PAGE_SHIFT;
         unsigned long i;
 
         if (!nv_gem->pages || npages > nv_gem->pages_count)
             return -EINVAL;
+        vma->vm_ops = &nv_rs_drm_gem_vm_ops;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         vm_flags_clear(vma, VM_PFNMAP);
         vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
@@ -200,10 +194,21 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
     }
 
     if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF) {
+        int ret;
+
         if (!obj->import_attach || !obj->import_attach->dmabuf)
             return -EINVAL;
         vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-        return dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
+        ret = dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
+        if (ret == 0) {
+            /*
+             * dma_buf_mmap() replaces vma->vm_file and vma->vm_ops with the
+             * exporter's file/ops, so drm_gem_vm_close() will not run on
+             * munmap; release the GEM reference acquired by drm_gem_mmap_obj().
+             */
+            drm_gem_object_put(obj);
+        }
+        return ret;
     }
 
     return -EOPNOTSUPP;
@@ -213,6 +218,7 @@ static const struct drm_gem_object_funcs nv_rs_drm_gem_funcs = {
     .free = nv_rs_drm_gem_free_object,
     .get_sg_table = nv_rs_drm_gem_get_sg_table,
     .mmap = nv_rs_drm_gem_mmap,
+    .vm_ops = &nv_rs_drm_gem_vm_ops,
 };
 
 static struct drm_gem_object *
@@ -709,7 +715,7 @@ static int nv_rs_drm_gem_import_userspace_memory(struct drm_device *dev, void *d
 
     if (!mm)
         return -EINVAL;
-    ret = nv_rs_drm_validate_gem_import_userspace(p->address, p->size, &pages_count_u64);
+    ret = nv_rs_drm_validate_gem_import_userspace(p->address, p->size, PAGE_SIZE, &pages_count_u64);
     if (ret)
         return ret;
 
