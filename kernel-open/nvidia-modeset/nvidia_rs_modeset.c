@@ -11,6 +11,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -52,7 +53,7 @@ struct nv_rs_kms_ioctl_params {
 #define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET        624u
 #define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS      0u
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE             16u
-#define NV_RS_KMS_MAX_GLOBAL_OWNERS                64u
+#define NV_RS_KMS_MAX_RM_DEVICES                   32u
 #define NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE         16u
 #define NV_RS_KMS_REGISTER_SURFACE_SIZE            152u
 #define NV_RS_KMS_GET_NEXT_EVENT_SIZE              48u
@@ -182,18 +183,17 @@ struct nv_rs_modeset_file {
 
 struct nv_rs_kms_owner_entry {
     bool in_use;
-    u32 rm_device_id;
-    u32 mig_device;
     struct nv_rs_modeset_file *owner_file;
     u32 owner_device_handle;
 };
 
 /*
- * Module-wide exclusive display-ownership table per (rm_device_id, mig_device).
+ * Module-wide exclusive display-ownership table indexed directly by validated
+ * rm_device_id (< NV_RS_KMS_MAX_RM_DEVICES, matching stock NV_MAX_DEVICES).
  * Lock ordering: always acquire nv_rs_modeset_owner_lock before f->lock.
  */
 static DEFINE_MUTEX(nv_rs_modeset_owner_lock);
-static struct nv_rs_kms_owner_entry nv_rs_modeset_owners[NV_RS_KMS_MAX_GLOBAL_OWNERS];
+static struct nv_rs_kms_owner_entry nv_rs_modeset_owners[NV_RS_KMS_MAX_RM_DEVICES];
 
 static const struct file_operations nv_rs_modeset_fops;
 
@@ -203,7 +203,7 @@ static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f,
 {
     u32 i;
 
-    for (i = 0; i < NV_RS_KMS_MAX_GLOBAL_OWNERS; i++) {
+    for (i = 0; i < NV_RS_KMS_MAX_RM_DEVICES; i++) {
         if (!nv_rs_modeset_owners[i].in_use)
             continue;
         if (nv_rs_modeset_owners[i].owner_file != f)
@@ -212,10 +212,18 @@ static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f,
             nv_rs_modeset_owners[i].in_use = false;
             nv_rs_modeset_owners[i].owner_file = NULL;
             nv_rs_modeset_owners[i].owner_device_handle = 0;
-            nv_rs_modeset_owners[i].rm_device_id = 0;
-            nv_rs_modeset_owners[i].mig_device = 0;
         }
     }
+}
+
+static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
+                                          const struct nv_rs_kms_device_slot *dev)
+{
+    if (!dev || dev->rm_device_id >= NV_RS_KMS_MAX_RM_DEVICES)
+        return false;
+    return nv_rs_modeset_owners[dev->rm_device_id].in_use &&
+           nv_rs_modeset_owners[dev->rm_device_id].owner_file == f &&
+           nv_rs_modeset_owners[dev->rm_device_id].owner_device_handle == dev->handle;
 }
 
 static void nv_rs_modeset_clear_swap_groups_locked(struct nv_rs_modeset_file *f,
@@ -280,6 +288,8 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
         return -EINVAL;
     if (copy_from_user(&req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
         return -EFAULT;
+    if (req.rm_device_id >= NV_RS_KMS_MAX_RM_DEVICES || req.mig_device != 0)
+        return -EINVAL;
 
     mutex_lock(&f->lock);
     for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
@@ -432,8 +442,14 @@ static long nv_rs_modeset_declare_event_interest(struct nv_rs_modeset_file *f,
         return -EINVAL;
     if (copy_from_user(&mask, (const void __user *)(uintptr_t)p->address, sizeof(mask)))
         return -EFAULT;
+    /*
+     * Headless modeset bridge does not emit display events yet; reject
+     * non-zero subscriptions honestly instead of silently dropping events.
+     */
+    if (mask != 0)
+        return -EOPNOTSUPP;
     mutex_lock(&f->lock);
-    f->event_interest_mask = mask;
+    f->event_interest_mask = 0;
     mutex_unlock(&f->lock);
     if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, &zero, sizeof(zero)))
         return -EFAULT;
@@ -475,7 +491,6 @@ static long nv_rs_modeset_fbcon_disabled(struct nv_rs_modeset_file *f,
                                          const struct nv_rs_kms_ioctl_params *p)
 {
     u32 device_handle = 0;
-    u32 zero = 0;
 
     if (!p->address || p->size != NV_RS_KMS_SIMPLE_8B_SIZE)
         return -EINVAL;
@@ -488,9 +503,11 @@ static long nv_rs_modeset_fbcon_disabled(struct nv_rs_modeset_file *f,
         return -EINVAL;
     }
     mutex_unlock(&f->lock);
-    if (copy_to_user((u8 __user *)(uintptr_t)p->address + 4u, &zero, sizeof(zero)))
-        return -EFAULT;
-    return 0;
+    /*
+     * Stock 580.178.04 (_nv000413kms) restricts NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED
+     * to kernel-mode clients (NVKMS_CLIENT_KERNEL_SPACE); reject userspace callers.
+     */
+    return -EPERM;
 }
 
 static long nv_rs_modeset_ownership(struct nv_rs_modeset_file *f,
@@ -499,10 +516,8 @@ static long nv_rs_modeset_ownership(struct nv_rs_modeset_file *f,
 {
     u32 device_handle = 0;
     u32 zero = 0;
-    u32 i;
     struct nv_rs_kms_device_slot *dev;
-    struct nv_rs_kms_owner_entry *free_slot = NULL;
-    struct nv_rs_kms_owner_entry *existing = NULL;
+    struct nv_rs_kms_owner_entry *slot;
 
     if (!p->address || p->size != NV_RS_KMS_SIMPLE_8B_SIZE)
         return -EINVAL;
@@ -513,28 +528,16 @@ static long nv_rs_modeset_ownership(struct nv_rs_modeset_file *f,
     mutex_lock(&nv_rs_modeset_owner_lock);
     mutex_lock(&f->lock);
     dev = nv_rs_modeset_find_device_locked(f, device_handle);
-    if (!dev) {
+    if (!dev || dev->rm_device_id >= NV_RS_KMS_MAX_RM_DEVICES) {
         mutex_unlock(&f->lock);
         mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EINVAL;
     }
 
-    for (i = 0; i < NV_RS_KMS_MAX_GLOBAL_OWNERS; i++) {
-        if (nv_rs_modeset_owners[i].in_use) {
-            if (nv_rs_modeset_owners[i].rm_device_id == dev->rm_device_id &&
-                nv_rs_modeset_owners[i].mig_device == dev->mig_device) {
-                existing = &nv_rs_modeset_owners[i];
-                break;
-            }
-        } else if (!free_slot) {
-            free_slot = &nv_rs_modeset_owners[i];
-        }
-    }
-
+    slot = &nv_rs_modeset_owners[dev->rm_device_id];
     if (grab) {
-        if (existing) {
-            if (existing->owner_file != f ||
-                existing->owner_device_handle != device_handle) {
+        if (slot->in_use) {
+            if (slot->owner_file != f || slot->owner_device_handle != device_handle) {
                 mutex_unlock(&f->lock);
                 mutex_unlock(&nv_rs_modeset_owner_lock);
                 return -EBUSY;
@@ -542,28 +545,22 @@ static long nv_rs_modeset_ownership(struct nv_rs_modeset_file *f,
             /* Repeated grab by the current owner succeeds idempotently. */
             dev->has_ownership = true;
         } else {
-            if (!free_slot) {
-                mutex_unlock(&f->lock);
-                mutex_unlock(&nv_rs_modeset_owner_lock);
-                return -ENOSPC;
-            }
-            free_slot->in_use = true;
-            free_slot->rm_device_id = dev->rm_device_id;
-            free_slot->mig_device = dev->mig_device;
-            free_slot->owner_file = f;
-            free_slot->owner_device_handle = device_handle;
+            slot->in_use = true;
+            slot->owner_file = f;
+            slot->owner_device_handle = device_handle;
             dev->has_ownership = true;
         }
     } else {
-        if (existing &&
-            existing->owner_file == f &&
-            existing->owner_device_handle == device_handle) {
-            existing->in_use = false;
-            existing->owner_file = NULL;
-            existing->owner_device_handle = 0;
-            existing->rm_device_id = 0;
-            existing->mig_device = 0;
+        if (!slot->in_use ||
+            slot->owner_file != f ||
+            slot->owner_device_handle != device_handle) {
+            mutex_unlock(&f->lock);
+            mutex_unlock(&nv_rs_modeset_owner_lock);
+            return -EPERM;
         }
+        slot->in_use = false;
+        slot->owner_file = NULL;
+        slot->owner_device_handle = 0;
         /* Stock ownership release frees swap groups allocated on this device. */
         nv_rs_modeset_clear_swap_groups_locked(f, device_handle);
         dev->has_ownership = false;
@@ -579,22 +576,35 @@ static long nv_rs_modeset_ownership(struct nv_rs_modeset_file *f,
 static long nv_rs_modeset_alloc_swap_group(struct nv_rs_modeset_file *f,
                                            const struct nv_rs_kms_ioctl_params *p)
 {
-    u32 device_handle = 0;
+    u32 req[9] = { 0 }; /* deviceHandle + headMask[8] (36 bytes) */
     u32 sg_handle = 0;
     u32 i;
+    struct nv_rs_kms_device_slot *dev;
     struct nv_rs_kms_swap_group_slot *slot = NULL;
 
     /* 580.178.04 NvKmsAllocSwapGroupParams: 40 bytes (deviceHandle + headMask[8] + reply). */
     if (!p->address || p->size != NV_RS_KMS_ALLOC_SWAP_GROUP_SIZE)
         return -EINVAL;
-    if (copy_from_user(&device_handle, (const void __user *)(uintptr_t)p->address,
-                       sizeof(device_handle)))
+    if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
         return -EFAULT;
+    /* Headless device reports numDisps == 0 / numHeads == 0: reject nonzero head masks. */
+    for (i = 1; i < 9; i++) {
+        if (req[i] != 0)
+            return -EINVAL;
+    }
 
+    mutex_lock(&nv_rs_modeset_owner_lock);
     mutex_lock(&f->lock);
-    if (!nv_rs_modeset_find_device_locked(f, device_handle)) {
+    dev = nv_rs_modeset_find_device_locked(f, req[0]);
+    if (!dev) {
         mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EINVAL;
+    }
+    if (!nv_rs_modeset_is_owner_locked(f, dev)) {
+        mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
+        return -EPERM;
     }
     for (i = 0; i < NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE; i++) {
         if (!f->swap_groups[i].in_use) {
@@ -604,15 +614,17 @@ static long nv_rs_modeset_alloc_swap_group(struct nv_rs_modeset_file *f,
     }
     if (!slot) {
         mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
         return -ENOSPC;
     }
     sg_handle = f->next_swap_group_handle++;
     if (f->next_swap_group_handle == 0)
         f->next_swap_group_handle = 1;
     slot->in_use = true;
-    slot->device_handle = device_handle;
+    slot->device_handle = req[0];
     slot->swap_group_handle = sg_handle;
     mutex_unlock(&f->lock);
+    mutex_unlock(&nv_rs_modeset_owner_lock);
 
     if (copy_to_user((u8 __user *)(uintptr_t)p->address +
                          NV_RS_KMS_ALLOC_SWAP_GROUP_REPLY_OFFSET,
@@ -633,16 +645,25 @@ static long nv_rs_modeset_free_swap_group(struct nv_rs_modeset_file *f,
     u32 zero = 0;
     u32 i;
     bool found = false;
+    struct nv_rs_kms_device_slot *dev;
 
     if (!p->address || p->size != NV_RS_KMS_FREE_SWAP_GROUP_SIZE)
         return -EINVAL;
     if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
         return -EFAULT;
 
+    mutex_lock(&nv_rs_modeset_owner_lock);
     mutex_lock(&f->lock);
-    if (!nv_rs_modeset_find_device_locked(f, req[0])) {
+    dev = nv_rs_modeset_find_device_locked(f, req[0]);
+    if (!dev) {
         mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
         return -EINVAL;
+    }
+    if (!nv_rs_modeset_is_owner_locked(f, dev)) {
+        mutex_unlock(&f->lock);
+        mutex_unlock(&nv_rs_modeset_owner_lock);
+        return -EPERM;
     }
     for (i = 0; i < NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE; i++) {
         if (f->swap_groups[i].in_use &&
@@ -656,6 +677,7 @@ static long nv_rs_modeset_free_swap_group(struct nv_rs_modeset_file *f,
         }
     }
     mutex_unlock(&f->lock);
+    mutex_unlock(&nv_rs_modeset_owner_lock);
     if (!found)
         return -EINVAL;
     if (copy_to_user((u8 __user *)(uintptr_t)p->address +
@@ -730,10 +752,26 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd, unsigned lo
     }
 }
 
+static __poll_t nv_rs_modeset_poll(struct file *file, poll_table *wait)
+{
+    struct nv_rs_modeset_file *f = file->private_data;
+    __poll_t mask = 0;
+
+    (void)wait;
+    if (!f)
+        return EPOLLERR;
+    mutex_lock(&f->lock);
+    if (f->unicast_event_pending)
+        mask = EPOLLIN | EPOLLRDNORM;
+    mutex_unlock(&f->lock);
+    return mask;
+}
+
 static const struct file_operations nv_rs_modeset_fops = {
     .owner = THIS_MODULE,
     .open = nv_rs_modeset_open,
     .release = nv_rs_modeset_release,
+    .poll = nv_rs_modeset_poll,
     .unlocked_ioctl = nv_rs_modeset_ioctl,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = compat_ptr_ioctl,

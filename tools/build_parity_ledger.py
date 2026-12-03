@@ -566,8 +566,10 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
         if idx in ported_idxs and our_sizes.get(idx) == stock_sz:
-            status = "PORTED"
-            note = f"cmd={idx} (size={stock_sz}) handled in kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+            # Per docs/GOAL_100_PARITY_PROMPT.md, emit PARTIAL until a dedicated
+            # NVKMS behavioral parity test/oracle exists for this command.
+            status = "PARTIAL"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + handler implemented in nvidia_rs_modeset.c (behavioral parity test pending)"
         elif our_sizes.get(idx) == stock_sz:
             status = "PARTIAL"
             note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend pending)"
@@ -581,7 +583,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "status": status,
                 "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": "kernel-open/nvidia-modeset/nvidia_rs_modeset.c" if status != "MISSING" else None,
-                "verification": "stock-580-binary-table-size-check + kbuild" if status == "PORTED" else None,
+                "verification": None,
                 "note": note,
             }
         )
@@ -637,16 +639,38 @@ def _extract_balanced_brace_body(text: str, start_idx: int) -> str | None:
     return None
 
 
-def _has_verified_bus_loss_exit(loop_body: str) -> bool:
+def _pascal_helper_guards_bus_loss(clean_file: str) -> bool:
+    """Verify fn read_pascal_register in the same file filters out u32::MAX / 0xffff_ffff."""
+    m = re.search(r"\bfn\s+read_pascal_register\b[^{]*\{", clean_file)
+    if not m:
+        return False
+    body = _extract_balanced_brace_body(clean_file, m.end() - 1)
+    return bool(body and re.search(r"!=\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b", body))
+
+
+def _has_verified_bus_loss_exit(loop_body: str, pascal_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
-    # Require an explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
-    # whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
+    # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
+    #    whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
     cond_re = re.compile(
         r"\bif\b[^{]*?(?:==\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b|(?:u32::MAX|0x[fF]{4}_?[fF]{4})\s*==)[^{]*?\{"
     )
     for m in cond_re.finditer(loop_body):
         then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
         if then_body and re.search(r"\b(?:return|break)\b", then_body):
+            return True
+    # 2. Checked helper read_pascal_register() that filters u32::MAX -> None, with
+    #    immediate early exit on None (`let Some(...) = ... else { return ... }` or `.ok_or(...)?`).
+    if pascal_helper_ok and "read_pascal_register(" in loop_body:
+        if re.search(
+            r"read_pascal_register\([^)]*\)\s*(?:\.\s*ok_or\([^)]*\)\s*\?|\?\s*;)",
+            loop_body,
+        ):
+            return True
+        if re.search(
+            r"\blet\s+Some\([^)]*\)\s*=\s*[^;]*read_pascal_register\([^)]*\)\s*else\s*\{[^}]*\b(?:return|break)\b",
+            loop_body,
+        ):
             return True
     return False
 
@@ -661,9 +685,11 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
         "nv_rs_os_busy_us",
         "udelay",
     )
+    read_hints = ("read32(", "rd32(", "bar0_read(", "read_pascal_register(")
     for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
         raw = p.read_text()
         clean = strip_rust_comments(raw)
+        pascal_helper_ok = _pascal_helper_guards_bus_loss(clean)
         for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
             line_no = clean.count("\n", 0, m.start()) + 1
             loop_header = m.group(0)
@@ -671,11 +697,11 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
             if body is None:
                 continue
             full_loop = loop_header + body
-            if not any(r in body for r in ("read32(", "rd32(", "bar0_read(")):
+            if not any(r in body for r in read_hints):
                 continue
             if not any(h in full_loop for h in poll_hints):
                 continue
-            guarded = _has_verified_bus_loss_exit(body)
+            guarded = _has_verified_bus_loss_exit(body, pascal_helper_ok)
             entries.append(
                 {
                     "id": f"{p.name}:L{line_no}",
@@ -689,7 +715,7 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
                         else None
                     ),
                     "note": (
-                        "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff) with break/return exit"
+                        "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
                         if guarded
                         else "MMIO poll loop missing verified bus-loss comparison + exit"
                     ),

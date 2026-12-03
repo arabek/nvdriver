@@ -2007,37 +2007,48 @@ impl LiveEngine {
         }
         self.bar1_ext_pde1 = pde1;
         self.bar1_ext_dir_end = max_dir;
-        // what the installed directories map from VRAM 0 (a failed allocation ends the loop early); none installed:
-        // 0, bar1_bringup's window applies
-        self.bar1_ext_bytes = if max_dir > 4 {
-            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
-        } else {
-            0
-        };
+        self.bar1_ext_bytes = 0;
         self.flush_bus();
         // Invalidate BAR1 MMU TLB (VID_MEM PDB aperture = 0, INVALIDATE_ENTRIES = 0x8000_00c5).
+        let mut ready = false;
         for _ in 0..10_000 {
             let v = self.rd32(0x10_0c80);
             if v == u32::MAX {
                 return;
             }
             if v & 0x00ff_0000 != 0 {
+                ready = true;
                 break;
             }
+        }
+        if !ready {
+            return;
         }
         self.wr32(MMU_INVALIDATE_PDB_REG, ((pde3 >> 12) as u32) << 4);
         self.wr32(MMU_INVALIDATE_UPPER_REG, ((pde3 >> 40) & 0xf_ffff) as u32);
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
+        let mut acked = false;
         for _ in 0..10_000 {
             let v = self.rd32(0x10_0c80);
             if v == u32::MAX {
                 return;
             }
             if v & 0x8000 != 0 {
+                acked = true;
                 break;
             }
         }
+        if !acked {
+            return;
+        }
         self.flush_bus();
+        // Publish extended BAR1 extent only after invalidation completes so peer P2P
+        // never observes an uninvalidated translation.
+        self.bar1_ext_bytes = if max_dir > 4 {
+            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
+        } else {
+            0
+        };
         let mapped_mib = ((u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base) >> 20;
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_EXTEND, mapped_mib as u32) };
     }
@@ -2831,8 +2842,9 @@ impl LiveEngine {
                     ack_type: 1,
                 });
                 for op in ops {
-                    if matches!(op, MmioOp::Poll32 { .. }) {
-                        if self.exec_legacy_mmio(op) == u32::MAX {
+                    if let MmioOp::Poll32 { mask, expect, .. } = op {
+                        let v = self.exec_legacy_mmio(op);
+                        if v == u32::MAX || (v & mask) != expect {
                             return false;
                         }
                     } else {
@@ -2855,8 +2867,9 @@ impl LiveEngine {
                         cache_level: 0,
                     });
                 for op in ops {
-                    if matches!(op, MmioOp::Poll32 { .. }) {
-                        if self.exec_legacy_mmio(op) == u32::MAX {
+                    if let MmioOp::Poll32 { mask, expect, .. } = op {
+                        let v = self.exec_legacy_mmio(op);
+                        if v == u32::MAX || (v & mask) != expect {
                             return false;
                         }
                     } else {
