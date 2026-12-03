@@ -281,12 +281,22 @@ def audit_drm() -> list[dict]:
         if s != "nv_drm_ioctl"
     )
     our_drm = (ROOT / "kernel-open" / "nvidia-drm" / "nvidia_rs_drm.c").read_text()
+    drm_aliases = {
+        "nv_drm_grant_permission_ioctl": "NVIDIA_GRANT_PERMISSIONS",
+        "nv_drm_revoke_permission_ioctl": "NVIDIA_REVOKE_PERMISSIONS",
+    }
     entries = []
     for sym in drm_ioctls:
         stem = sym[len("nv_drm_") : -len("_ioctl")].upper()
-        if f"NVIDIA_{stem}" in our_drm:
-            status = "PORTED"
-            note = f"Wired in kernel-open/nvidia-drm/nvidia_rs_drm.c as NVIDIA_{stem}"
+        macro = drm_aliases.get(sym, f"NVIDIA_{stem}")
+        if macro in our_drm:
+            # Distinguish full/headless handlers from -EOPNOTSUPP UAPI placeholders
+            if re.search(rf"DRM_IOCTL_DEF_DRV\({macro},\s*nv_rs_drm_eopnotsupp\b", our_drm):
+                status = "PARTIAL"
+                note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
+            else:
+                status = "PORTED"
+                note = f"Wired in kernel-open/nvidia-drm/nvidia_rs_drm.c as {macro}"
         else:
             status = "MISSING"
             note = f"In stock nvidia-drm.ko ({sym}); not wired in nvidia_rs_drm.c"
