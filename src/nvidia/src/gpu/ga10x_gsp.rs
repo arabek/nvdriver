@@ -20,7 +20,9 @@
 //! modules on an RTX 3090.
 
 use super::gsp_rpc::{
-    GspAbiVersion, RpcHeader as RpcHeaderV2, MCTP_MAGIC, MSG_ELEM_HDR_620_NO_ENC, NVDM_TYPE_RM_RPC,
+    mctp_header_version, nvdm_header_vendor_id, GspAbiVersion, RpcHeader as RpcHeaderV2,
+    MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
+    NVDM_TYPE_RM_RPC,
 };
 use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
 
@@ -608,6 +610,10 @@ pub fn write_bl_dmem_desc(
     wr32(out, 0x48, fw.dmem_size)
 }
 
+/// `sizeof(FALCON_APPLICATION_INTERFACE_HEADER_V1)` (`version`, `headerSize`, `entrySize`, `entryCount`).
+/// 620.73.04 starts the entry walk here and ignores the declared `headerSize`.
+const FALCON_APP_IFACE_HDR_BYTES: usize = 4;
+
 /// Size of one `FALCON_APPLICATION_INTERFACE_ENTRY_V1` (`{ NvU32 id; NvU32 dmemOffset; }`).
 const FALCON_APP_IFACE_ENTRY_BYTES: usize = 8;
 
@@ -624,21 +630,24 @@ const FWSEC_FRTS_REGION_SIZE_4K: u32 = 0x100;
 /// buffer's DMEM offset.
 ///
 /// Follows 620.73.04 `kvbiosPatchFwsecCmd_TU102` exactly, including the parts that differ from nouveau:
-/// at least two interface entries are required, entries are walked at a fixed 8-byte stride (the header's
-/// declared stride is used only to find the first entry), the mapper's signature is not checked, and the
+/// at least two interface entries are required, the first entry is read at a fixed `sizeof(header)` and
+/// entries are walked at a fixed 8-byte stride (neither declared size is used), the mapper's signature is
+/// not checked, and the
 /// command block is bounded against the *last walked entry's* `dmemOffset + cmdBufferSize` rather than
 /// against the command buffer's own offset. Only the final write is additionally kept inside `dmem`,
 /// where the closed driver would memcpy blind.
 pub fn patch_fwsec_dmem(dmem: &mut [u8], interface: u32, cmd: u32, frts_addr: u64) -> Result<u32> {
     let ih = interface as usize;
-    let hdr = usize::from(rd8(dmem, ih + 1)?);
     let count = usize::from(rd8(dmem, ih + 3)?);
     if count < 2 {
         return Err(Error::BadLayout); // "too few interface entries found for FWSEC cmd"
     }
-    let args = if cmd == FWSEC_CMD_FRTS { 44 } else { 24 };
+    // `sizeof(FWSECLIC_FRTS_CMD)` / `sizeof(FWSECLIC_READ_VBIOS_DESC)`: 44 usable bytes plus the four
+    // bytes of tail padding the 8-byte-aligned `NvU64` member adds; the closed driver copies the whole
+    // struct, and bounds the command against that size.
+    let args = if cmd == FWSEC_CMD_FRTS { 48 } else { 24 };
 
-    let mut app = ih + hdr;
+    let mut app = ih + FALCON_APP_IFACE_HDR_BYTES;
     let mut map: Option<usize> = None;
     let mut last_dmem_offset = 0u32;
     for _ in 0..count {
@@ -1227,19 +1236,26 @@ pub fn parse_reply_abi(head: &[u8], abi: GspAbiVersion) -> Result<RpcReply> {
             if rd32(head, 0)? != MCTP_MAGIC {
                 return Err(Error::BadMagic);
             }
+            // The envelope itself must be one the sender could have produced: MCTP version 1, the NVIDIA NVDM
+            // vendor id, and an unencrypted MCTP length that is exactly the header plus the NVDM payload.
+            if mctp_header_version(rd32(head, 8)?) != MCTP_HEADER_VERSION_1 as u8 {
+                return Err(Error::BadLayout);
+            }
+            if nvdm_header_vendor_id(rd32(head, 12)?) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
+                return Err(Error::BadMagic);
+            }
             let rpc = RpcHeaderV2::decode(&head[MSG_ELEM_HDR_620_NO_ENC..])
                 .map_err(|_| Error::BadLayout)?;
             if (rpc.length as usize) < RPC_HEADER_BYTES {
                 return Err(Error::BadLayout);
             }
-            // The MCTP and NVDM declarations have to agree with the RPC header. A frame that declares one page
-            // in its element header but thousands of bytes in its RPC would otherwise pass here, and the receive
-            // path would then walk into the message queued behind it.
+            // The MCTP and NVDM declarations have to agree with the RPC header. A frame that claims more pages
+            // than its payload occupies would make the receive path walk into the message queued behind it.
             let mctp_bytes = rd32(head, 4)? as usize;
             let nvdm_bytes = rd32(head, 0x10)? as usize;
-            if !(MSG_ELEM_HDR_620_NO_ENC..=MAX_ELEMENT_BYTES).contains(&mctp_bytes)
+            if mctp_bytes != MSG_ELEM_HDR_620_NO_ENC + nvdm_bytes
+                || mctp_bytes > MAX_ELEMENT_BYTES
                 || nvdm_bytes < RPC_HEADER_BYTES
-                || nvdm_bytes > mctp_bytes - MSG_ELEM_HDR_620_NO_ENC
                 || rpc.length as usize > nvdm_bytes
             {
                 return Err(Error::BadLayout);
@@ -1260,8 +1276,11 @@ pub fn element_pages(head: &[u8], abi: GspAbiVersion) -> Result<u32> {
     match abi {
         GspAbiVersion::R580 => rd32(head, 40),
         GspAbiVersion::R620 => {
+            // Unencrypted frames carry exactly their header plus NVDM payload; pages are derived from that
+            // same extent so a frame cannot advertise pages it does not contain.
             let mctp = rd32(head, 4)? as usize;
-            if mctp == 0 {
+            let nvdm = rd32(head, 0x10)? as usize;
+            if mctp != MSG_ELEM_HDR_620_NO_ENC + nvdm || mctp == 0 {
                 return Err(Error::BadLayout);
             }
             Ok(mctp.div_ceil(GSP_PAGE as usize) as u32)
@@ -2110,6 +2129,34 @@ mod tests {
     }
 
     #[test]
+    fn fwsec_frts_uses_the_native_command_extent() {
+        let mut dmem = vec![0u8; 0x800];
+        dmem[0x100..0x104].copy_from_slice(&[1, 4, 8, 2]);
+        wr32(&mut dmem, 0x104, 4).unwrap();
+        wr32(&mut dmem, 0x108, 0x200).unwrap();
+        wr32(&mut dmem, 0x10c, 0x99).unwrap();
+        wr32(&mut dmem, 0x110, 0x300).unwrap();
+        // `c = 0x7d4`: 44 bytes end exactly at 0x800, the native 48-byte struct does not.
+        wr32(&mut dmem, 0x208, 0x7d4).unwrap();
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0).is_err());
+        // SB keeps its 24-byte struct, which still fits at the same offset.
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_SB, 0).is_ok());
+    }
+
+    #[test]
+    fn fwsec_entry_walk_starts_at_the_fixed_header_size() {
+        let mut dmem = vec![0u8; 0x800];
+        // The declared headerSize is 8, but 620 starts the walk at the 4-byte header anyway.
+        dmem[0x100..0x104].copy_from_slice(&[1, 8, 8, 2]);
+        wr32(&mut dmem, 0x104, 4).unwrap(); // mapper entry immediately after the header
+        wr32(&mut dmem, 0x108, 0x200).unwrap();
+        wr32(&mut dmem, 0x10c, 0x99).unwrap();
+        wr32(&mut dmem, 0x110, 0x300).unwrap();
+        wr32(&mut dmem, 0x208, 0x7c0).unwrap();
+        assert!(patch_fwsec_dmem(&mut dmem, 0x100, FWSEC_CMD_FRTS, 0).is_ok());
+    }
+
+    #[test]
     fn radix3_of_the_ga10x_image() {
         let r = Radix3::new(74_985_472).unwrap();
         assert_eq!((r.image_pages, r.l2_pages), (18307, 36));
@@ -2273,6 +2320,44 @@ mod tests {
         let mut short_mctp = buf.clone();
         short_mctp[4..8].copy_from_slice(&(MSG_ELEM_HDR_620_NO_ENC as u32).to_le_bytes());
         assert!(parse_reply_abi(&short_mctp[..len], GspAbiVersion::R620).is_err());
+    }
+
+    #[test]
+    fn r620_replies_reject_envelopes_the_sender_cannot_produce() {
+        let payload = [0x5au8; 16];
+        let mut buf = vec![0u8; MAX_ELEMENT_BYTES];
+        let len = frame_element_abi(&mut buf, 65, &payload, 9, 2, GspAbiVersion::R620).unwrap();
+        assert!(parse_reply_abi(&buf[..len], GspAbiVersion::R620).is_ok());
+
+        // MCTP version 0 in an otherwise valid frame.
+        let mut bad_version = buf.clone();
+        bad_version[8] &= 0xf0;
+        assert_eq!(
+            parse_reply_abi(&bad_version[..len], GspAbiVersion::R620),
+            Err(Error::BadLayout)
+        );
+
+        // An NVDM vendor id other than NVIDIA's.
+        let mut bad_vendor = buf.clone();
+        bad_vendor[13] = 0;
+        bad_vendor[14] = 0;
+        assert_eq!(
+            parse_reply_abi(&bad_vendor[..len], GspAbiVersion::R620),
+            Err(Error::BadMagic)
+        );
+
+        // An MCTP length that claims a page more than the payload occupies.
+        let mut overlong = buf.clone();
+        let mctp = rd32(&buf, 4).unwrap() + GSP_PAGE as u32;
+        overlong[4..8].copy_from_slice(&mctp.to_le_bytes());
+        assert_eq!(
+            parse_reply_abi(&overlong[..len], GspAbiVersion::R620),
+            Err(Error::BadLayout)
+        );
+        assert_eq!(
+            element_pages(&overlong, GspAbiVersion::R620),
+            Err(Error::BadLayout)
+        );
     }
 
     #[test]

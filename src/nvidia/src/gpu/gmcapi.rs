@@ -245,7 +245,14 @@ impl<'a> Nvkv<'a> {
 
     /// `nvkvSetString8`: a NUL-terminated string as an ARRAY8 whose count includes the terminator,
     /// zero-padded to a word boundary (padding starts at the terminator, so it is all zeros).
+    ///
+    /// Like `portStringLengthSafe`, encoding stops at an embedded NUL; the closed driver never sends
+    /// bytes past the terminator.
     pub fn string8(&mut self, key: u16, text: &[u8]) {
+        let text = match text.iter().position(|&b| b == 0) {
+            Some(end) => &text[..end],
+            None => text,
+        };
         let size = text.len() + 1; // the closed driver always sends the terminator in the count
         self.put(instruction(NVKV_OPCODE_ARRAY8, key, size as u64));
         let mut i = 0;
@@ -471,7 +478,10 @@ impl NvkvValue<'_> {
         };
         let mut n = 0;
         for i in 0..count {
-            let byte = (words[i / 8] >> ((i % 8) * 8)) as u8;
+            let Some(word) = words.get(i / 8) else {
+                break;
+            };
+            let byte = (word >> ((i % 8) * 8)) as u8;
             if byte == 0 {
                 break;
             }
@@ -616,7 +626,15 @@ pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStati
             };
             let parsed = match k {
                 sc_key::GPU_NAME_STRING => {
-                    info.gpu_name_len = value.copy_bytes(name_out);
+                    // `NVKV_CASE_STRING8` skips an index that is not zero, a non-ARRAY8 value, and an empty
+                    // one; it leaves whatever name was already decoded in place.
+                    if index == 0 {
+                        if let NvkvValue::Array8 { count, .. } = value {
+                            if count > 0 {
+                                info.gpu_name_len = value.copy_bytes(name_out);
+                            }
+                        }
+                    }
                     Ok(())
                 }
                 sc_key::FB_LENGTH => scalar_u64(index, i, value).map(|v| info.fb_length = v),
@@ -966,6 +984,39 @@ mod tests {
             decode_static_info(&words[..1], &mut name),
             Err(Error::BadLayout)
         );
+    }
+
+    #[test]
+    fn string_encoding_stops_at_an_embedded_nul() {
+        let mut words = [0u64; 4];
+        let mut kv = Nvkv::new(&mut words);
+        kv.string8(si_key::KERNEL_DRIVER_NAME, b"A\0B");
+        assert_eq!(kv.len(), 2);
+        assert_eq!(words[0] >> 32, 2); // "A" plus the terminator
+        assert_eq!(words[1] & 0xff, u64::from(b'A'));
+        assert_eq!(words[1] >> 8, 0);
+    }
+
+    #[test]
+    fn copy_bytes_stops_when_the_backing_words_end() {
+        let value = NvkvValue::Array8 {
+            words: &[],
+            count: 1,
+        };
+        let mut out = [0u8; 4];
+        assert_eq!(value.copy_bytes(&mut out), 0);
+    }
+
+    #[test]
+    fn an_invalid_gpu_name_does_not_replace_a_decoded_one() {
+        let mut words = [0u64; 8];
+        let mut kv = Nvkv::new(&mut words);
+        kv.string8(sc_key::GPU_NAME_STRING, b"RTX 5050");
+        kv.imm32(sc_key::GPU_NAME_STRING, 1); // same key, wrong shape: skipped like NVKV_CASE_STRING8
+        let n = kv.len();
+        let mut name = [0u8; 32];
+        let info = decode_static_info(&words[..n], &mut name).unwrap();
+        assert_eq!(&name[..info.gpu_name_len], b"RTX 5050");
     }
 
     #[test]
