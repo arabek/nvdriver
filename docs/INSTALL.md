@@ -45,14 +45,7 @@ NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modul
 nix-shell -p gnumake gcc binutils kmod zstd python3 git curl rustup linuxPackages.kernel.dev
 ```
 
-Inside that shell, build the modules against the Nix kernel dev tree using `KERNEL_SOURCES`:
-
-```sh
-KDEV="$(nix-build '<nixpkgs>' -A linuxPackages.kernel.dev --no-out-link)"
-KERNEL_SOURCES="$KDEV/lib/modules/$(uname -r)/build" make modules
-```
-
-Because `./install.sh` assumes conventional writable FHS paths (`/lib/modules`, `/etc/modprobe.d`, `/etc/udev/rules.d`), do **not** run `./install.sh` on NixOS. Instead, either test the built `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`, or declare it persistently in `configuration.nix` via `boot.extraModulePackages` together with `boot.blacklistedKernelModules = [ "nouveau" "nvidia" "nvidia_uvm" "nvidia_modeset" "nvidia_drm" ];`.
+Continue through Step 2 to clone the repository and install the Rust toolchain, then follow the **NixOS build & install** instructions in Step 4 instead of `./install.sh`.
 
 ---
 
@@ -74,7 +67,11 @@ rustc --version
 rustup target list --installed
 ```
 
-You should see `x86_64-unknown-none` listed (if not, run `rustup target add x86_64-unknown-none`).
+You should see `x86_64-unknown-none` listed on x86\_64 hosts (if not, run `rustup target add x86_64-unknown-none`). On ARM64 (`aarch64`) hosts, install the bare-metal ARM64 target as well:
+
+```sh
+rustup target add aarch64-unknown-none
+```
 
 ---
 
@@ -86,7 +83,7 @@ Make sure `mokutil` is installed (Step 1), then check whether UEFI Secure Boot i
 mokutil --sb-state
 ```
 
-> **Important:** If `mokutil` is missing or fails to report the Secure Boot state, **stop and install `mokutil` first** (or verify Secure Boot in your UEFI firmware settings). `./install.sh` uses `mokutil` to decide whether to sign modules; if `mokutil` is unavailable on a Secure Boot host, signing is skipped and the kernel will reject the unsigned modules.
+> **Important:** Require a working `mokutil --sb-state` before running `./install.sh`. If `mokutil` is missing or fails, **stop and install `mokutil` first** — `./install.sh` relies on `mokutil` to detect Secure Boot and treats a failed check as Secure Boot disabled (skipping signing, so the kernel will reject the unsigned modules).
 
 - **If Secure Boot is disabled:** skip to Step 4.
 - **If Secure Boot is enabled:** Linux refuses to load unsigned kernel modules. `./install.sh` automatically signs `nvidia_rs.ko` using your Machine Owner Key (MOK) at `/var/lib/shim-signed/mok/MOK.{priv,der}` (or custom `MOK_PRIV` / `MOK_DER` paths). If you do not have an enrolled MOK yet:
@@ -134,7 +131,7 @@ What `./install.sh` does automatically:
 |---|---|---|
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
-| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize initial module parameters (for example keeping stock V100 HBM clocks). |
+| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the immediate `modprobe nvidia_rs` load only (does **not** persist across reboot). To persist options such as `v100_hbm_ndiv=0`, edit the `options nvidia_rs ...` line in `/etc/modprobe.d/nvdriver.conf` and rebuild your initramfs (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
@@ -147,6 +144,39 @@ make modules
 ```
 
 *(Use `--lib` on a fresh clone — some integration tests under `src/nvidia/tests/` read untracked local 580.178.04 analysis files.)*
+
+### Option C: NixOS Build & Persistent Configuration
+
+After cloning the repository and installing Rust in Step 2 (inside the `nix-shell` from Step 1), build the modules against your Nix kernel dev tree using `KERNEL_SOURCES`:
+
+```sh
+KDEV="$(nix-build '<nixpkgs>' -A linuxPackages.kernel.dev --no-out-link)"
+KERNEL_SOURCES="$KDEV/lib/modules/$(uname -r)/build" make modules
+```
+
+For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`. Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` in `configuration.nix`:
+
+```nix
+let
+  kernel = config.boot.kernelPackages.kernel;
+  nvdriver = pkgs.stdenv.mkDerivation {
+    pname = "nvdriver";
+    version = "0.1.0";
+    src = /path/to/nvdriver; # pre-built or built with Rust toolchain in derivation
+    nativeBuildInputs = kernel.moduleBuildDependencies;
+    buildPhase = ''
+      make modules KERNEL_SOURCES=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
+    '';
+    installPhase = ''
+      mkdir -p $out/lib/modules/${kernel.modDirVersion}/extra
+      cp kernel-open/nvidia_rs*.ko $out/lib/modules/${kernel.modDirVersion}/extra/
+    '';
+  };
+in {
+  boot.extraModulePackages = [ nvdriver ];
+  boot.blacklistedKernelModules = [ "nouveau" "nvidia" "nvidia_uvm" "nvidia_modeset" "nvidia_drm" ];
+}
+```
 
 ---
 
@@ -175,7 +205,11 @@ After reboot, verify the driver is loaded and bound:
 ```sh
 lsmod | grep nvidia_rs
 dmesg | grep -i nvidia_rs | tail -n 30
-nvidia-smi
+# When stock nvidia.ko is unloaded, run NVML/CUDA clients via the namespace launcher
+# (see Troubleshooting below; find your BDF with `lspci -D | grep -i nvidia`):
+sudo python3 tools/rmapi_namespace_launcher.py \
+  --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
+  --bdf 0=0000:01:00.0 -- nvidia-smi
 ```
 
 Check native Linux `hwmon` telemetry (works even without `nvidia-smi`):
@@ -251,3 +285,14 @@ sudo systemctl daemon-reload
 # Rebuild your distro's initramfs (update-initramfs -u / dracut --force --regenerate-all / mkinitcpio -P)
 sudo reboot
 ```
+
+### NixOS Rollback
+
+If you installed `nvdriver` via `configuration.nix`:
+1. Remove the `nvdriver` derivation from `boot.extraModulePackages`.
+2. Remove `"nvidia"`, `"nvidia_uvm"`, `"nvidia_modeset"`, and `"nvidia_drm"` from `boot.blacklistedKernelModules`.
+3. Rebuild and reboot:
+   ```sh
+   sudo nixos-rebuild boot
+   sudo reboot
+   ```
