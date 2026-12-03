@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -100,6 +101,59 @@ def read_reference_driver_version(path: Path = VERSION_MK) -> str:
     return ""
 
 
+_SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+def read_section_bytes(ko: Path, section: str) -> bytes | None:
+    """Raw bytes of an ELF section, or None when the section is absent."""
+    for line in run("readelf", "-SW", str(ko)).splitlines():
+        parts = line.split()
+        if len(parts) >= 7 and parts[1] == section:
+            offset, size = int(parts[4], 16), int(parts[5], 16)
+            return ko.read_bytes()[offset : offset + size]
+    return None
+
+
+def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
+    """Variable-length {u32 len; u32 crc; char name[]} records, or None if absent."""
+    out: dict[str, str] = {}
+    offset = 0
+    while offset < len(data):
+        if data[offset:] == b"\0" * (len(data) - offset):
+            break
+        if offset + 8 > len(data):
+            return None
+        length, crc = struct.unpack_from("<II", data, offset)
+        if length < 9 or offset + length > len(data):
+            return None
+        name = data[offset + 8 : offset + length].split(b"\0")[0].decode("ascii", "replace")
+        if not _SYMBOL_NAME_RE.match(name):
+            return None
+        out[name] = f"0x{crc:08x}"
+        offset += length
+    return out or None
+
+
+def parse_versions_section(data: bytes) -> dict[str, str]:
+    """symbol -> CRC from a __versions section.
+
+    `modprobe --dump-modversions` only understands the fixed 72-byte
+    {unsigned long crc; char name[64]} records older kernels emit. Kernels that moved to
+    compact records store variable-length entries and kmod rejects the whole section with
+    EINVAL, so read both layouts here.
+    """
+    compact = _parse_compact_versions(data)
+    if compact is not None:
+        return compact
+    out: dict[str, str] = {}
+    for index in range(0, len(data) - len(data) % 72, 72):
+        crc = int.from_bytes(data[index : index + 8], "little") & 0xFFFFFFFF
+        name = data[index + 8 : index + 72].split(b"\0")[0].decode("ascii", "replace")
+        if name:
+            out[name] = f"0x{crc:08x}"
+    return out
+
+
 def parse_modversions(path: Path) -> dict[str, str] | None:
     """Return symbol -> CRC mapping from __versions, or None if CONFIG_MODVERSIONS is off."""
     out: dict[str, str] = {}
@@ -113,6 +167,9 @@ def parse_modversions(path: Path) -> dict[str, str] | None:
         if proc.returncode != 0:
             if not has_modversions_section(ko):
                 return None
+            section = read_section_bytes(ko, "__versions")
+            if section:
+                return parse_versions_section(section)
             if proc.stderr:
                 print(proc.stderr, file=sys.stderr, end="")
             raise subprocess.CalledProcessError(
