@@ -22,16 +22,21 @@ WANTED = [
 
 
 def find_nvidia_ko(explicit: Path | None = None) -> Path:
-    candidates = []
     if explicit is not None:
-        candidates.append(explicit)
-    if os.environ.get('NV_RS_NVIDIA_KO'):
-        candidates.append(Path(os.environ['NV_RS_NVIDIA_KO']))
+        if explicit.is_file():
+            return explicit
+        raise SystemExit(f'Explicit --nvidia-ko not found: {explicit}')
+    env_ko = os.environ.get('NV_RS_NVIDIA_KO')
+    if env_ko:
+        p = Path(env_ko)
+        if p.is_file():
+            return p
+        raise SystemExit(f'NV_RS_NVIDIA_KO not found: {p}')
     release = platform.release()
-    candidates.extend([
+    candidates = [
         Path(f'/lib/modules/{release}/updates/dkms/nvidia.ko'),
         Path('/lib/modules/5.15.0-202-generic/updates/dkms/nvidia.ko'),
-    ])
+    ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -150,13 +155,45 @@ def main(argv=None) -> None:
         else f'Installed({module_version or "unknown"})'
     )
 
+    jiffy_branch_confirmed = (
+        records['nv_jiffy_timer_callback_typed_data']['present']
+        and any(
+            r['target'] == 'nv_jiffy_timer_callback_typed_data'
+            for r in records['nv_create_nano_timer']['references']
+        )
+    )
+    rm_work_queue_confirmed = (
+        records['os_queue_work_item']['present']
+        and records['os_execute_work_item']['present']
+        and any(
+            r['target'] == 'os_execute_work_item'
+            for r in records['os_queue_work_item']['references']
+        )
+    )
+    present_names = [name for name in WANTED if records[name]['present']]
+    if jiffy_branch_confirmed and rm_work_queue_confirmed:
+        claim = (
+            f'{version_tag} relocation evidence confirms jiffy timer branch and RM work-queue '
+            'path; static relocation facts only, not live callback execution.'
+        )
+    else:
+        claim = (
+            f'{version_tag} relocation evidence incomplete '
+            f'(jiffy_branch_confirmed={jiffy_branch_confirmed}, '
+            f'rm_work_queue_confirmed={rm_work_queue_confirmed}, '
+            f'present={len(present_names)}/{len(WANTED)}); '
+            'static relocation facts only, not live callback execution.'
+        )
+
     report = {
         'read_only': True,
         'installed_module': str(module_path),
         'installed_module_version': module_version,
         'installed_module_sha256': hashlib.sha256(raw).hexdigest(),
         'functions': records,
-        'claim': f'{version_tag} usesjiffytimer branch andqueuesRMwork; relocationfactsnotlivecallbackexecution.',
+        'jiffy_branch_confirmed': jiffy_branch_confirmed,
+        'rm_work_queue_confirmed': rm_work_queue_confirmed,
+        'claim': claim,
         'tracing_changed': False,
     }
     out = ROOT / 'reports/timer-alarm-context-os-evidence.json'

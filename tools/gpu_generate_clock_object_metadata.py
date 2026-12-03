@@ -18,9 +18,13 @@ METHOD_IDS = [
 
 
 def find_rm_object() -> Path:
+    env_rm = os.environ.get('NV_RS_RM_OBJECT')
+    if env_rm:
+        p = Path(env_rm)
+        if p.is_file():
+            return p
+        raise SystemExit(f'NV_RS_RM_OBJECT not found: {p}')
     candidates = []
-    if os.environ.get('NV_RS_RM_OBJECT'):
-        candidates.append(Path(os.environ['NV_RS_RM_OBJECT']))
     if os.environ.get('NV_RS_KERNEL_SRC'):
         base = Path(os.environ['NV_RS_KERNEL_SRC'])
         candidates.extend([base / 'nvidia/nv-kernel.o_binary', base])

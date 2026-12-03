@@ -13,11 +13,17 @@ DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
 
 
 def find_rm_object(explicit: Path | None = None) -> Path:
-    candidates = []
     if explicit is not None:
-        candidates.append(explicit)
-    if os.environ.get('NV_RS_RM_OBJECT'):
-        candidates.append(Path(os.environ['NV_RS_RM_OBJECT']))
+        if explicit.is_file():
+            return explicit
+        raise SystemExit(f'Explicit --rm-object not found: {explicit}')
+    env_rm = os.environ.get('NV_RS_RM_OBJECT')
+    if env_rm:
+        p = Path(env_rm)
+        if p.is_file():
+            return p
+        raise SystemExit(f'NV_RS_RM_OBJECT not found: {p}')
+    candidates = []
     if os.environ.get('NV_RS_KERNEL_SRC'):
         base = Path(os.environ['NV_RS_KERNEL_SRC'])
         candidates.extend([base / 'nvidia/nv-kernel.o_binary', base])
@@ -34,16 +40,21 @@ def find_rm_object(explicit: Path | None = None) -> Path:
 
 
 def find_nvidia_ko(explicit: Path | None = None) -> Path:
-    candidates = []
     if explicit is not None:
-        candidates.append(explicit)
-    if os.environ.get('NV_RS_NVIDIA_KO'):
-        candidates.append(Path(os.environ['NV_RS_NVIDIA_KO']))
+        if explicit.is_file():
+            return explicit
+        raise SystemExit(f'Explicit --nvidia-ko not found: {explicit}')
+    env_ko = os.environ.get('NV_RS_NVIDIA_KO')
+    if env_ko:
+        p = Path(env_ko)
+        if p.is_file():
+            return p
+        raise SystemExit(f'NV_RS_NVIDIA_KO not found: {p}')
     release = platform.release()
-    candidates.extend([
+    candidates = [
         Path(f'/lib/modules/{release}/updates/dkms/nvidia.ko'),
         Path('/lib/modules/5.15.0-202-generic/updates/dkms/nvidia.ko'),
-    ])
+    ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
