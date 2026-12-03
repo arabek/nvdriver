@@ -81,7 +81,7 @@ teardown_nvidia_rs
 TEARDOWN_RC=$?
 set -e
 if [ "$TEARDOWN_RC" -ne 0 ]; then
-    echo "ERROR: nvidia_rs teardown failed; leaving $BDF unbound."
+    echo "ERROR: nvidia_rs teardown failed; $BDF may remain bound. Check the device and module state."
     exit 2
 fi
 trap - EXIT

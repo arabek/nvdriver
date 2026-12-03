@@ -63,6 +63,24 @@ class DualGpuParityTests(unittest.TestCase):
         self.assertTrue(any("unbind" in e for e in errors))
         self.assertTrue(any("rmmod" in e for e in errors))
 
+    def test_teardown_nvidia_rs_continues_after_timeout_exception(self) -> None:
+        calls: list[str] = []
+
+        def fake_run(cmd: str, check: bool = True):
+            calls.append(cmd)
+            if "unbind" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 45)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        errors = dual_gpu_parity.teardown_nvidia_rs(
+            "0000:b3:00.0",
+            insmod_done=True,
+            run_cmd=fake_run,
+            path_exists=lambda _p: True,
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(any("TimeoutExpired" in e for e in errors))
+
 
 class GpuBindingTests(unittest.TestCase):
     def test_check_no_d_state_fails_closed_when_ps_fails(self) -> None:

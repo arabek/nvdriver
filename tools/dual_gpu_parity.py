@@ -110,23 +110,27 @@ def teardown_nvidia_rs(
 ) -> list[str]:
     """Attempt every nvidia_rs teardown step and return any failure descriptions."""
     errors: list[str] = []
+
+    def _run_step(label: str, cmd: str) -> bool:
+        try:
+            proc = run_cmd(cmd, check=False)
+        except (subprocess.SubprocessError, OSError) as exc:
+            errors.append(f"{label} raised {type(exc).__name__}: {exc}")
+            return False
+        if proc.returncode != 0:
+            errors.append(f"{label} failed (rc={proc.returncode})")
+            return False
+        return True
+
     driver_link = f"/sys/bus/pci/drivers/nvidia_rs/{bdf}"
     if path_exists(driver_link):
-        proc = run_cmd(f"echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null", check=False)
-        if proc.returncode != 0:
-            errors.append(f"unbind {bdf} failed (rc={proc.returncode})")
-        elif path_exists(driver_link):
+        if _run_step(f"unbind {bdf}", f"echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null") and path_exists(driver_link):
             errors.append(f"unbind {bdf} left {driver_link} present")
     override_path = f"/sys/bus/pci/devices/{bdf}/driver_override"
     if path_exists(override_path):
-        proc = run_cmd(f"echo '' | sudo tee {override_path} >/dev/null", check=False)
-        if proc.returncode != 0:
-            errors.append(f"clearing {override_path} failed (rc={proc.returncode})")
+        _run_step(f"clearing {override_path}", f"echo '' | sudo tee {override_path} >/dev/null")
     if insmod_done and path_exists("/sys/module/nvidia_rs"):
-        proc = run_cmd("sudo rmmod nvidia_rs", check=False)
-        if proc.returncode != 0:
-            errors.append(f"rmmod nvidia_rs failed (rc={proc.returncode})")
-        elif path_exists("/sys/module/nvidia_rs"):
+        if _run_step("rmmod nvidia_rs", "sudo rmmod nvidia_rs") and path_exists("/sys/module/nvidia_rs"):
             errors.append("rmmod nvidia_rs left /sys/module/nvidia_rs loaded")
     return errors
 
@@ -193,8 +197,11 @@ def main() -> int:
         rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
     finally:
         # Always attempt every cleanup step even if bind or the workload raised,
-        # and record any failures so cleanup regressions cannot report passed=True.
+        # record any failures, and persist DIRTY_SENTINEL before any setup error propagates.
         cleanup_errors = teardown_nvidia_rs(RUST_BDF, insmod_done)
+        if cleanup_errors:
+            DIRTY_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+            DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
 
     cleanup_ok = len(cleanup_errors) == 0
     dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, RUST_BDF)
