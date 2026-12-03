@@ -128,6 +128,9 @@ pub(crate) struct Ga10xMem {
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
     pub ce_stubbed: u32,
+    /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
+    /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
+    pd0_cache: [(u64, u64, u64); 64],
 }
 
 impl Ga10xMem {
@@ -161,6 +164,9 @@ impl Ga10xMem {
     }
 
     pub fn fini(&mut self) {
+        for entry in &mut self.pd0_cache {
+            *entry = core::hint::black_box((0, 0, 0));
+        }
         if self.pt_wc {
             unsafe { nv_rs_pci_bar1_wc_unmap(self.regs.0) };
             self.pt_wc = false;
@@ -757,12 +763,44 @@ impl Ga10xMem {
             .ok_or(ENOMEM)
     }
 
+    #[inline(always)]
+    fn pd0_slot(root: u64, key: u64) -> usize {
+        (((root >> 12).wrapping_mul(0x9e37_79b9)) ^ key) as usize & 63
+    }
+
+    /// Invalidates all cached PD0 entries belonging to VA space `root` (called on VAS teardown).
+    pub fn invalidate_pd0_cache_root(&mut self, root: u64) {
+        for entry in &mut self.pd0_cache {
+            if entry.0 == root {
+                *entry = core::hint::black_box((0, 0, 0));
+            }
+        }
+    }
+
+    /// Invalidates the cached PD0 entry covering `(root, va)` (called when a PD1 slot is cleared).
+    pub fn invalidate_pd0_cache_va(&mut self, root: u64, va: u64) {
+        let key = va >> 29;
+        let slot = Self::pd0_slot(root, key);
+        if self.pd0_cache[slot].0 == root && self.pd0_cache[slot].1 == key {
+            self.pd0_cache[slot] = core::hint::black_box((0, 0, 0));
+        }
+    }
+
     /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va`, creating missing directories, and returns PD0 PA.
     #[inline(never)]
     fn ensure_pd0(&mut self, root: u64, va: u64) -> Result<u64, i32> {
+        let key = va >> 29;
+        let slot = Self::pd0_slot(root, key);
+        let (c_root, c_key, c_pd0) = self.pd0_cache[slot];
+        if c_pd0 != 0 && c_root == root && c_key == key {
+            return Ok(c_pd0);
+        }
         let pd1 = self.ensure_pd1(root, va)?;
-        self.pde_child(pd1, ((va >> 29) & 0x1ff) * 8, true)
-            .ok_or(ENOMEM)
+        let pd0 = self
+            .pde_child(pd1, ((va >> 29) & 0x1ff) * 8, true)
+            .ok_or(ENOMEM)?;
+        self.pd0_cache[slot] = (root, key, pd0);
+        Ok(pd0)
     }
 
     /// Walks PD3 -> PD2 -> PD1 for `va` without allocating; returns `None` if absent.
@@ -783,6 +821,12 @@ impl Ga10xMem {
     /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va` without allocating; returns `None` if absent.
     #[inline(never)]
     fn find_pd0(&self, root: u64, va: u64) -> Option<u64> {
+        let key = va >> 29;
+        let slot = Self::pd0_slot(root, key);
+        let (c_root, c_key, c_pd0) = self.pd0_cache[slot];
+        if c_pd0 != 0 && c_root == root && c_key == key {
+            return Some(c_pd0);
+        }
         let pd1 = self.find_pd1(root, va)?;
         let e = self.rd64(pd1 + ((va >> 29) & 0x1ff) * 8);
         if (e >> 1) & 3 != 0 {
@@ -1151,6 +1195,7 @@ impl Ga10xMem {
             if pd1_e == SPARSE_PDE {
                 if (cur_va & 0x1fff_ffff) == 0 && rem >= 0x2000_0000 {
                     self.wr64(pd1 + pd1_idx * 8, 0);
+                    self.invalidate_pd0_cache_va(root, cur_va);
                     cur_va += 0x2000_0000;
                     rem -= 0x2000_0000;
                     continue;

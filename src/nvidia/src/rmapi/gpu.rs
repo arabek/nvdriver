@@ -6345,10 +6345,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         _ => {}
                     }
                 });
-            if !self
-                .classes
-                .memory
-                .has_backing_ref(memory.gpu, memory.backing)
+            let needs_release = !matches!(
+                memory.backing,
+                Backing::Video { scatter_id: 0, .. }
+                    | Backing::Virtual { .. }
+                    | Backing::Register { .. }
+            );
+            if needs_release
+                && !self
+                    .classes
+                    .memory
+                    .has_backing_ref(memory.gpu, memory.backing)
             {
                 self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
@@ -6389,6 +6396,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0x275 => self.gpu_uuid_from_gpu_id(params),
             _ => status::NOT_SUPPORTED,
         }
+    }
+
+    fn may_have_dependants(&self, object: &ObjectRef) -> bool {
+        if matches!(
+            object.class,
+            vaspace::CLASS_VASPACE
+                | channel::CLASS_PHYSICAL_CHANNEL
+                | channel::CLASS_GROUP_CONTEXT
+                | channel::CLASS_SHARE
+        ) {
+            return true;
+        }
+        let client = object.client;
+        let handle = object.handle;
+        if self.classes.channels.channels.iter().flatten().any(|ch| {
+            ch.client == client
+                && (ch.handle == handle
+                    || ch.share == handle
+                    || ch.notifier.is_some_and(|n| n.memory == handle))
+        }) {
+            return true;
+        }
+        self.classes
+            .p2p
+            .iter()
+            .flatten()
+            .any(|entry| entry.client == client && entry.state.depends_on(handle))
     }
 
     fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {

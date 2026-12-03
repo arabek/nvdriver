@@ -2403,9 +2403,13 @@ fn decode_mm_op(params: &[u8], off: usize) -> MemMapperNode {
     }
 }
 
-/// Executes one decoded `MemMapperNode` non-blockingly.
+/// Executes one decoded `MemMapperNode`.
 /// Returns `Ok(true)` if executed, `Ok(false)` if blocked on an unsatisfied `SEMAPHORE_WAIT`,
 /// or `Err(status)` on a mapping/argument error. Sets `*signaled = true` on `SEMAPHORE_SIGNAL`.
+/// When `*spin_budget_ns > 0` (inline `0x00fe_0101` submission), an initially unsatisfied
+/// `SEMAPHORE_WAIT` performs a short bounded spin up to `*spin_budget_ns` ns before falling back
+/// to the async `MM_POOL` queue, avoiding a 1–2 ms delayed-workqueue wakeup when the GPU writes
+/// its ordering semaphore a few microseconds after the ioctl enters.
 #[inline(never)]
 fn exec_mm_op(
     node: &mut Node,
@@ -2414,6 +2418,7 @@ fn exec_mm_op(
     op: MemMapperNode,
     dirty_root: &mut Option<u64>,
     signaled: &mut bool,
+    spin_budget_ns: &mut u64,
 ) -> Result<bool, u32> {
     match op.op_type {
         // 1: MAP
@@ -2479,7 +2484,7 @@ fn exec_mm_op(
             }
             Ok(true)
         }
-        // 3: SEMAPHORE_WAIT (non-blocking check; returns Ok(false) if not yet satisfied)
+        // 3: SEMAPHORE_WAIT (short bounded spin if budget > 0, else non-blocking check)
         3 => {
             flush_dirty_vas(g, dirty_root);
             let sem_idx = u64::from(op.h_virt);
@@ -2490,10 +2495,39 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let cur = node
+            let mut cur = node
                 .classes
                 .read_semsurf_value(&rec, sem_idx, &mut crate::rmapi_node::memory_os::KernelOs)
                 .unwrap_or(0);
+            if cur < wait_val && *spin_budget_ns > 0 {
+                unsafe extern "C" {
+                    fn nv_rs_os_cpu_clock(which: u32) -> u64;
+                }
+                let start = unsafe { nv_rs_os_cpu_clock(3) };
+                let budget = *spin_budget_ns;
+                loop {
+                    for _ in 0..64 {
+                        core::hint::spin_loop();
+                    }
+                    cur = node
+                        .classes
+                        .read_semsurf_value(
+                            &rec,
+                            sem_idx,
+                            &mut crate::rmapi_node::memory_os::KernelOs,
+                        )
+                        .unwrap_or(0);
+                    let elapsed = unsafe { nv_rs_os_cpu_clock(3) }.saturating_sub(start);
+                    if cur >= wait_val {
+                        *spin_budget_ns = budget.saturating_sub(elapsed);
+                        break;
+                    }
+                    if elapsed >= budget {
+                        *spin_budget_ns = 0;
+                        break;
+                    }
+                }
+            }
             if cur >= wait_val {
                 Ok(true)
             } else {
@@ -2541,7 +2575,8 @@ fn pump_mem_mapper(node: &mut Node, idx: usize) -> (bool, bool) {
     while mem_mappers()[idx].q_head != 0 {
         let head_i = (mem_mappers()[idx].q_head - 1) as usize;
         let op = mm_pool()[head_i];
-        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled) {
+        let mut no_spin = 0u64;
+        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled, &mut no_spin) {
             Ok(true) => {
                 let _ = mm_pop(idx);
             }
@@ -2628,6 +2663,7 @@ fn handle_mem_mapper_ctrl(
     let mut dirty_root: Option<u64> = None;
     let mut processed: u32 = 0;
     let mut ret_st: u32 = 0;
+    let mut spin_budget_ns: u64 = 50_000;
     for i in 0..(ops_count as usize) {
         let off = 8 + i * 56;
         let op = decode_mm_op(params, off);
@@ -2643,7 +2679,15 @@ fn handle_mem_mapper_ctrl(
             processed += 1;
             continue;
         }
-        match exec_mm_op(node, g, mm, op, &mut dirty_root, &mut signaled_any) {
+        match exec_mm_op(
+            node,
+            g,
+            mm,
+            op,
+            &mut dirty_root,
+            &mut signaled_any,
+            &mut spin_budget_ns,
+        ) {
             Ok(true) => {
                 processed += 1;
             }

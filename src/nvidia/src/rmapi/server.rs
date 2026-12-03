@@ -122,6 +122,12 @@ pub trait Objects {
     fn depends_on(&self, _candidate: &ObjectRef, _object: &ObjectRef) -> bool {
         false
     }
+    /// Fast pre-check before scanning every client resource in `next_dependant`.
+    /// Returning `false` promises `depends_on(candidate, object)` is `false` for all
+    /// live candidates.
+    fn may_have_dependants(&self, _object: &ObjectRef) -> bool {
+        true
+    }
     /// An internal resource handle that `object`'s destructor frees via a nested
     /// `pRmApi->Free` (e.g., a channel's RM-allocated 0xa06c group, or a group's
     /// 0x90 KernelGraphicsContext when invalidated).
@@ -214,6 +220,9 @@ struct Resource {
     /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
     shared_all: bool,
     shared_pid: u32,
+    /// Number of live direct child resources (`parent == self.handle`), used to skip
+    /// scanning the resource slab in `update_pending` for leaf objects.
+    child_count: u32,
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -495,6 +504,17 @@ fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
         .map(|index| &METHODS[index])
 }
 
+/// The client's root object (`handle == client`), which has parent 0.
+const fn root_object(client: u32) -> ObjectRef {
+    ObjectRef {
+        client,
+        handle: client,
+        parent: 0,
+        class: ROOT_CLASS,
+        internal_class: CLIENT_CLASS_ID,
+    }
+}
+
 /// The object's class first, then its ancestors, as `resControlLookup` walks them.
 fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
     if let Some(method) = find_method(class, cmd) {
@@ -541,13 +561,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
         self.client_slot(client)?;
         if handle == client {
-            return Some(ObjectRef {
-                client,
-                handle,
-                parent: 0,
-                class: ROOT_CLASS,
-                internal_class: CLIENT_CLASS_ID,
-            });
+            return Some(root_object(client));
         }
         self.resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
@@ -644,8 +658,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            child_count: 0,
         };
         self.resources[slot] = Some(dup);
+        self.inc_parent_children(dst_client, dst_parent);
         Ok(dup.object())
     }
 
@@ -692,8 +708,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            child_count: 0,
         };
         self.resources[slot] = Some(res);
+        self.inc_parent_children(dst_client, dst_parent);
         Ok(res.object())
     }
 
@@ -785,9 +803,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            child_count: 0,
         };
         self.resources[slot] = Some(dup);
+        self.inc_parent_children(dst_client, dst_parent);
         Ok(dup.object())
+    }
+
+    fn inc_parent_children(&mut self, client: u32, parent: u32) {
+        if parent == 0 || parent == client {
+            return;
+        }
+        if let Some(slot) = self.resource_slot(client, parent) {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.child_count = res.child_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn dec_parent_children(&mut self, client: u32, parent: u32) {
+        if parent == 0 || parent == client {
+            return;
+        }
+        if let Some(slot) = self.resource_slot(client, parent) {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.child_count = res.child_count.saturating_sub(1);
+            }
+        }
     }
 
     fn client_slot(&self, handle: u32) -> Option<usize> {
@@ -800,10 +842,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             entry.is_some_and(|resource| resource.client == client && resource.handle == handle)
         })
     }
-    fn invalidated(&self, client: u32, handle: u32) -> bool {
-        self.resource_slot(client, handle)
-            .and_then(|slot| self.resources[slot])
-            .is_some_and(|resource| resource.invalidated)
+    /// The control target: [`Self::object`] plus the resource's `invalidated` flag, read
+    /// from one resource-slab scan (upstream `0282fe8`). Fails with `OBJECT_NOT_FOUND`,
+    /// then `RESOURCE_LOST`.
+    fn control_target(&self, client: u32, handle: u32) -> Result<ObjectRef, NvStatus> {
+        if self.client_slot(client).is_none() {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        let resource = self
+            .resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot]);
+        let object = if handle == client {
+            root_object(client)
+        } else {
+            match resource {
+                Some(resource) => resource.object(),
+                None => return Err(status::OBJECT_NOT_FOUND),
+            }
+        };
+        if resource.is_some_and(|resource| resource.invalidated) {
+            return Err(status::RESOURCE_LOST);
+        }
+        Ok(object)
     }
     fn object_exists(&self, client: u32, handle: u32) -> bool {
         handle == client || self.resource_slot(client, handle).is_some()
@@ -1003,6 +1063,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            child_count: 0,
         };
         let clients = &self.clients;
         let owner_of = |handle: u32| {
@@ -1076,21 +1137,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return constructed;
         }
         self.resources[slot] = Some(resource);
+        self.inc_parent_children(resource.client, resource.parent);
         for (handle, parent, class) in pending.iter().take(count) {
             let Some(descriptor) = resources::lookup(*class) else {
                 continue;
             };
-            let _ = self.resources.insert(Resource {
-                client: request.root,
-                handle: *handle,
-                parent: *parent,
-                class: *class,
-                internal_class: descriptor.internal_class,
-                high_priority: descriptor.free_priority != 0,
-                invalidated: false,
-                shared_all: false,
-                shared_pid: 0,
-            });
+            if self
+                .resources
+                .insert(Resource {
+                    client: request.root,
+                    handle: *handle,
+                    parent: *parent,
+                    class: *class,
+                    internal_class: descriptor.internal_class,
+                    high_priority: descriptor.free_priority != 0,
+                    invalidated: false,
+                    shared_all: false,
+                    shared_pid: 0,
+                    child_count: 0,
+                })
+                .is_some()
+            {
+                self.inc_parent_children(request.root, *parent);
+            }
         }
         status::OK
     }
@@ -1190,17 +1259,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.move_to_front(slot);
         }
         let object = current.object();
-        let mut after = None;
-        while let Some(child) = self.next_child(current.client, current.handle, after) {
-            let child_res = self.resources[child].expect("slot is live");
-            after = Some((child_res.internal_class, child_res.handle));
-            self.update_pending(child, true, objects, depth + 1);
+        if current.child_count > 0 {
+            let mut after = None;
+            while let Some(child) = self.next_child(current.client, current.handle, after) {
+                let child_res = self.resources[child].expect("slot is live");
+                after = Some((child_res.internal_class, child_res.handle));
+                self.update_pending(child, true, objects, depth + 1);
+            }
         }
-        let mut after = None;
-        while let Some(dep) = self.next_dependant(&object, after, objects) {
-            let dep_res = self.resources[dep].expect("slot is live");
-            after = Some((dep_res.internal_class, dep_res.handle));
-            self.update_pending(dep, true, objects, depth + 1);
+        if objects.may_have_dependants(&object) {
+            let mut after = None;
+            while let Some(dep) = self.next_dependant(&object, after, objects) {
+                let dep_res = self.resources[dep].expect("slot is live");
+                after = Some((dep_res.internal_class, dep_res.handle));
+                self.update_pending(dep, true, objects, depth + 1);
+            }
         }
     }
     /// Builds the pending-free list for `target` (a resource slot) or, with `None`, for
@@ -1328,6 +1401,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let nested = objects.nested_free(&object);
             if real_free {
                 self.resources[slot] = None;
+                self.dec_parent_children(resource.client, resource.parent);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -1340,6 +1414,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
                         if let Some(nested_res) = self.resources[nested_slot].take() {
+                            self.dec_parent_children(nested_res.client, nested_res.parent);
                             objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some() {
@@ -1456,12 +1531,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             return client::build_version(params, writes);
         }
-        let Some(object) = self.object(request.client, request.object) else {
-            return status::OBJECT_NOT_FOUND;
+        let object = match self.control_target(request.client, request.object) {
+            Ok(object) => object,
+            Err(status) => return status,
         };
-        if self.invalidated(request.client, request.object) {
-            return status::RESOURCE_LOST;
-        }
         let synth;
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
             method

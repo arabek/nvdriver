@@ -436,6 +436,138 @@ fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
     write + 1
 }
 
+/// Inserts `ext` into the sorted, maximally-merged `cache[..*len]`.
+/// Sets `*aliased = true` if `ext` overlaps any existing occupied extent.
+/// Sets `*valid = false` on allocation failure so the next query rebuilds cleanly.
+fn video_cache_insert_extent<A: RmAlloc>(
+    cache: &mut DynVec<Extent, A>,
+    len: &mut usize,
+    valid: &mut bool,
+    aliased: &mut bool,
+    ext: Extent,
+) {
+    if !*valid {
+        return;
+    }
+    let cur_len = *len;
+    let pos = cache.as_slice()[..cur_len]
+        .partition_point(|e| e.last.checked_add(1).is_some_and(|next| next < ext.base));
+    let mut new_base = ext.base;
+    let mut new_last = ext.last;
+    let mut end = pos;
+    {
+        let slice = cache.as_slice();
+        while end < cur_len && slice[end].base <= new_last.saturating_add(1) {
+            if slice[end].base <= ext.last && slice[end].last >= ext.base {
+                *aliased = true;
+            }
+            if slice[end].base < new_base {
+                new_base = slice[end].base;
+            }
+            if slice[end].last > new_last {
+                new_last = slice[end].last;
+            }
+            end += 1;
+        }
+    }
+    let merged = Extent {
+        base: new_base,
+        last: new_last,
+    };
+    if end == pos {
+        if cur_len == cache.len() && !cache.try_push(merged) {
+            *valid = false;
+            return;
+        }
+        let s = cache.as_mut_slice();
+        let mut i = cur_len;
+        while i > pos {
+            s[i] = core::hint::black_box(s[i - 1]);
+            i -= 1;
+        }
+        s[pos] = merged;
+        *len = cur_len + 1;
+    } else if end == pos + 1 {
+        cache.as_mut_slice()[pos] = merged;
+    } else {
+        let s = cache.as_mut_slice();
+        s[pos] = merged;
+        let shift = end - (pos + 1);
+        let new_len = cur_len - shift;
+        let mut i = pos + 1;
+        while i < new_len {
+            s[i] = core::hint::black_box(s[i + shift]);
+            i += 1;
+        }
+        *len = new_len;
+    }
+}
+
+/// Removes non-aliased `ext` from the sorted, maximally-merged `cache[..*len]`.
+/// Invalidates `*valid = false` if aliased, not contained, or allocation fails during split.
+fn video_cache_remove_extent<A: RmAlloc>(
+    cache: &mut DynVec<Extent, A>,
+    len: &mut usize,
+    valid: &mut bool,
+    aliased: bool,
+    ext: Extent,
+) {
+    if !*valid {
+        return;
+    }
+    if aliased {
+        *valid = false;
+        return;
+    }
+    let cur_len = *len;
+    let pos = cache.as_slice()[..cur_len].partition_point(|e| e.last < ext.base);
+    if pos >= cur_len {
+        *valid = false;
+        return;
+    }
+    let cur = cache.as_slice()[pos];
+    if cur.base > ext.base || cur.last < ext.last {
+        *valid = false;
+        return;
+    }
+    if cur.base == ext.base && cur.last == ext.last {
+        let s = cache.as_mut_slice();
+        let new_len = cur_len - 1;
+        let mut i = pos;
+        while i < new_len {
+            s[i] = core::hint::black_box(s[i + 1]);
+            i += 1;
+        }
+        *len = new_len;
+    } else if cur.base == ext.base {
+        cache.as_mut_slice()[pos].base = ext.last + 1;
+    } else if cur.last == ext.last {
+        cache.as_mut_slice()[pos].last = ext.base - 1;
+    } else {
+        let left = Extent {
+            base: cur.base,
+            last: ext.base - 1,
+        };
+        let right = Extent {
+            base: ext.last + 1,
+            last: cur.last,
+        };
+        if cur_len == cache.len() && !cache.try_push(right) {
+            *valid = false;
+            return;
+        }
+        let s = cache.as_mut_slice();
+        let mut i = cur_len;
+        while i > pos + 1 {
+            s[i] = core::hint::black_box(s[i - 1]);
+            i -= 1;
+        }
+        s[pos] = left;
+        s[pos + 1] = right;
+        *len = cur_len + 1;
+    }
+}
+
 /// Counts whole `page`-aligned bytes inside the inclusive interval `[low, high]` without overflow.
 fn whole_aligned_bytes(low: u64, high: u64, page: u64) -> u64 {
     if page == 0 {
@@ -1851,6 +1983,14 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
+    /// Cached sorted, disjoint, maximally-merged occupied video extents for `video_cache_gpu`.
+    /// When `video_cache_valid` is true, `video_cache[..video_cache_len]` matches the exact
+    /// output of `collect_video_extents + sort_extents_by_base + merge_sorted_extents`.
+    video_cache_gpu: u32,
+    video_cache_valid: bool,
+    video_cache_aliased: bool,
+    video_cache_len: usize,
+    video_cache: DynVec<Extent, A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1898,6 +2038,11 @@ impl<A: RmAlloc> Table<A> {
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
+            video_cache_gpu: 0,
+            video_cache_valid: false,
+            video_cache_aliased: false,
+            video_cache_len: 0,
+            video_cache: DynVec::new(),
         }
     }
 
@@ -2049,6 +2194,7 @@ impl<A: RmAlloc> Table<A> {
             return false;
         };
         self.export_pins[idx] = Some((gpu, backing));
+        self.video_cache_on_add(gpu, backing);
         true
     }
 
@@ -2059,12 +2205,128 @@ impl<A: RmAlloc> Table<A> {
             .iter_mut()
             .find(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
         {
-            *slot = None;
+            if let Some((pin_gpu, pin_backing)) = slot.take() {
+                self.video_cache_on_remove(pin_gpu, pin_backing);
+            }
         }
     }
+
+    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
+        if !self.video_cache_valid || self.video_cache_gpu != gpu {
+            return;
+        }
+        let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = backing
+        else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        if scatter_id == 0 {
+            video_cache_insert_extent(
+                &mut self.video_cache,
+                &mut self.video_cache_len,
+                &mut self.video_cache_valid,
+                &mut self.video_cache_aliased,
+                Extent {
+                    base: offset,
+                    last: offset.saturating_add(bytes - 1),
+                },
+            );
+            return;
+        }
+        let mut id = scatter_id;
+        let mut guard = self.scatter_segments.len();
+        while id != 0 && guard > 0 && self.video_cache_valid {
+            guard -= 1;
+            let Some(seg) = self
+                .scatter_segments
+                .as_slice()
+                .get((id - 1) as usize)
+                .and_then(|s| s.as_ref())
+            else {
+                self.video_cache_valid = false;
+                return;
+            };
+            let ext = seg.extent;
+            id = seg.next;
+            video_cache_insert_extent(
+                &mut self.video_cache,
+                &mut self.video_cache_len,
+                &mut self.video_cache_valid,
+                &mut self.video_cache_aliased,
+                ext,
+            );
+        }
+    }
+
+    fn video_cache_on_remove(&mut self, gpu: u32, backing: Backing) {
+        if !self.video_cache_valid || self.video_cache_gpu != gpu {
+            return;
+        }
+        let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = backing
+        else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        if self.video_cache_aliased {
+            self.video_cache_valid = false;
+            return;
+        }
+        if scatter_id == 0 {
+            video_cache_remove_extent(
+                &mut self.video_cache,
+                &mut self.video_cache_len,
+                &mut self.video_cache_valid,
+                false,
+                Extent {
+                    base: offset,
+                    last: offset.saturating_add(bytes - 1),
+                },
+            );
+            return;
+        }
+        let mut id = scatter_id;
+        let mut guard = self.scatter_segments.len();
+        while id != 0 && guard > 0 && self.video_cache_valid {
+            guard -= 1;
+            let Some(seg) = self
+                .scatter_segments
+                .as_slice()
+                .get((id - 1) as usize)
+                .and_then(|s| s.as_ref())
+            else {
+                self.video_cache_valid = false;
+                return;
+            };
+            let ext = seg.extent;
+            id = seg.next;
+            video_cache_remove_extent(
+                &mut self.video_cache,
+                &mut self.video_cache_len,
+                &mut self.video_cache_valid,
+                false,
+                ext,
+            );
+        }
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
-    fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
+    /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
+    fn collect_video_extents(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         self.scratch.clear();
         self.scatter_id_scratch.clear();
         for object in self.objects.iter().flatten() {
@@ -2087,30 +2349,67 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_u32(self.scatter_id_scratch.as_mut_slice());
         let mut prev_id = 0u32;
+        let mut shared_scatter = false;
         for &id in self.scatter_id_scratch.as_slice() {
             if id != prev_id {
                 prev_id = id;
                 push_scatter_chain_extents(&self.scatter_segments, id, &mut self.scratch)?;
+            } else {
+                shared_scatter = true;
             }
         }
+        Ok(shared_scatter)
+    }
+
+    /// Ensures `self.video_cache[..self.video_cache_len]` holds the exact sorted, disjoint,
+    /// maximally-merged occupied video extents for `gpu`.
+    fn ensure_video_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        if self.video_cache_valid && self.video_cache_gpu == gpu {
+            return Ok(());
+        }
+        let mut aliased = self.collect_video_extents(gpu)?;
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let mut max_last = 0u64;
+        for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
+            if i > 0 && ext.base <= max_last {
+                aliased = true;
+            }
+            if i == 0 || ext.last > max_last {
+                max_last = ext.last;
+            }
+        }
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        while self.video_cache.len() < merged_len {
+            if !self.video_cache.try_push(Extent { base: 0, last: 0 }) {
+                self.video_cache_valid = false;
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        let src = self.scratch.as_slice();
+        let dst = self.video_cache.as_mut_slice();
+        for i in 0..merged_len {
+            dst[i] = core::hint::black_box(src[i]);
+        }
+        self.video_cache_len = merged_len;
+        self.video_cache_gpu = gpu;
+        self.video_cache_valid = true;
+        self.video_cache_aliased = aliased;
         Ok(())
     }
-    /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) in
-    /// O(N log N) using `self.scratch`.
+    /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
+    /// the cached sorted merged occupied extents for `gpu`.
     pub fn video_alloc(
         &mut self,
         gpu: u32,
         block: &mut [u8],
         region: &VideoRegion,
     ) -> Result<Video, NvStatus> {
-        self.collect_video_extents(gpu)?;
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        let used_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        self.ensure_video_cache(gpu)?;
         let mut params = Params::read(block);
         let result = video_request(
             &mut params,
             region,
-            Some(&self.scratch.as_slice()[..used_len]),
+            Some(&self.video_cache.as_slice()[..self.video_cache_len]),
             None,
             Some(&mut self.scatter_segments),
         );
@@ -2304,6 +2603,7 @@ impl<A: RmAlloc> Table<A> {
         self.objects
             .insert(object)
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.video_cache_on_add(object.gpu, object.backing);
         Ok(())
     }
     pub fn has_room(&self) -> bool {
@@ -2315,12 +2615,15 @@ impl<A: RmAlloc> Table<A> {
                 *slot = None;
             }
         }
-        self.objects
+        let removed = self
+            .objects
             .iter_mut()
             .find(|slot| {
                 slot.is_some_and(|object| object.client == client && object.handle == handle)
             })
-            .and_then(Option::take)
+            .and_then(Option::take)?;
+        self.video_cache_on_remove(removed.gpu, removed.backing);
+        Some(removed)
     }
     /// Returns `true` if any remaining live memory handle or FD export slot still references
     /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
@@ -2353,8 +2656,8 @@ impl<A: RmAlloc> Table<A> {
     /// frames a channel kept for its USERD after their object was freed).
     pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
         let mut released_scatter = 0u32;
-        for slot in self.objects.iter_mut() {
-            if let Some(object) = *slot {
+        for i in 0..self.objects.len() {
+            if let Some(object) = self.objects[i] {
                 if object.gpu == gpu && object.handle == 0 {
                     if let Backing::Video {
                         offset: base,
@@ -2363,7 +2666,8 @@ impl<A: RmAlloc> Table<A> {
                     } = object.backing
                     {
                         if base == offset {
-                            *slot = None;
+                            self.objects[i] = None;
+                            self.video_cache_on_remove(object.gpu, object.backing);
                             if scatter_id != 0 {
                                 released_scatter = scatter_id;
                             }
@@ -2376,48 +2680,29 @@ impl<A: RmAlloc> Table<A> {
             self.free_scatter_id(released_scatter);
         }
     }
-    /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
-    /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
-    /// IPC-aliased handles are counted once).
+    /// Total distinct bytes of video memory currently allocated on `gpu` using the cached
+    /// sorted merged occupied extents (duped or IPC-aliased handles are counted once).
     pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
-        self.collect_video_extents(gpu)?;
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        self.ensure_video_cache(gpu)?;
         let mut total = 0u64;
-        let mut current: Option<Extent> = None;
-        for &ext in self.scratch.as_slice() {
-            match &mut current {
-                Some(cur) if ext.base <= cur.last => {
-                    if ext.last > cur.last {
-                        cur.last = ext.last;
-                    }
-                }
-                Some(cur) => {
-                    total =
-                        total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
-                    *cur = ext;
-                }
-                None => current = Some(ext),
-            }
-        }
-        if let Some(cur) = current {
-            total = total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
+        for &ext in &self.video_cache.as_slice()[..self.video_cache_len] {
+            total = total.saturating_add(ext.last.saturating_sub(ext.base).saturating_add(1));
         }
         Ok(total)
     }
-    /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
-    /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
-    /// so duped or IPC-aliased handles (and scatter segments / export pins) are counted once.
+    /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` using the
+    /// cached sorted merged occupied extents (duped or IPC-aliased handles, scatter segments,
+    /// and export pins are counted once).
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
         if region.base > region.last {
             return Ok((0, 0));
         }
-        self.collect_video_extents(gpu)?;
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        self.ensure_video_cache(gpu)?;
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;
         let mut exhausted = false;
-        for &ext in self.scratch.as_slice() {
+        for &ext in &self.video_cache.as_slice()[..self.video_cache_len] {
             if ext.last < cursor {
                 continue;
             }
@@ -3698,5 +3983,96 @@ mod tests {
             .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
             .unwrap();
         assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
+    }
+
+    #[test]
+    fn video_cache_matches_exact_rebuild_across_mutations() {
+        let mut table: Table = Table::new();
+        let make_vid = |client: u32, handle: u32, gpu: u32, offset: u64, bytes: u64| Object {
+            client,
+            handle,
+            gpu,
+            size: bytes,
+            duped: false,
+            p2p: 0,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: PAGE_64K,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+        };
+        let check = |table: &mut Table, gpu: u32| {
+            table.ensure_video_cache(gpu).unwrap();
+            let cached = table.video_cache.as_slice()[..table.video_cache_len].to_vec();
+            let _ = table.collect_video_extents(gpu).unwrap();
+            sort_extents_by_base(table.scratch.as_mut_slice());
+            let merged_len = merge_sorted_extents(table.scratch.as_mut_slice());
+            let expected = table.scratch.as_slice()[..merged_len].to_vec();
+            assert_eq!(cached, expected);
+            let region = Extent {
+                base: 0,
+                last: 0x0fff_ffff,
+            };
+            let stats = table.video_heap_stats(gpu, region).unwrap();
+            let used: u64 = expected.iter().map(|e| e.last - e.base + 1).sum();
+            assert_eq!(stats.0, used);
+            assert_eq!(table.video_allocated_bytes(gpu).unwrap(), used);
+        };
+
+        // Prime cache on gpu 0, then insert adjacent & gapped ranges.
+        check(&mut table, 0);
+        table.insert(make_vid(1, 1, 0, 0x10_0000, 0x1_0000)).unwrap();
+        table.insert(make_vid(1, 2, 0, 0x11_0000, 0x1_0000)).unwrap();
+        table.insert(make_vid(1, 3, 0, 0x12_0000, 0x1_0000)).unwrap();
+        // Should coalesce into 1 merged extent.
+        assert_eq!(table.video_cache_len, 1);
+        check(&mut table, 0);
+
+        // Middle removal splits into 2 extents.
+        table.remove(1, 2).unwrap();
+        assert_eq!(table.video_cache_len, 2);
+        check(&mut table, 0);
+
+        // Re-inserting bridges both back into 1 extent.
+        table.insert(make_vid(1, 2, 0, 0x11_0000, 0x1_0000)).unwrap();
+        assert_eq!(table.video_cache_len, 1);
+        check(&mut table, 0);
+
+        // Head shrink, tail shrink, and full delete.
+        table.remove(1, 1).unwrap();
+        check(&mut table, 0);
+        table.remove(1, 3).unwrap();
+        check(&mut table, 0);
+        table.remove(1, 2).unwrap();
+        assert_eq!(table.video_cache_len, 0);
+        check(&mut table, 0);
+
+        // Duped / aliased handles + export pin + unpin + remove.
+        let b = Backing::Video {
+            offset: 0x20_0000,
+            bytes: 0x2_0000,
+            page: PAGE_64K,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        table.insert(make_vid(1, 10, 0, 0x20_0000, 0x2_0000)).unwrap();
+        table.insert(make_vid(2, 11, 0, 0x20_0000, 0x2_0000)).unwrap();
+        assert!(table.video_cache_aliased);
+        assert!(table.pin_export(0, b));
+        check(&mut table, 0);
+        table.remove(1, 10).unwrap();
+        check(&mut table, 0);
+        table.unpin_export(0, b);
+        check(&mut table, 0);
+        assert!(!table.video_cache_aliased);
+        table.remove(2, 11).unwrap();
+        check(&mut table, 0);
+
+        // Multi-GPU switching rebuilds cleanly.
+        table.insert(make_vid(1, 20, 1, 0x30_0000, 0x4_0000)).unwrap();
+        check(&mut table, 1);
+        check(&mut table, 0);
     }
 }

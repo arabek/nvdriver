@@ -449,6 +449,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         root: 0,
     };
     if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
+        g.mem.invalidate_pd0_cache_root(root);
         free_tree(g, root, 0);
     }
 }
