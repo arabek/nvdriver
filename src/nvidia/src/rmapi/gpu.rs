@@ -4900,6 +4900,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 Some(Backing::Virtual { .. }) => return status::INVALID_ARGUMENT,
                 None => return status::INVALID_STATE,
             },
+            Kind::Channel => {
+                let Some((gpu, _, aperture)) = self.classes.channels.channel_userd(client, handle)
+                else {
+                    return status::INVALID_STATE;
+                };
+                if aperture != Aperture::Video
+                    || !self.gpus.facts(gpu).is_some_and(|facts| facts.arch()[0] == 0x130)
+                {
+                    return status::NOT_SUPPORTED;
+                }
+                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
+                memory::ADDR_SPACE_FBMEM
+            }
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
             _ => return status::NOT_SUPPORTED,
