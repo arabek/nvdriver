@@ -935,6 +935,56 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO (4 B: hEvent @ +0): 100% host-side in 580.196.07
+        // (`subdeviceCtrlCmdEventSetTriggerFifo_IMPL` `0x2c2320` -> `engineNonStallIntrNotifyEvent`
+        // for `MC_ENGINE_IDX_FIFO` / `NV2080_NOTIFIERS_FIFO_EVENT_MTHD = 35`), avoiding ~110 GSP-RM
+        // RPCs/sec during Vulkan gameplay.
+        0x2080_0308 if m.class == 0x2080 && params.len() >= 4 => {
+            let h_event = rd(params, 0);
+            let events = &node.classes.events;
+            for e in events.events.iter().flatten() {
+                if !e.nonstall || e.gpu_id != m.gpu {
+                    continue;
+                }
+                if (e.notify_index & 0xffff) != 35 {
+                    continue;
+                }
+                if h_event != 0 && (e.client != client || e.handle != h_event) {
+                    continue;
+                }
+                if e.callback_fn != 0 {
+                    let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                        class: e.class,
+                        h_event: e.handle,
+                        data: 0,
+                        status: 0,
+                        callback_fn: e.callback_fn,
+                        callback_arg: e.callback_arg,
+                        ev_data: [0, 0],
+                        ev_data_words: 0,
+                    });
+                } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                    unsafe { nv_rs_rmapi_file_post(os.file) };
+                }
+            }
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when every requested index is a host-
+        // managed VRAM heap metric (`0x09` HEAP_SIZE, `0x12` LARGEST_FREE_REGION, `0x16` HEAP_FREE),
+        // answer directly on the host without a GSP-RM RPC.
+        0x2080_1303 if m.class == 0x2080 && params.len() >= 4 => {
+            let count = rd(params, 0) as usize;
+            if count > 0
+                && count <= 128
+                && params.len() >= 4 + count * 8
+                && (0..count).all(|i| matches!(rd(params, 4 + i * 8), 0x09 | 0x12 | 0x16))
+            {
+                let st = patch_fb_info_v2_heap(g, node, m.gpu, params).err().unwrap_or(0);
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // NV2080_CTRL_CMD_TIMER_GET_TIME (16 B: u64 time_nsec @ +0): host-side BAR0 PTIMER read
         // (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime_IMPL`), avoiding GSP-RM RPCs.
         0x2080_0401 if params.len() >= 8 => {
@@ -1201,12 +1251,19 @@ fn fb_get_info_v1_gsp(
     }
     let v2 = scratch(1028);
     wr(v2, 0, n as u32);
+    let mut host_only = true;
     for i in 0..n {
-        wr(v2, 4 + i * 8, rd(nested, i * 8));
+        let idx = rd(nested, i * 8);
+        wr(v2, 4 + i * 8, idx);
+        if !matches!(idx, 0x09 | 0x12 | 0x16) {
+            host_only = false;
+        }
     }
-    let r = g.rm_control(client, object, 0x2080_1303, v2);
-    if r != Ok(0) {
-        return None;
+    if !host_only {
+        let r = g.rm_control(client, object, 0x2080_1303, v2);
+        if r != Ok(0) {
+            return None;
+        }
     }
     if let Err(st) = patch_fb_info_v2_heap(g, node, gpu_id, v2) {
         wr(top, 28, st);
