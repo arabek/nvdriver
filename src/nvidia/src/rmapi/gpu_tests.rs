@@ -1470,6 +1470,83 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 }
 
 #[test]
+fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
+    const BAD: u32 = 0xbadf_5040;
+    const GP100: u32 = 0x1300_00a1;
+    const P100_PCIE: u32 = 0x15f8_10de;
+
+    let attach = |boot, pci, pce: [u32; 6], grce, link| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot, pci, 0x10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        values[2..8].copy_from_slice(&pce);
+        values[2 + kernel_ce::PCE_COUNT] = grce;
+        values[23] = link;
+        node.gpu_attach_registers(0, &values).unwrap();
+        node
+    };
+    let mut node = attach(GP100, P100_PCIE, [BAD; 6], BAD, BAD);
+    let fallback = CeMapping::from_present_mask(0x07, 0);
+    assert_eq!(node.gpus.facts(0xb300).unwrap().ce, CeState::Loaded(fallback));
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let mut control = |cmd: u32, len: usize| {
+        let mut request = [0u8; 0x20];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0; len];
+        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+        assert_eq!((rc, word(&reply, 28)), (0, 0));
+        params
+    };
+    let caps = control(CMD_CE_ALL_CAPS, 136);
+    assert_eq!(&caps[..8], &[0x64, 0x03, 0x68, 0x03, 0x61, 0x03, 0, 0]);
+    assert_eq!(word(&caps, 0x80), 0x07);
+    let engines = control(CMD_ENGINES, kernel_ce::ENGINES_BYTES);
+    let copy_engines: Vec<_> = (0..word(&engines, 0) as usize)
+        .map(|index| word(&engines, 4 + 4 * index))
+        .filter(|engine| (9..=17).contains(engine))
+        .collect();
+    assert_eq!(copy_engines, [9, 10, 11]);
+
+    let default = CeMapping::default_for_arch([0x130, 0, 0xa1]).unwrap();
+    let cases = [
+        (GP100, P100_PCIE, [3, BAD, BAD, BAD, BAD, BAD], BAD, BAD,
+         CeMapping::from_present_mask(0x08, 0)),
+        (GP100, P100_PCIE, [0xf; 6], BAD, BAD, default),
+        (GP100, P100_PCIE, [BAD; 6], 1 << 30, BAD,
+         CeMapping::from_present_mask(0x01, 0x01)),
+        (GP100, P100_PCIE, [BAD; 6], BAD, 3, default),
+        (GP100, 0x15f9_10de, [BAD; 6], BAD, BAD, default),
+        (0x1340_00a1, 0x1b87_10de, [BAD; 6], BAD, BAD, default),
+    ];
+    for (boot, pci, pce, grce, link, expected) in cases {
+        let node = attach(boot, pci, pce, grce, link);
+        let facts = node.gpus.facts(0xb300).unwrap();
+        assert_eq!(facts.ce, CeState::Loaded(expected), "PCI {pci:#x}, PCE {pce:x?}");
+        assert_eq!(facts.active_nvlink_mask, u32::from(link == 3));
+    }
+}
+
+#[test]
 fn ce_all_caps_tracks_nvlink_active_mask() {
     let mut params = [0xa5u8; 136];
     assert_eq!(ce_all_caps(0, &mut params), status::OK);
