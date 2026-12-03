@@ -64,24 +64,12 @@ struct PtPage {
     phys: u64,
     cpu: *mut c_void,
     /// For a directory (levels 0-3): the index in `pages` of the table under each of its
-    /// [`child_slots`] slots, 0 for none (index 0 is the root, never a child). Stock's
-    /// `uvm_page_directory_t::entries[]` (uvm_mmu.h:150-152), allocated zeroed with the
-    /// directory as `allocate_directory` does (uvm_mmu.c:532-553). Null for a page table
-    /// (level 4): stock keeps no `entries[]` at the PTE depth either.
+    /// [`mmu_v2::dir_child_slots`] slots, 0 for none (index 0 is the root, never a child).
+    /// Stock's `uvm_page_directory_t::entries[]` (580.178.04 uvm_mmu.h:166-169), allocated
+    /// zeroed with the directory as `allocate_directory` does (uvm_mmu.c:513-535). Null for a
+    /// page table (level 4): stock keeps no `entries[]` at the PTE depth either (:528-529).
     children: *mut u32,
     level: u8,
-}
-
-/// Slots of a directory at `level` of the tree, as `mmu_v2::va_indices_4k` splits a VA:
-/// PDE3 (the root) 4, PDE2 and PDE1 512, PDE0 256 (16-byte dual entries); a page table has
-/// no children.
-const fn child_slots(level: u8) -> usize {
-    match level {
-        0 => 4,
-        1 | 2 => 512,
-        3 => 256,
-        _ => 0,
-    }
 }
 
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
@@ -126,11 +114,12 @@ impl SysmemPageTree {
         if self.pages.len() >= u32::MAX as usize {
             return None;
         }
-        let slots = child_slots(level);
+        let slots = mmu_v2::dir_child_slots(level);
         let children = if slots == 0 {
             ptr::null_mut()
         } else {
-            let children = unsafe { nv_rs_uvm_kvzalloc(slots * mem::size_of::<u32>()) }.cast::<u32>();
+            let children =
+                unsafe { nv_rs_uvm_kvzalloc(slots * mem::size_of::<u32>()) }.cast::<u32>();
             if children.is_null() {
                 return None;
             }
@@ -196,34 +185,52 @@ impl SysmemPageTree {
         self.globals_mapped = false;
     }
 
-    /// The child array of directory `parent` when `slot` is one of its slots.
-    fn child_slot(&self, parent: usize, slot: u16) -> Option<*mut u32> {
-        let dir = self.pages.as_slice().get(parent)?;
-        let slot = usize::from(slot);
-        if dir.children.is_null() || slot >= child_slots(dir.level) {
-            return None;
+    /// The child-index array of directory `dir`; empty for a page table or an index past the
+    /// tree.
+    fn children(&self, dir: usize) -> &[u32] {
+        match self.pages.as_slice().get(dir) {
+            // `alloc_page` gave a directory `dir_child_slots(level)` zeroed entries, kept until
+            // `destroy`
+            Some(page) if !page.children.is_null() => unsafe {
+                slice::from_raw_parts(page.children, mmu_v2::dir_child_slots(page.level))
+            },
+            _ => &[],
         }
-        // `children` holds `child_slots(dir.level)` entries
-        Some(unsafe { dir.children.add(slot) })
+    }
+
+    /// [`Self::children`], writable.
+    fn children_mut(&mut self, dir: usize) -> &mut [u32] {
+        match self.pages.as_slice().get(dir) {
+            // as in `children`; `&mut self` keeps any other view of the array out
+            Some(page) if !page.children.is_null() => unsafe {
+                slice::from_raw_parts_mut(page.children, mmu_v2::dir_child_slots(page.level))
+            },
+            _ => &mut [],
+        }
     }
 
     /// The table under `slot` of directory `parent`: one read of its child array, as stock's
-    /// walk reads `dir->entries[index]` (try_get_ptes, uvm_mmu.c:1396-1470).
+    /// walk reads `dir->entries[index]` (580.178.04 try_get_ptes, uvm_mmu.c:1444).
     fn find_child(&self, parent: usize, slot: u16) -> Option<usize> {
-        let entry = self.child_slot(parent, slot)?;
-        let child = unsafe { ptr::read(entry) } as usize;
-        (child != 0 && child < self.pages.len()).then_some(child)
+        mmu_v2::dir_child(self.children(parent), slot, self.pages.len())
     }
 
     fn find_or_alloc_child(&mut self, parent: usize, slot: u16, level: u8) -> Option<usize> {
         if let Some(i) = self.find_child(parent, slot) {
             return Some(i);
         }
-        let entry = self.child_slot(parent, slot)?;
+        // no table for a slot the directory does not have
+        if usize::from(slot) >= self.children(parent).len() {
+            return None;
+        }
         let child = self.alloc_page(level)?;
-        // `alloc_page` keeps every index below u32::MAX; the array is the parent's own allocation, which the push
-        // of the child into `pages` did not move
-        unsafe { ptr::write(entry, child as u32) };
+        // the array is the parent's own allocation, which the push of the child into `pages`
+        // did not move; `alloc_page` keeps every index below u32::MAX and the root is 0, so
+        // this records it (uvm_mmu.c:1465). Were it refused, the table would stay unlinked in
+        // `pages` until `destroy`.
+        if !mmu_v2::set_dir_child(self.children_mut(parent), slot, child) {
+            return None;
+        }
         let slice = self.pages.as_slice();
         let child_phys = slice[child].phys;
         let parent_cpu = slice[parent].cpu;
