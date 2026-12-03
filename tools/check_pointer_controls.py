@@ -7,16 +7,23 @@ The release comes from the tree's version.mk (`NVIDIA_VERSION`) and picks the li
 must be exactly the controls the tree's RM exports (the NVOC method tables of
 src/nvidia/generated/g_*_nvoc.c: methodId and `sizeof(<params>)`) whose parameter struct holds an
 `NvP64`, directly or through a nested struct, union or typedef (the SDK headers under src/common,
-src/nvidia/inc and src/nvidia/interface). Every control the tree's FINN serializer handles
-(`finnUnserializedInterfaceSize_*`, src/nvidia/interface/rmapi/src/g_finn_rm_api.c) and every
-command of the deprecated converter table (`rmDeprecatedControlTable`,
-src/nvidia/interface/deprecated/rmapi_deprecated_control.c) must be on that list or on
-`POINTER_CONTROLS`. Stock CPU-RM never sends any of them to GSP-RM as a flat block, so
-gsp_bringup's forwarder must not either.
+src/nvidia/inc and src/nvidia/interface), less the ones stock CPU-RM forwards to GSP-RM flat.
+Those are the exported controls whose every method entry carries
+`RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` (its value read from src/nvidia/inc/kernel/rmapi/control.h) and
+that FINN does not serialize: `serverSerializeCtrlDown` (src/nvidia/src/kernel/rmapi/
+rmapi_finn.c) returns with the block unchanged and `rmresControl_Prologue_IMPL`
+(src/nvidia/src/kernel/rmapi/resource.c) sends it to GSP-RM with `NV_RM_RPC_CONTROL`, so
+gsp_bringup's forwarder lets them through as well and they must be on no list. Every control
+the tree's FINN serializer handles (`finnUnserializedInterfaceSize_*`,
+src/nvidia/interface/rmapi/src/g_finn_rm_api.c) and every command of the deprecated converter
+table (`rmDeprecatedControlTable`, src/nvidia/interface/deprecated/rmapi_deprecated_control.c)
+must be on the release's list or on `POINTER_CONTROLS`. Stock CPU-RM never sends any of them to
+GSP-RM as a flat block, so gsp_bringup's forwarder must not either.
 
 A third, independent list cross-checks the result: every command `embeddedParamCopyIn`
 (src/nvidia/src/kernel/rmapi/embedded_param_copy.c) copies an embedded buffer in for must be on
-one of the two lists, unless the tree's RM does not export it or its headers do not define it.
+one of the two lists, unless stock forwards it flat (above), the tree's RM does not export it or
+its headers do not define it.
 
 Only `NvP64` members count as user pointers; plain `T *` members are not looked at.
 
@@ -94,6 +101,27 @@ def scan_headers(tree):
     return bodies, aliases
 
 
+def route_to_physical_flag(tree):
+    """`RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` of the tree's control.h."""
+    text = (tree / "src/nvidia/inc/kernel/rmapi/control.h").read_text(errors="replace")
+    m = re.search(r"^\s*#\s*define\s+RMCTRL_FLAGS_ROUTE_TO_PHYSICAL\s+\(?(0x[0-9a-fA-F]+)", text,
+                  flags=re.M)
+    if not m:
+        sys.exit("no RMCTRL_FLAGS_ROUTE_TO_PHYSICAL in src/nvidia/inc/kernel/rmapi/control.h")
+    return int(m.group(1), 16)
+
+
+def forwarded_flat(exported, flags, finn_commands, route):
+    """The exported NvP64 controls stock CPU-RM sends to GSP-RM as a flat block. Every method entry
+    of the command carries `route` (RMCTRL_FLAGS_ROUTE_TO_PHYSICAL), so
+    `rmresControlSerialization_Prologue_IMPL` calls `serverSerializeCtrlDown` and
+    `rmresControl_Prologue_IMPL` sends `NV_RM_RPC_CONTROL`; FINN does not serialize it, so
+    `serverSerializeCtrlDown` leaves the block as it is. A command with an entry CPU-RM handles
+    itself (no ROUTE_TO_PHYSICAL) stays on the list."""
+    return {method for method in exported
+            if method not in finn_commands and all(f & route for f in flags[method])}
+
+
 def nvp64_exports(tree):
     bodies, aliases = scan_headers(tree)
     memo = {}
@@ -121,18 +149,26 @@ def nvp64_exports(tree):
             memo[name] = found
         return found
 
-    exported, every, unresolved = {}, set(), set()
+    exported, every, flags, unresolved = {}, set(), {}, set()
     for path in sorted((tree / "src/nvidia/generated").glob("g_*_nvoc.c")):
         text = path.read_text(errors="replace")
-        for m in re.finditer(r"/\*methodId=\*/\s*(0x[0-9a-fA-F]+)u,", text):
-            every.add(int(m.group(1), 16))
+        methods = re.findall(r"/\*methodId=\*/\s*(0x[0-9a-fA-F]+)u,", text)
+        every.update(int(method, 16) for method in methods)
+        # each method entry: /*flags=*/ 0x..u, /*accessRight=*/ 0x..u, /*methodId=*/ 0x..u,
+        entries = re.findall(r"/\*flags=\*/\s*(0x[0-9a-fA-F]+)u,"
+                             r"\s*/\*accessRight=\*/\s*0x[0-9a-fA-F]+u,"
+                             r"\s*/\*methodId=\*/\s*(0x[0-9a-fA-F]+)u,", text)
+        if len(entries) != len(methods):
+            sys.exit(f"{path}: {len(methods)} methodIds, {len(entries)} of them with their flags")
+        for flag, method in entries:
+            flags.setdefault(int(method, 16), []).append(int(flag, 16))
         for m in re.finditer(r"/\*methodId=\*/\s*(0x[0-9a-fA-F]+)u,\s*/\*paramSize=\*/\s*sizeof\((\w+)\)", text):
             method, params = int(m.group(1), 16), m.group(2)
             if resolve(params) not in bodies:
                 unresolved.add(params)
             elif holds_p64(params):
                 exported[method] = params
-    return exported, every, unresolved
+    return exported, every, flags, unresolved
 
 
 def finn_serialized(tree):
@@ -235,7 +271,10 @@ def check(tree):
         print(f"{tree}: NVIDIA_VERSION {version or 'not found'} in version.mk; "
               f"this check knows {', '.join(sorted(NVP64_LISTS))}")
         return False
-    exported, every, unresolved = nvp64_exports(tree)
+    exported, every, flags, unresolved = nvp64_exports(tree)
+    finn = finn_serialized(tree)
+    flat = forwarded_flat(exported, flags, set(finn.values()), route_to_physical_flag(tree))
+    expected = {method: params for method, params in exported.items() if method not in flat}
     listed = rust_list(list_name)
     others = rust_list("POINTER_CONTROLS")
     failed = False
@@ -245,13 +284,16 @@ def check(tree):
     if listed != sorted(set(listed)):
         failed = True
         print(f"{list_name} is not sorted and unique (holds_user_pointer binary-searches it)")
-    for method in sorted(set(exported) - set(listed)):
+    for method in sorted(set(expected) - set(listed)):
         failed = True
-        print(f"MISSING from {list_name}: {method:#010x} {exported[method]}")
+        print(f"MISSING from {list_name}: {method:#010x} {expected[method]}")
+    for method in sorted(set(listed) & flat):
+        failed = True
+        print(f"stock forwards {method:#010x} {exported[method]} flat (ROUTE_TO_PHYSICAL, not "
+              f"FINN-serialized); it must not be on {list_name}")
     for method in sorted(set(listed) - set(exported)):
         failed = True
         print(f"NOT an exported NvP64 control: {method:#010x}")
-    finn = finn_serialized(tree)
     resolve = control_command_ids(tree)
     deprecated = deprecated_commands(tree, resolve)
     embedded = embedded_copy_commands(tree, resolve)
@@ -261,11 +303,14 @@ def check(tree):
     for method in sorted(set(others) & set(listed)):
         failed = True
         print(f"{method:#010x} is on both lists")
+    for method in sorted(set(others) & flat):
+        failed = True
+        print(f"stock forwards POINTER_CONTROLS {method:#010x} flat; it must not be on a list")
     for params, method in sorted(finn.items()):
         if method is None:
             failed = True
             print(f"FINN message without a command id: {params}")
-        elif method not in exported and method not in others:
+        elif method not in expected and method not in others:
             failed = True
             print(f"FINN-serialized {method:#010x} {params} is on neither list")
     if not deprecated:
@@ -275,11 +320,12 @@ def check(tree):
         if method is None:
             failed = True
             print(f"deprecated {name}: no command id in the control headers")
-        elif method not in exported and method not in others:
+        elif method not in expected and method not in others:
             failed = True
             print(f"deprecated {method:#010x} {name} is on neither list")
-    # embeddedParamCopyIn: on a list, or a command the tree's RM does not export or define
-    not_exported, undefined = [], []
+    # embeddedParamCopyIn: on a list, or a command stock forwards flat, or one the tree's RM does
+    # not export or define
+    flat_copied, not_exported, undefined = [], [], []
     if not embedded:
         failed = True
         print("embeddedParamCopyIn: no case labels parsed")
@@ -288,13 +334,18 @@ def check(tree):
             undefined.append(name)
         elif method in listed or method in others:
             continue
+        elif method in flat:
+            flat_copied.append(f"{method:#010x}")
         elif method not in every:
             not_exported.append(f"{method:#010x}")
         else:
             failed = True
             print(f"embeddedParamCopyIn {method:#010x} {name} is exported and on neither list")
     print(f"{tree} ({version}): {len(exported)} exported NvP64 controls, "
+          f"{len(flat)} of them forwarded flat by stock "
+          f"({' '.join(f'{method:#010x}' for method in sorted(flat)) or '-'}), "
           f"{len(deprecated)} deprecated; embeddedParamCopyIn {len(embedded)} cases, "
+          f"{len(flat_copied)} forwarded flat ({' '.join(flat_copied) or '-'}), "
           f"{len(not_exported)} not exported ({' '.join(not_exported) or '-'}), "
           f"{len(undefined)} not defined ({' '.join(undefined) or '-'}); "
           f"{list_name} {len(listed)}, POINTER_CONTROLS {len(others)}: "

@@ -85,6 +85,42 @@ fn no_pointer_control_is_forwarded_flat() {
     }
 }
 
+/// The three exported controls flagged ROUTE_TO_PHYSICAL that FINN does not serialize, the same
+/// in 620.73.04 and 580.178.04: DEFERRED_API, DEFERRED_API_INTERNAL and MIGRATE_ENGINE_CTX_DATA.
+const STOCK_FLAT: [u32; 3] = [0x5080_0101, 0x5080_0104, 0xb06f_010d];
+
+/// Stock forwards these three to GSP-RM as they are: `serverSerializeCtrlDown` returns with the
+/// block unchanged (rmapi_finn.c:85-87 in 620, :86-88 in 580) and `rmresControl_Prologue_IMPL`
+/// sends `NV_RM_RPC_CONTROL` (resource.c:289). So they hold an `NvP64` but are on no list, and
+/// `forward_escape` forwards them flat on either ABI. The original 580.178.04 method table
+/// (`control_table::METHODS`) flags each of them ROUTE_TO_PHYSICAL (0x40) as well.
+#[test]
+fn route_to_physical_controls_stock_forwards_flat_still_go() {
+    const ROUTE_TO_PHYSICAL: u32 = 0x40;
+    for cmd in STOCK_FLAT {
+        let mut entries = METHODS.iter().filter(|m| m.id == cmd).peekable();
+        assert!(entries.peek().is_some(), "{cmd:#x} not exported");
+        for m in entries {
+            assert_ne!(
+                m.flags & ROUTE_TO_PHYSICAL,
+                0,
+                "{cmd:#x} flags {:#x}",
+                m.flags
+            );
+        }
+        assert!(!POINTER_CONTROLS.contains(&cmd), "{cmd:#x}");
+        for abi in ABIS {
+            assert!(nvp64(abi).binary_search(&cmd).is_err(), "{abi:?} {cmd:#x}");
+            assert!(!holds_user_pointer(abi, cmd), "{abi:?} {cmd:#x}");
+            assert!(forwards_flat(abi, cmd), "{abi:?} {cmd:#x}");
+            assert!(
+                escape_forwards_flat(abi, escape::RM_CONTROL, &control_top(cmd)),
+                "{abi:?} {cmd:#x}"
+            );
+        }
+    }
+}
+
 /// `NVOS54_PARAMETERS` of an `NV_ESC_RM_CONTROL`: hClient, hObject, cmd at +8, flags, params,
 /// paramsSize, status.
 fn control_top(cmd: u32) -> [u8; 0x20] {

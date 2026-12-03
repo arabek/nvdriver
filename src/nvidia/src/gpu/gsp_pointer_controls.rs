@@ -13,25 +13,34 @@
 //! rmapi_deprecated_control.c:78-88 in both, called from src/nvidia/src/kernel/rmapi/
 //! entry_points.c:498 in 620, :500 in 580).
 //!
-//! The exceptions are three exported ROUTE_TO_PHYSICAL controls that FINN does not serialize:
-//! NV5080_CTRL_CMD_DEFERRED_API (0x5080_0101), NV5080_CTRL_CMD_DEFERRED_API_INTERNAL
-//! (0x5080_0104) and NVB06F_CTRL_CMD_MIGRATE_ENGINE_CTX_DATA (0xb06f_010d). For those,
-//! `serverSerializeCtrlDown` returns with the block unchanged (src/nvidia/src/kernel/rmapi/
-//! rmapi_finn.c:85-87 in 620, :86-88 in 580) and `rmresControl_Prologue_IMPL` sends it to GSP-RM
-//! as it is (src/nvidia/src/kernel/rmapi/resource.c:254, `NV_RM_RPC_CONTROL` at :289, both
-//! releases). This module refuses them as well, which is stricter than stock.
+//! The exceptions are the exported controls flagged `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` (0x40,
+//! src/nvidia/inc/kernel/rmapi/control.h:230 in 620, :233 in 580) that FINN does not serialize,
+//! three in both releases: NV5080_CTRL_CMD_DEFERRED_API (0x5080_0101),
+//! NV5080_CTRL_CMD_DEFERRED_API_INTERNAL (0x5080_0104) and
+//! NVB06F_CTRL_CMD_MIGRATE_ENGINE_CTX_DATA (0xb06f_010d). For those, `serverSerializeCtrlDown`
+//! returns with the block unchanged (src/nvidia/src/kernel/rmapi/rmapi_finn.c:85-87 in 620,
+//! :86-88 in 580) and `rmresControl_Prologue_IMPL` sends it to GSP-RM as it is
+//! (src/nvidia/src/kernel/rmapi/resource.c:254, `NV_RM_RPC_CONTROL` at :289, both releases).
+//! They are on no list here, so `gsp_bringup` forwards them flat as stock does, and
+//! MIGRATE_ENGINE_CTX_DATA on a channel GSP-RM created reaches GSP-RM rather than nvdriver's own
+//! server, which does not hold that channel. One difference remains: for MIGRATE_ENGINE_CTX_DATA
+//! stock first copies `pEngineCtxBuff` in (embedded_param_copy.c:661-672 in 620, :673-684 in
+//! 580), so the `NvP64` GSP-RM receives is the address of CPU-RM's kernel copy, where
+//! `gsp_bringup` passes the caller's block unchanged.
 //!
 //! `tools/check_pointer_controls.py` recomputes the lists from the open-gpu-kernel-modules tree
-//! of either release. A "user pointer" here is an `NvP64` member; the script does not look at
-//! plain `T *` members.
+//! of either release, and the controls stock forwards flat from the method flags and the FINN
+//! serializer. A "user pointer" here is an `NvP64` member; the script does not look at plain
+//! `T *` members.
 
 use super::gsp_rpc::GspAbiVersion;
 use crate::rmapi::escape;
 
 /// Every control the RM of 620.73.04 exports (the NVOC method tables, `generated/g_*_nvoc.c`)
-/// whose parameter struct holds an `NvP64`, directly or in a nested struct or union: 56
-/// commands, the same in 620.70.06. Sorted: [`holds_user_pointer`] binary-searches it.
-pub const NVP64_CONTROLS_620: [u32; 56] = [
+/// whose parameter struct holds an `NvP64`, directly or in a nested struct or union, less the
+/// three ROUTE_TO_PHYSICAL controls stock forwards flat (module doc): 53 commands, the same in
+/// 620.70.06. Sorted: [`holds_user_pointer`] binary-searches it.
+pub const NVP64_CONTROLS_620: [u32; 53] = [
     0x0000_0127, // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS
     0x0000_0130, // NV0000_CTRL_CMD_SYSTEM_EXECUTE_ACPI_METHOD
     0x0000_013b, // NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO
@@ -67,9 +76,7 @@ pub const NVP64_CONTROLS_620: [u32; 56] = [
     0x2080_3124, // NV2080_CTRL_CMD_FLCN_GET_CTX_BUFFER_INFO
     0x402c_0102, // NV402C_CTRL_CMD_I2C_INDEXED
     0x402c_0105, // NV402C_CTRL_CMD_I2C_TRANSACTION (in NV402C_CTRL_I2C_TRANSACTION_DATA)
-    0x5080_0101, // NV5080_CTRL_CMD_DEFERRED_API (in NV0080_CTRL_DMA_FILL_PTE_MEM_PARAMS)
     0x5080_0103, // NV5080_CTRL_CMD_DEFERRED_API_V2 (in NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS)
-    0x5080_0104, // NV5080_CTRL_CMD_DEFERRED_API_INTERNAL (the same)
     0x83de_0315, // NV83DE_CTRL_CMD_DEBUG_READ_MEMORY
     0x83de_0316, // NV83DE_CTRL_CMD_DEBUG_WRITE_MEMORY
     0x83de_031a, // NV83DE_CTRL_CMD_READ_SURFACE (in NV83DE_CTRL_DEBUG_ACCESS_OP)
@@ -82,7 +89,6 @@ pub const NVP64_CONTROLS_620: [u32; 56] = [
     0xa0bc_0101, // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO
     0xb069_0106, // NVB069_CTRL_CMD_FAULTBUFFER_GET_REGISTER_MAPPINGS
     0xb06f_010c, // NVB06F_CTRL_CMD_GET_ENGINE_CTX_DATA
-    0xb06f_010d, // NVB06F_CTRL_CMD_MIGRATE_ENGINE_CTX_DATA
     0xc365_0106, // NVC365_CTRL_CMD_ACCESS_CNTR_BUFFER_GET_REGISTER_MAPPINGS
     0xc369_0101, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_REGISTER_NON_REPLAY_BUF
     0xc369_0102, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_UNREGISTER_NON_REPLAY_BUF
@@ -90,13 +96,14 @@ pub const NVP64_CONTROLS_620: [u32; 56] = [
     0xc369_0104, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_UNREGISTER_REPLAY_BUF
 ];
 
-/// Every control the RM of 580.178.04 exports whose parameter struct holds an `NvP64`, found the
-/// same way in the 580.178.04 tree: 53 commands. These are the 620 list without three entries.
+/// Every control the RM of 580.178.04 exports whose parameter struct holds an `NvP64`, less the
+/// same three ROUTE_TO_PHYSICAL controls stock forwards flat, found the same way in the
+/// 580.178.04 tree: 50 commands. These are the 620 list without three entries.
 /// NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO is exported, but 580's parameter struct has
 /// no `inOutData` (ctrl0000system.h:2136). NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL and
 /// NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_DEFAULT_EDID are neither exported nor defined in 580.
 /// Sorted: [`holds_user_pointer`] binary-searches it.
-pub const NVP64_CONTROLS_580: [u32; 53] = [
+pub const NVP64_CONTROLS_580: [u32; 50] = [
     0x0000_0127, // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS
     0x0000_0130, // NV0000_CTRL_CMD_SYSTEM_EXECUTE_ACPI_METHOD
     0x0000_0202, // NV0000_CTRL_CMD_GPU_GET_ID_INFO
@@ -130,9 +137,7 @@ pub const NVP64_CONTROLS_580: [u32; 53] = [
     0x2080_3124, // NV2080_CTRL_CMD_FLCN_GET_CTX_BUFFER_INFO
     0x402c_0102, // NV402C_CTRL_CMD_I2C_INDEXED
     0x402c_0105, // NV402C_CTRL_CMD_I2C_TRANSACTION (in NV402C_CTRL_I2C_TRANSACTION_DATA)
-    0x5080_0101, // NV5080_CTRL_CMD_DEFERRED_API (in NV0080_CTRL_DMA_FILL_PTE_MEM_PARAMS)
     0x5080_0103, // NV5080_CTRL_CMD_DEFERRED_API_V2 (in NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS)
-    0x5080_0104, // NV5080_CTRL_CMD_DEFERRED_API_INTERNAL (the same)
     0x83de_0315, // NV83DE_CTRL_CMD_DEBUG_READ_MEMORY
     0x83de_0316, // NV83DE_CTRL_CMD_DEBUG_WRITE_MEMORY
     0x83de_031a, // NV83DE_CTRL_CMD_READ_SURFACE (in NV83DE_CTRL_DEBUG_ACCESS_OP)
@@ -144,7 +149,6 @@ pub const NVP64_CONTROLS_580: [u32; 53] = [
     0xa0bc_0101, // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO
     0xb069_0106, // NVB069_CTRL_CMD_FAULTBUFFER_GET_REGISTER_MAPPINGS
     0xb06f_010c, // NVB06F_CTRL_CMD_GET_ENGINE_CTX_DATA
-    0xb06f_010d, // NVB06F_CTRL_CMD_MIGRATE_ENGINE_CTX_DATA
     0xc365_0106, // NVC365_CTRL_CMD_ACCESS_CNTR_BUFFER_GET_REGISTER_MAPPINGS
     0xc369_0101, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_REGISTER_NON_REPLAY_BUF
     0xc369_0102, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_UNREGISTER_NON_REPLAY_BUF
@@ -176,9 +180,10 @@ pub const POINTER_CONTROLS: [u32; 13] = [
     0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
 ];
 
-/// Whether the parameters of `cmd` hold a user pointer under `abi`, or stock of that release
-/// never sends it to GSP-RM flat for another reason: [`NVP64_CONTROLS_620`] or
-/// [`NVP64_CONTROLS_580`], and [`POINTER_CONTROLS`].
+/// Whether the parameters of `cmd` hold a user pointer under `abi` that stock of that release
+/// does not send to GSP-RM flat, or stock never sends it flat for another reason:
+/// [`NVP64_CONTROLS_620`] or [`NVP64_CONTROLS_580`], and [`POINTER_CONTROLS`]. False for the three
+/// ROUTE_TO_PHYSICAL controls stock forwards flat although they hold an `NvP64` (module doc).
 pub fn holds_user_pointer(abi: GspAbiVersion, cmd: u32) -> bool {
     let nvp64: &[u32] = match abi {
         GspAbiVersion::R620 => &NVP64_CONTROLS_620,

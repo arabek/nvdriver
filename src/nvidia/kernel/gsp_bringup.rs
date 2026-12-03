@@ -2745,9 +2745,10 @@ pub fn forward_escape(
     params: &mut [u8],
 ) -> Option<NvStatus> {
     // A control whose parameters hold a user pointer does not go to GSP-RM as a flat block, on
-    // either ABI. Stock copies the buffer in and serializes it, sends a dedicated RPC or answers it
-    // on the CPU side, except three ROUTE_TO_PHYSICAL controls it forwards flat, which this guard
-    // refuses too (`gsp_pointer_controls`); nvdriver's own server answers them.
+    // either ABI: stock copies the buffer in and serializes it, sends a dedicated RPC or answers it
+    // on the CPU side, and nvdriver's own server answers it (`gsp_pointer_controls`). The three
+    // ROUTE_TO_PHYSICAL controls FINN does not serialize (DEFERRED_API, DEFERRED_API_INTERNAL,
+    // MIGRATE_ENGINE_CTX_DATA) still go flat, as they do in stock.
     if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
         return None;
     }
