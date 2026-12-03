@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -84,8 +85,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.pid <= 0:
         p.error('--pid must be positive')
-    if a.timeout <= 0:
-        p.error('--timeout must be positive')
+    if not math.isfinite(a.timeout) or a.timeout <= 0:
+        p.error('--timeout must be a finite positive number')
     if os.geteuid() != 0:
         raise SystemExit('run as root')
     identity = live_identity(a.pid)
@@ -101,6 +102,7 @@ def main(argv=None):
     errors = []
     registered = []
     created = False
+    trace_saved = False
 
     version_path = Path('/proc/driver/nvidia/version')
     try:
@@ -183,6 +185,7 @@ def main(argv=None):
                 (out / 'kernel-trace.txt').write_bytes(trace)
                 report['trace_sha256'] = hashlib.sha256(trace).hexdigest()
                 report['trace_bytes'] = len(trace)
+                trace_saved = True
                 report['per_cpu_stats'] = {
                     p.parent.name: p.read_text()
                     for p in (instance / 'per_cpu').glob('cpu*/stats')
@@ -211,12 +214,13 @@ def main(argv=None):
         except OSError as e:
             errors.append({'cleanup': 'verify_kprobe_events', 'error': str(e)})
             report['probes_removed'] = False
+        report['trace_saved'] = trace_saved
         report['instance_removed'] = not instance.exists()
         report['bindings_after'] = bindings()
         report['clock_after'] = {'monotonic_ns': time.monotonic_ns(), 'realtime_ns': time.time_ns()}
         (out / 'kernel-capture.json').write_text(json.dumps(report, indent=2) + '\n')
         print('CLOSED', report['probes_removed'], report['instance_removed'], flush=True)
-    return 0 if 'failure' not in report and report['probes_removed'] and report['instance_removed'] else 1
+    return 0 if 'failure' not in report and report['trace_saved'] and report['probes_removed'] and report['instance_removed'] else 1
 
 
 if __name__ == '__main__':

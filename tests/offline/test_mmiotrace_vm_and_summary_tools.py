@@ -37,14 +37,25 @@ class TestAnalyzeMmiotrace(unittest.TestCase):
             trace.write_text(
                 "MARK 1.0 init\n"
                 "R 4 1.1 1 0xc0000200 0x00000001 0x0 1\n"
-                "W badwidth 1.2 1 0xc0000200 0xfffffffe 0x0 1\n"
+                "W badwidth 1.2 1 0xc0000300 0x00000002 0x0 1\n"
                 "W 4 1.3 1 0xc0000200 0xfffffffe 0x0 1\n"
             )
             summary = mod.summarize(trace, "0000:01:00.0", 4, resource_file=res)
             self.assertEqual(summary["phases"]["init"]["reads"]["PMC"], 1)
             self.assertEqual(summary["phases"]["init"]["writes"]["PMC"], 1)
 
-            hits = mod.find(trace, "0000:01:00.0", "R:200 W:200:FFFFFFFE", resource_file=res)
+            # A malformed access between R:200 and W:200:fffffffe breaks consecutiveness.
+            self.assertEqual(mod.find(trace, "0000:01:00.0", "R:200 W:200:FFFFFFFE", resource_file=res), [])
+
+            # Truly consecutive accesses still match uppercase patterns cleanly.
+            trace_ok = td_path / "trace_ok.txt"
+            trace_ok.write_text(
+                "MARK 1.0 init\n"
+                "W badwidth 1.05 1 0xc0000300 0x00000002 0x0 1\n"
+                "R 4 1.1 1 0xc0000200 0x00000001 0x0 1\n"
+                "W 4 1.3 1 0xc0000200 0xfffffffe 0x0 1\n"
+            )
+            hits = mod.find(trace_ok, "0000:01:00.0", "R:200 W:200:FFFFFFFE", resource_file=res)
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["values"], ["00000001", "fffffffe"])
 
@@ -156,8 +167,9 @@ class TestCaptureOriginalInitKernel(unittest.TestCase):
         self.assertIsNone(mod.live_identity(999_999_999))
         with self.assertRaises(SystemExit):
             mod.main(["--pid", "0", "--output", "/tmp/unused"])
-        with self.assertRaises(SystemExit):
-            mod.main(["--pid", str(os.getpid()), "--output", "/tmp/unused", "--timeout", "0"])
+        for bad_timeout in ("0", "nan", "inf", "-inf"):
+            with self.assertRaises(SystemExit):
+                mod.main(["--pid", str(os.getpid()), "--output", "/tmp/unused", "--timeout", bad_timeout])
 
     def test_cleanup_disables_all_probes_before_removal_on_trace_and_disable_errors(self) -> None:
         from unittest import mock
@@ -197,6 +209,7 @@ class TestCaptureOriginalInitKernel(unittest.TestCase):
                     ops.append(("remove", cmd.split("/")[-1]))
 
             with (
+                mock.patch.object(mod.os, "geteuid", return_value=0),
                 mock.patch.object(mod, "TRACE_ROOT", trace_root),
                 mock.patch.object(mod, "KALLSYMS_PATH", kallsyms),
                 mock.patch.object(mod, "bindings", return_value={}),
@@ -204,14 +217,16 @@ class TestCaptureOriginalInitKernel(unittest.TestCase):
                 mock.patch.object(mod, "event_command", side_effect=fake_event_cmd),
             ):
                 # Do NOT create instance/trace so reading trace raises OSError.
-                mod.main(["--pid", str(os.getpid()), "--output", str(out_dir), "--timeout", "5"])
+                rc = mod.main(["--pid", str(os.getpid()), "--output", str(out_dir), "--timeout", "5"])
 
+            self.assertEqual(rc, 1)
             # Every probe must be disabled (attempting e01 even after e00 fails) before any removal.
             self.assertEqual(
                 ops,
                 [("disable", "e00"), ("disable", "e01"), ("remove", "e00"), ("remove", "e01")],
             )
             report = json.loads((out_dir / "kernel-capture.json").read_text())
+            self.assertFalse(report["trace_saved"])
             cleanups = [e.get("cleanup") for e in report["errors"]]
             self.assertIn("read_trace", cleanups)
             self.assertIn("disable:e00", cleanups)

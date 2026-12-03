@@ -82,12 +82,16 @@ def parse(path, ranges):
             if fields[0] == "MARK":
                 phase = " ".join(fields[2:])
                 yield phase, "MARK", None, None, None, None
-            elif fields[0] in ("R", "W") and len(fields) >= 6:
+            elif fields[0] in ("R", "W"):
+                if len(fields) < 6:
+                    yield phase, "MALFORMED", None, None, None, None
+                    continue
                 try:
                     width = int(fields[1])
                     address = int(fields[4], 16)
                     value = int(fields[5], 16)
                 except ValueError:
+                    yield phase, "MALFORMED", None, None, None, None
                     continue
                 for index, start, end in ranges:
                     if start <= address <= end:
@@ -99,6 +103,8 @@ def summarize(path, pci, first_writes, *, resource_file=None):
     ranges = bars(pci, resource_file=resource_file)
     phases = OrderedDict()
     for phase, kind, bar, offset, _width, value in parse(path, ranges):
+        if kind == "MALFORMED":
+            continue
         entry = phases.setdefault(phase, {"reads": Counter(), "writes": Counter(),
                                           "write_order": [], "first_writes": OrderedDict(),
                                           "other_bars": Counter()})
@@ -136,6 +142,9 @@ def find(path, pci, pattern, *, resource_file=None):
         raise SystemExit("empty --find pattern")
     window, hits, position = [], [], 0
     for phase, kind, bar, offset, _width, value in parse(path, bars(pci, resource_file=resource_file)):
+        if kind == "MALFORMED":
+            window.clear()
+            continue
         if kind == "MARK" or bar != 0:
             continue
         window.append((kind, offset, value, phase, position))
