@@ -47,6 +47,20 @@ The targeted regression test, module build and static module check passed.
 CUDA context creation still returned 801. The module SHA-256 was
 62c5e1929fc7f18ee34f1e07c8d1e358b39b095a1e962b5ab0d5aaf975a9863f.
 
+### Owner-scoped framebuffer USERD mapping
+
+With 07d85c4a29ec3b0852468a75e2ed83bc9e37e9b5 on the P100, the 512-byte
+0x4e request returned RM status zero and the GPU descriptor mapped successfully.
+The subsequent DMA-copy object allocation (class 0xc0b5, CE2) returned RM status
+0x40. The stock driver accepted the same CE2 allocation parameters, so the
+remaining failure is beyond address-space classification and BAR1 USERD
+mapping. CUDA context creation returned 401 and we did not run inference.
+
+This build passed 1175 Rust unit and 17 integration tests, with 150 skipped.
+The module build and static checker passed. The tested module SHA-256 was
+5391edfa0f93071b187a7a72a71e8b271f3f53421fff1022f9be77698beb69ad.
+The test did not cover concurrent VMA revocation or the P104 USERD request.
+
 ## P104-100 warm graphics initialization
 
 The baseline is [PR #358](https://github.com/QuixiAI/nvdriver/pull/358) revision
