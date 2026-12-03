@@ -1813,15 +1813,17 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
 
 /// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
 /// `remove_gpu_va_space`). NVIDIA's UVM (`nvGpuOpsStopChannel`) sends `NVA06F_CTRL_CMD_STOP_CHANNEL` (0xa06f0112,
-/// bImmediate = 1) on the channel, then for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0,
-/// hClient, ChID 0, hChanClient, hObject; 20 bytes) on its session's subdevice, so the engine saves the context while
-/// the buffers are still mapped. Here on the channel's own client and subdevice. Returns the first RM error.
+/// the caller's bImmediate: 580.178.04 nv_gpu_ops.c:10960; one NvBool, ctrla06fgpfifo.h:241-243) on the channel, then
+/// for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0, hClient, ChID 0, hChanClient, hObject;
+/// 20 bytes) on its session's subdevice, so the engine saves the context while the buffers are still mapped. Here on
+/// the channel's own client and subdevice. Returns the first RM error.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
     client: u32,
     subdevice: u32,
     handle: u32,
+    immediate: bool,
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, handle).ok_or(EINVAL)?;
     let ch = g.objs.chan[c];
@@ -1838,7 +1840,7 @@ pub(crate) fn stop_channel(
     } else {
         1
     };
-    let mut p = [1u8];
+    let mut p = [u8::from(immediate)];
     let st = g.rm_control(client, handle, 0xa06f_0112, &mut p)?;
     let mut st2 = 0u32;
     if engine == 1 && subdevice != 0 {

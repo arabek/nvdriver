@@ -194,8 +194,11 @@ impl Backend for Mock {
             format!("bind_channel {channel:x} {}", pairs.join(",")),
         ))
     }
-    fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
-        self.log.push(format!("stop_channel {channel:x}"));
+    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<(), Unavailable> {
+        // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
+        // ioctl (uvm_user_channel.c:787-788): a stop with 1 shows up in the logs below
+        let suffix = if immediate { " immediate" } else { "" };
+        self.log.push(format!("stop_channel {channel:x}{suffix}"));
         Ok(())
     }
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {

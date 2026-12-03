@@ -251,8 +251,9 @@ pub trait Backend {
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
-    /// `uvm_user_channel_stop`: `StopChannel`.
-    fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
+    /// `uvm_user_channel_stop`: `StopChannel` with `immediate` =
+    /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`).
+    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<(), Unavailable>;
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -488,6 +489,12 @@ pub struct VaSpace<const R: usize, const C: usize> {
     tools_notification_threshold: u32,
     tools_tracker_initialized: bool,
     tools_queue_active: [bool; 8],
+    /// `user_channel_stops_are_immediate` (580.178.04 `uvm_va_space.h:382`): the
+    /// `bImmediate` that `uvm_user_channel_stop` passes to `nvUvmInterfaceStopChannel`
+    /// (`uvm_user_channel.c:787-788`). The VA space is zero-allocated (`uvm_va_space.c:181`),
+    /// and only the `UVM_TEST_MAKE_CHANNEL_STOPS_IMMEDIATE` test ioctl sets it
+    /// (`uvm_test.c:86-92`). This module does not route that ioctl, so it stays false.
+    user_channel_stops_are_immediate: bool,
 }
 
 /// `uvm_api_range_invalid_aligned`.
@@ -542,6 +549,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             tools_notification_threshold: 1,
             tools_tracker_initialized: false,
             tools_queue_active: [false; 8],
+            user_channel_stops_are_immediate: false,
         }
     }
 
@@ -1042,7 +1050,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             .flatten()
             .filter(|channel| channel.gpu == gpu)
         {
-            backend.stop_channel(channel.token)?;
+            backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
         }
         for index in 0..C {
             if self.channels[index]
@@ -1781,7 +1789,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_CHANNEL);
         };
         if let Some(channel) = self.channels[index].as_ref() {
-            backend.stop_channel(channel.token)?;
+            backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
         }
         self.detach_channel(backend, index)?;
         Ok(status::OK)
