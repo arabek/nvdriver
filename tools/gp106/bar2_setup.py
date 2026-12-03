@@ -48,13 +48,13 @@ def load_harness():
         sys.path.insert(0, tools_dir)
     from _binary_path import resolve_580_binary
 
-    binary = resolve_580_binary()
+    binary = resolve_580_binary(verify=True)
     if not binary.is_absolute():
         binary = (ROOT / binary).resolve()
     source = HARNESS.read_text()
     source, replaced = re.subn(
         r"^ORIGINAL = (?:Path\(.*\)|resolve_580_binary\(.*\))$",
-        "ORIGINAL = Path(%r)" % str(binary),
+        lambda _m: f"ORIGINAL = Path({str(binary)!r})",
         source,
         count=1,
         flags=re.M,

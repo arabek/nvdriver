@@ -9,20 +9,37 @@ import subprocess
 import sys
 import tempfile
 
+EXPECTED_SOURCE_VERSION = "620.70.06"
+
+
+def _read_source_version(tree: str) -> str | None:
+    try:
+        m = re.search(
+            r"^[ \t]*NVIDIA_VERSION[ \t]*:?=[ \t]*([0-9]+(?:\.[0-9]+)+)[ \t]*(?:#.*)?$",
+            (Path(tree) / "version.mk").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+    except (OSError, UnicodeError):
+        return None
+    return m.group(1) if m else None
+
+
 def _default_open_gpu_root() -> str:
     analysis_root = os.environ.get("NV_RS_ANALYSIS_ROOT")
     if analysis_root:
-        for rel in (
-            os.path.join("reference", "open-gpu-kernel-modules"),
-            os.path.join("reference", f"open-gpu-kernel-modules-{EXPECTED_SOURCE_VERSION}"),
-        ):
-            candidate = os.path.join(analysis_root, rel)
+        candidates = [
+            os.path.join(analysis_root, "reference", f"open-gpu-kernel-modules-{EXPECTED_SOURCE_VERSION}"),
+            os.path.join(analysis_root, "reference", "open-gpu-kernel-modules"),
+        ]
+        for candidate in candidates:
+            if os.path.isdir(candidate) and _read_source_version(candidate) == EXPECTED_SOURCE_VERSION:
+                return candidate
+        for candidate in candidates:
             if os.path.isdir(candidate):
                 return candidate
-    return "/home/geodd/open-gpu-kernel-modules"
+    return str(Path.home() / "open-gpu-kernel-modules")
 
 
-EXPECTED_SOURCE_VERSION = "620.70.06"
 OPEN_GPU_ROOT = os.environ.get("OPEN_GPU_ROOT") or _default_open_gpu_root()
 
 C_PROBE = r"""
