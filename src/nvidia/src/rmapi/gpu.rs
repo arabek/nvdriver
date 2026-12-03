@@ -2474,6 +2474,9 @@ pub struct GpuFacts {
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
+    /// Effective total framebuffer size in bytes after any `vram_limit_mb` / `vram_limit_mb_map`
+    /// clamp (0 if not explicitly supplied, falling back to `video` + 512 MiB).
+    pub vram_total_bytes: u64,
     /// PCI BAR bases and sizes from probe (`0x20801803`).
     pub bars: Option<PciBars>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
@@ -2710,6 +2713,7 @@ impl GpuFacts {
             swept: false,
             ce: CeState::NotLoaded,
             video: None,
+            vram_total_bytes: 0,
             bars: None,
             gr_fs: None,
             ecc_enabled: false,
@@ -2869,6 +2873,10 @@ pub struct SystemProps {
     pub grid_supported: bool,
     /// The chipset object (system+0x208): inputs of the host capabilities (0x801402).
     pub chipset: Chipset,
+    /// Whether `cpu_info` has been populated from the host OS.
+    pub cpu_info_valid: bool,
+    /// Host CPU facts reported by `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
+    pub cpu_info: crate::rmapi::client::HostCpuInfo,
 }
 
 impl SystemProps {
@@ -2879,6 +2887,8 @@ impl SystemProps {
             cc: [false; 4],
             grid_supported: false,
             chipset: Chipset::new(),
+            cpu_info_valid: false,
+            cpu_info: crate::rmapi::client::HostCpuInfo::new(),
         }
     }
 }
@@ -3207,18 +3217,34 @@ pub fn fb_info_v2_with_usable(
     allocated_vram_bytes: u64,
     params: &mut [u8],
 ) -> NvStatus {
+    fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
+}
+
+/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit effective total VRAM size and
+/// optional client heap size (supporting sub-1 GiB `vram_limit_mb` caps where the reserved
+/// top window scales below 512 MiB).
+pub fn fb_info_v2_with_heap(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 128 {
         return status::INVALID_ARGUMENT;
     }
-    let ram_kib = if usable_vram_bytes >= (1u64 << 30) {
-        (usable_vram_bytes >> 10) as u32
+    let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
+        (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
         (bars.bar1_size >> 10) as u32
     } else {
         0x200_0000 // 32 GiB in KiB
     };
-    let heap_kib = ram_kib.saturating_sub(0x4_4780);
+    let heap_kib = match explicit_heap_bytes {
+        Some(heap_bytes) => (heap_bytes >> 10).min(u64::from(ram_kib)) as u32,
+        None => ram_kib.saturating_sub(0x4_4780),
+    };
     let free_kib = heap_kib.saturating_sub((allocated_vram_bytes >> 10) as u32);
     let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
         (bars.bar1_size >> 10) as u32
@@ -3249,6 +3275,45 @@ pub fn fb_info_v2_with_usable(
         put(params, 8 + 8 * i, val);
     }
     status::OK
+}
+
+/// Patches `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) replies returned by GSP-RM so
+/// `RAM_SIZE` (`0x08`, clamped to `ram_cap_bytes` when non-zero), `HEAP_SIZE` (`0x09`),
+/// `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and `HEAP_FREE` (`0x16`) agree with the
+/// kernel-side capped client heap (`#174`).
+pub fn patch_fb_info_v2_gsp_reply(
+    params: &mut [u8],
+    ram_cap_bytes: u64,
+    heap_total_bytes: u64,
+    heap_free_bytes: u64,
+    largest_free_bytes: u64,
+) {
+    if params.len() < 4 {
+        return;
+    }
+    let count = (get(params, 0) as usize).min(128);
+    if params.len() < 4 + count * 8 {
+        return;
+    }
+    let ram_cap_kib = (ram_cap_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let total_kib = (heap_total_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let free_kib = (heap_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let largest_free_kib = (largest_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    for i in 0..count {
+        let idx = get(params, 4 + i * 8);
+        match idx {
+            0x08 if ram_cap_kib != 0 => {
+                let gsp_ram_kib = get(params, 8 + i * 8);
+                if gsp_ram_kib == 0 || gsp_ram_kib > ram_cap_kib {
+                    put(params, 8 + i * 8, ram_cap_kib);
+                }
+            }
+            0x09 => put(params, 8 + i * 8, total_kib),
+            0x12 => put(params, 8 + i * 8, largest_free_kib),
+            0x16 => put(params, 8 + i * 8, free_kib),
+            _ => {}
+        }
+    }
 }
 
 /// Exact 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID from silicon fuses
@@ -3836,6 +3901,8 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
+    /// Byte offset inside the backing `hMemory` for `Kind::ContextDma` (`NV_CONTEXT_DMA_ALLOCATION_PARAMS.offset`).
+    pub ctx_dma_offset: u64,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -3856,6 +3923,8 @@ struct P2pLinkEntry {
 struct SpaceEntry {
     client: u32,
     handle: u32,
+    /// Shared identity across original and `NV_ESC_RM_DUP_OBJECT` handles to the same VA space.
+    space_id: u64,
     space: Constructed,
     /// The page directory the owner of an externally owned space registered.
     directory: Option<PageDir>,
@@ -3872,6 +3941,7 @@ struct P2pEntry {
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
     spaces: Slab<SpaceEntry, 0, A>,
+    next_space_id: u64,
     p2p: Slab<P2pEntry, 0, A>,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
@@ -3896,6 +3966,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self {
             entries: Slab::new(),
             spaces: Slab::new(),
+            next_space_id: 1,
             p2p: Slab::new(),
             p2p_links: Slab::new(),
             memory: memory::Table::new(),
@@ -3914,6 +3985,34 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().flatten()
+    }
+    /// Resolves a `Kind::ContextDma` handle to its underlying `hMemory` handle and byte offset,
+    /// returning `(handle, 0)` unchanged for all other handles.
+    pub fn resolve_memory_with_offset(&self, client: u32, handle: u32) -> (u32, u64) {
+        match self.find(client, handle) {
+            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => {
+                (entry.instance, entry.ctx_dma_offset)
+            }
+            _ => (handle, 0),
+        }
+    }
+    /// Resolves a `Kind::ContextDma` handle to its underlying `hMemory` handle,
+    /// returning `handle` unchanged for all other handles.
+    pub fn resolve_memory_handle(&self, client: u32, handle: u32) -> u32 {
+        self.resolve_memory_with_offset(client, handle).0
+    }
+    /// Returns the first `Subdevice` handle belonging to `(client, gpu_id)`,
+    /// matching `Some(gpu_id)` exactly (including `0`) or any GPU when `None`.
+    pub fn first_subdevice_for_gpu(&self, client: u32, gpu_id: Option<u32>) -> Option<u32> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| {
+                e.client == client
+                    && e.kind == Kind::Subdevice
+                    && gpu_id.is_none_or(|id| e.gpu_id == id)
+            })
+            .map(|e| e.handle)
     }
     pub fn insert_entry(&mut self, entry: Entry) -> Result<(), NvStatus> {
         self.entries
@@ -3962,6 +4061,56 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
     }
+    /// Whether the entries slab can accept another object entry.
+    pub fn has_entry_room(&self) -> bool {
+        self.entries.has_room()
+    }
+    /// Whether the VA-space slab can accept another `SpaceEntry`.
+    pub fn has_space_room(&self) -> bool {
+        self.spaces.has_room()
+    }
+    /// Whether `(client, handle)` is a channel object (native Volta `Kind::Channel` or
+    /// GSP-RM GPFIFO placeholder `Kind::BinaryApi` with a GPFIFO class).
+    pub fn is_channel(&self, client: u32, handle: u32) -> bool {
+        self.find(client, handle).is_some_and(|e| {
+            e.kind == Kind::Channel
+                || (e.kind == Kind::BinaryApi
+                    && matches!(
+                        e.instance,
+                        0xc36f | 0xc46f | 0xc56f | 0xc86f | 0xc96f | 0xca6f
+                    ))
+        })
+    }
+    /// Duplicates a 0x90f1 `SpaceEntry` from `(src_client, src_handle)` into
+    /// `(dst_client, dst_handle)` so `NV_ESC_RM_DUP_OBJECT` preserves VA space metadata.
+    pub fn dup_space(
+        &mut self,
+        src_client: u32,
+        src_handle: u32,
+        dst_client: u32,
+        dst_handle: u32,
+    ) -> bool {
+        let Some(mut entry) = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == src_client && e.handle == src_handle)
+            .copied()
+        else {
+            return true;
+        };
+        entry.client = dst_client;
+        entry.handle = dst_handle;
+        self.spaces.insert(entry).is_some()
+    }
+    /// Removes a `SpaceEntry` for `(client, handle)` (used on `NV_ESC_RM_DUP_OBJECT` rollback).
+    pub fn remove_space(&mut self, client: u32, handle: u32) {
+        for slot in self.spaces.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
+                *slot = None;
+            }
+        }
+    }
     /// The page directory recorded for an address space (`None`: none, or no such space).
     pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.spaces
@@ -3971,7 +4120,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .and_then(|entry| entry.directory)
     }
     /// Records (or with `None` forgets) the page directory of an externally owned
-    /// address space: what `gvaspaceExternalRootDirCommit` `_nv034568rm` and
+    /// address space across every live handle sharing its `space_id`: what
+    /// `gvaspaceExternalRootDirCommit` `_nv034568rm` and
     /// `gvaspaceExternalRootDirRevoke` `_nv034570rm` leave in the space. The UVM side
     /// calls this from its `set_page_directory` and `unset_page_directory`; a context
     /// share or a channel in the space needs the directory (`rmapi::channel`).
@@ -3981,21 +4131,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         handle: u32,
         directory: Option<PageDir>,
     ) -> NvStatus {
-        let Some(entry) = self
-            .spaces
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
-        else {
-            return status::OBJECT_NOT_FOUND;
-        };
-        match entry.space {
-            Constructed::New(space) if space.externally_owned => {
-                entry.directory = directory;
-                status::OK
+        let target_space_id = {
+            let Some(entry) = self
+                .spaces
+                .iter()
+                .flatten()
+                .find(|entry| entry.client == client && entry.handle == handle)
+            else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            match entry.space {
+                Constructed::New(space) if space.externally_owned => entry.space_id,
+                _ => return status::INVALID_ARGUMENT,
             }
-            _ => status::INVALID_ARGUMENT,
+        };
+        for entry in self.spaces.iter_mut().flatten() {
+            if entry.space_id == target_space_id {
+                entry.directory = directory;
+            }
         }
+        status::OK
     }
     /// The device at or above an object.
     fn ancestor_device(&self, client: u32, handle: u32) -> Option<Entry> {
@@ -4021,6 +4176,51 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             Kind::Device => Some(*entry),
             Kind::Subdevice => self.find(entry.client, entry.parent),
             _ => None,
+        }
+    }
+    pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
+        self.remove(client, handle)
+    }
+    pub fn remove_client(&mut self, client: u32) {
+        if client == 0 {
+            return;
+        }
+        for slot in self.spaces.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.p2p.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.p2p_links.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.entries.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+    }
+    pub fn remove_gpu(&mut self, gpu_id: u32) {
+        if gpu_id == 0 {
+            return;
+        }
+        for slot in self.entries.iter_mut() {
+            if slot.is_some_and(|entry| entry.gpu_id == gpu_id) {
+                if let Some(entry) = slot.take() {
+                    let (c, h) = (entry.client, entry.handle);
+                    for s in self.spaces.iter_mut() {
+                        if s.is_some_and(|e| e.client == c && e.handle == h) {
+                            *s = None;
+                        }
+                    }
+                }
+            }
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
@@ -4194,6 +4394,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: get(params, 48),
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            ctx_dma_offset: 0,
         })
     }
 
@@ -4226,6 +4427,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
     }
 
@@ -4253,12 +4455,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(space) => space,
             Err(status) => return status,
         };
+        let space_id = self.classes.next_space_id;
+        self.classes.next_space_id = space_id.wrapping_add(1).max(1);
         let Some(slot) = self.classes.spaces.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         *slot = Some(SpaceEntry {
             client: object.client,
             handle: object.handle,
+            space_id,
             space,
             directory: None,
         });
@@ -4631,9 +4836,25 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // Reserve `[0x0000_00f0_0000_0000, 0x0000_00ff_ffff_ffff]` at the top of the 40-bit GR VA
+        // range on kernel-managed GSP-RM VA spaces for per-TSG and global GR context buffers so
+        // user virtual allocations never collide with kernel context-buffer PTEs.
+        const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
+        let is_gsp_rm = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| f.is_gsp_rm());
+        let limit = if is_gsp_rm && !space.externally_owned && space.limit >= KERNEL_CTX_VA_START {
+            KERNEL_CTX_VA_START - 1
+        } else {
+            space.limit
+        };
+        if space.start > limit {
+            return status::NO_MEMORY;
+        }
         let heap = memory::Heap {
             start: space.start,
-            limit: space.limit,
+            limit,
             externally_owned: space.externally_owned,
         };
         let reserves = memory::virtual_reserves(params);
@@ -4651,16 +4872,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let range = match self.classes.memory.virtual_alloc_reserved(
-            object.client,
-            handle,
-            &mut reply,
-            &heap,
-            gsp_reserved,
-        ) {
-            Ok(range) => range,
-            Err(status) => return status,
+        let target_space_id = if handle == 0 {
+            None
+        } else {
+            self.classes
+                .spaces
+                .iter()
+                .flatten()
+                .find(|e| e.client == object.client && e.handle == handle)
+                .map(|e| e.space_id)
         };
+        let GpuClasses { memory, spaces, .. } = &mut *self.classes;
+        let range =
+            match memory.virtual_alloc_with_reserved(&mut reply, &heap, gsp_reserved, |c, s| {
+                match target_space_id {
+                    Some(id) => spaces
+                        .iter()
+                        .flatten()
+                        .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                    None => c == object.client && s == 0,
+                }
+            }) {
+                Ok(range) => range,
+                Err(status) => return status,
+            };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -4959,14 +5194,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 internal: scope.internal,
             },
         );
+        classes
+            .channels
+            .drain_retired_userds(&mut classes.memory, self.os);
         if result != status::OK {
             return result;
         }
         let result = self.child(object, Kind::Channel);
         if result != status::OK {
-            self.classes
-                .channels
-                .channel_free(&mut *self.engine, object.client, object.handle);
+            self.classes.channels.channel_free_with_memory(
+                &mut *self.engine,
+                &mut self.classes.memory,
+                self.os,
+                object.client,
+                object.handle,
+            );
         }
         result
     }
@@ -5139,46 +5381,62 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             device,
         };
         let (client, handle) = (object.client, object.handle);
-        let channels = &mut classes.channels;
-        match (entry.kind, cmd) {
-            (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
-                channels.schedule(&mut *self.engine, &view, client, handle, params)
-            }
-            (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
-                channels.set_timeslice(&mut *self.engine, client, handle, params)
-            }
-            (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
-                channels.preempt(&mut *self.engine, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
-                channels.class_engine_id(client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => {
-                channels.channel_schedule(&mut *self.engine, &view, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_CHANNEL_BIND) => {
-                channels.channel_bind(&mut *self.engine, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_WORK_SUBMIT_TOKEN) => {
-                channels.work_submit_token(&mut *self.engine, &mut *self.os, client, handle, params)
-            }
-            (Kind::Channel, channel::CMD_SET_WORK_SUBMIT_TOKEN_NOTIF) => {
-                channels.set_work_submit_token_notif(client, handle, params)
-            }
-            (Kind::Device, channel::CMD_CHANNEL_LIST) => {
-                channels.channel_list(client, params, self.nested)
-            }
-            (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => {
-                channels.context_buffer_size(&mut *self.engine, &view, client, params)
-            }
-            (Kind::Subdevice, channel::CMD_PROMOTE_CTX) => {
-                channels.promote_ctx(&mut *self.engine, client, params)
-            }
-            (Kind::Subdevice, channel::CMD_EVICT_CTX) => {
-                channels.evict_ctx(&mut *self.engine, client, params)
-            }
-            _ => status::NOT_SUPPORTED,
-        }
+        let st =
+            match (entry.kind, cmd) {
+                (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
+                    classes
+                        .channels
+                        .schedule(&mut *self.engine, &view, client, handle, params)
+                }
+                (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
+                    classes
+                        .channels
+                        .set_timeslice(&mut *self.engine, client, handle, params)
+                }
+                (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
+                    classes
+                        .channels
+                        .preempt(&mut *self.engine, client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
+                    classes.channels.class_engine_id(client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => classes
+                    .channels
+                    .channel_schedule(&mut *self.engine, &view, client, handle, params),
+                (Kind::Channel, channel::CMD_CHANNEL_BIND) => {
+                    classes
+                        .channels
+                        .channel_bind(&mut *self.engine, client, handle, params)
+                }
+                (Kind::Channel, channel::CMD_WORK_SUBMIT_TOKEN) => classes
+                    .channels
+                    .work_submit_token(&mut *self.engine, &mut *self.os, client, handle, params),
+                (Kind::Channel, channel::CMD_SET_WORK_SUBMIT_TOKEN_NOTIF) => classes
+                    .channels
+                    .set_work_submit_token_notif(client, handle, params),
+                (Kind::Device, channel::CMD_CHANNEL_LIST) => {
+                    classes.channels.channel_list(client, params, self.nested)
+                }
+                (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => classes
+                    .channels
+                    .context_buffer_size(&mut *self.engine, &view, client, params),
+                (Kind::Subdevice, channel::CMD_PROMOTE_CTX) => {
+                    classes
+                        .channels
+                        .promote_ctx(&mut *self.engine, client, params)
+                }
+                (Kind::Subdevice, channel::CMD_EVICT_CTX) => {
+                    classes
+                        .channels
+                        .evict_ctx(&mut *self.engine, client, params)
+                }
+                _ => status::NOT_SUPPORTED,
+            };
+        classes
+            .channels
+            .drain_retired_userds(&mut classes.memory, self.os);
+        st
     }
 
     fn child(&mut self, object: &ObjectRef, kind: Kind) -> NvStatus {
@@ -5192,11 +5450,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             parent: object.parent,
             kind,
             gpu_id,
-            instance: 0,
+            instance: if kind == Kind::BinaryApi {
+                object.class
+            } else {
+                0
+            },
             cache_instance: None,
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
     }
 }
@@ -5216,6 +5479,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             object.class,
             0xa06c
                 | 0x9067
+                | 0x902d
+                | 0x9072
+                | 0xa140
                 | 0xc46f
                 | 0xc56f
                 | 0xc86f
@@ -5270,7 +5536,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xcefa
                 | 0xcffa
                 | 0xd1fa
-        ) || (object.class == 0x79
+        ) || (matches!(object.class, 0x05 | 0x79)
             && self
                 .classes
                 .find(object.client, object.parent)
@@ -5290,6 +5556,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if st == status::OK && params.len() >= 12 {
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
                         entry.instance = get(params, 8);
+                        if params.len() >= 24 {
+                            entry.ctx_dma_offset =
+                                u64::from(get(params, 16)) | (u64::from(get(params, 20)) << 32);
+                        }
                     }
                 }
                 st
@@ -5323,6 +5593,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_MEMORY_MULTICAST_FABRIC
             | CLASS_SEMAPHORE_SURFACE
             | 0x70
+            | 0xfe
+            | 0x9096
             | 0x90e0
             | 0x90e1
             | 0x90e7
@@ -5359,6 +5631,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(&mut synth, 24, 0x2a00_0000);
                 put(&mut synth, 64, 0x4000);
                 self.system_memory(object, &mut synth)
+            }
+            // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): BAR0 register aperture handle (16 MiB).
+            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            0x3f => {
+                if !scope.caller.admin {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                self.register_window(object, 0, 0x100_0000, false)
             }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
@@ -5411,41 +5691,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
-                self.classes
-                    .channels
-                    .channel_free(&mut *self.engine, object.client, object.handle);
+                self.classes.channels.channel_free_with_memory(
+                    &mut *self.engine,
+                    &mut self.classes.memory,
+                    self.os,
+                    object.client,
+                    object.handle,
+                );
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel {
-                    match channel.userd_aperture {
-                        Aperture::Video if channel.userd_memory == 0 => {
-                            if !self
-                                .classes
-                                .channels
-                                .userd_orphan(channel.gpu, channel.userd_base)
-                            {
-                                self.classes
-                                    .memory
-                                    .drop_video_orphan(channel.gpu, channel.userd_base);
-                            }
-                        }
-                        Aperture::SystemCoherent
-                            if !self.classes.channels.has_sysmem_userd(channel.userd_pages) =>
-                        {
-                            if let Some(orphan) =
-                                self.classes.memory.take_system_orphan(channel.userd_pages)
-                            {
-                                if !self
-                                    .classes
-                                    .memory
-                                    .has_backing_ref(orphan.gpu, orphan.backing)
-                                {
-                                    memory::release(&orphan, self.os);
-                                }
-                            }
-                        }
-                        _ => {}
+                    if channel.userd_aperture != Aperture::Video || channel.userd_memory == 0 {
+                        channel::release_userd_orphan(
+                            &self.classes.channels,
+                            &mut self.classes.memory,
+                            self.os,
+                            channel.gpu,
+                            channel.userd_aperture,
+                            channel.userd_base,
+                            channel.userd_pages,
+                        );
                     }
                 }
             }
@@ -5481,8 +5747,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         object.handle,
                     );
                 } else {
-                    self.classes.channels.internal_free(
+                    self.classes.channels.internal_free_with_memory(
                         &mut *self.engine,
+                        &mut self.classes.memory,
+                        self.os,
                         object.client,
                         object.handle,
                     );
@@ -5532,6 +5800,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.classes.memory.release_video_scatter(memory.backing);
                 memory::release(&memory, self.os);
             }
+        }
+        if object.client == object.handle {
+            self.classes.remove_client(object.client);
+            return;
         }
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
             return;
@@ -6012,11 +6284,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             CMD_FB_INFO_V2 => match &gpu.bars {
                 Some(bars) => {
-                    let usable_vram = gpu
-                        .video
-                        .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+                    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
+                        (
+                            gpu.vram_total_bytes,
+                            gpu.video
+                                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
+                        )
+                    } else {
+                        (
+                            gpu.video.map_or(0, |v| {
+                                v.last.saturating_add(1).saturating_add(0x2000_0000)
+                            }),
+                            None,
+                        )
+                    };
                     match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
-                        Ok(used) => fb_info_v2_with_usable(bars, usable_vram, used, params),
+                        Ok(used) => {
+                            fb_info_v2_with_heap(bars, usable_vram, explicit_heap, used, params)
+                        }
                         Err(st) => st,
                     }
                 }
@@ -7252,6 +7537,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     holder.watchdog = requests;
                 }
                 result
+            }
+            // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (`0x00da_0002`, 40 bytes) &
+            // NV_SEMAPHORE_SURFACE_CTRL_CMD_UNBIND_CHANNEL (`0x00da_0006`, 40 bytes):
+            // validate `hChannel` belongs to this client and `numNotifyIndices <= 8`
+            // (per 580.126.09 `sem_surf.c:semsurfCtrlCmdBindChannel_IMPL` /
+            // `semsurfCtrlCmdUnbindChannel_IMPL`).
+            0x00da_0002 | 0x00da_0006 => {
+                if params.len() < 40 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let h_channel = get(params, 0);
+                let num_indices = get(params, 4);
+                if !self.classes.is_channel(object.client, h_channel) {
+                    return status::INVALID_OBJECT_HANDLE;
+                }
+                if num_indices > 8 {
+                    return status::INVALID_PARAMETER;
+                }
+                status::OK
             }
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))

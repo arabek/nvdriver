@@ -34,6 +34,7 @@ unsafe extern "C" {
 }
 
 const MAX_GPUS: usize = 8;
+const DUP_OBJECT_PAYLOAD_BYTES: usize = 28;
 const FREE: u32 = 0;
 const BOOTING: u32 = 1;
 const ACTIVE: u32 = 2;
@@ -179,7 +180,8 @@ impl Ga10xGpu {
             ArchFamily::Ampere => (0xc56f, 0xc797),
             ArchFamily::Ada => (0xc56f, 0xc997),
             ArchFamily::Hopper => (0xc86f, 0xcb97),
-            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xc96f, 0xcd97),
+            ArchFamily::Blackwell1 => (0xc96f, 0xcd97),
+            ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xca6f, 0xce97),
             _ => (0xc56f, 0xc797),
         }
     }
@@ -195,9 +197,19 @@ impl Ga10xGpu {
 
     /// The RPC with the payload in `scratch[..tx_len]`; the reply replaces it. `(rpc_result, reply bytes)`.
     fn rpc_scratch(&mut self, function: u32, tx_len: usize) -> Result<(u32, usize), i32> {
+        self.rpc_scratch_staged(function, tx_len)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Staged variant of [`Self::rpc_scratch`] returning `Err((errno, published))`.
+    fn rpc_scratch_staged(
+        &mut self,
+        function: u32,
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
         let gsp = unsafe { &mut *self.gsp };
-        gsp.rpc_inplace(function, s, tx_len)
+        gsp.rpc_inplace_staged(function, s, tx_len)
     }
 
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): the RM status, with the parameters GSP-RM wrote back.
@@ -233,28 +245,25 @@ impl Ga10xGpu {
         Ok(st)
     }
 
-    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
-    /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
-    /// carried at least `h + params.len()` bytes (so `params` contains firmware output rather than
-    /// the unchanged request buffer).
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): staged variant returning `Err((errno, published))`.
     #[inline(never)]
-    pub fn rm_control_with_copyback(
+    pub fn rm_control_with_copyback_staged(
         &mut self,
         client: u32,
         object: u32,
         cmd: u32,
         params: &mut [u8],
-    ) -> Result<(u32, bool), i32> {
+    ) -> Result<(u32, bool), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len)?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
+        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, object)?;
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch(function::GSP_RM_CONTROL, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res
@@ -268,6 +277,35 @@ impl Ga10xGpu {
             fw::copy(params, &b[h..h + len]);
         }
         Ok((st, copied_back))
+    }
+
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
+    /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
+    /// carried at least `h + params.len()` bytes (so `params` contains firmware output rather than
+    /// the unchanged request buffer).
+    #[inline(never)]
+    pub fn rm_control_with_copyback(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<(u32, bool), i32> {
+        self.rm_control_with_copyback_staged(client, object, cmd, params)
+            .map_err(|(e, _)| e)
+    }
+
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): staged variant returning `Err((errno, published))`.
+    #[inline(never)]
+    pub fn rm_control_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        self.rm_control_with_copyback_staged(client, object, cmd, params)
+            .map(|(st, _)| st)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
@@ -284,37 +322,6 @@ impl Ga10xGpu {
             .map(|(st, _)| st)
     }
 
-    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS`, 28 bytes): the RM status.
-    #[inline(never)]
-    pub fn rm_dup_object(
-        &mut self,
-        client: u32,
-        parent: u32,
-        object: u32,
-        src_client: u32,
-        src_object: u32,
-        flags: u32,
-    ) -> Result<u32, i32> {
-        let b = self.scratch(28)?;
-        for (o, v) in [
-            (0usize, client),
-            (4, parent),
-            (8, object),
-            (12, src_client),
-            (16, src_object),
-            (20, flags),
-        ] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
-        }
-        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, 28)?;
-        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 24).unwrap_or(0x40)
-        })
-    }
-
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
@@ -328,6 +335,38 @@ impl Ga10xGpu {
             res
         } else {
             fw::rd32(b, 12).unwrap_or(0x40)
+        })
+    }
+
+    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
+    #[inline(never)]
+    pub fn rm_dup_object(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
+        for (o, v) in [
+            (0usize, dst_client),
+            (4, dst_parent),
+            (8, dst_object),
+            (12, src_client),
+            (16, src_object),
+            (20, flags),
+            (24, 0),
+        ] {
+            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+        }
+        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        Ok(if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 24).unwrap_or(0x40)
         })
     }
 
@@ -1428,7 +1467,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
         unsafe { nv_rs_rmapi_node_lock() };
         end(gpu_id);
-        crate::gsp_route::forget_gpu(gpu_id);
+        crate::gsp_route::forget_gpu(gpu_id, None);
         unsafe { nv_rs_rmapi_node_unlock() };
     }
     Ok(())

@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
+    fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_ga100_hbm_ndiv() -> u32;
     fn nv_rs_ga100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -119,6 +120,12 @@ const GSP: u32 = 0x11_0000;
 const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
+const GSP_RM_VERSION: &str = "580.178.04";
+/// Element framing of this path's RPC transport. `gsprm_load` boots GSP-RM 580.178.04 and checks it, so the
+/// transport speaks the 580 legacy element header whatever `gsp_abi` says: that parameter selects the firmware
+/// and framing of `gsp_bringup`'s path, not this one.
+const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion =
+    nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580;
 const QUEUE_BYTES: u64 = 0x4_0000;
 const IMAGE_RUN: u64 = 0x20_0000;
 const MAX_IMAGE_RUNS: usize = 48;
@@ -991,23 +998,17 @@ impl Ga10xGsp {
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             let dmem = &mut elem[..dmem_len];
             fw::copy(dmem, &image[u.imem_size as usize..]);
-            let cmd_off = fw::patch_fwsec_dmem(
-                dmem,
-                interface,
-                cmd,
-                self.layout.frts_addr,
-                self.layout.frts_size,
-            )
-            .map_err(|e| {
-                self.error(
-                    b"FWSEC: DMEM mapper refused (error, command)\0",
-                    e as u64,
-                    u64::from(cmd),
-                    0,
-                    0,
-                );
-                fw_errno(e)
-            })?;
+            let cmd_off = fw::patch_fwsec_dmem(dmem, interface, cmd, self.layout.frts_addr)
+                .map_err(|e| {
+                    self.error(
+                        b"FWSEC: DMEM mapper refused (error, command)\0",
+                        e as u64,
+                        u64::from(cmd),
+                        0,
+                        0,
+                    );
+                    fw_errno(e)
+                })?;
             let (h, dma) = self.hs_and_dma(which);
             h.buf.write(dma, 0, &image[..u.imem_size as usize])?;
             h.buf.write(dma, u64::from(u.dmem_base_img), dmem)?;
@@ -1052,20 +1053,19 @@ impl Ga10xGsp {
             let dbuf = unsafe { core::slice::from_raw_parts_mut(self.elem, data_len) };
             fw::zero(dbuf);
             fw::copy(&mut dbuf[f.dmem_pa as usize..], data);
-            let (frts_addr, frts_size) = (self.layout.frts_addr, self.layout.frts_size);
+            let frts_addr = self.layout.frts_addr;
             let dmem_start = f.dmem_pa as usize;
             let dmem = &mut dbuf[dmem_start..dmem_start + f.dmem_size as usize];
-            let cmd_off = fw::patch_fwsec_dmem(dmem, f.interface, cmd, frts_addr, frts_size)
-                .map_err(|e| {
-                    self.error(
-                        b"FWSEC: DMEM mapper refused (error, command)\0",
-                        e as u64,
-                        u64::from(cmd),
-                        0,
-                        0,
-                    );
-                    fw_errno(e)
-                })?;
+            let cmd_off = fw::patch_fwsec_dmem(dmem, f.interface, cmd, frts_addr).map_err(|e| {
+                self.error(
+                    b"FWSEC: DMEM mapper refused (error, command)\0",
+                    e as u64,
+                    u64::from(cmd),
+                    0,
+                    0,
+                );
+                fw_errno(e)
+            })?;
             let (h, dma) = self.hs_and_dma(which);
             h.buf.write(dma, u64::from(f.imem_ns_pa), code)?;
             h.buf.write(dma, code_len as u64, dbuf)?;
@@ -1370,20 +1370,13 @@ impl Ga10xGsp {
     // ---- RPC transport (nouveau r535/rpc.c) ----
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
-        if payload.len() > fw::MAX_RPC_PAYLOAD {
+        // This path boots 580 firmware, which only accepts the legacy element header.
+        let abi = RPC_ABI;
+        if payload.len() > fw::max_rpc_payload(abi) {
             return Err(E2BIG);
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        let total = fw::align_up(
-            (fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES + payload.len()) as u64,
-            GSP_PAGE,
-        ) as usize;
-        fw::zero(&mut elem[..total]);
-        fw::copy(
-            &mut elem[fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES..],
-            payload,
-        );
-        let len = fw::frame_element(elem, function, payload.len(), rpc_seq, self.cmdq_seq)
+        let len = fw::frame_element_abi(elem, function, payload, rpc_seq, self.cmdq_seq, abi)
             .map_err(fw_errno)?;
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
         let q = self.queues;
@@ -1441,28 +1434,32 @@ impl Ga10xGsp {
         if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
             return Ok(None);
         }
+        let abi = RPC_ABI;
+        let hdr = fw::element_header_bytes(abi);
         let q = self.queues;
         let rptr = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
         self.shm
             .read(&mut self.dma, q.msgq_entry(rptr), &mut head)?;
-        let rpc = match fw::RpcReply::parse(&head[fw::ELEMENT_HEADER_BYTES..]) {
-            Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - fw::ELEMENT_HEADER_BYTES => r,
+        let rpc = match fw::parse_reply_abi(&head, abi) {
+            Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - hdr => r,
             _ => return self.drop_message(rptr, &head),
         };
         // GSP-RM moves its write pointer once the whole element is in place; a message longer than that is no good
-        let pages =
-            (fw::ELEMENT_HEADER_BYTES + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32;
+        let pages = match fw::element_pages(&head, abi) {
+            Ok(p) if (p as usize) * GSP_PAGE as usize >= hdr + rpc.length as usize => p,
+            _ => (hdr + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32,
+        };
         if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
             return self.drop_message(rptr, &head);
         }
         let len = rpc.length as usize;
-        let total = (q.count - rptr) as usize * GSP_PAGE as usize - fw::ELEMENT_HEADER_BYTES;
+        let total = (q.count - rptr) as usize * GSP_PAGE as usize - hdr;
         let first = len.min(total);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         self.shm.read(
             &mut self.dma,
-            q.msgq_entry(rptr) + fw::ELEMENT_HEADER_BYTES as u64,
+            q.msgq_entry(rptr) + hdr as u64,
             &mut elem[..first],
         )?;
         if first < len {
@@ -1479,10 +1476,13 @@ impl Ga10xGsp {
     /// transport stops (`running` off), since the read pointer cannot be placed again.
     #[inline(never)]
     fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<Option<fw::RpcReply>, i32> {
+        let abi = RPC_ABI;
         let q = self.queues;
-        let elem_pages = fw::rd32(head, 40).unwrap_or(0);
-        let length = fw::rd32(head, fw::ELEMENT_HEADER_BYTES + 8).unwrap_or(0);
-        let function = fw::rd32(head, fw::ELEMENT_HEADER_BYTES + 12).unwrap_or(0);
+        let elem_pages = fw::element_pages(head, abi).unwrap_or(0);
+        let (length, function) = match fw::parse_reply_abi(head, abi) {
+            Ok(r) => (r.length, r.function),
+            Err(_) => (0, 0),
+        };
         let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
         if elem_pages == 0 || elem_pages > max_pages || elem_pages > self.msgq_used() {
             self.error(
@@ -1701,6 +1701,7 @@ impl Ga10xGsp {
     }
 
     /// One RPC with the request in `buf[..tx_len]`; the reply payload replaces it (`(rpc_result, reply bytes)`).
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn rpc_inplace(
         &mut self,
@@ -1708,14 +1709,30 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), i32> {
+        self.rpc_inplace_staged(function, buf, tx_len)
+            .map_err(|(e, _)| e)
+    }
+
+    /// One RPC with the request in `buf[..tx_len]`, carrying `Err((errno, published))` so callers
+    /// distinguish pre-publication rejections (e.g. transport already stopped) from post-publication
+    /// receive/reply failures (including `ENODEV` if a malformed reply stops the transport).
+    #[inline(never)]
+    pub fn rpc_inplace_staged(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
         if !self.running {
-            return Err(ENODEV);
+            return Err((ENODEV, false));
         }
         let tx_len = tx_len.min(buf.len());
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, &buf[..tx_len], seq)?;
+        self.push(function, &buf[..tx_len], seq)
+            .map_err(|e| (e, false))?;
         self.wait(function, seq, buf, RPC_TIMEOUT_MS)
+            .map_err(|e| (e, true))
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
@@ -2033,9 +2050,9 @@ impl Ga10xGsp {
                 .map(|bytes| (bytes >> 20) as u32)
                 .unwrap_or(0)
         };
-        let vram_lim = unsafe { nv_rs_vram_limit_mb() };
-        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(u64::from(raw_fb_mb) << 20, vram_lim)
-            >> 20) as u32;
+        // Keep WPR2 / FRTS / VGA workspace anchored at the real physical top-of-VRAM (`raw_fb_mb`);
+        // any opt-in `vram_limit_mb` / `vram_limit_mb_map` ceiling is applied strictly to the
+        // client heap (`Ga10xMem::init::client_last`, #174) so GSP-RM's top-of-VRAM layout stays intact.
         let has_frts = !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
         // kgspPopulateWprMeta_TU102 reads the VGA workspace on Turing only when gpuFuseSupportsDisplay_GM107 says
         // NV_FUSE_STATUS_OPT_DISPLAY (0x21c04) bit 0 is 0; otherwise the last MiB is reserved
@@ -2044,10 +2061,10 @@ impl Ga10xGsp {
         } else {
             self.rd(0x62_5f04)
         };
-        self.layout = fw::fb_layout_for_family(fb_mb, vga, has_frts).map_err(|e| {
+        self.layout = fw::fb_layout_for_family(raw_fb_mb, vga, has_frts).map_err(|e| {
             self.error(
                 b"FB layout (FB MiB, VGA workspace)\0",
-                u64::from(fb_mb),
+                u64::from(raw_fb_mb),
                 u64::from(vga),
                 0,
                 0,

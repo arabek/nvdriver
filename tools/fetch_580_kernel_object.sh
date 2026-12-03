@@ -29,12 +29,17 @@ for tool in zstd tar sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 2; }
 done
 
-RUN=${RUN_FILE:-$OUT/$RUN_NAME}
-if [ ! -f "$RUN" ]; then
-    command -v curl >/dev/null 2>&1 || { echo "missing tool: curl (or set RUN_FILE)" >&2; exit 2; }
-    echo "downloading $URL"
-    curl -fL --retry 3 -o "$RUN.part" "$URL"
-    mv "$RUN.part" "$RUN"
+if [ -n "${RUN_FILE:-}" ]; then
+    RUN=$RUN_FILE
+    [ -f "$RUN" ] || { echo "RUN_FILE not found: $RUN" >&2; exit 2; }
+else
+    RUN=$OUT/$RUN_NAME
+    if [ ! -f "$RUN" ]; then
+        command -v curl >/dev/null 2>&1 || { echo "missing tool: curl (or set RUN_FILE)" >&2; exit 2; }
+        echo "downloading $URL"
+        curl -fL --retry 3 -o "$RUN.part" "$URL"
+        mv "$RUN.part" "$RUN"
+    fi
 fi
 
 # The makeself header states how many lines precede the archive ("skip=<n>": archive starts at line n).

@@ -35,6 +35,7 @@ pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
 pub const CMD_BUILD_VERSION: u32 = 0x101;
+pub const CMD_SYSTEM_CPU_INFO: u32 = 0x102;
 pub const CMD_P2P_GET_CAPS_V2: u32 = 0x127;
 pub const CMD_P2P_GET_CAPS_V2_EXT: u32 = 0x12b;
 pub const CMD_BUILD_VERSION_V2: u32 = 0x13e;
@@ -43,6 +44,7 @@ pub const CMD_P2P_CAPS_MATRIX: u32 = 0x13a;
 pub const CMD_FEATURES: u32 = 0x1f0;
 pub const CMD_ATTACHED_IDS: u32 = 0x201;
 pub const CMD_ID_INFO: u32 = 0x202;
+pub const CMD_DEVICE_IDS: u32 = 0x204;
 pub const CMD_ID_INFO_V2: u32 = 0x205;
 pub const CMD_PROBED_IDS: u32 = 0x214;
 pub const CMD_ATTACH_IDS: u32 = 0x215;
@@ -52,6 +54,7 @@ pub const CMD_QUERY_DRAIN_STATE: u32 = 0x279;
 pub const CMD_MEMOP_ENABLE: u32 = 0x27b;
 pub const CMD_ACTIVE_DEVICE_IDS: u32 = 0x288;
 pub const CMD_WAIT_ATTACH_NODES: u32 = 0x289;
+pub const CMD_GSYNC_ATTACHED_IDS: u32 = 0x301;
 pub const CMD_BOOST_GROUP_INFO: u32 = 0xa04;
 pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
@@ -573,6 +576,51 @@ impl IdFlags {
     }
 }
 
+/// Host CPU identity and cache topology for `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCpuInfo {
+    pub cpu_type: u32,
+    pub capabilities: u32,
+    pub clock_mhz: u32,
+    pub l1_data_cache_kb: u32,
+    pub l2_data_cache_kb: u32,
+    pub data_cache_line_bytes: u32,
+    pub num_logical_cpus: u32,
+    pub num_physical_cpus: u32,
+    pub name: [u8; 52],
+    pub family: u32,
+    pub model: u32,
+    pub stepping: u8,
+    pub cores_on_die: u32,
+}
+
+impl HostCpuInfo {
+    pub const fn new() -> Self {
+        Self {
+            cpu_type: 0,
+            capabilities: 0,
+            clock_mhz: 0,
+            l1_data_cache_kb: 0,
+            l2_data_cache_kb: 0,
+            data_cache_line_bytes: 0,
+            num_logical_cpus: 0,
+            num_physical_cpus: 0,
+            name: [0; 52],
+            family: 0,
+            model: 0,
+            stepping: 0,
+            cores_on_die: 0,
+        }
+    }
+}
+
+impl Default for HostCpuInfo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The system state the client controls report.
 pub trait SystemView {
     /// Probed table in slot order; `None` ends it. At most [`MAX_GPUS`] entries are read.
@@ -581,6 +629,11 @@ pub trait SystemView {
     fn attached(&self, index: usize) -> Option<AttachedGpu>;
     /// `os_imex_channel_count()` when `os_imex_channel_is_supported`, otherwise 0.
     fn imex_channel_count(&self) -> u32;
+    /// Host CPU info reported by 0x102 (`NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO`), or `None`
+    /// when host CPU facts were not probed (0x102 returns `NOT_SUPPORTED`).
+    fn cpu_info(&self) -> Option<HostCpuInfo> {
+        None
+    }
     /// System property +0x7e (RM test-only code enabled).
     fn test_only_code(&self) -> bool {
         false
@@ -961,6 +1014,26 @@ pub fn id_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     }
 }
 
+/// 0x204 `NV0000_CTRL_CMD_GPU_GET_DEVICE_IDS` (`_nv019624rm`, 4 bytes):
+/// returns a 32-bit mask of valid attached device instances (bit `i` set for each
+/// attached GPU with `device_instance == i`).
+pub fn device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mut mask = 0u32;
+    for index in 0..MAX_GPUS {
+        let Some(gpu) = system.attached(index) else {
+            break;
+        };
+        if gpu.device_instance < 32 {
+            mask |= 1u32 << gpu.device_instance;
+        }
+    }
+    put(params, 0, mask);
+    status::OK
+}
+
 /// 0x288 `NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS` (3076 bytes). The original walks the
 /// probed list and, per GPU, its MIG instance table (`gpumgr+0x3e130`); a GPU without
 /// instances gets one record with both instance ids invalid. GV100 has no MIG, so only that
@@ -984,6 +1057,52 @@ pub fn active_device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
         count += 1;
     }
     put(params, 0, count as u32);
+    status::OK
+}
+
+/// 0x102 `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (`_nv019695rm`, 108 bytes):
+/// reports host CPU type, cache geometry, and core topology probed from the host OS.
+/// Returns `NOT_SUPPORTED` when host CPU facts are unavailable rather than fabricating data.
+pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 108 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(info) = system.cpu_info() else {
+        return status::NOT_SUPPORTED;
+    };
+    for byte in &mut params[..108] {
+        *byte = core::hint::black_box(0);
+    }
+    put(params, 0x00, info.cpu_type);
+    put(params, 0x04, info.capabilities);
+    put(params, 0x08, info.clock_mhz);
+    put(params, 0x0c, info.l1_data_cache_kb);
+    put(params, 0x10, info.l2_data_cache_kb);
+    put(params, 0x14, info.data_cache_line_bytes);
+    put(params, 0x18, info.num_logical_cpus);
+    put(params, 0x1c, info.num_physical_cpus);
+    let mut i = 0usize;
+    while i < 52 {
+        params[0x20 + i] = core::hint::black_box(info.name[i]);
+        i += 1;
+    }
+    put(params, 0x54, info.family);
+    put(params, 0x58, info.model);
+    params[0x5c] = info.stepping;
+    put(params, 0x60, info.cores_on_die);
+    status::OK
+}
+
+/// 0x301 `NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS` (`_nv019653rm`, 16 bytes):
+/// fills `gsyncIds[4]` with `NV0000_CTRL_GSYNC_INVALID_ID` (`0xffffffff`) when no
+/// Quadro Sync / G-Sync hardware board is attached.
+pub fn gsync_attached_ids(params: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    for i in 0..4 {
+        put(params, 4 * i, INVALID_ID);
+    }
     status::OK
 }
 
