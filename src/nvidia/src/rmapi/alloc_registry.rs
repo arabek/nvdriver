@@ -1262,36 +1262,55 @@ pub fn sysmem_may_release(kernel_uc: bool, attrs: &mut impl SysmemPageAttrs) -> 
     !kernel_uc || attrs.set_write_back()
 }
 
-/// The cache type of the kernel and user mappings of a range of user memory pinned for class 0x71
+/// The memory type of the kernel and user mappings of a range of user memory pinned for class 0x71
 /// (`nv_rs_rmapi_os_lock_user_pages`), from the user mappings of this driver's system memory the range lies in.
 ///
 /// The original pins the range (os_lock_user_pages, 580.178.04 os-mlock.c:216-309) without looking at what maps it,
 /// and gives every pinned range `NV_MEMORY_UNCACHED` (nv_register_user_pages, nv.c:3390), so its kernel mapping is
-/// `PAGE_KERNEL_NOCACHE` (nv_alloc_kernel_mapping, nv.c:3762-3763) even over write-back pages. Here a range is mapped
-/// with the attribute its pages already have in the kernel's linear mapping, and a range whose pages do not share one
+/// `PAGE_KERNEL_NOCACHE` (nv_alloc_kernel_mapping, nv.c:3762-3763) even over write-back pages. Here a range gets the
+/// memory type of the user mappings it was pinned through, and a range whose pages are not all mapped with one type
 /// is refused.
+///
+/// The pages' attribute in the kernel's linear mapping stays their allocation's: uncached (UC-) for an allocation of
+/// the uncached or the write-combined type, as the original's `nv_set_memory_type(at, NV_MEMORY_UNCACHED)` makes it
+/// for every type but `NV_MEMORY_CACHED` (580.178.04 nv-vm.c:583-584; 620.73.04 nv-vm.c:1056-1058). The pinned record
+/// changes only its own mappings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinnedRangeCache {
     /// No byte lies in a user mapping of an allocation whose kernel mapping was made uncached: cached mappings.
     Cached,
-    /// Every byte does: uncached kernel and user mappings.
+    /// Every byte lies in uncached (UC-) user mappings: uncached kernel and user mappings.
     Uncached,
-    /// Both: one mapping of the range would alias either uncached pages write-back or write-back pages uncached. The
-    /// import is refused with NV_ERR_INVALID_ADDRESS, the status of a range os_lock_user_pages cannot pin
-    /// (os-mlock.c:298-304).
+    /// Every byte lies in write-combined user mappings: write-combined kernel and user mappings, the type of the user
+    /// mappings the range was pinned through.
+    WriteCombined,
+    /// Any other mix of write-back, uncached and write-combined memory: one mapping type for the range would alias
+    /// some of its pages with a second type. The import is refused with NV_ERR_INVALID_ADDRESS, the status of a range
+    /// os_lock_user_pages cannot pin (os-mlock.c:298-304).
     Mixed,
 }
 
 impl PinnedRangeCache {
-    /// From the length of the pinned range and the bytes of it inside user mappings of uncached allocations
-    /// ([`pinned_area_bytes`] summed over the areas of the range, which do not overlap).
-    pub const fn of(range_bytes: u64, uncached_bytes: u64) -> Self {
-        if uncached_bytes == 0 {
-            Self::Cached
-        } else if uncached_bytes == range_bytes {
-            Self::Uncached
-        } else {
-            Self::Mixed
+    /// From the length of the pinned range and the bytes of it inside uncached (`uncached_bytes`) and write-combined
+    /// (`write_combined_bytes`) user mappings of this driver's allocations ([`pinned_area_bytes`] summed over the
+    /// areas of the range, which do not overlap).
+    pub const fn of(range_bytes: u64, uncached_bytes: u64, write_combined_bytes: u64) -> Self {
+        match (uncached_bytes, write_combined_bytes) {
+            (0, 0) => Self::Cached,
+            (uncached, 0) if uncached == range_bytes => Self::Uncached,
+            (0, write_combined) if write_combined == range_bytes => Self::WriteCombined,
+            _ => Self::Mixed,
+        }
+    }
+
+    /// The `NV_MEMORY_*` cache type the pinned record keeps (`os/nv_memory_type.h:30-32`: `CACHED` 0, `UNCACHED` 1,
+    /// `WRITECOMBINED` 2); `None` for a refused range.
+    pub const fn memory_type(self) -> Option<u32> {
+        match self {
+            Self::Cached => Some(0),
+            Self::Uncached => Some(1),
+            Self::WriteCombined => Some(2),
+            Self::Mixed => None,
         }
     }
 }
@@ -1309,26 +1328,39 @@ mod pinned_range_tests {
 
     const PAGE: u64 = 4096;
 
-    /// A range of `areas` laid end to end from `start`; each area is (pages, maps an uncached allocation of this node).
-    fn uncached_bytes(start: u64, pages: u64, areas: &[(u64, bool)]) -> u64 {
+    /// What a user area of the range maps: memory that is no user mapping of an allocation of this node with an
+    /// uncached kernel mapping (anonymous memory, a cached allocation), or an uncached or write-combined user mapping
+    /// of one.
+    #[derive(Clone, Copy, Debug)]
+    enum Area {
+        WriteBack,
+        Uncached,
+        WriteCombined,
+    }
+    use Area::{Uncached as Uc, WriteBack as Wb, WriteCombined as Wc};
+
+    /// The decision for the range of `pages` from `start`, over `areas` laid end to end from `start`, each
+    /// (pages, what it maps), summed per type as `nv_rs_rmapi_pin_scan` sums them.
+    fn decide(start: u64, pages: u64, areas: &[(u64, Area)]) -> PinnedRangeCache {
         let end = start + pages * PAGE;
-        let mut vm_start = start;
-        let mut total = 0;
-        for &(area_pages, uncached) in areas {
+        let (mut vm_start, mut uncached, mut write_combined) = (start, 0, 0);
+        for &(area_pages, area) in areas {
             let vm_end = vm_start + area_pages * PAGE;
-            if uncached {
-                total += pinned_area_bytes(start, end, vm_start, vm_end);
+            let bytes = pinned_area_bytes(start, end, vm_start, vm_end);
+            match area {
+                Wb => {}
+                Uc => uncached += bytes,
+                Wc => write_combined += bytes,
             }
             vm_start = vm_end;
         }
-        total
+        PinnedRangeCache::of(pages * PAGE, uncached, write_combined)
     }
 
     #[test]
     fn range_inside_one_uncached_mapping_is_mapped_uncached() {
-        let bytes = uncached_bytes(0x10_0000, 16, &[(16, true)]);
         assert_eq!(
-            PinnedRangeCache::of(16 * PAGE, bytes),
+            decide(0x10_0000, 16, &[(16, Uc)]),
             PinnedRangeCache::Uncached
         );
         // a range inside a larger mapping counts only its own pages
@@ -1341,13 +1373,36 @@ mod pinned_range_tests {
             ),
             2 * PAGE
         );
+        // two uncached allocations side by side
+        assert_eq!(
+            decide(0x10_0000, 32, &[(16, Uc), (16, Uc)]),
+            PinnedRangeCache::Uncached
+        );
+    }
+
+    /// CodeRabbit on #388: a range pinned through write-combined user mappings gets write-combined mappings, the type
+    /// of those source mappings, not uncached ones.
+    #[test]
+    fn range_inside_write_combined_mappings_is_mapped_write_combined() {
+        assert_eq!(
+            decide(0x10_0000, 16, &[(16, Wc)]),
+            PinnedRangeCache::WriteCombined
+        );
+        assert_eq!(
+            decide(0x10_0000, 1, &[(1, Wc)]),
+            PinnedRangeCache::WriteCombined
+        );
+        // two write-combined allocations side by side
+        assert_eq!(
+            decide(0x10_0000, 32, &[(16, Wc), (16, Wc)]),
+            PinnedRangeCache::WriteCombined
+        );
     }
 
     #[test]
     fn range_of_write_back_memory_stays_cached() {
-        let bytes = uncached_bytes(0x10_0000, 16, &[(8, false), (8, false)]);
         assert_eq!(
-            PinnedRangeCache::of(16 * PAGE, bytes),
+            decide(0x10_0000, 16, &[(8, Wb), (8, Wb)]),
             PinnedRangeCache::Cached
         );
     }
@@ -1357,24 +1412,39 @@ mod pinned_range_tests {
     #[test]
     fn range_across_uncached_and_write_back_memory_is_refused() {
         for areas in [
-            &[(16, false), (16, true)][..],
-            &[(16, true), (16, false)][..],
-            &[(31, false), (1, true)][..],
-            &[(1, true), (30, false), (1, true)][..],
+            &[(16, Wb), (16, Uc)][..],
+            &[(16, Uc), (16, Wb)][..],
+            &[(31, Wb), (1, Uc)][..],
+            &[(1, Uc), (30, Wb), (1, Uc)][..],
         ] {
-            let bytes = uncached_bytes(0x10_0000, 32, areas);
             assert_eq!(
-                PinnedRangeCache::of(32 * PAGE, bytes),
+                decide(0x10_0000, 32, areas),
                 PinnedRangeCache::Mixed,
                 "{areas:?}"
             );
         }
-        // two uncached allocations side by side (uncached and write-combined: both have an uncached linear map)
-        let bytes = uncached_bytes(0x10_0000, 32, &[(16, true), (16, true)]);
-        assert_eq!(
-            PinnedRangeCache::of(32 * PAGE, bytes),
-            PinnedRangeCache::Uncached
-        );
+    }
+
+    /// CodeRabbit on #388: write-combined memory shares a pinned range with neither write-back nor uncached memory.
+    /// Either order, one page of overlap or many, and all three types in one range.
+    #[test]
+    fn range_across_write_combined_and_other_memory_is_refused() {
+        for areas in [
+            &[(16, Wb), (16, Wc)][..],
+            &[(16, Wc), (16, Wb)][..],
+            &[(31, Wb), (1, Wc)][..],
+            &[(16, Uc), (16, Wc)][..],
+            &[(16, Wc), (16, Uc)][..],
+            &[(31, Wc), (1, Uc)][..],
+            &[(1, Uc), (30, Wc), (1, Uc)][..],
+            &[(10, Wb), (11, Uc), (11, Wc)][..],
+        ] {
+            assert_eq!(
+                decide(0x10_0000, 32, areas),
+                PinnedRangeCache::Mixed,
+                "{areas:?}"
+            );
+        }
     }
 
     #[test]
@@ -1387,11 +1457,33 @@ mod pinned_range_tests {
             PAGE
         );
         assert_eq!(pinned_area_bytes(start, end, end - PAGE, u64::MAX), PAGE);
-        // more uncached bytes than the range has cannot be mapped consistently either
+        // an area of the other type just past the range does not make it mixed
         assert_eq!(
-            PinnedRangeCache::of(4 * PAGE, 5 * PAGE),
+            decide(start, 4, &[(4, Uc), (4, Wc)]),
+            PinnedRangeCache::Uncached
+        );
+        assert_eq!(
+            decide(start, 4, &[(4, Wc), (4, Uc)]),
+            PinnedRangeCache::WriteCombined
+        );
+        // more bytes of one type than the range has cannot be mapped consistently either
+        assert_eq!(
+            PinnedRangeCache::of(4 * PAGE, 5 * PAGE, 0),
             PinnedRangeCache::Mixed
         );
+        assert_eq!(
+            PinnedRangeCache::of(4 * PAGE, 0, 5 * PAGE),
+            PinnedRangeCache::Mixed
+        );
+    }
+
+    /// The cache type the record keeps and `nv_rs_rmapi_os_lock_user_pages` maps with: the `NV_MEMORY_*` values.
+    #[test]
+    fn memory_types_are_the_nv_memory_values() {
+        assert_eq!(PinnedRangeCache::Cached.memory_type(), Some(0));
+        assert_eq!(PinnedRangeCache::Uncached.memory_type(), Some(1));
+        assert_eq!(PinnedRangeCache::WriteCombined.memory_type(), Some(2));
+        assert_eq!(PinnedRangeCache::Mixed.memory_type(), None);
     }
 }
 

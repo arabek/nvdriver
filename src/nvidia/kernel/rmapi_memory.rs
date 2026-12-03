@@ -826,15 +826,18 @@ pub extern "C" fn nv_rs_pinned_area_bytes(start: u64, end: u64, vm_start: u64, v
     pinned_area_bytes(start, end, vm_start, vm_end)
 }
 
-/// The mappings of a range pinned for class 0x71 from its length and the bytes of it inside user mappings of
-/// uncached allocations (`PinnedRangeCache::of`): 0 cached, 1 uncached, 2 refused (NV_ERR_INVALID_ADDRESS).
+/// The cache type of a range pinned for class 0x71 from its length and the bytes of it inside uncached and
+/// write-combined user mappings of this node's allocations (`PinnedRangeCache::of`): `NV_MEMORY_*` 0 cached,
+/// 1 uncached, 2 write-combined; `u32::MAX` refused (NV_ERR_INVALID_ADDRESS).
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_pinned_range_cache(range_bytes: u64, uncached_bytes: u64) -> u32 {
-    match PinnedRangeCache::of(range_bytes, uncached_bytes) {
-        PinnedRangeCache::Cached => 0,
-        PinnedRangeCache::Uncached => 1,
-        PinnedRangeCache::Mixed => 2,
-    }
+pub extern "C" fn nv_rs_pinned_range_cache(
+    range_bytes: u64,
+    uncached_bytes: u64,
+    write_combined_bytes: u64,
+) -> u32 {
+    PinnedRangeCache::of(range_bytes, uncached_bytes, write_combined_bytes)
+        .memory_type()
+        .unwrap_or(u32::MAX)
 }
 
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();
