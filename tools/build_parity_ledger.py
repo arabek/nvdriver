@@ -465,17 +465,32 @@ def audit_nvkms(open_gpu_root: pathlib.Path) -> list[dict]:
     our_ms = (
         ROOT / "kernel-open" / "nvidia-modeset" / "nvidia_rs_modeset.c"
     ).read_text()
-    # Map our NV_RS_KMS_CMD_* constants back to NVKMS_IOCTL_*
+    # Only count commands explicitly dispatched in `case ...:` arms of nvidia_rs_modeset.c
     ported_set = set()
-    if "NV_RS_KMS_CMD_ALLOC_DEVICE" in our_ms:
-        ported_set.add("NVKMS_IOCTL_ALLOC_DEVICE")
-    if "NV_RS_KMS_CMD_FREE_DEVICE" in our_ms:
-        ported_set.add("NVKMS_IOCTL_FREE_DEVICE")
     for cmd in cmds:
-        if cmd in our_ms:
+        suffix = cmd[len("NVKMS_IOCTL_") :]
+        if (
+            f"case {cmd}:" in our_ms
+            or f"case NV_RS_KMS_CMD_{suffix}:" in our_ms
+        ):
             ported_set.add(cmd)
+    # Removed/unwired commands in stock 580 nvkms.c dispatch[] (proc == NULL).
+    removed_in_580 = {
+        "NVKMS_IOCTL_GET_3DVISION_DONGLE_PARAM_BYTES": "Removed in stock 580 nvkms.c dispatch[] (proc == NULL)",
+        "NVKMS_IOCTL_SET_3DVISION_AEGIS_PARAMS": "Removed in stock 580 nvkms.c dispatch[] (proc == NULL)",
+    }
     entries = []
     for idx, cmd in enumerate(cmds):
+        if cmd in removed_in_580:
+            entries.append(
+                {
+                    "id": f"{idx}:{cmd}",
+                    "domain": "nvkms_ioctls",
+                    "status": "INTENTIONALLY_EXCLUDED",
+                    "note": removed_in_580[cmd],
+                }
+            )
+            continue
         if cmd in ported_set:
             status = "PORTED"
             note = f"cmd={idx} handled in kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
