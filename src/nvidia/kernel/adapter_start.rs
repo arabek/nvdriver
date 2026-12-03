@@ -2187,9 +2187,9 @@ impl PascalFlushPage {
     ) -> Result<(), PascalFlushRetireFailure> {
         use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
         unsafe extern "C" {
-            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+            fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
         }
-        let status = unsafe { nv_rs_pci_bus_master(guard.pci_token(), false) };
+        let status = unsafe { nv_rs_pci_quiesce_dma(guard.pci_token()) };
         if status != 0 {
             return Err(PascalFlushRetireFailure { error: status, owner: Some(self) });
         }
@@ -2199,7 +2199,7 @@ impl PascalFlushPage {
             Ok(idle) => idle,
             Err(error) => return Err(PascalFlushRetireFailure { error, owner: Some(self) }),
         };
-        if idle & 4 != 0 {
+        if idle == u32::MAX || (idle & 0xfff0_0000) == 0xbad0_0000 || idle & 4 != 0 {
             return Err(PascalFlushRetireFailure { error: -5, owner: Some(self) });
         }
         if let Err(error) = guard.write(FLUSH_ADDRESS_REGISTER, 0) {
