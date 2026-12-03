@@ -26,6 +26,8 @@ Issue #60 confirmed 12 of the 23 `_nv<N>rm` citations in `src/nvidia/src/gpu/gsp
 
 ## Reproducibility
 
+### 1. Automated symbol existence check and `--inspect` summary
+
 ```sh
 python3 tools/verify_580_citations.py --self-check
 python3 tools/verify_580_citations.py \
@@ -33,3 +35,25 @@ python3 tools/verify_580_citations.py \
     --inspect _nv041332rm _nv041222rm _nv041223rm _nv041407rm _nv041396rm \
               _nv041397rm _nv041253rm _nv041420rm _nv041260rm _nv041429rm _nv034199rm
 ```
+
+### 2. Reproducing exact symbol addresses and full disassembly evidence
+
+`--inspect` prints instruction counts, direct `_nv*rm` callees, and BAR0 MMIO immediates. To reproduce the symbol offsets, struct field displacements, and full function roles recorded in the table above directly from the canonical `580.178.04` `nv-kernel.o_binary` (set `NV_BIN` to its path):
+
+```sh
+NV_BIN="${NV_RS_580_BINARY:-/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary}"
+sha256sum "$NV_BIN"  # must equal 5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b
+
+# Reproduce the Address column (section-relative offsets in .text):
+nm --defined-only "$NV_BIN" | grep -E ' (_nv041332rm|_nv041222rm|_nv041223rm|_nv041407rm|_nv041396rm|_nv041397rm|_nv041253rm|_nv041420rm|_nv041260rm|_nv041429rm|_nv034199rm)$'
+
+# Reproduce the Insns, Key Register / Offset / Callee Evidence, and Function Role columns:
+for sym in _nv041332rm _nv041222rm _nv041223rm _nv041407rm _nv041396rm \
+           _nv041397rm _nv041253rm _nv041420rm _nv041260rm _nv041429rm _nv034199rm; do
+    objdump -dr --no-show-raw-insn --disassemble="$sym" "$NV_BIN"
+done
+```
+
+Manual verification steps on each disassembled function:
+1. Match BAR0 register immediates (`0x110040`/`0x110044`, `0x1103c0`, `0x110804`, `0x110c00`, `0x118128`, `0x1fa824`/`0x1fa828`, etc.) against the open-gpu-kernel-modules `580.178.04` hardware headers (`dev_gsp.h`, `dev_bus.h`, `dev_fb.h`) and calls to `_nv053907rm` (BAR0 read) / `_nv053912rm` (BAR0 write).
+2. Match `KernelGsp` / `OBJGPU` struct field offsets (`+0x908`, `+0x910`, `+0xa14`, `+0xa48`, `+0xe00`/`+0xe01`, `+0x1f98`, `+0x23b0`) and HAL vtable slot offsets (`+0x4e0`, `+0x878`, `+0x8b8`, `+0x8c8`, `+0x960`) against the `580.178.04` `g_kernel_gsp_nvoc.h` / `g_gpu_nvoc.h` layouts.
