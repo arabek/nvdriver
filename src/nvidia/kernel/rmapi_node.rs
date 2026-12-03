@@ -1349,7 +1349,7 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
         }
         let (sched_outcome, preempt_outcome, channels_ok, timed_out) =
             if crate::ga10x::is_ga10x(action.gpu_id) {
-                crate::gsp_route::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
+                crate::gsp_route::apply_gpu_nice_sync(&action)
             } else if crate::gsp_bringup::has_session_for(action.gpu_id) {
                 crate::gsp_bringup::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
             } else {
