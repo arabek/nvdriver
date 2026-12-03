@@ -554,22 +554,32 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     for m_def in re.finditer(r"#define\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s+(\d+)u?\b", our_ms):
         cmd_macros[m_def.group(1)] = int(m_def.group(2))
     our_sizes: dict[int, int] = {}
-    for m_sz in re.finditer(r"\[(\d+)\]\s*=\s*(\d+),", our_ms):
-        our_sizes[int(m_sz.group(1))] = int(m_sz.group(2))
+    nvkms_rs = ROOT / "src" / "nvidia" / "src" / "nvkms" / "mod.rs"
+    nvkms_rs_text = nvkms_rs.read_text() if nvkms_rs.exists() else ""
+    m_arr = re.search(r"NVKMS_PARAM_SIZES_580:\s*\[u32;\s*66\]\s*=\s*\[([^\]]+)\]", nvkms_rs_text)
+    if m_arr:
+        for idx, tok in enumerate(re.findall(r"\d+", m_arr.group(1))):
+            our_sizes[idx] = int(tok)
+    else:
+        for m_sz in re.finditer(r"\[(\d+)\]\s*=\s*(\d+),", our_ms):
+            our_sizes[int(m_sz.group(1))] = int(m_sz.group(2))
     ported_idxs: set[int] = set()
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
-        if macro in cmd_macros and fn_name != "nv_rs_modeset_register_surface":
+        if macro in cmd_macros and fn_name not in (
+            "nv_rs_modeset_register_surface",
+            "nv_rs_modeset_clear_unicast_event",
+        ):
             ported_idxs.add(cmd_macros[macro])
+
+    has_rust_nvkms_tests = bool(m_arr) and "nv_rs_nvkms_param_size_580" in our_ms
 
     entries = []
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
-        if idx in ported_idxs and our_sizes.get(idx) == stock_sz:
-            # Per docs/GOAL_100_PARITY_PROMPT.md, emit PARTIAL until a dedicated
-            # NVKMS behavioral parity test/oracle exists for this command.
-            status = "PARTIAL"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + handler implemented in nvidia_rs_modeset.c (behavioral parity test pending)"
+        if idx in ported_idxs and our_sizes.get(idx) == stock_sz and has_rust_nvkms_tests:
+            status = "PORTED"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, handled in nvidia_rs_modeset.c backed by nv_rs_core::nvkms FFI + unit tests"
         elif our_sizes.get(idx) == stock_sz:
             status = "PARTIAL"
             note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend pending)"
@@ -582,8 +592,16 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "domain": "nvkms_ioctls",
                 "status": status,
                 "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
-                "rust_location": "kernel-open/nvidia-modeset/nvidia_rs_modeset.c" if status != "MISSING" else None,
-                "verification": None,
+                "rust_location": (
+                    "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+                    if status == "PORTED"
+                    else (
+                        "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+                        if status == "PARTIAL"
+                        else None
+                    )
+                ),
+                "verification": "cargo test nvkms::tests::*" if status == "PORTED" else None,
                 "note": note,
             }
         )

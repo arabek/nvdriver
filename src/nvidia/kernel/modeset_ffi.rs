@@ -529,6 +529,58 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
     }
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: returns the exact 580.178.04
+/// `paramsSize` for `cmd` (0 if out of range).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
+    nv_rs_core::nvkms::param_size_580(cmd)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
+    address: u64,
+    size: u32,
+    rm_device_id: u32,
+    mig_device: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_alloc_device(address, size, rm_device_id, mig_device) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_DECLARE_EVENT_INTEREST`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, mask: u32) -> i32 {
+    match nv_rs_core::nvkms::validate_event_interest(address, size, mask) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_SWAP_GROUP`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
+    address: u64,
+    size: u32,
+    head_masks: *const u32,
+) -> i32 {
+    if head_masks.is_null() {
+        return nv_rs_core::nvkms::EINVAL;
+    }
+    let mut masks = [0u32; 8];
+    let mut i = 0;
+    while i < 8 {
+        masks[i] = unsafe { *head_masks.add(i) };
+        i += 1;
+    }
+    match nv_rs_core::nvkms::validate_alloc_swap_group(address, size, &masks) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY`
 /// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms` implementation.
 #[unsafe(no_mangle)]
