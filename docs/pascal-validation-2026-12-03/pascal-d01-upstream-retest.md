@@ -21,3 +21,11 @@ Apply the 0xd01 patch above, then the [USERD mapping patch](pascal-userd-upstrea
 | CUDA context | cuDevicePrimaryCtxRetain returned 401 |
 
 The module build and static module gate passed. Across the Rust test suites, 1,219 passed and 150 were ignored. Module SHA-256: 36d1699e891e8bf4285316bea2a0bc5df02f380371bae2c11c76baa18d650630. Both cards returned to the NVIDIA driver and Nextcloud was active after the run. The P104 was outside this retest. No CUDA context or model inference was achieved.
+
+## Retest with PTOP copy-engine routing
+
+Apply the [PTOP routing patch](pascal-ptop-upstream-9d327bf.patch) from 51270e6 after the two patches above. The three-patch series reproduces tree 3b1a02dbca60c174e99e62451215a13c7081d814, tested as 6a89f547ea4cb3befabc989ae2eb482ed929adf1.
+
+On the same PCIe P100 and NVIDIA 580.178.04 userspace, cuInit and cuDeviceGet returned 0. Remapping the copy-engine route allowed all 12 captured class 0xc0b5 allocations (eight for instance 2 and four for instance 0) to return RM status 0. The first GPFIFO_SCHEDULE (0xa06f0103, trace sequence 285) then returned RM status 0x65. cuDevicePrimaryCtxRetain returned 999, before a model could be run. Both cards returned to the NVIDIA driver and Nextcloud was active.
+
+The module build and static module gate passed. Across the Rust test suites, 1,221 passed and 150 were ignored. Module SHA-256: 0b6ac49288814905e8649051efb057d9e71745853285018930ffcda45447c54f.
