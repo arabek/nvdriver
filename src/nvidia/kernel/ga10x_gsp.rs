@@ -1959,7 +1959,10 @@ impl Ga10xGsp {
         self.boot_id = BootId::from_pmc_boot(boot0, boot42);
         self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
         let mut ver = [0u8; 64];
-        let n = nv_rs_core::rmapi::client::copy_driver_version(&mut ver);
+        let n = {
+            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver)
+        };
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
         // only the families whose 580.196.07 Booters are bundled (TU102, TU116, GA102) boot that release
         if booters_for(self.fw_family, self.release).is_none() {
