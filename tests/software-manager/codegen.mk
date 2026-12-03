@@ -1,10 +1,8 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../..)
+ifeq ($(origin RUSTC),undefined)
+RUSTC := $(or $(shell cd "$(ROOT)" && PATH="$(if $(CARGO_HOME),$(CARGO_HOME)/bin:,)$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(if $(CARGO_HOME),$(wildcard $(CARGO_HOME)/bin/rustc)),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc 2>/dev/null))
+endif
 include $(ROOT)/utils.mk
-ifeq ($(strip $(RUSTC)),)
-ifneq ($(strip $(CARGO_HOME)),)
-RUSTC := $(wildcard $(CARGO_HOME)/bin/rustc)
-endif
-endif
 ifeq ($(strip $(RUSTC)),)
 $(error rustc not found (set RUSTC or CARGO_HOME, or add rustc to PATH))
 endif

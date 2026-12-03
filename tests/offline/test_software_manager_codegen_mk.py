@@ -16,7 +16,7 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
                 "CARGO_HOME": str(Path(empty_home) / "no-cargo"),
             }
             proc = subprocess.run(
-                ["make", "-f", str(MK)],
+                ["make", "-f", str(MK), "RUSTC="],
                 cwd=empty_home,
                 env=env,
                 capture_output=True,
@@ -24,6 +24,32 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("rustc not found", proc.stderr)
+
+    def test_resolves_rustup_inside_repo_root_from_external_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            recorded = Path(tmp) / "rustup_cwd.txt"
+            fake_rustup = fake_bin / "rustup"
+            fake_rustup.write_text(
+                f'#!/bin/sh\npwd > "{recorded}"\necho "{fake_bin}/fake-rustc"\n'
+            )
+            fake_rustup.chmod(0o755)
+            env = {
+                "PATH": f"{fake_bin}:/usr/local/bin:/usr/bin:/bin",
+                "HOME": tmp,
+                "CARGO_HOME": tmp,
+            }
+            proc = subprocess.run(
+                ["make", "-n", "-f", str(MK)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(Path(recorded.read_text().strip()).resolve(), ROOT.resolve())
+            self.assertIn(f'"{fake_bin}/fake-rustc"', proc.stdout)
 
     def test_uses_toolchain_vars_and_quotes_rustc(self):
         text = MK.read_text()
