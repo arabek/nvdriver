@@ -37,3 +37,11 @@ Apply the [Pascal runlist patch](pascal-runlist-upstream-9d327bf.patch) from 0ec
 On the same PCIe P100 and NVIDIA 580.178.04 userspace, cuInit and cuDeviceGet returned 0. All 12 captured GPFIFO_SCHEDULE controls returned RM status 0 (sequences 285–288, 336–339 and 387–390). The kernel then logged a VT-d DMA Read NO_PASID fault for the P100 with reason 0x06 (PTE read access is not set). Context creation did not return before the watchdog stopped the test, so no inference was run. The later teardown log contained runlist timeouts. Both cards returned to the NVIDIA driver and Nextcloud was active.
 
 The module build and static module gate passed. Across the Rust test suites, 1,221 passed and 150 were ignored. Module SHA-256: 3ac4b20e177b700d0f878eaa17d748c0d27eb14acb0013e58911456335ef670d.
+
+## Dedicated P100 bus-reset control
+
+A repeat using the same 5831cff module without a PCI reset reproduced the VT-d read fault. The filtered trace recorded NVIDIA stock unbinding and unmapping the faulting 4 KiB IOVA before the CUDA probe began. The hardware accessed that same IOVA during the probe and timed out. A preceding run showed the same ordering with a different address. The capture lost events, so it cannot exclude an intervening remap or identify which GPU object supplied the address.
+
+For the control we unbound the P100, used the kernel's PCI bus reset on its dedicated downstream bridge, verified the device ID through PCI config space, then loaded the same module. cuInit and cuDeviceGet still returned 0. The first RM_ALLOC for a channel of class 0xc06f (sequence 119) returned RM status 0x56 and CUDA context retention returned 801. The run did not reach GPFIFO_SCHEDULE and therefore could not compare the DMA fault at the same stage. The loss counters were zero, but the filtered capture lacked its end-of-probe markers and was treated as incomplete.
+
+Both cards returned to the NVIDIA driver. Nextcloud stayed active. The joint service restart command timed out while GDM waited for gpu-manager. GDM and both model services subsequently reported active. The P104 was on a separate bridge and was not reset.
