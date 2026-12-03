@@ -2,8 +2,10 @@
 /* Character-device adapter of the Rust RM API nodes: one control node and one device node
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
+#include <linux/cache.h>
 #include <linux/capability.h>
 #include <linux/cdev.h>
+#include <linux/cpumask.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/fdtable.h>
@@ -22,10 +24,15 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/topology.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
-#include <linux/version.h>
 #include <linux/vmalloc.h>
+#ifdef CONFIG_X86
+#include <asm/cpufeature.h>
+#include <asm/processor.h>
+#include <asm/tsc.h>
+#endif
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
@@ -67,6 +74,22 @@ extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
 extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
+struct nv_rs_rmapi_cpu_info {
+    u32 cpu_type;
+    u32 capabilities;
+    u32 clock_mhz;
+    u32 l1_data_cache_kb;
+    u32 l2_data_cache_kb;
+    u32 data_cache_line_bytes;
+    u32 num_logical_cpus;
+    u32 num_physical_cpus;
+    u8 name[52];
+    u32 family;
+    u32 model;
+    u8 stepping;
+    u32 cores_on_die;
+};
+extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
@@ -1715,12 +1738,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         goto copy_top;
     }
     if (request.command == NV_RS_ESC_RM_GET_EVENT_DATA) {
+        u32 more = 0;
+        u32 st;
         if (request.size != 16) {
             result = -EINVAL;
             goto out;
         }
-        u32 more = 0;
-        u32 st = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
+        st = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
         memcpy(top + 8, &more, sizeof(more));
         memcpy(top + 12, &st, sizeof(st));
         result = 0;
@@ -2374,6 +2398,89 @@ u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_
     return notified;
 }
 
+static void nv_rs_rmapi_probe_cpu_info(void *state)
+{
+#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
+    struct nv_rs_rmapi_cpu_info info;
+    u32 logical = num_online_cpus();
+    u32 physical;
+
+    memset(&info, 0, sizeof(info));
+    if (logical == 0)
+        logical = 1;
+#ifdef CONFIG_SMP
+    {
+        u32 siblings = cpumask_weight(topology_sibling_cpumask(0));
+        physical = siblings > 1 ? max(1U, logical / siblings) : logical;
+    }
+#else
+    physical = logical;
+#endif
+    info.num_logical_cpus = logical;
+    info.num_physical_cpus = physical;
+    info.cores_on_die = physical;
+    info.data_cache_line_bytes = (u32)cache_line_size();
+
+#ifdef CONFIG_X86
+    {
+        const struct cpuinfo_x86 *c = &boot_cpu_data;
+        u32 caps = 0;
+
+        if (c->x86_vendor == X86_VENDOR_AMD)
+            info.cpu_type = c->x86 >= 0x17 ? 0x38U : 0x36U; /* RYZEN / K10 */
+        else if (c->x86_vendor == X86_VENDOR_INTEL)
+            info.cpu_type = 0x10U; /* CORE2 */
+        else
+            info.cpu_type = 0U; /* UNKNOWN */
+
+        if (boot_cpu_has(X86_FEATURE_MMX))
+            caps |= 0x00000001U;
+        if (boot_cpu_has(X86_FEATURE_XMM))
+            caps |= 0x00000002U;
+        if (boot_cpu_has(X86_FEATURE_XMM2))
+            caps |= 0x00000008U | 0x00000010U; /* SSE2 | SFENCE */
+        if (boot_cpu_has(X86_FEATURE_PAT) || boot_cpu_has(X86_FEATURE_MTRR))
+            caps |= 0x00000020U; /* WRITE_COMBINING */
+        if (boot_cpu_has(X86_FEATURE_CMOV))
+            caps |= 0x00000800U;
+        if (boot_cpu_has(X86_FEATURE_CLFLUSH))
+            caps |= 0x00001000U;
+        if (boot_cpu_has(X86_FEATURE_XMM3))
+            caps |= 0x00004000U;
+        if (boot_cpu_has(X86_FEATURE_HT))
+            caps |= 0x00010000U;
+        if (boot_cpu_has(X86_FEATURE_XMM4_1))
+            caps |= 0x00020000U;
+        if (boot_cpu_has(X86_FEATURE_XMM4_2))
+            caps |= 0x00040000U;
+        if (boot_cpu_has(X86_FEATURE_AVX))
+            caps |= 0x00080000U;
+        if (boot_cpu_has(X86_FEATURE_ERMS))
+            caps |= 0x00100000U;
+        info.capabilities = caps;
+        if (tsc_khz > 0)
+            info.clock_mhz = tsc_khz / 1000U;
+        else if (cpu_khz > 0)
+            info.clock_mhz = cpu_khz / 1000U;
+        if (c->x86_cache_size > 0)
+            info.l2_data_cache_kb = (u32)c->x86_cache_size;
+        if (c->x86_clflush_size > 0)
+            info.data_cache_line_bytes = (u32)c->x86_clflush_size;
+        strscpy((char *)info.name, c->x86_model_id, sizeof(info.name));
+        info.family = (u32)c->x86;
+        info.model = (u32)c->x86_model;
+        info.stepping = (u8)c->x86_stepping;
+    }
+#elif defined(CONFIG_ARM64)
+    info.cpu_type = 0xA00FF000U; /* ARMV8A_GENERIC */
+    strscpy((char *)info.name, "aarch64", sizeof(info.name));
+#endif
+    nv_rs_rmapi_set_cpu_info(state, &info);
+#else
+    (void)state;
+#endif
+}
+
 int nv_rs_rmapi_node_init(void)
 {
     void *state;
@@ -2397,6 +2504,7 @@ int nv_rs_rmapi_node_init(void)
             nv_rs_rmapi_set_host_bridge(state, bridge->vendor, bridge->device);
             pci_dev_put(bridge);
         }
+        nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",

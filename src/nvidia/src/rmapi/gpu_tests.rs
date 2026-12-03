@@ -3291,15 +3291,13 @@ fn wave7_all_remaining_rm_escapes_and_unknown_alloc_memory_class() {
     let (rc, top) = escape_call(&mut node, &diag_admin, &diag, &mut Vec::new());
     assert_eq!((rc, word(&top, 4)), (0, status::NOT_SUPPORTED.0));
 
-    // 6. Legacy escapes 0x32, 0x33, 0x37, 0x38, 0x39, 0x54, 0x59 return NOT_SUPPORTED at exact status_offset.
+    // 6. Legacy escapes 0x32, 0x33, 0x37, 0x38, 0x39 return NOT_SUPPORTED at exact status_offset.
     for &(esc, sz, ctl_node, st_off) in &[
         (escape::RM_CONFIG_GET, 0x14usize, false, 0x10usize),
         (escape::RM_CONFIG_SET, 0x18, false, 0x14),
         (escape::RM_CONFIG_GET_EX, 0x20, false, 0x18),
         (escape::RM_CONFIG_SET_EX, 0x20, false, 0x18),
         (escape::RM_I2C_ACCESS, 0x20, false, 0x18),
-        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38, true, 0x30),
-        (escape::RM_BIND_CONTEXT_DMA, 0x10, true, 0x0c),
     ] {
         let mut req = std::vec![0u8; sz];
         req[0..4].copy_from_slice(&client.to_le_bytes());
@@ -3314,6 +3312,741 @@ fn wave7_all_remaining_rm_escapes_and_unknown_alloc_memory_class() {
             (esc, 0, status::NOT_SUPPORTED.0)
         );
     }
+
+    // 7. ContextDma escapes 0x54 (RM_ALLOC_CONTEXT_DMA2) and 0x59 (RM_BIND_CONTEXT_DMA) validate
+    //    their memory / ctx_dma handles and return OBJECT_NOT_FOUND when zero/absent.
+    for &(esc, sz, st_off) in &[
+        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38usize, 0x30usize),
+        (escape::RM_BIND_CONTEXT_DMA, 0x10, 0x0c),
+    ] {
+        let mut req = std::vec![0u8; sz];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        let c = Call {
+            caller: caller(0x7001, false, 1),
+            escape: esc,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(&mut node, &c, &req, &mut Vec::new());
+        assert_eq!(
+            (esc, rc, word(&top, st_off)),
+            (esc, 0, status::OBJECT_NOT_FOUND.0)
+        );
+    }
+}
+
+#[test]
+fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
+    use super::client;
+    use super::memory;
+
+    let alloc_obj = |node: &mut Node,
+                     who: Caller,
+                     h_root: u32,
+                     h_parent: u32,
+                     h_new: u32,
+                     class: u32,
+                     params: &[u8]|
+     -> u32 {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&h_root.to_le_bytes());
+        req[4..8].copy_from_slice(&h_parent.to_le_bytes());
+        req[8..12].copy_from_slice(&h_new.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !params.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut p = params.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut p);
+        assert_eq!(rc, 0);
+        word(&top, 40)
+    };
+
+    let ctrl_call = |node: &mut Node,
+                     who: Caller,
+                     h_client: u32,
+                     h_obj: u32,
+                     cmd: u32,
+                     params: &mut [u8]|
+     -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&h_client.to_le_bytes());
+        req[4..8].copy_from_slice(&h_obj.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        if !params.is_empty() {
+            req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut p = params.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut p);
+        assert_eq!(rc, 0);
+        params.copy_from_slice(&p[..params.len()]);
+        word(&top, 28)
+    };
+
+    let setup = |boot0: u32| -> (Node, u32, u32, u32) {
+        let mut node = Node::new();
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(boot0, 0x25a2_10de, 0x10de_25a2, 0xa1);
+        facts.video = Some(memory::VideoRegion {
+            base: 0x0100_0000,
+            last: 0x0fff_ffff,
+        });
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpus.open(0).unwrap();
+        let c = caller(0x9001, false, 1);
+        let cl = root(&mut node, &c);
+        let dev = 0xbeef_0001u32;
+        assert_eq!(
+            alloc_obj(&mut node, c, cl, cl, dev, CLASS_DEVICE, &[0u8; 56]),
+            status::OK.0
+        );
+        let sub = 0xbeef_0002u32;
+        assert_eq!(
+            alloc_obj(&mut node, c, cl, dev, sub, CLASS_SUBDEVICE, &[0u8; 4]),
+            status::OK.0
+        );
+        (node, cl, dev, sub)
+    };
+
+    // 1. VOLTA_USERMODE_A (0xc361) maps BAR0+0x81_0000 on Volta vs BAR0+0xbb_0000 on Ampere GSP-RM.
+    {
+        let (mut v_node, v_cl, _, v_sub) = setup(0x1400_00a1); // GV100
+        let (mut a_node, a_cl, _, a_sub) = setup(0x1770_00a1); // GA107
+        let c = caller(0x9001, false, 1);
+        assert_eq!(
+            alloc_obj(
+                &mut v_node,
+                c,
+                v_cl,
+                v_sub,
+                0xc361_0001,
+                memory::CLASS_USERMODE,
+                &[]
+            ),
+            status::OK.0
+        );
+        assert_eq!(
+            alloc_obj(
+                &mut a_node,
+                c,
+                a_cl,
+                a_sub,
+                0xc361_0001,
+                memory::CLASS_USERMODE,
+                &[]
+            ),
+            status::OK.0
+        );
+        let v_mem = v_node.classes.memory.find(v_cl, 0xc361_0001).unwrap();
+        let a_mem = a_node.classes.memory.find(a_cl, 0xc361_0001).unwrap();
+        match v_mem.backing {
+            memory::Backing::Register { offset, .. } => assert_eq!(offset, 0x81_0000),
+            other => panic!("expected Register backing on GV100, got {other:?}"),
+        }
+        match a_mem.backing {
+            memory::Backing::Register { offset, .. } => assert_eq!(offset, 0xbb_0000),
+            other => panic!("expected Register backing on GA107, got {other:?}"),
+        }
+    }
+
+    // 2. Root controls 0x102 (CPU_INFO), 0x204 (DEVICE_IDS), 0x301 (GSYNC_ATTACHED_IDS).
+    let (mut node, cl, dev, sub) = setup(0x1770_00a1);
+    let c = caller(0x9001, false, 1);
+    let mut cpu_info = [0u8; 108];
+    // Unprobed host CPU info returns NOT_SUPPORTED rather than fabricating values.
+    assert_eq!(
+        ctrl_call(
+            &mut node,
+            c,
+            cl,
+            cl,
+            client::CMD_SYSTEM_CPU_INFO,
+            &mut cpu_info
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut host_cpu = client::HostCpuInfo::new();
+    host_cpu.cpu_type = 0x10;
+    host_cpu.capabilities = 0x0001_583b;
+    host_cpu.clock_mhz = 3200;
+    host_cpu.l2_data_cache_kb = 2048;
+    host_cpu.data_cache_line_bytes = 64;
+    host_cpu.num_logical_cpus = 16;
+    host_cpu.num_physical_cpus = 8;
+    host_cpu.cores_on_die = 8;
+    host_cpu.name[..11].copy_from_slice(b"Test Xeon\0\0");
+    host_cpu.family = 6;
+    host_cpu.model = 0x55;
+    host_cpu.stepping = 4;
+    node.gpus.props.cpu_info = host_cpu;
+    node.gpus.props.cpu_info_valid = true;
+    assert_eq!(
+        ctrl_call(
+            &mut node,
+            c,
+            cl,
+            cl,
+            client::CMD_SYSTEM_CPU_INFO,
+            &mut cpu_info
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&cpu_info, 0x00), 0x10);
+    assert_eq!(word(&cpu_info, 0x08), 3200);
+    assert_eq!(word(&cpu_info, 0x18), 16);
+    assert_eq!(word(&cpu_info, 0x1c), 8);
+    assert_eq!(&cpu_info[0x20..0x29], b"Test Xeon");
+
+    let mut dev_ids = [0u8; 4];
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, cl, client::CMD_DEVICE_IDS, &mut dev_ids),
+        status::OK.0
+    );
+    assert_eq!(word(&dev_ids, 0), 1);
+
+    let mut gsync = [0u8; 16];
+    assert_eq!(
+        ctrl_call(
+            &mut node,
+            c,
+            cl,
+            cl,
+            client::CMD_GSYNC_ATTACHED_IDS,
+            &mut gsync
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&gsync, 0), 0xffff_ffff);
+    assert_eq!(word(&gsync, 12), 0xffff_ffff);
+
+    // 3. NV_ESC_RM_VID_HEAP_CONTROL (0x4a): ALLOC_SIZE.
+    let mut heap = [0u8; 0xb8];
+    let mem_h = 0x5000_0001u32;
+    heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    heap[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    heap[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+    heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    heap[0x2c..0x30].copy_from_slice(&mem_h.to_le_bytes()); // hMemory
+    heap[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes()); // FLAG_HANDLE_PROVIDED
+    heap[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes()); // size = 64 KiB
+    let heap_call = Call {
+        caller: c,
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &heap_call, &heap, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x14)), (0, status::OK.0));
+    assert!(node.classes.memory.find(cl, mem_h).is_some());
+
+    // 4. NV_ESC_RM_ALLOC_CONTEXT_DMA2 (0x54) + NV_ESC_RM_BIND_CONTEXT_DMA (0x59).
+    let ctx_h = 0x5000_0002u32;
+    let mut ctx_req = [0u8; 0x38];
+    ctx_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    ctx_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    ctx_req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+    ctx_req[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes()); // NV01_CONTEXT_DMA
+    ctx_req[0x18..0x1c].copy_from_slice(&mem_h.to_le_bytes()); // hMemory (+24)
+    ctx_req[0x20..0x28].copy_from_slice(&0x1000u64.to_le_bytes()); // offset (+32)
+    ctx_req[0x28..0x30].copy_from_slice(&0x0fffu64.to_le_bytes()); // limit (+40)
+    let ctx_call = Call {
+        caller: c,
+        escape: escape::RM_ALLOC_CONTEXT_DMA2,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &ctx_call, &ctx_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x30)), (0, status::OK.0));
+    assert_eq!(
+        node.classes.resolve_memory_with_offset(cl, ctx_h),
+        (mem_h, 0x1000)
+    );
+
+    // Allocate a real channel (TSG + GA10x GPFIFO) for channel-binding checks.
+    let tsg_h = 0x5000_0080u32;
+    let ch_h = 0x5000_0081u32;
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, tsg_h, 0xa06c, &[0u8; 64]),
+        status::OK.0
+    );
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, tsg_h, ch_h, 0xc56f, &[0u8; 64]),
+        status::OK.0
+    );
+
+    // Non-channel target (Device) must fail RM_BIND_CONTEXT_DMA with INVALID_OBJECT_HANDLE;
+    // a real channel with NV01_CONTEXT_DMA (0x2) returns NOT_SUPPORTED while HW bind is unavailable.
+    let mut bind_req = [0u8; 0x10];
+    bind_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    bind_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    bind_req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+    let bind_call = Call {
+        caller: c,
+        escape: escape::RM_BIND_CONTEXT_DMA,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &bind_call, &bind_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x0c)), (0, status::INVALID_OBJECT_HANDLE.0));
+    bind_req[0x04..0x08].copy_from_slice(&ch_h.to_le_bytes());
+    let (rc, top) = escape_call(&mut node, &bind_call, &bind_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x0c)), (0, status::NOT_SUPPORTED.0));
+
+    // 5. NV_SEMAPHORE_SURFACE (0xda) BIND_CHANNEL / UNBIND_CHANNEL + NV_MEMORY_MAPPER (0xfe).
+    let sem_h = 0x5000_0003u32;
+    let mut sem_p = [0u8; 16];
+    sem_p[0..4].copy_from_slice(&mem_h.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            sub,
+            sem_h,
+            CLASS_SEMAPHORE_SURFACE,
+            &sem_p
+        ),
+        status::OK.0
+    );
+    // Positive bind/unbind using a real channel handle:
+    let mut bind_ch = [0u8; 40];
+    bind_ch[0..4].copy_from_slice(&ch_h.to_le_bytes());
+    bind_ch[4..8].copy_from_slice(&1u32.to_le_bytes());
+    bind_ch[8..12].copy_from_slice(&12u32.to_le_bytes()); // NV2080_NOTIFIERS_GR0
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::OK.0
+    );
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0006, &mut bind_ch),
+        status::OK.0
+    );
+    // Wrong-type target (Device) must be rejected with INVALID_OBJECT_HANDLE:
+    bind_ch[0..4].copy_from_slice(&dev.to_le_bytes());
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::INVALID_OBJECT_HANDLE.0
+    );
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0006, &mut bind_ch),
+        status::INVALID_OBJECT_HANDLE.0
+    );
+    // Too many notify indices (> 8) on a valid channel must fail with INVALID_PARAMETER:
+    bind_ch[0..4].copy_from_slice(&ch_h.to_le_bytes());
+    bind_ch[4..8].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::INVALID_PARAMETER.0
+    );
+    bind_ch[0..4].copy_from_slice(&0xdead_0000u32.to_le_bytes());
+    bind_ch[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ctrl_call(&mut node, c, cl, sem_h, 0x00da_0002, &mut bind_ch),
+        status::INVALID_OBJECT_HANDLE.0
+    );
+
+    // 5b. NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT (6) exact nvos.h layout + NVOS32_FUNCTION_INFO (5)
+    //     largest-free-block base vs heap base.
+    let tiled_h = 0x5000_0082u32;
+    let mut tiled = [0u8; 0xb8];
+    tiled[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    tiled[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    tiled[0x08..0x0c].copy_from_slice(&6u32.to_le_bytes()); // ALLOC_TILED_PITCH_HEIGHT
+    tiled[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+    tiled[0x2c..0x30].copy_from_slice(&tiled_h.to_le_bytes()); // hMemory
+    tiled[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes()); // FLAG_HANDLE_PROVIDED
+    tiled[0x38..0x3c].copy_from_slice(&64u32.to_le_bytes()); // height = 64
+    tiled[0x3c..0x40].copy_from_slice(&256u32.to_le_bytes()); // pitch = 256 -> size = 16 KiB
+    let (rc, top) = escape_call(&mut node, &heap_call, &tiled, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x14)), (0, status::OK.0));
+    assert_eq!(word(&top, 0x3c), 256); // pitch echoed at +0x3c
+    let tiled_size = u64::from_le_bytes(top[0x58..0x60].try_into().unwrap());
+    assert!(tiled_size >= 64 * 256);
+    assert!(node.classes.memory.find(cl, tiled_h).is_some());
+
+    // Info (func 5) must return Info.offset == start of largest free block (> Info.base when head is allocated).
+    let mut info_req = [0u8; 0xb8];
+    info_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    info_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    info_req[0x08..0x0c].copy_from_slice(&5u32.to_le_bytes()); // NVOS32_FUNCTION_INFO
+    let (rc, top) = escape_call(&mut node, &heap_call, &info_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 0x14)), (0, status::OK.0));
+    let info_offset = u64::from_le_bytes(top[0x30..0x38].try_into().unwrap());
+    let info_base = u64::from_le_bytes(top[0x40..0x48].try_into().unwrap());
+    assert!(info_offset > info_base);
+
+    // 5c. Duplicated externally owned VA spaces must synchronize set_page_directory commit & revoke.
+    let ext_va_a = 0x5000_0083u32;
+    let ext_va_b = 0x5000_0084u32;
+    let mut vas_p = [0u8; 0x38];
+    vas_p[0x00..0x04].copy_from_slice(&0u32.to_le_bytes()); // index = 0 (new)
+    vas_p[0x04..0x08].copy_from_slice(&crate::rmapi::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, ext_va_a, 0x90f1, &vas_p),
+        status::OK.0
+    );
+    let pd = crate::rmapi::channel::PageDir {
+        address: 0x1000_0000,
+        entries: 512,
+        sysmem: false,
+    };
+    assert_eq!(
+        node.classes.set_page_directory(cl, ext_va_a, Some(pd)),
+        status::OK
+    );
+    let mut dup_req = [0u8; 28];
+    dup_req[0..4].copy_from_slice(&cl.to_le_bytes());
+    dup_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    dup_req[8..12].copy_from_slice(&ext_va_b.to_le_bytes());
+    dup_req[12..16].copy_from_slice(&cl.to_le_bytes());
+    dup_req[16..20].copy_from_slice(&ext_va_a.to_le_bytes());
+    let dup_call = Call {
+        caller: c,
+        escape: escape::RM_DUP_OBJECT,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &dup_call, &dup_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 24)), (0, status::OK.0));
+    assert_eq!(node.classes.page_directory(cl, ext_va_b), Some(pd));
+    assert_eq!(
+        node.classes.set_page_directory(cl, ext_va_a, None),
+        status::OK
+    );
+    assert_eq!(node.classes.page_directory(cl, ext_va_a), None);
+    assert_eq!(node.classes.page_directory(cl, ext_va_b), None);
+
+    // 5d. A GSP-RM VA space starting inside the kernel context-buffer reservation (>= 0xf0_0000_0000)
+    //     must return NO_MEMORY rather than panicking on reversed heap bounds.
+    let high_vas = 0x5000_0085u32;
+    let mut high_vas_p = [0u8; 0x38];
+    high_vas_p[0x08..0x10].copy_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes()); // vaSize (+8)
+    high_vas_p[0x28..0x30].copy_from_slice(&0x0000_00f0_0000_0000u64.to_le_bytes()); // vaBase (+40)
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, high_vas, 0x90f1, &high_vas_p),
+        status::OK.0
+    );
+    let mut high_virt = [0u8; memory::PARAMS];
+    high_virt[0..4].copy_from_slice(&1u32.to_le_bytes()); // owner
+    high_virt[8..12].copy_from_slice(&0x0008_0000u32.to_le_bytes()); // FLAG_VIRTUAL
+    high_virt[64..72].copy_from_slice(&0x1000u64.to_le_bytes()); // size
+    high_virt[108..112].copy_from_slice(&high_vas.to_le_bytes()); // hVASpace
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            dev,
+            0x5000_0086,
+            memory::CLASS_VIRTUAL,
+            &high_virt
+        ),
+        status::NO_MEMORY.0
+    );
+
+    let mapper_h = 0x5000_0004u32;
+    let mut mapper_p = [0u8; 24];
+    mapper_p[0..4].copy_from_slice(&sem_h.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, sub, mapper_h, 0x00fe, &mapper_p),
+        status::OK.0
+    );
+
+    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) rejects non-admin callers and succeeds for admin.
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+    let admin = caller(0x9001, true, 1);
+    assert_eq!(
+        alloc_obj(&mut node, admin, cl, dev, 0x5000_003f, 0x3f, &[]),
+        status::OK.0
+    );
+
+    // 7. Duplicated FERMI_VASPACE_A (0x90f1) handles share ONE extent set so virtual allocations
+    //    through the original and duplicate handles cannot overlap.
+    let vas1 = 0x5000_0010u32;
+    let mut vas_p = [0u8; 56];
+    vas_p[0..4].copy_from_slice(&0u32.to_le_bytes()); // NV_VASPACE_ALLOCATION_INDEX_GPU_NEW
+    vas_p[8..16].copy_from_slice(&0x0000_0000_1000_0000u64.to_le_bytes()); // vaSize
+    vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes()); // vaBase
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, vas1, 0x90f1, &vas_p),
+        status::OK.0
+    );
+    let vas2 = 0x5000_0011u32;
+    let mut dup_req = [0u8; 28];
+    dup_req[0..4].copy_from_slice(&cl.to_le_bytes());
+    dup_req[4..8].copy_from_slice(&dev.to_le_bytes());
+    dup_req[8..12].copy_from_slice(&vas2.to_le_bytes());
+    dup_req[12..16].copy_from_slice(&cl.to_le_bytes());
+    dup_req[16..20].copy_from_slice(&vas1.to_le_bytes());
+    let dup_call = Call {
+        caller: c,
+        escape: escape::RM_DUP_OBJECT,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &dup_call, &dup_req, &mut Vec::new());
+    assert_eq!((rc, word(&top, 24)), (0, status::OK.0));
+
+    let mut v1_p = [0u8; memory::PARAMS];
+    v1_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // owner
+    v1_p[8..12].copy_from_slice(&0x0008_0400u32.to_le_bytes()); // VIRTUAL | LAZY
+    v1_p[64..72].copy_from_slice(&0x10_0000u64.to_le_bytes()); // 1 MiB
+    v1_p[108..112].copy_from_slice(&vas1.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            dev,
+            0x5000_0020,
+            memory::CLASS_VIRTUAL,
+            &v1_p
+        ),
+        status::OK.0
+    );
+    let mut v2_p = v1_p;
+    v2_p[108..112].copy_from_slice(&vas2.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            c,
+            cl,
+            dev,
+            0x5000_0021,
+            memory::CLASS_VIRTUAL,
+            &v2_p
+        ),
+        status::OK.0
+    );
+    let r1 = match node.classes.memory.find(cl, 0x5000_0020).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r,
+        other => panic!("expected Virtual range 1, got {other:?}"),
+    };
+    let r2 = match node.classes.memory.find(cl, 0x5000_0021).unwrap().backing {
+        memory::Backing::Virtual { range: Some(r), .. } => r,
+        other => panic!("expected Virtual range 2, got {other:?}"),
+    };
+    assert!(
+        r1.last < r2.base || r2.last < r1.base,
+        "duplicated VA-space handles produced overlapping ranges: {r1:?} vs {r2:?}"
+    );
+
+    // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
+    struct RecordVramMap(Vec<(u64, u64, u64)>);
+    impl crate::rmapi::channel::Engine for RecordVramMap {
+        fn present(&self, _: u32) -> bool {
+            false
+        }
+        fn kernel_ids(&mut self, _: u32) -> crate::rmapi::channel::KernelIds {
+            crate::rmapi::channel::KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 0,
+            }
+        }
+        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+            None
+        }
+        fn ramfc_policy(&mut self, _: u32) -> crate::rmapi::channel::RamfcPolicy {
+            crate::rmapi::channel::RamfcPolicy {
+                flag_3f9: false,
+                engine_mode_84c: None,
+                subdevice: 0,
+            }
+        }
+        fn timestamp(&mut self, _: u32) -> [u32; 2] {
+            [0, 0]
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            None
+        }
+        fn method_buffers_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<[u64; crate::rmapi::channel::RUNQUEUES], nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<crate::rmapi::channel::Instance, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_begin(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_end(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) {
+        }
+        fn instance_flush(&mut self, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_write64(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u64,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_zero(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_write(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: &[(u32, u32)],
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_modify(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn unbind(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn preempt_group(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: bool,
+            _: Option<u32>,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_alloc(
+            &mut self,
+            _: u32,
+            _: &crate::rmapi::channel::GrObject,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_free(&mut self, _: u32, _: &crate::rmapi::channel::GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [crate::rmapi::channel::ContextBuffer; crate::rmapi::channel::CONTEXT_BUFFERS],
+        ) -> Result<usize, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn map_default_vram(
+            &mut self,
+            _: u32,
+            va: u64,
+            vram_phys: u64,
+            size: u64,
+            _: u8,
+        ) -> nv_rs_abi::NvStatus {
+            self.0.push((va, vram_phys, size));
+            status::OK
+        }
+    }
+    let base_phys = match node.classes.memory.find(cl, mem_h).unwrap().backing {
+        memory::Backing::Video { offset, .. } => offset,
+        other => panic!("expected Video backing for mem_h, got {other:?}"),
+    };
+    let mut map_dma = [0u8; 64];
+    map_dma[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    map_dma[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    map_dma[0x08..0x0c].copy_from_slice(&0x5000_0020u32.to_le_bytes()); // hDma (virtual range)
+    map_dma[0x0c..0x10].copy_from_slice(&ctx_h.to_le_bytes()); // hMemory (ContextDma @ +0x1000)
+    map_dma[0x10..0x18].copy_from_slice(&0x2000u64.to_le_bytes()); // mem_offset = 0x2000
+    map_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // length = 0x1000
+    let mut eng = RecordVramMap(Vec::new());
+    let mut writes = UserWrites::default();
+    let map_call = Call {
+        caller: c,
+        escape: 0x57, // NV_ESC_RM_MAP_MEMORY_DMA
+        control_node: true,
+    };
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut map_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&map_dma, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base, base_phys + 0x3000, 0x1000)],
+        "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
+    );
 }
 
 #[test]
@@ -3511,6 +4244,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
         .unwrap();
     node.classes
@@ -3525,6 +4259,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
         .unwrap();
     let mut ctrl_gv = [0u8; 32];
@@ -3554,6 +4289,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            ctx_dma_offset: 0,
         })
         .unwrap();
     let mut ctrl_root = [0u8; 32];
