@@ -3584,6 +3584,24 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         }
     }
 
+    // BLACKWELL_USERMODE_A (0xc761) on a GB205: the doorbell in BAR1 when bBar1Mapping asks for it, as libcuda does.
+    {
+        let (mut node, cl, _, sub) = setup(0x1b50_00a1);
+        let c = caller(0x9001, false, 1);
+        for (handle, params) in [(0xc761_0001u32, [1u8, 0]), (0xc761_0002, [0, 0])] {
+            assert_eq!(
+                alloc_obj(&mut node, c, cl, sub, handle, 0xc761, &params),
+                status::OK.0
+            );
+            match node.classes.memory.find(cl, handle).unwrap().backing {
+                memory::Backing::Register { offset, bar1, .. } => {
+                    assert_eq!((offset, bar1), (0xbb_0000, params[0] != 0))
+                }
+                other => panic!("expected Register backing on GB205, got {other:?}"),
+            }
+        }
+    }
+
     // 2. Root controls 0x102 (CPU_INFO), 0x204 (DEVICE_IDS), 0x301 (GSYNC_ATTACHED_IDS).
     let (mut node, cl, dev, sub) = setup(0x1770_00a1);
     let c = caller(0x9001, false, 1);
@@ -5429,6 +5447,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 offset: 0x6f_0000,
                 bytes: 0x1000,
                 write_only: false,
+                bar1: false,
             }
         );
 
@@ -5446,16 +5465,17 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         );
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
 
-        // Hopper usermode (0xc661) maps BAR0 0x010000 (64 KiB, write_only).
+        // Hopper usermode (0xc661) maps BAR0 0xbb0000 (64 KiB, write_only) on GSP-RM.
         let (st, um_hopper) = alloc(&mut node, &who, subdevice, 0xc661, &[0; 2]);
         assert_eq!(st, 0);
         let um_mem = node.classes.memory.find(client, um_hopper).expect("0xc661");
         assert_eq!(
             um_mem.backing,
             Backing::Register {
-                offset: 0x01_0000,
+                offset: 0xbb_0000,
                 bytes: 0x1_0000,
                 write_only: true,
+                bar1: false,
             }
         );
     }
@@ -5496,6 +5516,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 offset: 0x6f_0000,
                 bytes: 0x1000,
                 write_only: false,
+                bar1: false,
             }
         );
     }
@@ -5534,18 +5555,20 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 offset: 0x6f_0000,
                 bytes: 0x1000,
                 write_only: false,
+                bar1: false,
             }
         );
 
-        // Blackwell usermode (0xc761) maps BAR0 0x010000 (64 KiB, write_only).
+        // Blackwell usermode (0xc761) maps BAR0 0xbb0000 (64 KiB, write_only) on GSP-RM.
         let (st, um_bw) = alloc(&mut node, &who, subdevice, 0xc761, &[0; 2]);
         assert_eq!(st, 0);
         assert_eq!(
             node.classes.memory.find(client, um_bw).unwrap().backing,
             Backing::Register {
-                offset: 0x01_0000,
+                offset: 0xbb_0000,
                 bytes: 0x1_0000,
                 write_only: true,
+                bar1: false,
             }
         );
 
@@ -5569,14 +5592,14 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
     use super::memory::{Backing, CLASS_USERMODE};
 
     // 1. 0xc361 (VOLTA_USERMODE_A) BAR0 offset follows GPU architecture:
-    //    Volta = 0x81_0000, Turing/Ampere/Ada = 0xbb_0000, Hopper/Blackwell = 0x01_0000.
+    //    Volta = 0x81_0000, Turing–Blackwell GSP-RM = 0xbb_0000.
     for (boot0, expected_off) in [
         (0x1400_00a1u32, 0x81_0000u64),
         (0x1620_00a1u32, 0xbb_0000u64),
         (0x1720_00a1u32, 0xbb_0000u64),
         (0x1920_00a1u32, 0xbb_0000u64),
-        (0x1800_00a1u32, 0x01_0000u64),
-        (0x1b20_00a1u32, 0x01_0000u64),
+        (0x1800_00a1u32, 0xbb_0000u64),
+        (0x1b20_00a1u32, 0xbb_0000u64),
     ] {
         let mut node = Box::new(Node::new());
         let mut gpu = gsp_gpu(0, 0x0100, 0x2208, boot0);
@@ -5612,6 +5635,7 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
                 offset: expected_off,
                 bytes: 0x1_0000,
                 write_only: true,
+                bar1: false,
             }
         );
 

@@ -5268,6 +5268,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         offset: u64,
         bytes: u64,
         write_only: bool,
+        bar1: bool,
     ) -> NvStatus {
         let Some(device) = self
             .device_above(object)
@@ -5297,6 +5298,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     offset,
                     bytes,
                     write_only,
+                    bar1,
                 },
                 p2p: 0,
                 duped: false,
@@ -6563,7 +6565,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .and_then(|f| f.bars)
                     .map_or(0x100_0000, |b| b.bar0_size.max(0x100_0000));
-                self.register_window(object, 0, bar0_size, false)
+                self.register_window(object, 0, bar0_size, false, false)
             }
             // `NV01_MEMORY_LOCAL_USER` (`0xc2`, `_rmAllocMemoryLocalUser`): full-FB alias handle
             // returning FB byte length in `params[0..8]` without reserving VRAM heap.
@@ -6590,33 +6592,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             // Usermode doorbell window (`kfifoGetUsermodeMapInfo_GV100` -> `NV_REG_BASE_USERMODE`):
-            // `VOLTA_USERMODE_A` (0xc361) is allocated on Volta through Blackwell; its BAR0 offset
-            // follows the GPU's `NV_VIRTUAL_FUNCTION` base:
-            // Volta (`0x140`) = `0x81_0000`, Turing/Ampere/Ada (`0x160`/`0x170`/`0x190`)
-            // = `0xbb_0000` (`NV_VIRTUAL_FUNCTION + 0x30000`), Hopper/Blackwell/Rubin
-            // (`0x180`/`0x1a0`/`0x1b0`/`0x1c0`) = `0x01_0000`.
-            memory::CLASS_USERMODE => {
-                let offset = self
+            // BAR0 offset is a GPU architecture property (0x81_0000 on Volta, 0xbb_0000 =
+            // NV_VIRTUAL_FUNCTION + 0x30000 on Turing–Blackwell GSP-RM GPUs) regardless of
+            // whether the client allocates VOLTA_USERMODE_A (0xc361), TURING_USERMODE_A (0xc461),
+            // AMPERE_USERMODE_A (0xc561), HOPPER_USERMODE_A (0xc661), or BLACKWELL_USERMODE_A (0xc761).
+            memory::CLASS_USERMODE | 0xc461 | 0xc561 | 0xc661 | 0xc761 | 0xc861 => {
+                let is_gsp = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-                    .map_or(0x81_0000, |f| match f.arch()[0] {
-                        0x160 | 0x170 | 0x190 => 0xbb_0000,
-                        0x180 | 0x1a0 | 0x1b0 | 0x1c0 => 0x01_0000,
-                        _ => 0x81_0000,
-                    });
-                self.register_window(object, offset, 0x1_0000, true)
+                    .is_some_and(|f| f.is_gsp_rm());
+                let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
+                // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
+                let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
+                self.register_window(object, base, 0x1_0000, true, bar1)
             }
-            // Turing / Ampere / Ada usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
-            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
-            // Hopper / Blackwell usermode doorbell window (`NV_VIRTUAL_FUNCTION`).
-            0xc661 | 0xc761 | 0xc861 => self.register_window(object, 0x01_0000, 0x1_0000, true),
             // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
             // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
             0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
-                self.register_window(object, 0x6f_0000, 0x1000, false)
+                self.register_window(object, 0x6f_0000, 0x1000, false, false)
             }
             0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
-                self.register_window(object, 0x64_0000, 0x1000, false)
+                self.register_window(object, 0x64_0000, 0x1000, false, false)
             }
             // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
             // window (`_nv040100rm`) so kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
@@ -6635,9 +6631,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             .map(|ch| nvdisp_user_area(cls, ch))
                     });
                 let st = match area {
-                    Some(a) if a.size != 0 => {
-                        self.register_window(object, u64::from(a.offset), u64::from(a.size), false)
-                    }
+                    Some(a) if a.size != 0 => self.register_window(
+                        object,
+                        u64::from(a.offset),
+                        u64::from(a.size),
+                        false,
+                        false,
+                    ),
                     _ => self.child(object, Kind::BinaryApi),
                 };
                 if st == status::OK {
@@ -6658,7 +6658,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(&mut synth, 64, 0x4000);
                 self.system_memory(object, &mut synth)
             }
-            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
+            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
