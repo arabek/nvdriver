@@ -83,6 +83,8 @@ pub struct Event {
     pub callback_arg: u64,
     /// With `NONSTALL_INTR`: the event is also on the non-stall list of an engine.
     pub nonstall: bool,
+    /// GPU id of `source`, cached at event construction so IRQ dispatch never scans `GpuClasses`.
+    pub gpu_id: u32,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -299,7 +301,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn construct(
         &mut self,
         request: &mut Request,
-        source: &dyn Fn(u32) -> Option<Source>,
+        source: &dyn Fn(u32) -> Option<(Source, u32)>,
     ) -> NvStatus {
         let params = &mut *request.params;
         if params.len() < PARAMS {
@@ -322,7 +324,7 @@ impl<A: RmAlloc> Table<A> {
             return status::NOT_SUPPORTED;
         }
         // eventInit.
-        let Some(kind) = source(source_handle) else {
+        let Some((kind, gpu_id)) = source(source_handle) else {
             return status::INVALID_OBJECT;
         };
         let (record_serial, callback_fn, callback_arg) = match request.class {
@@ -371,6 +373,7 @@ impl<A: RmAlloc> Table<A> {
             callback_fn,
             callback_arg,
             nonstall,
+            gpu_id,
         });
         status::OK
     }

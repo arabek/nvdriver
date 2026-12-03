@@ -103,7 +103,10 @@ pub(crate) struct Ga10xGpu {
     pub disp_instmem_pa: u64,
     /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
     pub disp_binds: [DispInstBind; 1024],
+    pub disp_binds_hi: u16,
     pub disp_next_inst_idx: u16,
+    pub disp_inst_used: [u64; 32],
+    pub disp_hash_used: [u64; 16],
     /// Power monitor channel mask (`0x2080_a612` `+0x008`) and TGP policy index (`0x2080_a618` `+0x028`).
     pub pwr_channel_mask: u32,
     pub pwr_tgp_policy_idx: u8,

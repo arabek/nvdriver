@@ -426,6 +426,13 @@ impl Ga10xMem {
         let r = (step - floor_page % step) % step;
         let mut i = r;
         while i + n <= self.int_pages {
+            if step == 1 && (i & 63) == 0 && i + 64 <= self.int_pages {
+                let w = unsafe { *self.map.add(i / 64) };
+                if w == u64::MAX {
+                    i += 64;
+                    continue;
+                }
+            }
             match (i..i + n).find(|&k| self.bit(k)) {
                 None => {
                     self.set_bits(i, n, true);
@@ -829,14 +836,13 @@ impl Ga10xMem {
     /// Ensures the Small-PT for `cur_va` exists and has no overlapping 2 MiB / 64 KiB entries
     /// (including sparse entries) in `[pt_idx .. pt_idx + chunk)`.
     #[inline(never)]
-    fn prepare_small_pt(
+    fn prepare_small_pt_with_pd0(
         &mut self,
-        root: u64,
+        pd0: u64,
         cur_va: u64,
         pt_idx: u64,
         chunk: u64,
     ) -> Result<u64, i32> {
-        let pd0 = self.ensure_pd0(root, cur_va)?;
         let slot_off = ((cur_va >> 21) & 0xff) * 16;
         let low = self.rd64(pd0 + slot_off);
         if (low & 1) != 0 {
@@ -864,6 +870,18 @@ impl Ga10xMem {
             }
         }
         Ok(small_pt)
+    }
+
+    #[inline(never)]
+    fn prepare_small_pt(
+        &mut self,
+        root: u64,
+        cur_va: u64,
+        pt_idx: u64,
+        chunk: u64,
+    ) -> Result<u64, i32> {
+        let pd0 = self.ensure_pd0(root, cur_va)?;
+        self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
     }
 
     /// Maps one 4 KiB page at `va` with explicit MMU v2 PTE `kind` (bits 63:56; e.g. `0x06`
@@ -902,12 +920,22 @@ impl Ga10xMem {
     ) -> Result<(), i32> {
         let flags = 1u64 | (u64::from(kind) << 56);
         let mut done = 0u64;
+        let mut cached_pd0_key = u64::MAX;
+        let mut cached_pd0 = 0u64;
         while done < pages_n {
             let cur_va = va + (done << 12);
             let cur_pa = phys_start + (done << 12);
             let pt_idx = (cur_va >> 12) & 0x1ff;
             let slot_rem = (pages_n - done).min(512 - pt_idx);
-            let pd0 = self.ensure_pd0(root, cur_va)?;
+            let pd0_key = cur_va >> 29;
+            let pd0 = if pd0_key == cached_pd0_key {
+                cached_pd0
+            } else {
+                let p = self.ensure_pd0(root, cur_va)?;
+                cached_pd0_key = pd0_key;
+                cached_pd0 = p;
+                p
+            };
             let slot_off = ((cur_va >> 21) & 0xff) * 16;
             let low = self.rd64(pd0 + slot_off);
             let high = self.rd64(pd0 + slot_off + 8);
@@ -955,7 +983,7 @@ impl Ga10xMem {
             } else {
                 slot_rem
             };
-            let small_pt = self.prepare_small_pt(root, cur_va, pt_idx, chunk)?;
+            let small_pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
             self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
             done += chunk;
         }
@@ -976,11 +1004,22 @@ impl Ga10xMem {
         let flags = 1u64 | (2 << 1) | (1 << 3) | (u64::from(kind) << 56);
         let total = dmas.len() as u64;
         let mut done = 0u64;
+        let mut cached_pd0_key = u64::MAX;
+        let mut cached_pd0 = 0u64;
         while done < total {
             let cur_va = va + (done << 12);
             let pt_idx = (cur_va >> 12) & 0x1ff;
             let chunk = (total - done).min(512 - pt_idx);
-            let pt = self.prepare_small_pt(root, cur_va, pt_idx, chunk)?;
+            let pd0_key = cur_va >> 29;
+            let pd0 = if pd0_key == cached_pd0_key {
+                cached_pd0
+            } else {
+                let p = self.ensure_pd0(root, cur_va)?;
+                cached_pd0_key = pd0_key;
+                cached_pd0 = p;
+                p
+            };
+            let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
             let slice = &dmas[done as usize..(done + chunk) as usize];
             self.write_sysmem_ptes(pt, pt_idx, slice, flags)?;
             done += chunk;
@@ -1161,11 +1200,22 @@ impl Ga10xMem {
     ) {
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
+        let mut cached_pd0_key = u64::MAX;
+        let mut cached_pd0: Option<u64> = None;
         while done < pages_n {
             let cur_va = va + (done << 12);
             let pt_idx = (cur_va >> 12) & 0x1ff;
             let chunk = (pages_n - done).min(512 - pt_idx);
-            if let Some(pd0) = self.find_pd0(root, cur_va) {
+            let pd0_key = cur_va >> 29;
+            let pd0_opt = if pd0_key == cached_pd0_key {
+                cached_pd0
+            } else {
+                let p = self.find_pd0(root, cur_va);
+                cached_pd0_key = pd0_key;
+                cached_pd0 = p;
+                p
+            };
+            if let Some(pd0) = pd0_opt {
                 let slot_off = ((cur_va >> 21) & 0xff) * 16;
                 let low = self.rd64(pd0 + slot_off);
                 let high = self.rd64(pd0 + slot_off + 8);
@@ -1176,6 +1226,7 @@ impl Ga10xMem {
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
                 } else {
+                    let mut created_small = false;
                     if (low >> 1) & 3 != 0 {
                         let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
                         let b0 = pt_idx >> 4;
@@ -1195,6 +1246,7 @@ impl Ga10xMem {
                                 if (entry & 1) != 0 {
                                     if let Some(small_pt) = self.pde_child(pd0, slot_off + 8, false)
                                     {
+                                        created_small = true;
                                         let _ = self.demote_64k_to_4k(big_pt, small_pt, bi);
                                         self.fill_ptes(
                                             small_pt,
@@ -1206,6 +1258,7 @@ impl Ga10xMem {
                                 } else if entry == SPARSE_PTE && !restore_sparse {
                                     if let Some(small_pt) = self.pde_child(pd0, slot_off + 8, false)
                                     {
+                                        created_small = true;
                                         self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE);
                                         self.wr64(big_pt + bi * 8, 0);
                                         self.zero_ptes(small_pt, u_start, u_end - u_start);
@@ -1216,8 +1269,10 @@ impl Ga10xMem {
                     }
                     let cur_high = if high != 0 {
                         high
-                    } else {
+                    } else if created_small {
                         self.rd64(pd0 + slot_off + 8)
+                    } else {
+                        0
                     };
                     if (cur_high >> 1) & 3 != 0 {
                         let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;

@@ -5650,14 +5650,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .iter()
                 .flatten()
                 .find(|entry| entry.client == client && entry.handle == handle)?;
-            match entry.kind {
-                Kind::Subdevice => Some(event::Source::Subdevice),
-                Kind::Channel | Kind::EngineObject | Kind::BinaryApi => {
-                    Some(event::Source::Notifier)
-                }
-                Kind::Memory if entry.is_notifier => Some(event::Source::Notifier),
-                _ => None,
-            }
+            let kind = match entry.kind {
+                Kind::Subdevice => event::Source::Subdevice,
+                Kind::Channel | Kind::EngineObject | Kind::BinaryApi => event::Source::Notifier,
+                Kind::Memory if entry.is_notifier => event::Source::Notifier,
+                _ => return None,
+            };
+            Some((kind, entry.gpu_id))
         };
         let result = classes.events.construct(
             &mut event::Request {

@@ -1666,7 +1666,7 @@ pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option
     Some(g.objs.chan[c].chid)
 }
 
-fn ptimer(g: &Ga10xGpu) -> u64 {
+pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     let r = g.mem.regs;
     loop {
         let hi = r.rd(0x9410);
