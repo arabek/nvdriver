@@ -174,7 +174,7 @@ const EMPTY: Mirror = Mirror {
     object: 0,
     class: 0,
 };
-const MAX_MIRRORS: usize = 1024;
+const MAX_MIRRORS: usize = 4096;
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
@@ -864,6 +864,8 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
+    } else if cmd == 0x0080_1307 && params.len() >= 3 {
+        patch_fb_caps_gsp(params);
     } else if matches!(
         cmd,
         0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
@@ -1004,6 +1006,21 @@ fn class_list_v1_gsp(
     Some(0)
 }
 
+/// Patches `NV0080_CTRL_FB_CAPS` (`0x0080_1301` / `0x0080_1307`, 3 B) to match stock 580.196.07
+/// host `memmgrGetDeviceCaps` (`nv-kernel.o_binary` `0x2570d0` / `0x257197..0x2571a0`):
+/// GSP-RM does not own the host PMA scrubber (`PDB_PROP_MEMMGR_SCRUB_ON_FREE_ENABLED` at
+/// `MemoryManager + 0x470`, enabled by default on GP100+/TU102+/GA102+), so its `0x0080_1307`
+/// reply omits `capsTbl[2] & 0x02` (`NV0080_CTRL_FB_CAPS_VIDMEM_ALLOCS_ARE_CLEARED`).
+/// Without that bit, `libnvidia-eglcore.so` falls back to a legacy userspace `NV902D`
+/// `A8R8G8B8` solid-fill scrub inside `vkAllocateMemory` on 32-bit block-linear allocations,
+/// which triggers `Xid 13: 2D KIND Violation` on dedicated `VK_FORMAT_D24_UNORM_S8_UINT`
+/// (`NV_MMU_PTE_KIND_S8Z24 = 0x03`).
+fn patch_fb_caps_gsp(caps: &mut [u8]) {
+    if caps.len() >= 3 {
+        caps[2] |= 0x02;
+    }
+}
+
 /// Translates v1 `NV0080_CTRL_CMD_{GR,FB,FIFO,HOST}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
 /// `0x0080_1701`, `0x0080_1b01`, 16 B + nested `u8[capsTblSize]`) through their inline GSP-RM
 /// V2 counterparts (`0x0080_1109` 48 B, `0x0080_1307` 3 B, `0x0080_1713` 2 B, `0x0080_1b02` 12 B).
@@ -1042,6 +1059,9 @@ fn dev_get_caps_v1_gsp(
     if r != Ok(0) {
         wr(top, 28, status(r));
         return Some(0);
+    }
+    if cmd == 0x0080_1301 {
+        patch_fb_caps_gsp(v2);
     }
     fw::zero(&mut nested[..req_len]);
     let copy_n = req_len.min(tbl_len);
