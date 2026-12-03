@@ -249,15 +249,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     unsafe {
         #[cfg(not(test))]
         unsafe extern "C" {
-            fn nv_rs_hwmon_update(
+            fn nv_rs_hwmon_update_sample(
                 gpu_id: u32,
-                temp_c: u32,
-                power_mw: u32,
-                volt_uv: u32,
-                gpc_mhz: u32,
-                mem_mhz: u32,
-                gpu_util_pct: u32,
-                mem_util_pct: u32,
+                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
             );
             fn nv_rs_hwmon_set_limits(
                 gpu_id: u32,
@@ -271,6 +265,18 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
             #[cfg(not(test))]
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
         }
+        let sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
+            temp_c,
+            power_mw,
+            gpc_khz,
+            mclk_khz,
+            gpu_util_pct,
+            mem_util_pct,
+        );
+        if sample.valid_mask != 0 {
+            #[cfg(not(test))]
+            nv_rs_hwmon_update_sample(gpu_id, &sample);
+        }
         #[cfg(not(test))]
         nv_rs_hwmon_mark_polled(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
@@ -280,43 +286,23 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         let Some(f) = (*node_ptr).gpus.facts_mut(gpu_id) else {
             return;
         };
-        let mut updated = false;
         if let Some(c) = temp_c {
             f.temp_celsius = c as i32;
-            updated = true;
         }
         if let Some(mw) = power_mw {
             f.live_power_mw = mw;
-            updated = true;
         }
         if let Some(khz) = gpc_khz {
             f.live_gpc_khz = khz;
-            updated = true;
         }
         if let Some(khz) = mclk_khz {
             f.live_mclk_khz = khz;
-            updated = true;
         }
         if let Some(pct) = gpu_util_pct {
             f.live_gpu_util_pct = pct;
-            updated = true;
         }
         if let Some(pct) = mem_util_pct {
             f.live_mem_util_pct = pct;
-            updated = true;
-        }
-        if updated {
-            #[cfg(not(test))]
-            nv_rs_hwmon_update(
-                gpu_id,
-                f.temp_celsius.max(0) as u32,
-                f.live_power_mw,
-                f.live_volt_uv,
-                f.live_gpc_khz / 1000,
-                f.live_mclk_khz / 1000,
-                f.live_gpu_util_pct,
-                f.live_mem_util_pct,
-            );
         }
     }
 }
@@ -2220,6 +2206,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         ptr::write(write_count, 0);
         let top = block(top, top_length);
+        #[cfg(not(nv_rs_edu_guest))]
+        let caller_pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let caller_pid = 0u32;
+        let caller = Caller {
+            owner,
+            pid: caller_pid,
+            admin,
+            gpu_access,
+            pinned: false,
+        };
         if escape == ESC_CHECK_VERSION_STR {
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
@@ -2251,7 +2253,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params_slice) {
+                    // Only the caller's own clients are forwarded; anything else falls through
+                    // to `execute_full`, which applies the client and share checks.
                     if crate::gsp_bringup::has_session_for(target_gpu)
+                        && (&*node).gsp_forward_allowed(&caller, escape, top)
                         && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params_slice)
                             .is_some()
                     {
@@ -2259,7 +2264,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     }
                 }
             }
-            if escape == 0x2a && top.len() >= 32 {
+            // Live PMU/MIG controls run before `execute_full`, so they get its client check
+            // here: the caller must own `hClient`.
+            if escape == 0x2a
+                && top.len() >= 32
+                && (&*node)
+                    .server
+                    .client_owned_by(u32::from_le_bytes([top[0], top[1], top[2], top[3]]), &caller)
+            {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
@@ -2283,23 +2295,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 }
             }
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
-        #[cfg(nv_rs_edu_guest)]
-        let caller_pid = 0u32;
         let call = Call {
-            caller: Caller {
-                owner,
-                pid: caller_pid,
-                admin,
-                gpu_access,
-                pinned: false,
-            },
+            caller,
             escape,
             control_node,
         };

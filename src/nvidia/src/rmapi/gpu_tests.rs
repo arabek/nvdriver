@@ -1561,6 +1561,25 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(params[0x80], 0x3f);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x03f0);
     assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x03f0);
+
+    // GP100 PCIe (Tesla P100-PCIE-16GB, no NVLink, #286 live 580.178.04 recording):
+    // CE0=0x0364, CE1=0x0368, CE2=0x0361, present=0x07, no BL_SIZE_GT_64K (0x80) bit.
+    let mut p100_pcie_regs = [0x0fu32; 11];
+    p100_pcie_regs[0] = 0;
+    p100_pcie_regs[1] = 1;
+    p100_pcie_regs[2] = 2;
+    p100_pcie_regs[9] = 0;
+    p100_pcie_regs[10] = 0;
+    let p100_pcie = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &p100_pcie_regs).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0, &p100_pcie, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x0364);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0368);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x0361);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
 }
 
 #[test]
@@ -4183,4 +4202,172 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     let mut p_852e = std::vec![0u8; 1_432];
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
+}
+
+#[test]
+fn gv11b_volta_device_and_subdevice_controls_succeed_while_unidentified_is_rejected() {
+    use crate::rmapi::client::UserWrites;
+    use crate::rmapi::escape;
+    use crate::rmapi::node::{Call, ControlNode, Step};
+    use crate::rmapi::server::Caller;
+    use crate::rmapi::system::Gpu;
+    use crate::rmapi::vaspace::{CLASS_VASPACE, CMD_VA_CAPS, PARAMS_BYTES, VA_CAPS_BYTES};
+    use nv_rs_abi::{CardInfo, PciInfo, RmControl, Wire};
+
+    let run_for_boot0 = |boot0: u32, device_id: u16| -> (GpuFacts, u32, u32, u32, u32, u32) {
+        let mut node = ControlNode::<8, 64>::new();
+        let gpu_id = u32::from(device_id);
+        let facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, boot0 as u8);
+        let facts_copy = facts;
+        node.gpus
+            .add(Gpu {
+                card: CardInfo {
+                    valid: 0,
+                    pci_info: PciInfo {
+                        domain: 0,
+                        bus: 0,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id,
+                    },
+                    gpu_id,
+                    interrupt_line: 0,
+                    reg_address: 0x1700_0000,
+                    reg_size: 0x0100_0000,
+                    fb_address: 0,
+                    fb_size: 0,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = Caller {
+            owner: 1,
+            pid: 1,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let mut exec = |esc: u32, top: &mut [u8], params: &mut [u8]| -> i32 {
+            let call = Call {
+                caller: who,
+                escape: esc,
+                control_node: true,
+            };
+            let mut writes = UserWrites::default();
+            match node.prepare(&call, top) {
+                Step::Finish(rc) => rc,
+                Step::Copy { .. } => node.execute(&call, top, params, &mut writes),
+            }
+        };
+
+        let mut root_req = [0u8; 0x30];
+        assert_eq!(exec(escape::RM_ALLOC, &mut root_req, &mut []), 0);
+        let client = u32::from_le_bytes(root_req[8..12].try_into().unwrap());
+
+        let mut dev_params = [0u8; 56];
+        dev_params[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_params[48] = 2;
+        let mut dev_req = [0u8; 0x30];
+        dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+        dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_req[12..16].copy_from_slice(&0x80u32.to_le_bytes());
+        dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(exec(escape::RM_ALLOC, &mut dev_req, &mut dev_params), 0);
+        let device = u32::from_le_bytes(dev_req[8..12].try_into().unwrap());
+
+        let mut sub_params = [0u8; 4];
+        let mut sub_req = [0u8; 0x30];
+        sub_req[0..4].copy_from_slice(&client.to_le_bytes());
+        sub_req[4..8].copy_from_slice(&device.to_le_bytes());
+        sub_req[12..16].copy_from_slice(&0x2080u32.to_le_bytes());
+        sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(exec(escape::RM_ALLOC, &mut sub_req, &mut sub_params), 0);
+        let subdevice = u32::from_le_bytes(sub_req[8..12].try_into().unwrap());
+
+        let mut va_params = [0u8; PARAMS_BYTES];
+        let mut va_req = [0u8; 0x30];
+        va_req[0..4].copy_from_slice(&client.to_le_bytes());
+        va_req[4..8].copy_from_slice(&device.to_le_bytes());
+        va_req[12..16].copy_from_slice(&CLASS_VASPACE.to_le_bytes());
+        va_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(exec(escape::RM_ALLOC, &mut va_req, &mut va_params), 0);
+        let vaspace = u32::from_le_bytes(va_req[8..12].try_into().unwrap());
+        let st_va_alloc = u32::from_le_bytes(va_req[40..44].try_into().unwrap());
+
+        let mut ctrl = |obj: u32, cmd: u32, params: &mut [u8]| -> u32 {
+            let mut top = [0u8; RmControl::SIZE];
+            RmControl {
+                h_client: client,
+                h_object: obj,
+                cmd,
+                flags: 0,
+                params: 0x1000,
+                params_size: params.len() as u32,
+                status: 0,
+            }
+            .encode(&mut top)
+            .unwrap();
+            assert_eq!(exec(escape::RM_CONTROL, &mut top, params), 0);
+            RmControl::decode(&top).unwrap().status
+        };
+
+        let mut p_num_sub = [0u8; 4];
+        let st_num_sub = ctrl(device, CMD_NUM_SUBDEVICES, &mut p_num_sub);
+        let num_sub = u32::from_le_bytes(p_num_sub);
+
+        let mut p_mfg = [0u8; 4];
+        let st_mfg = ctrl(subdevice, CMD_MC_GET_MANUFACTURER, &mut p_mfg);
+
+        let mut va_caps = [0u8; VA_CAPS_BYTES];
+        va_caps[164..168].copy_from_slice(&vaspace.to_le_bytes());
+        let st_va_caps = ctrl(device, CMD_VA_CAPS, &mut va_caps);
+
+        (
+            facts_copy,
+            st_num_sub,
+            num_sub,
+            st_mfg,
+            st_va_alloc,
+            st_va_caps,
+        )
+    };
+
+    let (gv100, st_sub_100, num_100, st_mfg_100, st_va_100, st_caps_100) =
+        run_for_boot0(0x1400_00a1, 0x1db5);
+    assert!(gv100.is_gv100());
+    assert!(!gv100.is_gv11b());
+    assert!(gv100.is_volta());
+    assert_eq!(st_sub_100, status::OK.0);
+    assert_eq!(num_100, 1);
+    assert_eq!(st_mfg_100, status::OK.0);
+    assert_eq!(st_va_100, status::OK.0);
+    assert_eq!(st_caps_100, status::OK.0);
+
+    let (gv11b, st_sub_11b, num_11b, st_mfg_11b, st_va_11b, st_caps_11b) =
+        run_for_boot0(0x15b0_00a2, 0x15b0);
+    assert!(!gv11b.is_gv100());
+    assert!(gv11b.is_gv11b());
+    assert!(gv11b.is_volta());
+    assert_eq!(st_sub_11b, status::OK.0);
+    assert_eq!(num_11b, 1);
+    assert_eq!(st_mfg_11b, status::OK.0);
+    assert_eq!(st_va_11b, status::OK.0);
+    assert_eq!(st_caps_11b, status::OK.0);
+
+    let (unidentified, st_sub_other, _, st_mfg_other, st_va_other, st_caps_other) =
+        run_for_boot0(0, 0x1e04);
+    assert!(!unidentified.is_volta());
+    assert_eq!(st_sub_other, status::NOT_SUPPORTED.0);
+    assert_eq!(st_mfg_other, status::NOT_SUPPORTED.0);
+    assert_eq!(st_va_other, status::NOT_SUPPORTED.0);
+    assert_eq!(st_caps_other, status::NOT_SUPPORTED.0);
 }
