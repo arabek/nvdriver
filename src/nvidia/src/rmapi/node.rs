@@ -27,10 +27,10 @@ use nv_rs_abi::NvStatus;
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
 pub const EOPNOTSUPP: i32 = -95;
 /// Largest parameter block the adapter is asked to copy. Every command with a table entry
-/// needs its exact size (e.g., `0x2080a0a4` `PERF_VPSTATES_GET_INFO` is 67,396 bytes);
-/// the bound only limits commands that have none, where the original would allocate what
-/// the caller asked for.
-pub const MAX_PARAMS: usize = 0x2_0000;
+/// needs its exact size (e.g., `0x2080a0a4` `PERF_VPSTATES_GET_INFO` is 67,396 bytes, and
+/// `0x00fe0101` `NV00FE_CTRL_CMD_SUBMIT_OPERATIONS` is 229,392 bytes); the bound only limits
+/// commands that have none, where the original would allocate what the caller asked for.
+pub const MAX_PARAMS: usize = 0x4_0000;
 
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
