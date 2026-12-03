@@ -115,6 +115,8 @@ class IoctlCaptureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             so_path = root / "nv_ioctl_capture.so"
+            next_so = root / "next_ioctl.so"
+            next_c = root / "next_ioctl.c"
             probe_c = root / "probe.c"
             probe_bin = root / "probe"
 
@@ -136,6 +138,34 @@ class IoctlCaptureTests(unittest.TestCase):
                 check=True,
             )
 
+            # Second LD_PRELOAD shim standing in for libc ioctl(): verifies incoming errno
+            # was restored after readlink("/proc/self/fd/-1") failed with ENOENT, and returns
+            # 0 without modifying errno so a missing restore after real_ioctl() would fail too.
+            next_c.write_text(
+                """
+#include <errno.h>
+#include <stdio.h>
+
+int ioctl(int fd, unsigned long req, ...) {
+    (void)fd;
+    if (req == 0x1234UL) {
+        if (errno != EACCES) {
+            fprintf(stderr, "incoming errno clobbered before real_ioctl: got %d expected %d\\n", errno, EACCES);
+            errno = EIO;
+            return -1;
+        }
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+"""
+            )
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(next_so), str(next_c)],
+                check=True,
+            )
+
             probe_c.write_text(
                 """
 #include <errno.h>
@@ -143,18 +173,28 @@ class IoctlCaptureTests(unittest.TestCase):
 #include <sys/ioctl.h>
 
 int main(void) {
-    errno = 0;
-    int rc = ioctl(-1, 0, (void *)0);
-    if (rc != -1 || errno != EBADF) {
-        fprintf(stderr, "unexpected rc=%d errno=%d\\n", rc, errno);
+    errno = EACCES;
+    int rc = ioctl(-1, 0x1234UL, (void *)0);
+    if (rc != 0 || errno != EACCES) {
+        fprintf(stderr, "sentinel errno not preserved: rc=%d errno=%d\\n", rc, errno);
         return 1;
+    }
+    errno = 0;
+    rc = ioctl(-1, 0x5678UL, (void *)0);
+    if (rc != -1 || errno != ENOTTY) {
+        fprintf(stderr, "real_ioctl errno not preserved: rc=%d errno=%d\\n", rc, errno);
+        return 2;
     }
     return 0;
 }
 """
             )
             subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
-            env = dict(os.environ, LD_PRELOAD=str(so_path), NV_CAPTURE_OUT=str(root / "out.jsonl"))
+            env = dict(
+                os.environ,
+                LD_PRELOAD=f"{so_path}:{next_so}",
+                NV_CAPTURE_OUT=str(root / "out.jsonl"),
+            )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
 
