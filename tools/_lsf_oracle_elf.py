@@ -81,8 +81,8 @@ def _strip_checkout_root(path_str: str) -> str:
     root_prefix = str(ROOT).replace("\\", "/").rstrip("/") + "/"
     if norm.startswith(root_prefix):
         return norm[len(root_prefix) :]
-    for anchor in ("/analysis/", "/reports/", "/src/", "/tests/"):
-        idx = norm.find(anchor)
+    for anchor in ("/analysis/lsf-580/", "/analysis/", "/reports/", "/src/", "/tests/"):
+        idx = norm.rfind(anchor)
         if idx >= 0:
             return norm[idx + 1 :]
     return norm
