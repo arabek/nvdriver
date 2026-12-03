@@ -197,6 +197,7 @@ sampled during model load).
 ## Documentation & Deep Dives
 
 - **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)** — Full 43-GPU architecture matrix, verified workload & digest parity table, and complete NVIDIA artificial-restrictions unlock reference.
+- **[docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md)** — Contributor guide for safe GPU bring-up, disposable VFIO VM testing, `BRINGUP=0..9` staging, `dmesg` diagnostics, and REA verification.
 - **[docs/blog-nvidia-artificial-restrictions.md](docs/blog-nvidia-artificial-restrictions.md)** — Deep-dive write-up on the software locks discovered in NVIDIA's closed driver.
 - **[reports/nvidia-580-artificial-restrictions-rea.md](reports/nvidia-580-artificial-restrictions-rea.md)** — Full reverse-engineering notes, disassembly, `.rodata` tables, and struct offsets.
 - **[HANDOFF.md](HANDOFF.md)** — Detailed engineering log and verified artifact digests.
