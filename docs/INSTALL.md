@@ -147,24 +147,47 @@ make modules
 
 ### Option C: NixOS Build & Persistent Configuration
 
-After cloning the repository and installing Rust in Step 2 (inside the `nix-shell` from Step 1), build the modules against the same configured Nix kernel dev tree selected in Step 1 using `KERNEL_SOURCES` (set `KPKG` to match your `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
+After cloning the repository and installing Rust in Step 2 (inside the `nix-shell` from Step 1), resolve both the kernel dev tree (`KDEV`) and its module version (`KVER`) directly from your system's configured `config.boot.kernelPackages.kernel` (so the build never mismatches a flake input or a newly configured kernel vs `uname -r`):
 
 ```sh
-KPKG="linuxPackages" # replace with your configured boot.kernelPackages attribute (e.g. linuxPackages_latest)
-KDEV="$(nix-build '<nixpkgs>' -A "${KPKG}.kernel.dev" --no-out-link)"
-KERNEL_SOURCES="$KDEV/lib/modules/$(uname -r)/build" make modules
+# Flake-based NixOS (adjust flake path/host if your config lives outside /etc/nixos):
+HOST="$(hostname)"
+KDEV="$(nix build --no-link --print-out-paths "/etc/nixos#nixosConfigurations.${HOST}.config.boot.kernelPackages.kernel.dev")"
+KVER="$(nix eval --raw "/etc/nixos#nixosConfigurations.${HOST}.config.boot.kernelPackages.kernel.modDirVersion")"
+KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
+
+# Channel / non-flake configuration.nix:
+# KDEV="$(nix-build '<nixpkgs/nixos>' -A config.boot.kernelPackages.kernel.dev --no-out-link)"
+# KVER="$(nix-instantiate --eval --raw '<nixpkgs/nixos>' -A config.boot.kernelPackages.kernel.modDirVersion)"
+# KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 ```
 
-For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`. Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` (plus `boot.kernelModules`, since `nvidia_rs` has no PCI modalias table) in `configuration.nix`:
+For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod`.
+
+Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` and `boot.kernelModules` (required because `nvidia_rs` omits a PCI modalias table). Because Nix builds run in a network-isolated sandbox (so `rustup` cannot download toolchains at build time), supply the pinned Rust toolchain from `rust-toolchain.toml` (`1.100.0` with `x86_64-unknown-none`, or `aarch64-unknown-none` on ARM64 — e.g. via `rust-overlay` or `fenix`) in `nativeBuildInputs`.
+
+For **pre-GSP GPUs (Maxwell / Pascal / Volta)**, extract the firmware packs (`gm20x.fw`, `gp100.fw`, `gp10x.fw`, `gv100.fw`) from the 580.178.04 driver first:
+
+```sh
+python3 tools/extract_gv100_firmware.py --family all
+# Produces target/firmware/nvidia-rs/*.fw
+```
+
+Then expose both the kernel module and the extracted firmware packs to the kernel via `boot.extraModulePackages` and `hardware.firmware` in `configuration.nix`:
 
 ```nix
 let
   kernel = config.boot.kernelPackages.kernel;
+  # Provide Rust 1.100.0 + bare-metal target (e.g. via oxalica/rust-overlay or fenix):
+  rustTarget = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64-unknown-none" else "x86_64-unknown-none";
+  rustToolchain = pkgs.rust-bin.stable."1.100.0".minimal.override {
+    targets = [ rustTarget ];
+  };
   nvdriver = pkgs.stdenv.mkDerivation {
     pname = "nvdriver";
     version = "0.1.0";
-    src = /path/to/nvdriver; # pre-built or built with Rust toolchain in derivation
-    nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.python3 ];
+    src = /path/to/nvdriver;
+    nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.python3 rustToolchain ];
     buildPhase = ''
       make modules KERNEL_SOURCES=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build
     '';
@@ -173,9 +196,15 @@ let
       cp kernel-open/nvidia_rs*.ko $out/lib/modules/${kernel.modDirVersion}/extra/
     '';
   };
+  # Required for pre-GSP GPUs (Maxwell/Pascal/Volta); omit on GSP-RM-only hosts if unused:
+  nvdriverFirmware = pkgs.runCommand "nvdriver-firmware" {} ''
+    mkdir -p $out/lib/firmware/nvidia-rs
+    cp ${/path/to/nvdriver/target/firmware/nvidia-rs}/*.fw $out/lib/firmware/nvidia-rs/
+  '';
 in {
   boot.extraModulePackages = [ nvdriver ];
   boot.kernelModules = [ "nvidia_rs" ];
+  hardware.firmware = [ nvdriverFirmware ];
   boot.blacklistedKernelModules = [ "nouveau" "nvidia" "nvidia_uvm" "nvidia_modeset" "nvidia_drm" ];
 }
 ```
@@ -291,7 +320,7 @@ sudo reboot
 ### NixOS Rollback
 
 If you installed `nvdriver` via `configuration.nix`:
-1. Remove the `nvdriver` derivation from `boot.extraModulePackages` and `"nvidia_rs"` from `boot.kernelModules`.
+1. Remove `nvdriver` from `boot.extraModulePackages`, `"nvidia_rs"` from `boot.kernelModules`, and `nvdriverFirmware` from `hardware.firmware` (if added).
 2. Remove `"nouveau"`, `"nvidia"`, `"nvidia_uvm"`, `"nvidia_modeset"`, and `"nvidia_drm"` from `boot.blacklistedKernelModules`.
 3. Rebuild and reboot:
    ```sh
