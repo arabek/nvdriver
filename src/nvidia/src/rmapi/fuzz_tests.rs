@@ -205,7 +205,8 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
             sizes.push(MAX_PARAMS + 1);
             sizes.dedup();
             for size in sizes {
-                for round in 0..=iterations {
+                // Rounds 0 and 1 are the zero and 0xff payloads, then `iterations` random ones.
+                for round in 0..iterations.saturating_add(2) {
                     let mut payload = vec![0u8; size.min(MAX_PARAMS)];
                     match round {
                         0 => {}
