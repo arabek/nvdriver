@@ -145,17 +145,33 @@ set -eu
 BDF=0000:01:00.0
 STAGE=0  # advance 0 -> 1 -> ... -> 9 only after confirming stage diagnostics in dmesg
 
-# Record the latest dmesg timestamp before loading so we only inspect lines from THIS run
-DMESG_START_TS=$(sudo dmesg | python3 -c "import re, sys; lines = sys.stdin.read().splitlines(); m = re.match(r'^\[\s*([0-9]+\.[0-9]+)\]', lines[-1]) if lines else None; print(m.group(1) if m else '0')")
+# Record the latest timestamped dmesg boundary before loading (scan backward so multiline
+# messages cannot reset the boundary; abort if no timestamped kernel line is found)
+DMESG_START_TS=$(sudo dmesg | python3 -c "
+import re, sys
+pat = re.compile(r'^\[\s*([0-9]+\.[0-9]+)\]')
+for line in reversed(sys.stdin.read().splitlines()):
+    m = pat.match(line)
+    if m:
+        print(m.group(1))
+        sys.exit(0)
+print('STOP: could not determine dmesg timestamp boundary', file=sys.stderr)
+sys.exit(1)
+")
 
+# Show ALL kernel messages logged after DMESG_START_TS (including IOMMU/DMAR/AMD-Vi faults,
+# kernel warnings/oopses, and driver milestones — not just filtered driver lines)
 dmesg_since_start() {
   sudo dmesg | python3 -c "
 import re, sys
 start = float(sys.argv[1])
 pat = re.compile(r'^\[\s*([0-9]+\.[0-9]+)\]')
+emit = False
 for line in sys.stdin:
     m = pat.match(line)
-    if m and float(m.group(1)) > start and re.search(r'nvidia_rs|NVRM|bringup note', line):
+    if m:
+        emit = float(m.group(1)) > start
+    if emit:
         sys.stdout.write(line)
 " "$DMESG_START_TS"
 }
