@@ -427,14 +427,7 @@ impl EngineArchMode {
 /// On 32 GiB V100 (`0x8_0000_0000`) this yields `(0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)`.
 /// On 16 GiB V100 (`0x4_0000_0000`) this yields `(0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)`.
 pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
-    let top = if vram_usable >= 0x4000_0000 {
-        vram_usable
-    } else {
-        0x8_0000_0000
-    };
-    let cursor = top - 0x0300_0000;
-    let floor = top - 0x2000_0000;
-    (cursor, floor, floor - 1)
+    nv_rs_core::mmu::vram::gv100_vram_window(vram_usable)
 }
 
 #[derive(Clone, Copy)]
@@ -2486,13 +2479,18 @@ impl LiveEngine {
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
             return Err(NvStatus(0x65));
         }
-        if let Some(pos) = self.tsg_gr_ctxs.iter().position(|s| !s.active) {
+        if let Some(pos) = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| !s.active && s.vram != 0)
+            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
+        {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {
                 match self.alloc_vram(main_sz, 0x1000) {
                     Some(v) => v,
-                    None => return Ok((self.gr_ctx_vram, main_sz)),
+                    None => return Err(status::NO_MEMORY),
                 }
             };
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
@@ -2517,7 +2515,7 @@ impl LiveEngine {
         }
         let vram = match self.alloc_vram(main_sz, 0x1000) {
             Some(v) => v,
-            None => return Ok((self.gr_ctx_vram, main_sz)),
+            None => return Err(status::NO_MEMORY),
         };
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {}
@@ -3278,14 +3276,9 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        let total = if vram_bytes >= 256 * 1024 * 1024 {
-            vram_bytes
-        } else {
-            16 * 1024 * 1024 * 1024
-        };
-        let reserved = (total / 8).min(512 * 1024 * 1024);
-        self.vram_floor = total.saturating_sub(reserved);
-        self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
+        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        self.vram_floor = floor;
+        self.vram_cursor = cursor;
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
