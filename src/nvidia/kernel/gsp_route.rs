@@ -2846,10 +2846,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
     let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client
-            && m.dma == h_dma
-            && (resolved_mem == 0 || m.memory == resolved_mem)
-            && m.base == va_aligned
+        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
     }) else {
         return None;
     };
@@ -2861,7 +2858,16 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
             .saturating_mul(0x1000)
             .min(dm.mapped_size)
     };
-    match unmap_dma_ga10x_no_flush(node, g, client, raw_dev, h_dma, h_mem, raw_va, effective_sz) {
+    match unmap_dma_ga10x_no_flush(
+        node,
+        g,
+        client,
+        raw_dev,
+        h_dma,
+        h_mem,
+        va_aligned,
+        effective_sz,
+    ) {
         Ok(Some(root)) => {
             let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
