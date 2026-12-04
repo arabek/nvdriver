@@ -56,7 +56,7 @@ const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
 const RMCTRL_INTERNAL: u32 = 0x80;
 
 /// Synthetic owner token used by kernel-mode RMAPI callers (`nvidia_rs_modeset.ko`).
-pub(crate) const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
+pub(crate) use nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
 
 /// Multi-generation GSP-RM channel (GPFIFO) classes (Turing through Blackwell).
 #[inline]
@@ -1138,37 +1138,6 @@ pub(crate) fn pre(
                 wr(top, 28, st);
                 return Some(0);
             }
-        }
-        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST (16 bytes: u32 numClasses @ 0, u64 classList @ 8):
-        // V1 embeds a user pointer (`nested`); translate to GSP-RM's inline V2 (0x0080_0292, 804 bytes).
-        // Used by libnvidia-encode (NVENC) and libnvcuvid (NVDEC) during device/codec discovery.
-        0x0080_0201 if m.class == 0x80 && params.len() >= 16 => {
-            let list_ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-            let v2 = scratch(804);
-            wr(v2, 0, 200);
-            let r = g.rm_control(client, object, 0x0080_0292, v2);
-            if r != Ok(0) {
-                wr(top, 28, status(r));
-                return Some(0);
-            }
-            let total = rd(v2, 0).min(200);
-            if list_ptr == 0 {
-                wr(params, 0, total);
-                wr(top, 28, 0);
-                return Some(0);
-            }
-            let req = rd(params, 0) as usize;
-            if req == 0 || req > 200 || nested.len() < req * 4 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let count = req.min(total as usize);
-            for i in 0..count {
-                wr(nested, i * 4, rd(v2, 4 + i * 4));
-            }
-            wr(params, 0, count as u32);
-            wr(top, 28, 0);
-            return Some(0);
         }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested, up to 32 entries in v1);
         // GSP-RM gets BIOS_GET_INFO_V2 (0x20800810: count, 15 inline { index, data }; 124 bytes) in bounded
@@ -2842,6 +2811,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         return None;
     }
     let g = ga10x::get(gpu)?;
+    let page_off = raw_va & 0xfff;
     let va_aligned = raw_va & !0xfff;
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
@@ -2850,10 +2820,14 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     }) else {
         return None;
     };
+    // Match `Node::unmap_memory_dma` + `take_dma_va`: full `mapped_size` when `req_sz == 0`,
+    // otherwise page-rounded `page_off + req_sz` capped at `mapped_size`. Passing `va_aligned`
+    // ensures `unmap_dma_ga10x_no_flush` sees `page_off == 0` and does not add `page_off` twice.
     let effective_sz = if req_sz == 0 {
         dm.mapped_size
     } else {
-        req_sz
+        page_off
+            .saturating_add(req_sz)
             .div_ceil(0x1000)
             .saturating_mul(0x1000)
             .min(dm.mapped_size)
@@ -3810,20 +3784,9 @@ fn post_alloc(
         // pure GSP-side objects below a mirrored device / subdevice / display:
         // NV2081_BINAPI, Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
-        // SemaphoreSurface (0x00da), MemoryExport (0x00e0), MemoryMapper (0x00fe), ZBC (0x9096).
+        // and ZBC (0x9096).
         c if c == 0x2081 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
             let par = find(client, parent)?;
-            // NV_SEMAPHORE_SURFACE (0x00da) references hSemaphoreMem (+0) and optional
-            // hMaxSubmittedMem (+4) from Node's memory table; ensure they are mirrored into
-            // GSP-RM before forwarding the 0x00da allocation.
-            if c == 0x00da && params.len() >= 8 {
-                let h_sem = rd(params, 0);
-                let h_max = rd(params, 4);
-                mirror_node_memory_to_gsp(node, par.gpu, owner, client, h_sem);
-                if h_max != 0 && h_max != h_sem {
-                    mirror_node_memory_to_gsp(node, par.gpu, owner, client, h_max);
-                }
-            }
             let g = ga10x::get(par.gpu)?;
             if is_disp_channel_class(class) {
                 let pb_st = set_disp_channel_pushbuf(g, node, par.gpu, client, class, params);
@@ -3834,6 +3797,13 @@ fn post_alloc(
                     pb_st,
                     0,
                 );
+                if pb_st != 0 {
+                    return Some(if pb_st == 0xffff {
+                        ST_INVALID_STATE
+                    } else {
+                        pb_st
+                    });
+                }
             }
             let len = params.len().min(1024);
             let p = scratch(len);
@@ -4834,75 +4804,6 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
     );
     let _ = g.mem.fb_flush();
     0
-}
-
-/// Ensures a `Node` video/system memory object (`h_mem`) owned by `client` is mirrored into
-/// GSP-RM (used before forwarding `NV_SEMAPHORE_SURFACE` `0x00da` allocations that reference
-/// client-allocated semaphore/max-submitted surfaces).
-#[inline(never)]
-fn mirror_node_memory_to_gsp(node: &Node, gpu_id: u32, owner: u64, client: u32, h_mem: u32) {
-    if h_mem == 0 || find(client, h_mem).is_some() {
-        return;
-    }
-    let Some(h_device) = device_of(client, gpu_id) else {
-        return;
-    };
-    let Some(mem) = node.classes.memory.find(client, h_mem) else {
-        return;
-    };
-    let (rm_class, phys_addr, size, os02_flags) = match mem.backing {
-        nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } => {
-            // NVOS02_FLAGS: LOCATION_VIDMEM (0x200) | MAPPING_NO_MAP (0x40000000)
-            (0x0082u32, offset, bytes, 0x4000_0200u32)
-        }
-        nv_rs_core::rmapi::memory::Backing::System { pages, .. } => {
-            let mut dma = 0u64;
-            if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, 0, &mut dma) } != 0 || dma == 0 {
-                return;
-            }
-            // NVOS02_FLAGS: LOCATION_PCI (0x0) | COHERENCY_CACHED (0x1000) | MAPPING_NO_MAP (0x40000000).
-            // Host sysmem pages in `rmapi_node.c` are WB (`PAGE_KERNEL`), so GPU/GSP accesses must snoop.
-            (0x0081u32, dma, mem.size, 0x4000_1000u32)
-        }
-        _ => return,
-    };
-    let Some(g) = ga10x::get(gpu_id) else {
-        return;
-    };
-    let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
-        client,
-        device: h_device,
-        memory: h_mem,
-        class: rm_class,
-        flags: os02_flags,
-        pte_adjust: (phys_addr & 0xfff) as u32,
-        format: 0,
-        length: size,
-        page_count: 1,
-    };
-    let r = g.rm_alloc_memory_contiguous(&hdr, phys_addr);
-    trace(
-        b"mirror user mem -> GSP (client, mem, class, status)\0",
-        client,
-        h_mem,
-        rm_class,
-        err(r),
-    );
-    if r == Ok(0) {
-        let _ = record(
-            g,
-            Mirror {
-                used: true,
-                gpu: gpu_id,
-                owner,
-                client,
-                parent: h_device,
-                object: h_mem,
-                class: rm_class,
-                next: 0,
-            },
-        );
-    }
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {

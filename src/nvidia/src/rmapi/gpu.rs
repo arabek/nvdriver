@@ -6579,11 +6579,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     | 0xca7a
                     | 0xcb7a
             ))
-            || (matches!(object.class, 0x05 | 0x79)
-                && self
-                    .classes
-                    .find(object.client, object.parent)
-                    .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
         {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
                 if self
@@ -6594,6 +6589,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return self.child(object, Kind::BinaryApi);
                 }
             }
+        }
+        // Userspace OS events under a GSP-RM BinaryApi parent (e.g. display or GSP channel):
+        // register in `events.events` via `self.event()` when a valid source and OS event FD
+        // are provided so GSP posted events and display notifications can be delivered; only
+        // fall back to a `BinaryApi` placeholder when no host OS event registration applies.
+        if matches!(object.class, 0x05 | 0x79)
+            && self
+                .classes
+                .find(object.client, object.parent)
+                .is_some_and(|p| matches!(p.kind, Kind::BinaryApi))
+            && self
+                .classes
+                .ancestor_device(object.client, object.parent)
+                .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                .is_some_and(|f| f.uses_gsp_rm())
+        {
+            let st = self.event(object, object.class, scope.caller.is_kernel(), params);
+            if st == status::OK {
+                return status::OK;
+            }
+            return self.child(object, Kind::BinaryApi);
         }
         match object.class {
             CLASS_DEVICE => self.device(object, params, scope),

@@ -81,7 +81,7 @@
 
 #ifdef NV_RS_HAVE_MODULE_IMPORT_NS_STR
 MODULE_IMPORT_NS("DMA_BUF");
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0) || defined(RHEL_RELEASE_CODE)
 MODULE_IMPORT_NS(DMA_BUF);
 #endif
 
@@ -540,6 +540,7 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
 
 static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 {
+	struct drm_device *dev = obj->dev;
 	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
 	struct nv_rs_drm_device *nv_dev = nv_gem->nv_dev;
 
@@ -569,6 +570,7 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 
 	drm_gem_object_release(obj);
 	kfree(nv_gem);
+	drm_dev_put(dev);
 }
 
 static struct sg_table *nv_rs_gem_get_sg_table(struct drm_gem_object *obj)
@@ -672,8 +674,22 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 	if (nv_gem->kind == NV_RS_GEM_DMABUF && obj->import_attach &&
 	    obj->import_attach->dmabuf && obj->import_attach->dmabuf->file &&
 	    obj->import_attach->dmabuf->file->f_op->mmap) {
+		int ret;
+
 		vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-		return dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
+		vma->vm_private_data = NULL;
+		vma->vm_ops = NULL;
+		ret = dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
+		if (!ret) {
+#ifdef NV_RS_HAVE_VM_FLAGS_SET
+			vm_flags_set(vma, VM_DONTEXPAND);
+#else
+			vma->vm_flags |= VM_DONTEXPAND;
+#endif
+			/* Drop the reference drm_gem_mmap_obj() acquired. */
+			drm_gem_object_put(obj);
+		}
+		return ret;
 	}
 
 	if (nv_gem->kind != NV_RS_GEM_NVKMS && nv_gem->kind != NV_RS_GEM_USERMEMORY)
@@ -763,6 +779,7 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *
 		kfree(nv_gem);
 		return ERR_PTR(ret);
 	}
+	drm_dev_get(nv_dev->dev);
 	return nv_gem;
 }
 
@@ -788,6 +805,7 @@ static struct drm_gem_object *nv_rs_gem_prime_import_sg_table(
 		kfree(nv_gem);
 		return ERR_PTR(ret);
 	}
+	drm_dev_get(dev);
 	return &nv_gem->base;
 }
 
@@ -1191,6 +1209,7 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 		kfree(nv_gem);
 		goto out_exit;
 	}
+	drm_dev_get(dev);
 
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
 	drm_gem_object_put(&nv_gem->base);
@@ -1281,6 +1300,7 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 		drm_dev_exit(idx);
 		return ret;
 	}
+	drm_dev_get(dev);
 
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
 	drm_gem_object_put(&nv_gem->base);
@@ -1429,6 +1449,34 @@ static int nv_rs_ioctl_gem_identify_object(struct drm_device *dev, void *data,
 	return 0;
 }
 
+static int nv_rs_dma_resv_attach_fence(struct dma_resv *resv,
+				       struct dma_fence *fence,
+				       bool shared)
+{
+	int ret;
+
+	dma_resv_lock(resv, NULL);
+#ifdef NV_RS_HAVE_DMA_RESV_RESERVE_FENCES
+	ret = dma_resv_reserve_fences(resv, 1);
+#else
+	ret = shared ? dma_resv_reserve_shared(resv, 1) : 0;
+#endif
+	if (!ret) {
+#ifdef NV_RS_HAVE_DMA_RESV_ADD_FENCE
+		dma_resv_add_fence(resv, fence,
+				   shared ? DMA_RESV_USAGE_READ
+					  : DMA_RESV_USAGE_WRITE);
+#else
+		if (shared)
+			dma_resv_add_shared_fence(resv, fence);
+		else
+			dma_resv_add_excl_fence(resv, fence);
+#endif
+	}
+	dma_resv_unlock(resv);
+	return ret;
+}
+
 static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data,
 					      struct drm_file *file_priv)
 {
@@ -1436,6 +1484,7 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	struct drm_nvidia_prime_fence_context_create_params *p = data;
 	struct nv_rs_kms_semsurf *ss;
 	struct nv_rs_gem_object *nv_gem;
+	u64 sem_size;
 	int idx, ret;
 
 	if (!drm_dev_enter(dev, &idx))
@@ -1444,7 +1493,45 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
-	ss = nv_kms.semsurf_create(nv_dev->kms_dev, p->size ? p->size : PAGE_SIZE);
+	if (p->size) {
+		u64 byte_end;
+
+		if (check_mul_overflow((u64)p->index, 16ULL, &byte_end) ||
+		    check_add_overflow(byte_end, 16ULL, &byte_end) ||
+		    byte_end > p->size) {
+			ret = -EINVAL;
+			goto out_exit;
+		}
+	}
+	sem_size = p->size ? p->size : PAGE_SIZE;
+	if (p->import_mem_nvkms_params_ptr || p->import_mem_nvkms_params_size) {
+		struct {
+			u32 rm_client;
+			u32 rm_object;
+			u64 size;
+		} imp;
+
+		if (!p->import_mem_nvkms_params_ptr ||
+		    p->import_mem_nvkms_params_size != sizeof(imp)) {
+			ret = -EINVAL;
+			goto out_exit;
+		}
+		if (!nv_kms.semsurf_import) {
+			ret = -EOPNOTSUPP;
+			goto out_exit;
+		}
+		if (copy_from_user(&imp,
+				   (void __user *)(uintptr_t)p->import_mem_nvkms_params_ptr,
+				   sizeof(imp))) {
+			ret = -EFAULT;
+			goto out_exit;
+		}
+		ss = nv_kms.semsurf_import(nv_dev->kms_dev, imp.rm_client,
+					   imp.rm_object,
+					   imp.size ? imp.size : sem_size);
+	} else {
+		ss = nv_kms.semsurf_create(nv_dev->kms_dev, sem_size);
+	}
 	if (!ss) {
 		ret = -ENOMEM;
 		goto out_exit;
@@ -1470,6 +1557,7 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 		kfree(nv_gem);
 		goto out_exit;
 	}
+	drm_dev_get(dev);
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
 	drm_gem_object_put(&nv_gem->base);
 out_exit:
@@ -1504,16 +1592,7 @@ static int nv_rs_ioctl_gem_prime_fence_attach(struct drm_device *dev, void *data
 		ret = PTR_ERR(fence);
 		goto out;
 	}
-	dma_resv_lock(buf_obj->resv, NULL);
-#ifdef NV_RS_HAVE_DMA_RESV_RESERVE_FENCES
-	ret = dma_resv_reserve_fences(buf_obj->resv, 1);
-	if (!ret)
-		dma_resv_add_fence(buf_obj->resv, fence, DMA_RESV_USAGE_WRITE);
-#else
-	dma_resv_add_excl_fence(buf_obj->resv, fence);
-	ret = 0;
-#endif
-	dma_resv_unlock(buf_obj->resv);
+	ret = nv_rs_dma_resv_attach_fence(buf_obj->resv, fence, false);
 	dma_fence_put(fence);
 out:
 	drm_gem_object_put(ctx_obj);
@@ -1581,6 +1660,7 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 		kfree(nv_gem);
 		goto out_exit;
 	}
+	drm_dev_get(dev);
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
 	drm_gem_object_put(&nv_gem->base);
 out_exit:
@@ -1732,25 +1812,7 @@ static int nv_rs_ioctl_semsurf_fence_attach(struct drm_device *dev, void *data,
 		ret = PTR_ERR(fence);
 		goto out;
 	}
-	dma_resv_lock(buf_obj->resv, NULL);
-#ifdef NV_RS_HAVE_DMA_RESV_RESERVE_FENCES
-	ret = dma_resv_reserve_fences(buf_obj->resv, 1);
-	if (!ret) {
-		dma_resv_add_fence(buf_obj->resv, fence,
-				   p->shared ? DMA_RESV_USAGE_READ
-					     : DMA_RESV_USAGE_WRITE);
-	}
-#else
-	if (p->shared) {
-		ret = dma_resv_reserve_shared(buf_obj->resv, 1);
-		if (!ret)
-			dma_resv_add_shared_fence(buf_obj->resv, fence);
-	} else {
-		dma_resv_add_excl_fence(buf_obj->resv, fence);
-		ret = 0;
-	}
-#endif
-	dma_resv_unlock(buf_obj->resv);
+	ret = nv_rs_dma_resv_attach_fence(buf_obj->resv, fence, p->shared != 0);
 	dma_fence_put(fence);
 out:
 	drm_gem_object_put(ctx_obj);
@@ -2055,6 +2117,25 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			ret = -EINVAL;
 			goto err_put_objs;
 		}
+		{
+			struct nv_rs_gem_object *plane_gem = to_nv_gem(objs[i]);
+
+			/*
+			 * Imported DMA-BUF scanout passes a single physical/DMA base
+			 * address to the display engine; reject non-contiguous or
+			 * undersized scatterlists so scanout cannot read unrelated
+			 * host memory past the first segment.
+			 */
+			if (plane_gem->kind == NV_RS_GEM_DMABUF && !plane_gem->kms_mem) {
+				if (!plane_gem->import_sgt ||
+				    plane_gem->import_sgt->nents != 1 ||
+				    !plane_gem->import_sgt->sgl ||
+				    (u64)sg_dma_len(plane_gem->import_sgt->sgl) < min_size) {
+					ret = -EINVAL;
+					goto err_put_objs;
+				}
+			}
+		}
 	}
 
 	nv_fb = kzalloc(sizeof(*nv_fb), GFP_KERNEL);
@@ -2277,6 +2358,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 				else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
 					 nv_fb->nv_gem->import_sgt &&
+					 nv_fb->nv_gem->import_sgt->nents == 1 &&
 					 nv_fb->nv_gem->import_sgt->sgl)
 					commit.primary_dma_addr =
 						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
