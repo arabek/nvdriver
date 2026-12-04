@@ -87,7 +87,7 @@ Key kernel-module hygiene invariants enforced automatically by `tools/check_kern
 ### Run Inside a Disposable VM
 
 > [!IMPORTANT]
-> `tools/vm/run_vfio_guest.py`'s `ensure_vfio_bound()` currently requires a **single-device IOMMU group** containing only the supplied `--bdf` and refuses groups with sibling devices. Server cards (V100/P100/P40) typically satisfy this out of the box; consumer multi-function cards (`.1` HDA audio, `.2` USB-C, `.3` UCSI) must either be isolated into a single-device IOMMU group or have all sibling functions in the group bound to `vfio-pci` and passed to a manual QEMU invocation instead.
+> `tools/vm/run_vfio_guest.py`'s `ensure_vfio_bound()` accepts **single-device IOMMU groups** (typical for server cards such as V100/P100/P40) and also consumer multi-function GPU groups (`.0` GPU + `.1` HDA audio + `.2` USB-C + `.3` UCSI), provided every member of the group sits on the same PCI slot (`domain:bus:slot`). It binds all same-slot members to `vfio-pci` itself; only a group containing an *unrelated* PCI device (a different slot) is refused — in that case move the unrelated devices to their own group or use a manual QEMU invocation instead.
 
 ```bash
 # Example: Volta / Pascal headless card (single-device IOMMU group)
