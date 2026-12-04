@@ -414,10 +414,11 @@ struct nv_rs_drm_device {
 };
 
 enum nv_rs_gem_kind {
-	NV_RS_GEM_NVKMS      = 0,
-	NV_RS_GEM_DMABUF     = 1,
-	NV_RS_GEM_USERMEMORY = 2,
-	NV_RS_GEM_FENCE_CTX  = 3,
+	NV_RS_GEM_NVKMS           = 0,
+	NV_RS_GEM_DMABUF          = 1,
+	NV_RS_GEM_USERMEMORY      = 2,
+	NV_RS_GEM_FENCE_CTX       = 3,
+	NV_RS_GEM_PRIME_FENCE_CTX = 4,
 };
 
 struct nv_rs_gem_object {
@@ -448,6 +449,8 @@ struct nv_rs_semsurf_fence {
 	struct nv_rs_kms_semsurf_waiter *waiter;
 	struct delayed_work timeout_work;
 	struct work_struct release_work;
+	u32 prime_thresh;
+	unsigned long prime_deadline;
 	bool done;
 };
 
@@ -566,6 +569,10 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 	} else if (nv_gem->kind == NV_RS_GEM_FENCE_CTX && nv_gem->semsurf && nv_dev->kms_dev) {
 		nv_kms.semsurf_destroy(nv_dev->kms_dev, nv_gem->semsurf);
 		nv_gem->semsurf = NULL;
+	} else if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX && nv_gem->kms_mem &&
+		   nv_dev->kms_dev) {
+		nv_kms.free_memory(nv_dev->kms_dev, nv_gem->kms_mem);
+		nv_gem->kms_mem = NULL;
 	}
 
 	drm_gem_object_release(obj);
@@ -905,6 +912,110 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 }
 
 #define NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS 5000U
+
+static u32 nv_rs_prime_fence_read_sem(const struct nv_rs_gem_object *ctx_gem)
+{
+	size_t byte_off = (size_t)ctx_gem->fence_sem_index * 16U;
+
+	if (!ctx_gem->kms_mem || !ctx_gem->kms_mem->kmap_addr ||
+	    byte_off + sizeof(u32) > ctx_gem->kms_mem->size)
+		return 0;
+	if (ctx_gem->kms_mem->is_vidmem)
+		return readl((void __iomem __force *)((u8 *)ctx_gem->kms_mem->kmap_addr +
+						      byte_off));
+	return READ_ONCE(*(const u32 *)((const u8 *)ctx_gem->kms_mem->kmap_addr + byte_off));
+}
+
+static void nv_rs_prime_poll_work(struct work_struct *work)
+{
+	struct nv_rs_semsurf_fence *nf =
+		container_of(work, struct nv_rs_semsurf_fence, timeout_work.work);
+	unsigned long flags;
+	bool done, reached, timed_out;
+
+	spin_lock_irqsave(&nf->lock, flags);
+	done = nf->done;
+	spin_unlock_irqrestore(&nf->lock, flags);
+	if (done) {
+		dma_fence_put(&nf->base);
+		return;
+	}
+
+	reached = nv_rs_prime_fence_read_sem(nf->ctx_gem) >= nf->prime_thresh;
+	timed_out = !reached && time_after_eq(jiffies, nf->prime_deadline);
+	if (reached || timed_out) {
+		bool do_signal;
+
+		spin_lock_irqsave(&nf->lock, flags);
+		do_signal = !nf->done;
+		nf->done = true;
+		spin_unlock_irqrestore(&nf->lock, flags);
+		if (do_signal) {
+			if (timed_out)
+				dma_fence_set_error(&nf->base, -ETIMEDOUT);
+			dma_fence_signal(&nf->base);
+		}
+		dma_fence_put(&nf->base); /* Drop poll/timeout_work ref. */
+		return;
+	}
+
+	if (nv_rs_fence_wq && !nv_rs_drm_exiting) {
+		queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
+				   msecs_to_jiffies(1));
+	} else {
+		nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+	}
+}
+
+static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_gem,
+						  u32 sem_thresh)
+{
+	struct nv_rs_semsurf_fence *nf;
+	unsigned long flags;
+
+	if (!ctx_gem || ctx_gem->kind != NV_RS_GEM_PRIME_FENCE_CTX ||
+	    !ctx_gem->kms_mem || !ctx_gem->kms_mem->kmap_addr)
+		return ERR_PTR(-EINVAL);
+
+	if (!try_module_get(THIS_MODULE))
+		return ERR_PTR(-ENODEV);
+
+	nf = kzalloc(sizeof(*nf), GFP_KERNEL);
+	if (!nf) {
+		module_put(THIS_MODULE);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	spin_lock_init(&nf->lock);
+	INIT_LIST_HEAD(&nf->active_link);
+	INIT_DELAYED_WORK(&nf->timeout_work, nv_rs_prime_poll_work);
+	INIT_WORK(&nf->release_work, nv_rs_fence_release_work);
+	drm_gem_object_get(&ctx_gem->base);
+	nf->ctx_gem = ctx_gem;
+	nf->prime_thresh = sem_thresh;
+	nf->prime_deadline = jiffies + msecs_to_jiffies(NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
+	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
+		       ctx_gem->fence_ctx_id,
+		       (u64)atomic64_inc_return(&ctx_gem->fence_seqno));
+
+	if (nv_rs_prime_fence_read_sem(ctx_gem) >= sem_thresh) {
+		nf->done = true;
+		dma_fence_signal(&nf->base);
+		return &nf->base;
+	}
+
+	dma_fence_get(&nf->base); /* Ref held by poll/timeout_work until signaled or canceled. */
+	spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
+	list_add_tail(&nf->active_link, &nv_rs_active_fences);
+	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
+	if (nv_rs_fence_wq)
+		queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
+				   msecs_to_jiffies(1));
+	else
+		nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+
+	return &nf->base;
+}
 
 static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx_gem,
 						    u64 wait_value,
@@ -1482,70 +1593,104 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct drm_nvidia_prime_fence_context_create_params *p = data;
-	struct nv_rs_kms_semsurf *ss;
+	struct nv_rs_kms_memory *mem = NULL;
 	struct nv_rs_gem_object *nv_gem;
-	u64 sem_size;
+	u64 byte_end;
 	int idx, ret;
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!nv_dev->kms_dev) {
+	if (!modeset || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
-	if (p->size) {
-		u64 byte_end;
-
-		if (check_mul_overflow((u64)p->index, 16ULL, &byte_end) ||
-		    check_add_overflow(byte_end, 16ULL, &byte_end) ||
-		    byte_end > p->size) {
-			ret = -EINVAL;
-			goto out_exit;
-		}
+	if (p->size == 0 || !p->import_mem_nvkms_params_ptr ||
+	    check_mul_overflow((u64)p->index, 16ULL, &byte_end) ||
+	    check_add_overflow(byte_end, 16ULL, &byte_end) ||
+	    byte_end > p->size) {
+		ret = -EINVAL;
+		goto out_exit;
 	}
-	sem_size = p->size ? p->size : PAGE_SIZE;
-	if (p->import_mem_nvkms_params_ptr || p->import_mem_nvkms_params_size) {
-		struct {
-			u32 rm_client;
-			u32 rm_object;
-			u64 size;
-		} imp;
 
-		if (!p->import_mem_nvkms_params_ptr ||
-		    p->import_mem_nvkms_params_size != sizeof(imp)) {
-			ret = -EINVAL;
-			goto out_exit;
-		}
-		if (!nv_kms.semsurf_import) {
+	/*
+	 * Legacy 580.178.04 PRIME fence context contract: import the backing GPU
+	 * semaphore memory via NVKMS importMemory (28-byte NvKmsKapiImportMemoryParams
+	 * export FD or 8-byte internal import ID), map it into kernel VA space, and
+	 * observe 32-bit GPU completion values at 16-byte-stride slots (`index * 16`).
+	 */
+	if (p->import_mem_nvkms_params_size == 28U) {
+		u8 raw[28];
+		u32 export_fd = 0;
+
+		if (!nv_kms.import_memory_fd) {
 			ret = -EOPNOTSUPP;
 			goto out_exit;
 		}
-		if (copy_from_user(&imp,
+		if (copy_from_user(raw,
 				   (void __user *)(uintptr_t)p->import_mem_nvkms_params_ptr,
-				   sizeof(imp))) {
+				   sizeof(raw))) {
 			ret = -EFAULT;
 			goto out_exit;
 		}
-		ss = nv_kms.semsurf_import(nv_dev->kms_dev, imp.rm_client,
-					   imp.rm_object,
-					   imp.size ? imp.size : sem_size);
+		memcpy(&export_fd, raw, sizeof(export_fd));
+		mem = nv_kms.import_memory_fd(nv_dev->kms_dev, export_fd,
+					      p->size, raw[0x18]);
+	} else if (p->import_mem_nvkms_params_size == sizeof(u64)) {
+		u64 import_id = 0;
+
+		if (copy_from_user(&import_id,
+				   (void __user *)(uintptr_t)p->import_mem_nvkms_params_ptr,
+				   sizeof(import_id))) {
+			ret = -EFAULT;
+			goto out_exit;
+		}
+		mem = nv_kms.import_memory(nv_dev->kms_dev, import_id, p->size);
 	} else {
-		ss = nv_kms.semsurf_create(nv_dev->kms_dev, sem_size);
+		ret = -EINVAL;
+		goto out_exit;
 	}
-	if (!ss) {
+	if (!mem) {
 		ret = -ENOMEM;
 		goto out_exit;
+	}
+	if (byte_end > mem->size) {
+		ret = -EINVAL;
+		goto err_free_mem;
+	}
+	if (mem->is_vidmem && mem->bar1_phys) {
+		if (!mem->kmap_addr) {
+			void __iomem *io = ioremap_wc(mem->bar1_phys, mem->size);
+
+			if (!io) {
+				ret = -ENOMEM;
+				goto err_free_mem;
+			}
+			mem->kmap_addr = (void __force *)io;
+		}
+	} else if (mem->pages) {
+		if (!mem->kmap_addr) {
+			void *vaddr = vmap(mem->pages, mem->page_count,
+					   VM_MAP, PAGE_KERNEL);
+
+			if (!vaddr) {
+				ret = -ENOMEM;
+				goto err_free_mem;
+			}
+			mem->kmap_addr = vaddr;
+		}
+	} else {
+		ret = -EINVAL;
+		goto err_free_mem;
 	}
 
 	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
 	if (!nv_gem) {
-		nv_kms.semsurf_destroy(nv_dev->kms_dev, ss);
 		ret = -ENOMEM;
-		goto out_exit;
+		goto err_free_mem;
 	}
 	nv_gem->nv_dev = nv_dev;
-	nv_gem->kind = NV_RS_GEM_FENCE_CTX;
-	nv_gem->semsurf = ss;
+	nv_gem->kind = NV_RS_GEM_PRIME_FENCE_CTX;
+	nv_gem->kms_mem = mem;
 	nv_gem->fence_ctx_id = dma_fence_context_alloc(1);
 	nv_gem->fence_sem_index = p->index;
 	atomic64_set(&nv_gem->fence_seqno, 0);
@@ -1553,13 +1698,16 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 
 	ret = drm_gem_object_init(dev, &nv_gem->base, PAGE_SIZE);
 	if (ret) {
-		nv_kms.semsurf_destroy(nv_dev->kms_dev, ss);
 		kfree(nv_gem);
-		goto out_exit;
+		goto err_free_mem;
 	}
 	drm_dev_get(dev);
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
 	drm_gem_object_put(&nv_gem->base);
+	goto out_exit;
+
+err_free_mem:
+	nv_kms.free_memory(nv_dev->kms_dev, mem);
 out_exit:
 	drm_dev_exit(idx);
 	return ret;
@@ -1586,8 +1734,7 @@ static int nv_rs_ioctl_gem_prime_fence_attach(struct drm_device *dev, void *data
 		drm_dev_exit(idx);
 		return -ENOENT;
 	}
-	fence = nv_rs_create_semsurf_fence(to_nv_gem(ctx_obj), p->sem_thresh,
-					   NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
+	fence = nv_rs_create_prime_fence(to_nv_gem(ctx_obj), p->sem_thresh);
 	if (IS_ERR(fence)) {
 		ret = PTR_ERR(fence);
 		goto out;

@@ -749,6 +749,7 @@ pub(crate) fn pre(
                         0x0002_0103 if params.len() >= 4 => {
                             disp_instmem_unbind(g, node, client, object, rd(params, 0))
                         }
+                        0x0002_0101 if owner != KERNEL_MODESET_OWNER => ST_INSUFFICIENT_PERMISSIONS,
                         0x0002_0101 if params.len() >= 36 => {
                             disp_instmem_update(g, client, object, params)
                         }
@@ -2769,12 +2770,19 @@ fn unmap_dma_ga10x_no_flush(
     if sz != 0 && va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
         return Ok(None);
     }
-    let pages_n = sz.div_ceil(0x1000).min(0x10_0000);
-    if pages_n == 0 {
+    let total_pages = sz.div_ceil(0x1000);
+    if total_pages == 0 {
         return Ok(None);
     }
-    if let Err(e) = g.mem.unmap4k_range_opt(root, va, pages_n, dma_sparse) {
-        return Err((Some(root), e));
+    const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
+    let mut done = 0u64;
+    while done < total_pages {
+        let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
+        let cur_va = va + (done << 12);
+        if let Err(e) = g.mem.unmap4k_range_opt(root, cur_va, chunk, dma_sparse) {
+            return Err((Some(root), e));
+        }
+        done += chunk;
     }
     Ok(Some(root))
 }
@@ -3021,10 +3029,29 @@ fn exec_mm_op(
             if op.size == 0 || (op.virt_off & 0xfff) != 0 || (op.size & 0xfff) != 0 {
                 return Err(ST_INVALID_ARGUMENT);
             }
+            // Validate physical backing completely before writing any PTEs so mapper MAP
+            // requests cannot silently truncate past the physical object.
+            let resolved_phys = node.classes.resolve_memory_handle(mm.client, op.h_phys);
+            let Some(phys_mem) = node.classes.memory.find(mm.client, resolved_phys) else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
+            if op.phys_off > phys_mem.size || op.size > phys_mem.size - op.phys_off {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            // `map_dma_ga10x_no_flush` rounds `(phys_off & 0xfff) + size` up to whole 4K pages;
+            // bound that full rounded span against the virtual allocation before writing PTEs.
+            let phys_page_off = op.phys_off & 0xfff;
+            let Some(mapped_span) = phys_page_off
+                .checked_add(op.size)
+                .map(|s| s.div_ceil(0x1000))
+                .and_then(|pages| pages.checked_mul(0x1000))
+            else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
             let Some(va) = ext.base.checked_add(op.virt_off) else {
                 return Err(ST_INVALID_ARGUMENT);
             };
-            let Some(end_incl) = va.checked_add(op.size - 1) else {
+            let Some(end_incl) = va.checked_add(mapped_span - 1) else {
                 return Err(ST_INVALID_ARGUMENT);
             };
             if va < ext.base || end_incl > ext.last {
@@ -3070,10 +3097,29 @@ fn exec_mm_op(
             if op.size == 0 || (op.virt_off & 0xfff) != 0 || (op.size & 0xfff) != 0 {
                 return Err(ST_INVALID_ARGUMENT);
             }
+            // Validate physical backing completely before writing any PTEs so mapper MAP
+            // requests cannot silently truncate past the physical object.
+            let resolved_phys = node.classes.resolve_memory_handle(mm.client, op.h_phys);
+            let Some(phys_mem) = node.classes.memory.find(mm.client, resolved_phys) else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
+            if op.phys_off > phys_mem.size || op.size > phys_mem.size - op.phys_off {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            // `map_dma_ga10x_no_flush` rounds `(phys_off & 0xfff) + size` up to whole 4K pages;
+            // bound that full rounded span against the virtual allocation before writing PTEs.
+            let phys_page_off = op.phys_off & 0xfff;
+            let Some(mapped_span) = phys_page_off
+                .checked_add(op.size)
+                .map(|s| s.div_ceil(0x1000))
+                .and_then(|pages| pages.checked_mul(0x1000))
+            else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
             let Some(va) = ext.base.checked_add(op.virt_off) else {
                 return Err(ST_INVALID_ARGUMENT);
             };
-            let Some(end_incl) = va.checked_add(op.size - 1) else {
+            let Some(end_incl) = va.checked_add(mapped_span - 1) else {
                 return Err(ST_INVALID_ARGUMENT);
             };
             if va < ext.base || end_incl > ext.last {
@@ -3161,12 +3207,14 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            let _ = node.classes.write_semsurf_value(
+            if !node.classes.write_semsurf_value(
                 &rec,
                 sem_idx,
                 sig_val,
                 &mut crate::rmapi_node::memory_os::KernelOs,
-            );
+            ) {
+                return Err(ST_INVALID_STATE);
+            }
             crate::ga10x_events::arm(g);
             *signaled = true;
             Ok(true)
