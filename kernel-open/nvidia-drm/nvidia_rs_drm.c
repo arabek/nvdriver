@@ -45,6 +45,18 @@ extern int nv_rs_drm_validate_semsurf_fence_wait(u8 modeset_enabled, s32 fd, u64
                                                  u64 post_wait_value, u32 ctx_type);
 extern int nv_rs_drm_validate_semsurf_fence_attach(u8 modeset_enabled, u8 target_present,
                                                    u32 ctx_type);
+extern int nv_rs_drm_validate_gem_import_nvkms(u8 modeset_enabled, u64 mem_size,
+                                               u64 nvkms_params_ptr, u64 nvkms_params_size,
+                                               u64 page_size, u64 *out_aligned_size);
+extern int nv_rs_drm_validate_gem_export_nvkms(u8 modeset_enabled, u32 pad, u32 obj_type,
+                                               u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_gem_export_dmabuf(u8 modeset_enabled, u32 pad, u32 obj_type,
+                                                u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_prime_fence_ctx_create(u8 modeset_enabled, u32 index, u64 size,
+                                                     u64 import_ptr, u64 import_size,
+                                                     u64 event_ptr, u64 event_size);
+extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad,
+                                                     u8 target_present, u32 ctx_type);
 
 static bool modeset = true;
 module_param(modeset, bool, 0444);
@@ -87,6 +99,7 @@ MODULE_PARM_DESC(fbdev, "Enable DRM fbdev emulation (default 0)");
 #define NV_RS_GEM_OBJECT_DMABUF                    1u
 #define NV_RS_GEM_OBJECT_USER_MEMORY               2u
 #define NV_RS_GEM_OBJECT_SEMSURF                   3u
+#define NV_RS_GEM_OBJECT_PRIME_FENCE_CTX           4u
 #define NV_RS_GEM_OBJECT_UNKNOWN                   0x7fffffffu
 #define NV_RS_DRM_PERMISSIONS_TYPE_MODESET         2u
 #define NV_RS_DRM_PERMISSIONS_TYPE_SUB_OWNER       3u
@@ -96,6 +109,7 @@ enum nv_rs_gem_kind {
     NV_RS_GEM_KIND_USER_MEMORY = 1,
     NV_RS_GEM_KIND_DMABUF = 2,
     NV_RS_GEM_KIND_SEMSURF = 3,
+    NV_RS_GEM_KIND_PRIME_FENCE_CTX = 4,
 };
 
 struct nv_rs_drm_gem_object {
@@ -108,6 +122,8 @@ struct nv_rs_drm_gem_object {
     struct mm_struct *pinned_mm;
     /* DMABUF imported scatter-gather table */
     struct sg_table *sgt;
+    /* Imported dma_buf backing reference for NVKMS/PRIME ctx */
+    struct dma_buf *backing_dmabuf;
     /* NVKMS_MEMORY metadata */
     u8 block_linear;
     u8 compressible;
@@ -125,6 +141,16 @@ struct nv_rs_drm_gem_object {
     bool sem_has_timeout;
     struct list_head sem_fences;
     struct list_head sem_waits;
+    /* PRIME_FENCE_CTX 32-bit threshold fence context */
+    spinlock_t prime_lock;
+    u64 prime_context;
+    u32 prime_index;
+    u32 prime_last_seqno;
+    u64 prime_surface_size;
+    u32 prime_h_client;
+    u32 prime_h_channels[3];
+    bool prime_closing;
+    struct list_head prime_fences;
 };
 
 #define NV_RS_SEMSURF_DEFAULT_TIMEOUT_MS 5000u
@@ -157,15 +183,132 @@ struct nv_rs_semsurf_wait {
     bool cb_armed;
 };
 
+struct nv_rs_prime_fence {
+    struct dma_fence base;
+    spinlock_t fence_lock;
+    struct list_head link;
+    struct list_head global_link;
+    struct delayed_work timeout_work;
+    struct nv_rs_drm_gem_object *ctx;
+    bool on_ctx_list;
+};
+
 static struct workqueue_struct *nv_rs_drm_wq;
 static DEFINE_SPINLOCK(nv_rs_drm_waits_lock);
 static LIST_HEAD(nv_rs_drm_all_waits);
 static LIST_HEAD(nv_rs_drm_all_fences);
+static LIST_HEAD(nv_rs_drm_all_prime_fences);
 
 static const char *nv_rs_semsurf_fence_driver_name(struct dma_fence *fence)
 {
     (void)fence;
     return "nvidia-drm";
+}
+
+static const char *nv_rs_prime_fence_timeline_name(struct dma_fence *fence)
+{
+    (void)fence;
+    return "nvidia.prime_fence";
+}
+
+static void nv_rs_prime_fence_release(struct dma_fence *fence)
+{
+    struct nv_rs_prime_fence *pf = container_of(fence, struct nv_rs_prime_fence, base);
+
+    kfree_rcu(pf, base.rcu);
+    module_put(THIS_MODULE);
+}
+
+static const struct dma_fence_ops nv_rs_prime_fence_ops = {
+    .get_driver_name = nv_rs_semsurf_fence_driver_name,
+    .get_timeline_name = nv_rs_prime_fence_timeline_name,
+    .release = nv_rs_prime_fence_release,
+};
+
+/* Must be called with nv_rs_drm_waits_lock and ctx->prime_lock held. */
+static void nv_rs_prime_force_signal_locked(struct nv_rs_drm_gem_object *ctx,
+                                            struct list_head *done_fences)
+{
+    struct nv_rs_prime_fence *pf, *tmp;
+
+    list_for_each_entry_safe(pf, tmp, &ctx->prime_fences, link) {
+        list_del_init(&pf->link);
+        list_move_tail(&pf->global_link, done_fences);
+        pf->on_ctx_list = false;
+        dma_fence_signal(&pf->base);
+    }
+}
+
+static void nv_rs_prime_finish_fences(struct list_head *done_fences)
+{
+    struct nv_rs_prime_fence *pf, *tmp;
+
+    list_for_each_entry_safe(pf, tmp, done_fences, global_link) {
+        list_del_init(&pf->global_link);
+        if (cancel_delayed_work_sync(&pf->timeout_work)) {
+            drm_gem_object_put(&pf->ctx->base);
+            dma_fence_put(&pf->base);
+        }
+        dma_fence_put(&pf->base);
+    }
+}
+
+static void nv_rs_prime_fence_timeout_work(struct work_struct *work)
+{
+    struct nv_rs_prime_fence *pf =
+        container_of(work, struct nv_rs_prime_fence, timeout_work.work);
+    struct nv_rs_drm_gem_object *ctx = pf->ctx;
+    unsigned long flags, gflags;
+    bool was_on_list = false;
+
+    spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+    spin_lock_irqsave(&ctx->prime_lock, flags);
+    if (pf->on_ctx_list) {
+        list_del_init(&pf->link);
+        list_del_init(&pf->global_link);
+        pf->on_ctx_list = false;
+        dma_fence_set_error(&pf->base, -ETIMEDOUT);
+        dma_fence_signal(&pf->base);
+        was_on_list = true;
+    }
+    spin_unlock_irqrestore(&ctx->prime_lock, flags);
+    spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+
+    if (was_on_list)
+        dma_fence_put(&pf->base);
+    /* Drop timer-owned refs (ctx + fence). */
+    drm_gem_object_put(&ctx->base);
+    dma_fence_put(&pf->base);
+}
+
+static int nv_rs_drm_resv_attach_fence(struct dma_resv *resv,
+                                       struct dma_fence *fence,
+                                       bool shared)
+{
+    int ret;
+
+    dma_resv_lock(resv, NULL);
+#if defined(NV_RS_HAVE_DMA_RESV_ADD_FENCE) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+    ret = dma_resv_reserve_fences(resv, 1);
+    if (!ret)
+        dma_resv_add_fence(resv, fence,
+                           shared ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE);
+#else
+    if (shared) {
+#if defined(NV_RS_HAVE_DMA_RESV_RESERVE_FENCES)
+        ret = dma_resv_reserve_fences(resv, 1);
+#else
+        ret = dma_resv_reserve_shared(resv, 1);
+#endif
+        if (!ret)
+            dma_resv_add_shared_fence(resv, fence);
+    } else {
+        dma_resv_add_excl_fence(resv, fence);
+        ret = 0;
+    }
+#endif
+    dma_resv_unlock(resv);
+    return ret;
 }
 
 static const char *nv_rs_semsurf_fence_timeline_name(struct dma_fence *fence)
@@ -179,6 +322,7 @@ static void nv_rs_semsurf_fence_release(struct dma_fence *fence)
     struct nv_rs_semsurf_fence *sf = container_of(fence, struct nv_rs_semsurf_fence, base);
 
     kfree_rcu(sf, base.rcu);
+    module_put(THIS_MODULE);
 }
 
 static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
@@ -360,6 +504,10 @@ static struct dma_fence *nv_rs_semsurf_create_fence(struct nv_rs_drm_gem_object 
     sf = kzalloc(sizeof(*sf), GFP_KERNEL);
     if (!sf)
         return ERR_PTR(-ENOMEM);
+    if (!try_module_get(THIS_MODULE)) {
+        kfree(sf);
+        return ERR_PTR(-ENODEV);
+    }
     spin_lock_init(&sf->fence_lock);
     INIT_LIST_HEAD(&sf->link);
     INIT_LIST_HEAD(&sf->done_link);
@@ -476,14 +624,26 @@ static u32 nv_rs_gem_object_type_u32(struct drm_gem_object *obj)
         return NV_RS_GEM_OBJECT_DMABUF;
     case NV_RS_GEM_KIND_SEMSURF:
         return NV_RS_GEM_OBJECT_SEMSURF;
+    case NV_RS_GEM_KIND_PRIME_FENCE_CTX:
+        return NV_RS_GEM_OBJECT_PRIME_FENCE_CTX;
     default:
         return NV_RS_GEM_OBJECT_UNKNOWN;
     }
 }
 
+static u32 nv_rs_gem_object_uapi_type_u32(struct drm_gem_object *obj)
+{
+    u32 t = nv_rs_gem_object_type_u32(obj);
+
+    if (t == NV_RS_GEM_OBJECT_PRIME_FENCE_CTX)
+        return NV_RS_GEM_OBJECT_UNKNOWN;
+    return t;
+}
+
 static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
+    struct dma_buf *dmabuf_to_put = NULL;
 
     if (nv_gem->kind == NV_RS_GEM_KIND_USER_MEMORY && nv_gem->pages) {
         unpin_user_pages(nv_gem->pages, nv_gem->pages_count);
@@ -495,10 +655,14 @@ static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
             nv_gem->pinned_mm = NULL;
         }
         nv_gem->pages_count = 0;
-    } else if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY && nv_gem->pages) {
-        drm_gem_put_pages(&nv_gem->base, nv_gem->pages, true, true);
-        nv_gem->pages = NULL;
-        nv_gem->pages_count = 0;
+    } else if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY) {
+        if (nv_gem->pages) {
+            drm_gem_put_pages(&nv_gem->base, nv_gem->pages, true, true);
+            nv_gem->pages = NULL;
+            nv_gem->pages_count = 0;
+        }
+        dmabuf_to_put = nv_gem->backing_dmabuf;
+        nv_gem->backing_dmabuf = NULL;
     } else if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF && nv_gem->sgt) {
         drm_prime_gem_destroy(&nv_gem->base, nv_gem->sgt);
         nv_gem->sgt = NULL;
@@ -517,10 +681,26 @@ static void nv_rs_drm_gem_free_object(struct drm_gem_object *obj)
         }
         spin_unlock_irqrestore(&nv_gem->sem_lock, flags);
         nv_rs_semsurf_finish_fences(&cancel_fences);
+    } else if (nv_gem->kind == NV_RS_GEM_KIND_PRIME_FENCE_CTX) {
+        LIST_HEAD(done_prime);
+        unsigned long flags, gflags;
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        spin_lock_irqsave(&nv_gem->prime_lock, flags);
+        nv_gem->prime_closing = true;
+        nv_rs_prime_force_signal_locked(nv_gem, &done_prime);
+        spin_unlock_irqrestore(&nv_gem->prime_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        nv_rs_prime_finish_fences(&done_prime);
+        dmabuf_to_put = nv_gem->backing_dmabuf;
+        nv_gem->backing_dmabuf = NULL;
     }
     mutex_destroy(&nv_gem->pages_lock);
     drm_gem_object_release(&nv_gem->base);
     kfree(nv_gem);
+    /* Drop backing dma_buf AFTER drm_gem_object_release() so shared base.resv stays valid. */
+    if (dmabuf_to_put)
+        dma_buf_put(dmabuf_to_put);
 }
 
 static struct sg_table *nv_rs_drm_gem_get_sg_table(struct drm_gem_object *obj)
@@ -534,6 +714,8 @@ static struct sg_table *nv_rs_drm_gem_get_sg_table(struct drm_gem_object *obj)
         return drm_prime_pages_to_sg(obj->dev, nv_gem->pages, nv_gem->pages_count);
     }
     if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY) {
+        if (nv_gem->backing_dmabuf)
+            return ERR_PTR(-ENOSYS);
         mutex_lock(&nv_gem->pages_lock);
         if (!nv_gem->pages) {
             struct page **pages = drm_gem_get_pages(obj);
@@ -590,6 +772,36 @@ static inline void nv_rs_drm_vm_flags_clear(struct vm_area_struct *vma, vm_flags
 #endif
 }
 
+static int nv_rs_drm_mmap_dmabuf(struct drm_gem_object *obj,
+                                 struct dma_buf *dmabuf,
+                                 struct vm_area_struct *vma)
+{
+    const struct vm_operations_struct *old_ops = vma->vm_ops;
+    void *old_priv = vma->vm_private_data;
+    unsigned long old_pgoff = vma->vm_pgoff;
+    int ret;
+
+    /*
+     * Clear the DRM GEM vm_ops / vm_private_data installed by
+     * drm_gem_mmap_obj() before delegating to dma_buf_mmap(). Some exporters
+     * (e.g. system_heap_mmap) leave vma->vm_ops untouched, which would
+     * otherwise cause drm_gem_vm_close() to double-put obj on munmap after we
+     * drop drm_gem_mmap_obj()'s mapping ref on success.
+     */
+    vma->vm_ops = NULL;
+    vma->vm_private_data = NULL;
+    vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+    ret = dma_buf_mmap(dmabuf, vma, vma->vm_pgoff);
+    if (ret == 0) {
+        drm_gem_object_put(obj);
+    } else {
+        vma->vm_ops = old_ops;
+        vma->vm_private_data = old_priv;
+        vma->vm_pgoff = old_pgoff;
+    }
+    return ret;
+}
+
 static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
@@ -617,6 +829,9 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
         }
         return 0;
     }
+
+    if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY && nv_gem->backing_dmabuf)
+        return nv_rs_drm_mmap_dmabuf(obj, nv_gem->backing_dmabuf, vma);
 
     if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY) {
         unsigned long npages = req_len >> PAGE_SHIFT;
@@ -652,21 +867,9 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
     }
 
     if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF) {
-        int ret;
-
         if (!obj->import_attach || !obj->import_attach->dmabuf)
             return -EINVAL;
-        vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-        ret = dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
-        if (ret == 0) {
-            /*
-             * dma_buf_mmap() replaces vma->vm_file and vma->vm_ops with the
-             * exporter's file/ops, so drm_gem_vm_close() will not run on
-             * munmap; release the GEM reference acquired by drm_gem_mmap_obj().
-             */
-            drm_gem_object_put(obj);
-        }
-        return ret;
+        return nv_rs_drm_mmap_dmabuf(obj, obj->import_attach->dmabuf, vma);
     }
 
     return -EOPNOTSUPP;
@@ -682,6 +885,18 @@ static void nv_rs_drm_gem_close_object(struct drm_gem_object *obj, struct drm_fi
     unsigned long flags, gflags;
 
     (void)file_priv;
+    if (nv_gem->kind == NV_RS_GEM_KIND_PRIME_FENCE_CTX) {
+        LIST_HEAD(done_prime);
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        spin_lock_irqsave(&nv_gem->prime_lock, flags);
+        nv_gem->prime_closing = true;
+        nv_rs_prime_force_signal_locked(nv_gem, &done_prime);
+        spin_unlock_irqrestore(&nv_gem->prime_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        nv_rs_prime_finish_fences(&done_prime);
+        return;
+    }
     if (nv_gem->kind != NV_RS_GEM_KIND_SEMSURF)
         return;
 
@@ -1110,7 +1325,7 @@ static int nv_rs_drm_gem_identify_object(struct drm_device *dev, void *data,
     obj = drm_gem_object_lookup(file_priv, params->handle);
     if (!obj)
         return -ENOENT;
-    params->object_type = nv_rs_gem_object_type_u32(obj);
+    params->object_type = nv_rs_gem_object_uapi_type_u32(obj);
     drm_gem_object_put(obj);
     return 0;
 }
@@ -1519,27 +1734,7 @@ static int nv_rs_drm_semsurf_fence_attach(struct drm_device *dev, void *data,
         goto out;
     }
 
-    dma_resv_lock(target_obj->resv, NULL);
-#if defined(NV_RS_HAVE_DMA_RESV_ADD_FENCE) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
-    ret = dma_resv_reserve_fences(target_obj->resv, 1);
-    if (!ret)
-        dma_resv_add_fence(target_obj->resv, fence,
-                           p->shared ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE);
-#else
-    if (p->shared) {
-#if defined(NV_RS_HAVE_DMA_RESV_RESERVE_FENCES)
-        ret = dma_resv_reserve_fences(target_obj->resv, 1);
-#else
-        ret = dma_resv_reserve_shared(target_obj->resv, 1);
-#endif
-        if (!ret)
-            dma_resv_add_shared_fence(target_obj->resv, fence);
-    } else {
-        dma_resv_add_excl_fence(target_obj->resv, fence);
-        ret = 0;
-    }
-#endif
-    dma_resv_unlock(target_obj->resv);
+    ret = nv_rs_drm_resv_attach_fence(target_obj->resv, fence, p->shared != 0);
     if (ret)
         nv_rs_semsurf_cancel_unpublished(ctx, fence);
     dma_fence_put(fence);
@@ -1552,19 +1747,423 @@ out:
     return ret;
 }
 
-static int nv_rs_drm_eopnotsupp(struct drm_device *dev, void *data,
-                                struct drm_file *file_priv)
+/* Exact 580.178.04 NvKmsKapiPriv* parameter layouts (verified against nvkms-kapi-private.h). */
+struct nv_rs_kapi_import_memory_params {
+    s32 mem_fd;
+    u32 layout;
+    u32 log2_gobs_x;
+    u32 log2_gobs_y;
+    u32 log2_gobs_z;
+    u32 pitch_in_blocks;
+    u8 generic_memory;
+    u8 pad[3];
+};
+
+struct nv_rs_kapi_export_memory_params {
+    s32 mem_fd;
+};
+
+struct nv_rs_kapi_alloc_channel_event_params {
+    u32 h_client;
+    u32 h_channels[3];
+};
+
+#define NV_RS_RM_CHRDEV_MAJOR 195u
+
+static bool nv_rs_file_is_nv_rm_chrdev(struct file *filp)
 {
+    struct inode *inode;
+
+    if (!filp)
+        return false;
+    inode = file_inode(filp);
+    return inode && S_ISCHR(inode->i_mode) && imajor(inode) == NV_RS_RM_CHRDEV_MAJOR;
+}
+
+static int nv_rs_drm_resolve_import_fd(s32 mem_fd, u64 min_size,
+                                       struct dma_buf **out_dmabuf)
+{
+    struct dma_buf *dmabuf;
+    struct file *filp;
+
+    *out_dmabuf = NULL;
+    if (mem_fd < 0)
+        return -EINVAL;
+
+    dmabuf = dma_buf_get(mem_fd);
+    if (!IS_ERR(dmabuf)) {
+        if (dmabuf->size < min_size) {
+            dma_buf_put(dmabuf);
+            return -EINVAL;
+        }
+        *out_dmabuf = dmabuf;
+        return 0;
+    }
+
+    filp = fget(mem_fd);
+    if (!filp)
+        return -EINVAL;
+    if (nv_rs_file_is_nv_rm_chrdev(filp)) {
+        /*
+         * RM export-fd memory import requires cross-module
+         * NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD; fail honestly
+         * instead of allocating unrelated shmem pages.
+         */
+        fput(filp);
+        return -EOPNOTSUPP;
+    }
+    fput(filp);
+    return -EINVAL;
+}
+
+static int nv_rs_drm_gem_import_nvkms_memory(struct drm_device *dev, void *data,
+                                             struct drm_file *file_priv)
+{
+    struct drm_nvidia_gem_import_nvkms_memory_params *p = data;
+    struct nv_rs_kapi_import_memory_params imp;
+    struct nv_rs_drm_gem_object *nv_gem;
+    struct dma_buf *dmabuf = NULL;
+    u64 aligned_size = 0;
+    int ret;
+
+    ret = nv_rs_drm_validate_gem_import_nvkms(modeset ? 1 : 0, p->mem_size,
+                                              p->nvkms_params_ptr, p->nvkms_params_size,
+                                              PAGE_SIZE, &aligned_size);
+    if (ret)
+        return ret;
+    if (p->nvkms_params_size != sizeof(imp))
+        return -EINVAL;
+    if (copy_from_user(&imp, (const void __user *)(uintptr_t)p->nvkms_params_ptr, sizeof(imp)))
+        return -EFAULT;
+    if (imp.layout > 1u)
+        return -EINVAL;
+
+    ret = nv_rs_drm_resolve_import_fd(imp.mem_fd, aligned_size, &dmabuf);
+    if (ret)
+        return ret;
+
+    nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
+    if (!nv_gem) {
+        dma_buf_put(dmabuf);
+        return -ENOMEM;
+    }
+
+    mutex_init(&nv_gem->pages_lock);
+    nv_gem->kind = NV_RS_GEM_KIND_NVKMS_MEMORY;
+    nv_gem->backing_dmabuf = dmabuf;
+    nv_gem->block_linear = (imp.layout == 0u) ? 1u : 0u;
+    nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
+    /* Share the imported dma_buf reservation object so attached fences are visible across importers. */
+    nv_gem->base.resv = dmabuf->resv;
+    drm_gem_private_object_init(dev, &nv_gem->base, (size_t)aligned_size);
+
+    ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
+    drm_gem_object_put(&nv_gem->base);
+    return ret;
+}
+
+static int nv_rs_drm_gem_export_nvkms_memory(struct drm_device *dev, void *data,
+                                             struct drm_file *file_priv)
+{
+    struct drm_nvidia_gem_export_nvkms_memory_params *p = data;
+    struct nv_rs_kapi_export_memory_params exp;
+    struct drm_gem_object *obj;
+    struct file *target_file;
+    int ret;
+
     (void)dev;
-    (void)data;
-    (void)file_priv;
-    return -EOPNOTSUPP;
+    obj = drm_gem_object_lookup(file_priv, p->handle);
+    ret = nv_rs_drm_validate_gem_export_nvkms(modeset ? 1 : 0, p->pad,
+                                              nv_rs_gem_object_type_u32(obj),
+                                              p->nvkms_params_ptr, p->nvkms_params_size);
+    if (ret)
+        goto out;
+    if (p->nvkms_params_size != sizeof(exp)) {
+        ret = -EINVAL;
+        goto out;
+    }
+    if (copy_from_user(&exp, (const void __user *)(uintptr_t)p->nvkms_params_ptr, sizeof(exp))) {
+        ret = -EFAULT;
+        goto out;
+    }
+    if (exp.mem_fd < 0) {
+        ret = -EINVAL;
+        goto out;
+    }
+    target_file = fget(exp.mem_fd);
+    if (!target_file) {
+        ret = -EINVAL;
+        goto out;
+    }
+    if (!nv_rs_file_is_nv_rm_chrdev(target_file)) {
+        fput(target_file);
+        ret = -EINVAL;
+        goto out;
+    }
+    fput(target_file);
+    /*
+     * Cross-module RM NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD is not wired
+     * yet; return -EOPNOTSUPP rather than reporting a false-positive export.
+     */
+    ret = -EOPNOTSUPP;
+
+out:
+    if (obj)
+        drm_gem_object_put(obj);
+    return ret;
+}
+
+static int nv_rs_drm_gem_export_dmabuf_memory(struct drm_device *dev, void *data,
+                                              struct drm_file *file_priv)
+{
+    struct drm_nvidia_gem_export_dmabuf_memory_params *p = data;
+    struct nv_rs_kapi_export_memory_params exp;
+    struct drm_gem_object *obj;
+    struct file *target_file;
+    int ret;
+
+    (void)dev;
+    obj = drm_gem_object_lookup(file_priv, p->handle);
+    ret = nv_rs_drm_validate_gem_export_dmabuf(modeset ? 1 : 0, p->pad,
+                                               nv_rs_gem_object_type_u32(obj),
+                                               p->nvkms_params_ptr, p->nvkms_params_size);
+    if (ret)
+        goto out;
+    if (!to_nv_rs_gem(obj)->sgt) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    if (p->nvkms_params_size != sizeof(exp)) {
+        ret = -EINVAL;
+        goto out;
+    }
+    if (copy_from_user(&exp, (const void __user *)(uintptr_t)p->nvkms_params_ptr, sizeof(exp))) {
+        ret = -EFAULT;
+        goto out;
+    }
+    if (exp.mem_fd < 0) {
+        ret = -EINVAL;
+        goto out;
+    }
+    target_file = fget(exp.mem_fd);
+    if (!target_file) {
+        ret = -EINVAL;
+        goto out;
+    }
+    if (!nv_rs_file_is_nv_rm_chrdev(target_file)) {
+        fput(target_file);
+        ret = -EINVAL;
+        goto out;
+    }
+    fput(target_file);
+    /*
+     * Cross-module RM NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD is not wired
+     * yet; return -EOPNOTSUPP rather than reporting a false-positive export.
+     */
+    ret = -EOPNOTSUPP;
+
+out:
+    if (obj)
+        drm_gem_object_put(obj);
+    return ret;
+}
+
+static int nv_rs_drm_prime_fence_context_create(struct drm_device *dev, void *data,
+                                                struct drm_file *file_priv)
+{
+    struct drm_nvidia_prime_fence_context_create_params *p = data;
+    struct nv_rs_kapi_import_memory_params imp;
+    struct nv_rs_kapi_alloc_channel_event_params ev;
+    struct nv_rs_drm_gem_object *nv_gem;
+    struct dma_buf *dmabuf = NULL;
+    int ret;
+
+    ret = nv_rs_drm_validate_prime_fence_ctx_create(modeset ? 1 : 0, p->index, p->size,
+                                                    p->import_mem_nvkms_params_ptr,
+                                                    p->import_mem_nvkms_params_size,
+                                                    p->event_nvkms_params_ptr,
+                                                    p->event_nvkms_params_size);
+    if (ret)
+        return ret;
+    if (p->import_mem_nvkms_params_size != sizeof(imp) ||
+        p->event_nvkms_params_size != sizeof(ev))
+        return -EINVAL;
+    if (copy_from_user(&imp, (const void __user *)(uintptr_t)p->import_mem_nvkms_params_ptr,
+                       sizeof(imp)) ||
+        copy_from_user(&ev, (const void __user *)(uintptr_t)p->event_nvkms_params_ptr,
+                       sizeof(ev)))
+        return -EFAULT;
+    if (imp.layout > 1u || ev.h_client == 0u)
+        return -EINVAL;
+
+    ret = nv_rs_drm_resolve_import_fd(imp.mem_fd, p->size, &dmabuf);
+    if (ret)
+        return ret;
+
+    nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
+    if (!nv_gem) {
+        dma_buf_put(dmabuf);
+        return -ENOMEM;
+    }
+
+    mutex_init(&nv_gem->pages_lock);
+    spin_lock_init(&nv_gem->prime_lock);
+    INIT_LIST_HEAD(&nv_gem->prime_fences);
+    nv_gem->kind = NV_RS_GEM_KIND_PRIME_FENCE_CTX;
+    nv_gem->backing_dmabuf = dmabuf;
+    nv_gem->prime_context = dma_fence_context_alloc(1);
+    nv_gem->prime_index = p->index;
+    nv_gem->prime_last_seqno = 0;
+    nv_gem->prime_surface_size = p->size;
+    nv_gem->prime_h_client = ev.h_client;
+    nv_gem->prime_h_channels[0] = ev.h_channels[0];
+    nv_gem->prime_h_channels[1] = ev.h_channels[1];
+    nv_gem->prime_h_channels[2] = ev.h_channels[2];
+    nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
+    drm_gem_private_object_init(dev, &nv_gem->base, 0);
+
+    ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
+    drm_gem_object_put(&nv_gem->base);
+    return ret;
+}
+
+static int nv_rs_drm_gem_prime_fence_attach(struct drm_device *dev, void *data,
+                                            struct drm_file *file_priv)
+{
+    struct drm_nvidia_gem_prime_fence_attach_params *p = data;
+    struct drm_gem_object *target_obj;
+    struct drm_gem_object *ctx_obj;
+    struct nv_rs_drm_gem_object *ctx;
+    struct nv_rs_prime_fence *pf;
+    struct nv_rs_prime_fence *iter;
+    LIST_HEAD(wrapped_fences);
+    unsigned long flags, gflags;
+    unsigned int pending = 0;
+    u32 prev_last_seqno;
+    int ret;
+
+    (void)dev;
+    target_obj = drm_gem_object_lookup(file_priv, p->handle);
+    ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
+    ret = nv_rs_drm_validate_gem_prime_fence_attach(modeset ? 1 : 0, p->pad,
+                                                    target_obj != NULL,
+                                                    nv_rs_gem_object_type_u32(ctx_obj));
+    if (ret)
+        goto out;
+    ctx = to_nv_rs_gem(ctx_obj);
+
+    pf = kzalloc(sizeof(*pf), GFP_KERNEL);
+    if (!pf) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+    spin_lock_irqsave(&ctx->prime_lock, flags);
+    if (ctx->prime_closing) {
+        spin_unlock_irqrestore(&ctx->prime_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        kfree(pf);
+        ret = -ECANCELED;
+        goto out;
+    }
+    prev_last_seqno = ctx->prime_last_seqno;
+    /* Match stock nvidia-drm-fence.c:366: force-signal pending fences on seqno wraparound. */
+    if (p->sem_thresh < ctx->prime_last_seqno)
+        nv_rs_prime_force_signal_locked(ctx, &wrapped_fences);
+
+    list_for_each_entry(iter, &ctx->prime_fences, link)
+        pending++;
+    if (pending >= NV_RS_SEMSURF_MAX_PENDING_FENCES) {
+        spin_unlock_irqrestore(&ctx->prime_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        nv_rs_prime_finish_fences(&wrapped_fences);
+        kfree(pf);
+        ret = -ENOSPC;
+        goto out;
+    }
+
+    if (!try_module_get(THIS_MODULE)) {
+        spin_unlock_irqrestore(&ctx->prime_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        nv_rs_prime_finish_fences(&wrapped_fences);
+        kfree(pf);
+        ret = -ENODEV;
+        goto out;
+    }
+
+    spin_lock_init(&pf->fence_lock);
+    INIT_LIST_HEAD(&pf->link);
+    INIT_LIST_HEAD(&pf->global_link);
+    INIT_DELAYED_WORK(&pf->timeout_work, nv_rs_prime_fence_timeout_work);
+    pf->ctx = ctx;
+    pf->on_ctx_list = true;
+    dma_fence_init(&pf->base, &nv_rs_prime_fence_ops, &pf->fence_lock,
+                   ctx->prime_context, p->sem_thresh);
+    /* List-owned ref + timer-owned refs (ctx + fence). */
+    dma_fence_get(&pf->base);
+    list_add_tail(&pf->link, &ctx->prime_fences);
+    list_add_tail(&pf->global_link, &nv_rs_drm_all_prime_fences);
+    ctx->prime_last_seqno = p->sem_thresh;
+    dma_fence_get(&pf->base);
+    drm_gem_object_get(&ctx->base);
+    /*
+     * Queue bounded timeout work while holding the publication locks so a
+     * concurrent close/unload cannot miss cancelling the timer and so attached
+     * PRIME fences never hang dma_resv waiters indefinitely.
+     */
+    queue_delayed_work(nv_rs_drm_wq, &pf->timeout_work,
+                       msecs_to_jiffies(NV_RS_SEMSURF_DEFAULT_TIMEOUT_MS));
+    spin_unlock_irqrestore(&ctx->prime_lock, flags);
+    spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+
+    nv_rs_prime_finish_fences(&wrapped_fences);
+
+    /* Match stock nvidia-drm-fence.c:588: attach as shared/read fence to target dma_resv. */
+    ret = nv_rs_drm_resv_attach_fence(target_obj->resv, &pf->base, true);
+    if (ret) {
+        bool removed = false;
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        spin_lock_irqsave(&ctx->prime_lock, flags);
+        if (pf->on_ctx_list) {
+            list_del_init(&pf->link);
+            list_del_init(&pf->global_link);
+            pf->on_ctx_list = false;
+            removed = true;
+            if (ctx->prime_last_seqno == p->sem_thresh) {
+                if (list_empty(&ctx->prime_fences)) {
+                    ctx->prime_last_seqno = prev_last_seqno;
+                } else {
+                    struct nv_rs_prime_fence *last =
+                        list_last_entry(&ctx->prime_fences, struct nv_rs_prime_fence, link);
+                    ctx->prime_last_seqno = (u32)last->base.seqno;
+                }
+            }
+        }
+        spin_unlock_irqrestore(&ctx->prime_lock, flags);
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        if (cancel_delayed_work_sync(&pf->timeout_work)) {
+            drm_gem_object_put(&ctx->base);
+            dma_fence_put(&pf->base);
+        }
+        if (removed)
+            dma_fence_put(&pf->base);
+    }
+    dma_fence_put(&pf->base);
+
+out:
+    if (ctx_obj)
+        drm_gem_object_put(ctx_obj);
+    if (target_obj)
+        drm_gem_object_put(target_obj);
+    return ret;
 }
 
 static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32, nv_rs_drm_get_crtc_crc32,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_NVKMS_MEMORY, nv_rs_drm_eopnotsupp,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_NVKMS_MEMORY, nv_rs_drm_gem_import_nvkms_memory,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IMPORT_USERSPACE_MEMORY, nv_rs_drm_gem_import_userspace_memory,
                       DRM_RENDER_ALLOW),
@@ -1572,13 +2171,13 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_FENCE_SUPPORTED, nv_rs_drm_fence_supported,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_PRIME_FENCE_CONTEXT_CREATE, nv_rs_drm_eopnotsupp,
+    DRM_IOCTL_DEF_DRV(NVIDIA_PRIME_FENCE_CONTEXT_CREATE, nv_rs_drm_prime_fence_context_create,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_PRIME_FENCE_ATTACH, nv_rs_drm_eopnotsupp,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_PRIME_FENCE_ATTACH, nv_rs_drm_gem_prime_fence_attach,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CLIENT_CAPABILITY, nv_rs_drm_get_client_capability,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_NVKMS_MEMORY, nv_rs_drm_eopnotsupp,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_NVKMS_MEMORY, nv_rs_drm_gem_export_nvkms_memory,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_MAP_OFFSET, nv_rs_drm_gem_map_offset,
                       DRM_RENDER_ALLOW),
@@ -1586,7 +2185,7 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32_V2, nv_rs_drm_get_crtc_crc32_v2,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_DMABUF_MEMORY, nv_rs_drm_eopnotsupp,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_EXPORT_DMABUF_MEMORY, nv_rs_drm_gem_export_dmabuf_memory,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_IDENTIFY_OBJECT, nv_rs_drm_gem_identify_object,
                       DRM_RENDER_ALLOW),
@@ -1841,6 +2440,31 @@ static void __exit nv_rs_drm_exit(void)
             }
             dma_fence_put(&sf->base);
         }
+    }
+    /* Step 4: Force-signal and release any remaining PRIME fences before RCU barrier / DRM teardown. */
+    {
+        LIST_HEAD(aborted_prime);
+        struct nv_rs_prime_fence *pf, *pftmp;
+        unsigned long gflags;
+
+        spin_lock_irqsave(&nv_rs_drm_waits_lock, gflags);
+        list_for_each_entry_safe(pf, pftmp, &nv_rs_drm_all_prime_fences, global_link) {
+            unsigned long flags;
+
+            spin_lock_irqsave(&pf->ctx->prime_lock, flags);
+            if (pf->on_ctx_list) {
+                list_del_init(&pf->link);
+                pf->on_ctx_list = false;
+                dma_fence_set_error(&pf->base, -ECANCELED);
+                dma_fence_signal(&pf->base);
+                list_move_tail(&pf->global_link, &aborted_prime);
+            } else {
+                list_del_init(&pf->global_link);
+            }
+            spin_unlock_irqrestore(&pf->ctx->prime_lock, flags);
+        }
+        spin_unlock_irqrestore(&nv_rs_drm_waits_lock, gflags);
+        nv_rs_prime_finish_fences(&aborted_prime);
     }
     if (nv_rs_drm_wq) {
         destroy_workqueue(nv_rs_drm_wq);
