@@ -24,35 +24,75 @@ if [ -n "${STUCK_NV}" ]; then
     exit 1
 fi
 
-# Resolve the selected MOK certificate (matching tools/sign_modules.sh)
-SELECTED_MOK_CERT="${MOK_CERT:-}"
-if [ -z "${SELECTED_MOK_CERT}" ]; then
-    if [ -r /var/lib/shim-signed/mok/MOK.der ]; then
-        SELECTED_MOK_CERT="/var/lib/shim-signed/mok/MOK.der"
-    elif [ -r /var/lib/dkms/mok.pub ]; then
-        SELECTED_MOK_CERT="/var/lib/dkms/mok.pub"
-    fi
-fi
-
-EXPECTED_SIGNER=""
-if [ -n "${SELECTED_MOK_CERT}" ] && [ -r "${SELECTED_MOK_CERT}" ] && command -v openssl >/dev/null 2>&1; then
-    EXPECTED_SIGNER="$(
-        { openssl x509 -inform DER -in "${SELECTED_MOK_CERT}" -noout -subject -nameopt RFC2253 2>/dev/null \
-          || openssl x509 -inform PEM -in "${SELECTED_MOK_CERT}" -noout -subject -nameopt RFC2253 2>/dev/null; } \
-        | sed -n 's/.*CN=\([^,]*\).*/\1/p' | head -n 1
-    )"
+# Resolve the selected MOK certificate using the same key-pair precedence as
+# tools/sign_modules.sh, with certificate-only fallback for pre-signed modules.
+SELECTED_MOK_CERT=""
+if [ -n "${MOK_KEY:-}" ] && [ -n "${MOK_CERT:-}" ]; then
+    SELECTED_MOK_CERT="${MOK_CERT}"
+elif [ -n "${MOK_CERT:-}" ]; then
+    SELECTED_MOK_CERT="${MOK_CERT}"
+elif [ -r /var/lib/shim-signed/mok/MOK.priv ] && [ -r /var/lib/shim-signed/mok/MOK.der ]; then
+    SELECTED_MOK_CERT="/var/lib/shim-signed/mok/MOK.der"
+elif [ -r /var/lib/dkms/mok.key ] && [ -r /var/lib/dkms/mok.pub ]; then
+    SELECTED_MOK_CERT="/var/lib/dkms/mok.pub"
+elif [ -r /var/lib/shim-signed/mok/MOK.der ]; then
+    SELECTED_MOK_CERT="/var/lib/shim-signed/mok/MOK.der"
+elif [ -r /var/lib/dkms/mok.pub ]; then
+    SELECTED_MOK_CERT="/var/lib/dkms/mok.pub"
 fi
 
 module_matches_mok() {
     local ko="$1"
-    local sig_id signer
-    sig_id="$(modinfo -F sig_id "${ko}" 2>/dev/null || true)"
-    signer="$(modinfo -F signer "${ko}" 2>/dev/null || true)"
-    [ -n "${sig_id}" ] && [ -n "${EXPECTED_SIGNER}" ] && [ "${signer}" = "${EXPECTED_SIGNER}" ]
+    [ -r "${ko}" ] || return 1
+    [ -n "${SELECTED_MOK_CERT}" ] && [ -r "${SELECTED_MOK_CERT}" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+
+    local size id_type b0 b1 b2 b3 sig_len payload_len tmpdir rc=0
+    size="$(stat -c '%s' "${ko}" 2>/dev/null || echo 0)"
+    if [ "${size}" -le 40 ]; then
+        return 1
+    fi
+
+    # Verify exact 28-byte kernel module signature magic: "~Module signature appended~\n"
+    if [ "$(tail -c 28 "${ko}" | od -An -tx1 -v | tr -d ' \n')" != "7e4d6f64756c65207369676e617475726520617070656e6465647e0a" ]; then
+        return 1
+    fi
+
+    # Parse 12-byte struct module_signature preceding the magic (id_type=2 is PKCS#7).
+    read -r _ _ id_type _ _ _ _ _ b0 b1 b2 b3 <<< "$(
+        tail -c 40 "${ko}" | head -c 12 | od -An -tu1 -v | tr '\n' ' '
+    )" || return 1
+    if [ -z "${id_type}" ] || [ -z "${b3}" ] || [ "${id_type}" -ne 2 ]; then
+        return 1
+    fi
+    sig_len=$(( (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 ))
+    if [ "${sig_len}" -le 0 ] || [ "${size}" -le $((sig_len + 40)) ]; then
+        return 1
+    fi
+    payload_len=$((size - 40 - sig_len))
+
+    tmpdir="$(mktemp -d)"
+    if ! { openssl x509 -inform DER -in "${SELECTED_MOK_CERT}" -out "${tmpdir}/mok.pem" 2>/dev/null \
+           || openssl x509 -inform PEM -in "${SELECTED_MOK_CERT}" -out "${tmpdir}/mok.pem" 2>/dev/null; }; then
+        rm -rf "${tmpdir}"
+        return 1
+    fi
+
+    head -c "${payload_len}" "${ko}" > "${tmpdir}/payload"
+    tail -c "$((sig_len + 40))" "${ko}" | head -c "${sig_len}" > "${tmpdir}/sig.der"
+
+    openssl cms -verify -binary -inform DER \
+        -in "${tmpdir}/sig.der" \
+        -content "${tmpdir}/payload" \
+        -certfile "${tmpdir}/mok.pem" \
+        -nointern -noverify \
+        -out /dev/null >/dev/null 2>&1 || rc=$?
+    rm -rf "${tmpdir}"
+    return "${rc}"
 }
 
 # Install freshly built & signed modules from repo if present, and ensure
-# required Stage 1 modules match the selected MOK before teardown.
+# required Stage 1 modules verify against the selected MOK before teardown.
 SIGN_TARGETS=()
 for pair in \
     "${REPO_ROOT}/kernel-open/nvidia_rs.ko:${MOD_DIR}/nvidia_rs.ko" \
@@ -85,6 +125,12 @@ if [ -f "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" ];
     install -m 0644 "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
         "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
 fi
+for inst_ko in "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
+    if ! module_matches_mok "${inst_ko}"; then
+        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${inst_ko}" >&2
+        exit 1
+    fi
+done
 
 GDM_WAS_ACTIVE=0
 if systemctl is-active --quiet gdm3; then

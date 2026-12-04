@@ -2906,6 +2906,36 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_minor(
     }
 }
 
+/// Copy the stored 16-byte GPU UUID into `out_uuid` when present and nonzero.
+/// Returns 1 if a nonzero UUID was copied, 0 if absent or all-zero, or a negative errno.
+///
+/// # Safety
+/// `node` was initialized, the caller holds the node mutex, and `out_uuid` points to 16 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_uuid(
+    node: *mut Node,
+    gpu_id: u32,
+    out_uuid: *mut u8,
+) -> i32 {
+    unsafe {
+        if !valid(node) || out_uuid.is_null() {
+            return EINVAL;
+        }
+        let Some(facts) = (&*node).gpus.facts(gpu_id) else {
+            return 0;
+        };
+        if facts.uuid.iter().all(|&b| b == 0) {
+            return 0;
+        }
+        let mut i = 0usize;
+        while i < 16 {
+            ptr::write_volatile(out_uuid.add(i), facts.uuid[i]);
+            i += 1;
+        }
+        1
+    }
+}
+
 unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
     unsafe {
         if length == 0 {

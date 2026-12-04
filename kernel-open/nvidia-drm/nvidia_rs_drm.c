@@ -886,6 +886,8 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 	dma_fence_put(&nf->base); /* Drop timeout_work ref. */
 }
 
+#define NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS 5000U
+
 static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx_gem,
 						    u64 wait_value,
 						    u32 timeout_ms)
@@ -940,8 +942,8 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 		return ERR_PTR(rc);
 	}
 
-	if (timeout_ms == 0 || timeout_ms > 5000U)
-		timeout_ms = 5000U;
+	if (timeout_ms == 0 || timeout_ms > NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS)
+		timeout_ms = NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS;
 	spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
 	list_add_tail(&nf->active_link, &nv_rs_active_fences);
 	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
@@ -1496,7 +1498,8 @@ static int nv_rs_ioctl_gem_prime_fence_attach(struct drm_device *dev, void *data
 		drm_dev_exit(idx);
 		return -ENOENT;
 	}
-	fence = nv_rs_create_semsurf_fence(to_nv_gem(ctx_obj), p->sem_thresh, 96);
+	fence = nv_rs_create_semsurf_fence(to_nv_gem(ctx_obj), p->sem_thresh,
+					   NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
 	if (IS_ERR(fence)) {
 		ret = PTR_ERR(fence);
 		goto out;
@@ -2727,13 +2730,13 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	nv_dev->dev->dev_private = nv_dev;
 
 	if (modeset) {
-		/* Hand off simpledrm/efifb/vesafb before KMS init and drm_dev_register so
-		 * boot firmware framebuffers release /dev/dri/card0 and display ownership first. */
-		if (nv_dev->pdev && nv_dev->caps.display_present)
-			nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
 		ret = nv_rs_setup_kms_objects(nv_dev);
 		if (ret)
 			goto err_drm_put;
+		/* Hand off simpledrm/efifb/vesafb only after KMS setup succeeds and before
+		 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact. */
+		if (nv_dev->pdev && nv_dev->caps.display_present)
+			nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
 	}
 
 	ret = drm_dev_register(nv_dev->dev, 0);

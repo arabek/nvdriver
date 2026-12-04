@@ -6530,6 +6530,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
         1
     );
+    assert_eq!(fired[0].client, kclient);
+    assert_eq!(fired[0].handle, 0x204);
     assert_eq!(fired[0].callback_fn, 0xffff_ffff_c002_1110);
     assert_eq!(fired[0].callback_arg, 0xffff_8880_cafe_babe);
     assert_eq!(os.kernel_read_u64(1, 0x00), Some(11));
@@ -6591,6 +6593,43 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert!(!node.classes.has_semsurf_waiters());
+
+    // Register a waiter on 0x204 and free 0x204 (kclient's only handle to the surface):
+    // destruct must drop kclient's waiter and reset the monitored-fence threshold even though
+    // uclient still holds a reference to the surface.
+    ctrl_top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&32u32.to_le_bytes());
+    wait_20[8..16].copy_from_slice(&30u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_CONTROL,
+        &mut ctrl_top,
+        &mut wait_20,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
+    assert!(node.classes.has_semsurf_waiters());
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(30));
+    let mut free_ss = [0u8; 16];
+    free_ss[0..4].copy_from_slice(&kclient.to_le_bytes());
+    free_ss[4..8].copy_from_slice(&0x202u32.to_le_bytes());
+    free_ss[8..12].copy_from_slice(&0x204u32.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_FREE,
+        &mut free_ss,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(free_ss[12..16].try_into().unwrap()), 0);
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(u64::MAX));
 
     // Kernel NVOS33_FLAGS_MEM_SPACE_USER (0x4000) on vidmem returns BAR1 phys and skips iounmap.
     let mut vid_p = [0u8; memory::PARAMS];

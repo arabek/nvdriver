@@ -1070,6 +1070,7 @@ pub(crate) fn pre(
         0x2080_0308 if m.class == 0x2080 && params.len() >= 4 => {
             let h_event = rd(params, 0);
             let events = &node.classes.events;
+            let mut kcb_ring_full = false;
             for e in events.events.iter().flatten() {
                 if !e.nonstall || e.gpu_id != m.gpu {
                     continue;
@@ -1081,7 +1082,7 @@ pub(crate) fn pre(
                     continue;
                 }
                 if e.callback_fn != 0 {
-                    let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                    let cb = crate::ga10x_events::PendingKernelCb {
                         client: e.client,
                         class: e.class,
                         h_event: e.handle,
@@ -1091,10 +1092,17 @@ pub(crate) fn pre(
                         callback_arg: e.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
-                    });
+                    };
+                    let _ = queue_or_defer_kcb(g, m.gpu, cb, &mut kcb_ring_full);
                 } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
                     unsafe { nv_rs_rmapi_file_post(os.file) };
                 }
+            }
+            if kcb_ring_full {
+                unsafe extern "C" {
+                    fn nv_rs_rmapi_engine_events_later();
+                }
+                unsafe { nv_rs_rmapi_engine_events_later() };
             }
             wr(top, 28, 0);
             return Some(0);
@@ -2837,22 +2845,22 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let va_aligned = raw_va & !0xfff;
     // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
     // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
-    let mut effective_sz = req_sz;
-    if let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
+    let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
         m.client == client
             && m.dma == h_dma
             && (resolved_mem == 0 || m.memory == resolved_mem)
             && m.base == va_aligned
-    }) {
-        if req_sz == 0 {
-            effective_sz = dm.mapped_size;
-        } else {
-            effective_sz = req_sz
-                .div_ceil(0x1000)
-                .saturating_mul(0x1000)
-                .min(dm.mapped_size);
-        }
-    }
+    }) else {
+        return None;
+    };
+    let effective_sz = if req_sz == 0 {
+        dm.mapped_size
+    } else {
+        req_sz
+            .div_ceil(0x1000)
+            .saturating_mul(0x1000)
+            .min(dm.mapped_size)
+    };
     match unmap_dma_ga10x_no_flush(node, g, client, raw_dev, h_dma, h_mem, raw_va, effective_sz) {
         Ok(Some(root)) => {
             let _ = g.mem.fb_flush();
@@ -5200,9 +5208,9 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
                 if f.callback_fn != 0 {
                     if let Some(g) = ga10x::get(f.gpu) {
                         let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
-                            client: 0,
+                            client: f.client,
                             class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                            h_event: 0,
+                            h_event: f.handle,
                             data: 0,
                             status: 0,
                             callback_fn: f.callback_fn,

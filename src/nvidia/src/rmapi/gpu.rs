@@ -4129,6 +4129,7 @@ pub struct SemSurfWaiter {
     pub semsurf_id: u32,
     pub gpu: u32,
     pub client: u32,
+    pub handle: u32,
     pub index: u64,
     pub wait_val: u64,
     pub new_val: u64,
@@ -4142,6 +4143,8 @@ pub struct SemSurfWaiter {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FiredSemWaiter {
     pub gpu: u32,
+    pub client: u32,
+    pub handle: u32,
     pub callback_fn: u64,
     pub callback_arg: u64,
     pub os_file: u64,
@@ -4272,6 +4275,62 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn has_semsurf_waiters(&self) -> bool {
         self.semsurf_waiters.iter().any(Option::is_some)
+    }
+
+    pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
+        if semsurf_id == 0 {
+            return false;
+        }
+        self.entries.iter().flatten().any(|e| {
+            e.client == client && e.kind == Kind::SemaphoreSurface && e.instance == semsurf_id
+        })
+    }
+
+    #[inline(never)]
+    pub fn remove_client_semsurf_waiters(
+        &mut self,
+        client: u32,
+        semsurf_id: u32,
+        os: &mut dyn OsMemory,
+    ) {
+        if semsurf_id == 0 {
+            return;
+        }
+        let rec = self.find_semsurf(semsurf_id);
+        let monitored = rec.is_some_and(|r| r.monitored_fence);
+        loop {
+            let mut dirty = [0u64; 16];
+            let mut dirty_count = 0usize;
+            let mut more = false;
+            for wslot in self.semsurf_waiters.iter_mut() {
+                let Some(w) = *wslot else {
+                    continue;
+                };
+                if w.client != client || w.semsurf_id != semsurf_id {
+                    continue;
+                }
+                if monitored && !dirty[..dirty_count].contains(&w.index) {
+                    if dirty_count == dirty.len() {
+                        more = true;
+                        break;
+                    }
+                    dirty[dirty_count] = w.index;
+                    dirty_count += 1;
+                }
+                *wslot = None;
+                if w.callback_fn != 0 && w.handle != 0 {
+                    os.cancel_kernel_event(w.gpu, w.client, w.handle);
+                }
+            }
+            if let Some(rec) = rec {
+                for &idx in &dirty[..dirty_count] {
+                    self.update_semsurf_threshold(&rec, idx, os);
+                }
+            }
+            if !more {
+                break;
+            }
+        }
     }
 
     /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
@@ -4614,6 +4673,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if w.callback_fn != 0 || os_file != 0 {
                     out[emitted] = FiredSemWaiter {
                         gpu: w.gpu,
+                        client: w.client,
+                        handle: w.handle,
                         callback_fn: w.callback_fn,
                         callback_arg: w.callback_arg,
                         os_file,
@@ -6919,6 +6980,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return;
         };
         if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
+            if !self
+                .classes
+                .has_client_semsurf_handle(object.client, entry.instance)
+            {
+                self.classes
+                    .remove_client_semsurf_waiters(object.client, entry.instance, self.os);
+                self.os
+                    .cancel_kernel_event(entry.gpu_id, object.client, object.handle);
+            }
             self.classes.release_semsurf_ref(entry.instance, self.os);
         }
         if entry.kind == Kind::VaSpace {

@@ -3168,6 +3168,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     semsurf_id: rec.id,
                     gpu: rec.gpu,
                     client: request.client,
+                    handle: request.object,
                     index,
                     wait_val,
                     new_val,
@@ -3497,6 +3498,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.parent = obj.parent;
         if self.classes.insert_entry(dup_entry).is_err() {
             return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
+            self.classes.inc_semsurf_ref(dup_entry.instance);
         }
         Ok(obj_type)
     }

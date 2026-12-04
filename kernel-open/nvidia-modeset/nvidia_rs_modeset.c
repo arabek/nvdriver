@@ -441,6 +441,12 @@ struct nv_rs_kms_device {
 };
 
 static DEFINE_MUTEX(nv_rs_kms_lock);
+/* Lock order: nv_rs_drm_lifecycle_rwsem (outer, probe/remove/suspend/resume) ->
+ * nv_rs_drm_cbs_rwsem (inner, vblank/hotplug). Splitting lifecycle from vblank
+ * prevents cancel_delayed_work_sync() in gpu_remove -> kms_close_device from
+ * deadlocking against kms_vblank_work_fn() when kms_set_drm_callbacks(NULL) is
+ * waiting for a write lock. */
+static DECLARE_RWSEM(nv_rs_drm_lifecycle_rwsem);
 static DECLARE_RWSEM(nv_rs_drm_cbs_rwsem);
 static LIST_HEAD(nv_rs_kms_devices);
 static atomic64_t nv_rs_kms_handle_gen = ATOMIC64_INIT(1);
@@ -602,34 +608,34 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 {
 	if (!info)
 		return;
-	down_read(&nv_rs_drm_cbs_rwsem);
+	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_probe)
 		nv_rs_drm_cbs.gpu_probe(info->gpu_id);
-	up_read(&nv_rs_drm_cbs_rwsem);
+	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
-	down_read(&nv_rs_drm_cbs_rwsem);
+	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
-	up_read(&nv_rs_drm_cbs_rwsem);
+	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
 {
-	down_read(&nv_rs_drm_cbs_rwsem);
+	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_suspend)
 		nv_rs_drm_cbs.gpu_suspend(gpu_id);
-	up_read(&nv_rs_drm_cbs_rwsem);
+	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
 static void nv_rs_ms_cb_resume(u32 gpu_id)
 {
-	down_read(&nv_rs_drm_cbs_rwsem);
+	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
 		nv_rs_drm_cbs.gpu_resume(gpu_id);
-	up_read(&nv_rs_drm_cbs_rwsem);
+	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
 static const struct nv_rs_modeset_callbacks nv_rs_ms_rm_callbacks = {
@@ -662,8 +668,10 @@ static u32 kms_enumerate_gpus(u32 *gpu_ids, u32 max_gpus)
 
 static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
 {
-	/* Write-lock waits for any in-flight probe/remove/suspend/resume/hotplug/vblank
-	 * callback before clearing the table. */
+	/* Write-lock waits for any in-flight lifecycle (probe/remove/suspend/resume)
+	 * callbacks first, then any in-flight hotplug/vblank callbacks before
+	 * updating or clearing the table. */
+	down_write(&nv_rs_drm_lifecycle_rwsem);
 	down_write(&nv_rs_drm_cbs_rwsem);
 	if (cb) {
 		nv_rs_drm_cbs = *cb;
@@ -673,6 +681,7 @@ static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
 		nv_rs_drm_cbs_set = false;
 	}
 	up_write(&nv_rs_drm_cbs_rwsem);
+	up_write(&nv_rs_drm_lifecycle_rwsem);
 	if (!cb && nv_rs_kms_wq)
 		flush_workqueue(nv_rs_kms_wq);
 	return 0;

@@ -80,6 +80,7 @@ extern int nv_rs_rmapi_init(void *node);
 extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_minor(void *node, u32 domain, u8 bus, u8 slot);
+extern int nv_rs_rmapi_gpu_uuid(void *node, u32 gpu_id, u8 *out_uuid);
 extern int nv_rs_rmapi_prepare(void *node, u64 owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u64 *address, size_t *length, int *result);
@@ -1011,6 +1012,8 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     int rate = node ? atomic_read(&node->tensor_fp32_rate) : 0;
     bool is_pcie = true;
     bool have_pdev = false;
+    bool have_uuid = false;
+    u8 uuid[16] = { 0 };
 
     (void)v;
     if (node) {
@@ -1031,21 +1034,41 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
 
+    if (have_pdev && nv_rs_rmapi_state) {
+        mutex_lock(&nv_rs_rmapi_lock);
+        if (nv_rs_rmapi_state &&
+            nv_rs_rmapi_gpu_uuid(nv_rs_rmapi_state, gpu_id, uuid) == 1)
+            have_uuid = true;
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+
     seq_printf(m, "Model: \t\t NVIDIA GPU (0x%04x)\n", did);
     seq_printf(m, "IRQ:   \t\t %u\n", irq);
     if (have_pdev) {
-        u32 pci_dev_id = ((u32)did << 16) | (u32)vid;
-        u32 pci_sub_id = ((u32)sdid << 16) | (u32)svid;
-        u32 w0 = pci_dev_id ^ 0x56313030u;
-        u32 w1 = pci_sub_id ^ boot0;
-        u32 w2 = gpu_id ^ 0x4e565253u;
-        u32 w3 = ((boot0 << 13) | (boot0 >> 19)) ^ ((gpu_id >> 5) | (gpu_id << 27));
-        u8 uuid[16] = {
-            (u8)w0, (u8)(w0 >> 8), (u8)(w0 >> 16), (u8)(w0 >> 24),
-            (u8)w1, (u8)(w1 >> 8), (u8)(w1 >> 16), (u8)(w1 >> 24),
-            (u8)w2, (u8)(w2 >> 8), (u8)(w2 >> 16), (u8)(w2 >> 24),
-            (u8)w3, (u8)(w3 >> 8), (u8)(w3 >> 16), (u8)(w3 >> 24),
-        };
+        if (!have_uuid) {
+            u32 pci_dev_id = ((u32)did << 16) | (u32)vid;
+            u32 pci_sub_id = ((u32)sdid << 16) | (u32)svid;
+            u32 w0 = pci_dev_id ^ 0x56313030u;
+            u32 w1 = pci_sub_id ^ boot0;
+            u32 w2 = gpu_id ^ 0x4e565253u;
+            u32 w3 = ((boot0 << 13) | (boot0 >> 19)) ^ ((gpu_id >> 5) | (gpu_id << 27));
+            uuid[0] = (u8)w0;
+            uuid[1] = (u8)(w0 >> 8);
+            uuid[2] = (u8)(w0 >> 16);
+            uuid[3] = (u8)(w0 >> 24);
+            uuid[4] = (u8)w1;
+            uuid[5] = (u8)(w1 >> 8);
+            uuid[6] = (u8)(w1 >> 16);
+            uuid[7] = (u8)(w1 >> 24);
+            uuid[8] = (u8)w2;
+            uuid[9] = (u8)(w2 >> 8);
+            uuid[10] = (u8)(w2 >> 16);
+            uuid[11] = (u8)(w2 >> 24);
+            uuid[12] = (u8)w3;
+            uuid[13] = (u8)(w3 >> 8);
+            uuid[14] = (u8)(w3 >> 16);
+            uuid[15] = (u8)(w3 >> 24);
+        }
         seq_printf(m, "GPU UUID: \t GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
                    uuid[0], uuid[1], uuid[2], uuid[3],
                    uuid[4], uuid[5], uuid[6], uuid[7],
