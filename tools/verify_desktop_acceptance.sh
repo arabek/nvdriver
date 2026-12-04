@@ -66,9 +66,10 @@ if (( (TAINT & 128) != 0 || (TAINT & 512) != 0 )); then
     echo "STOP: kernel oops/WARN bit set in /proc/sys/kernel/tainted (${TAINT})" >&2
     exit 1
 fi
-if ps -eo stat,comm | grep -E '^D.*(nv_open_q|nvidia|rmmod)' | grep -qv 'nvidia_rs_rt'; then
+STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+if [ -n "${STUCK_NV}" ]; then
     echo "STOP: uninterruptible D-state NVIDIA task detected!" >&2
-    ps -eo pid,stat,comm | grep -E '^.*[[:space:]]D.*(nv_open_q|nvidia|rmmod)' | grep -v 'nvidia_rs_rt' >&2
+    echo "${STUCK_NV}" >&2
     exit 1
 fi
 

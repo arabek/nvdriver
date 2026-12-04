@@ -162,6 +162,16 @@ impl Ga10xGpu {
         }
     }
 
+    /// True if any decoded GSP `EVENT_POST_EVENT` records are queued for delivery.
+    pub(crate) fn has_posted_events(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
+    }
+
+    /// True if GSP-RM's message queue currently has unread pages.
+    pub(crate) fn has_pending_gsp_msgq(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).has_pending_msgq() }
+    }
+
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
         if self.gsp.is_null() {
             return nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0);
@@ -1042,25 +1052,40 @@ impl Ga10xGpu {
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
         if let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000) {
             let _ = self.mem.fill(pa, 0, 0x1_0000);
-            self.mem.fb_flush();
+            let _ = self.mem.fb_flush();
             let mut p = [0u8; 24];
             let _ = fw::wr64(&mut p, 0x00, pa);
             let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
             let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
             let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
-            let rc = self.internal_control(0x2080_0a49, &mut p);
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
+            let note_rc = match rc {
+                Ok(0) => 0u64,
+                Ok(st) => u64::from(st),
+                Err((e, _)) => e as u64,
+            };
             ga10x_gsp::note(
                 self.pci,
                 b"display instmem: pa, size, rc\0",
                 pa,
                 0x1_0000,
-                rc.err().unwrap_or(0) as u64,
+                note_rc,
                 0,
             );
-            if rc.is_ok() {
-                self.disp_instmem_pa = pa;
-            } else {
-                self.mem.free(pa, 0x1_0000);
+            match rc {
+                Ok(0) => {
+                    self.disp_instmem_pa = pa;
+                }
+                Ok(_) | Err((_, false)) => {
+                    // Confirmed rejection by GSP-RM or transport error before publication.
+                    self.mem.free(pa, 0x1_0000);
+                }
+                Err((_, true)) => {
+                    // Published to GSP-RM with unconfirmed outcome: keep backing allocated
+                    // (without exposing `disp_instmem_pa`) until teardown when firmware can no
+                    // longer access the region.
+                }
             }
         }
         self.init_telemetry();

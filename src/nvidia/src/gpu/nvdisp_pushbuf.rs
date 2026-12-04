@@ -111,6 +111,8 @@ pub enum PushBufError {
     UnsupportedFormat,
     /// Cursor size is not one of the supported hardware square dimensions (32/64/128/256).
     InvalidCursorSize,
+    /// Interlaced raster timing is not yet supported by the modeset encoder.
+    UnsupportedInterlaced,
 }
 
 /// Slice-backed, zero-allocation NvDisplay DMA pushbuffer writer.
@@ -701,6 +703,9 @@ pub fn encode_core_modeset(
     family: ArchFamily,
     mode: &CoreHeadModeset,
 ) -> Result<(), PushBufError> {
+    if mode.interlaced {
+        return Err(PushBufError::UnsupportedInterlaced);
+    }
     let is_bw = is_blackwell_disp(family);
     let base = head_base(is_bw, mode.head);
     let owner_mask = if mode.head < 8 {

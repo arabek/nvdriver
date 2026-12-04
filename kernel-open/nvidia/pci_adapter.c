@@ -688,6 +688,16 @@ int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 co
     }
     return 0;
 }
+static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
+    writeq_relaxed(pte, dst);
+#else
+    writel_relaxed((u32)pte, dst);
+    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
+#endif
+}
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
                                       u64 step_bytes, u64 flags, u32 count)
 {
@@ -701,8 +711,7 @@ int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys
         for (i = 0; i < count; i++) {
             u64 pa = phys_start + (u64)i * step_bytes;
             u64 pte = (pa >> 4) | flags;
-            writel_relaxed((u32)pte, dst + 8 * i);
-            writel_relaxed((u32)(pte >> 32), dst + 8 * i + 4);
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
         }
         nv_rs_pci_context_wc_flush();
     }
@@ -720,8 +729,7 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const 
         char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
         for (i = 0; i < count; i++) {
             u64 pte = (dmas[i] >> 4) | flags;
-            writel_relaxed((u32)pte, dst + 8 * i);
-            writel_relaxed((u32)(pte >> 32), dst + 8 * i + 4);
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
         }
         nv_rs_pci_context_wc_flush();
     }
@@ -769,8 +777,7 @@ int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *p, u64 offset, u64 phys_sta
         for (i = 0; i < count; i++) {
             u64 pa = phys_start + (u64)i * step_bytes;
             u64 pte = (pa >> 4) | flags;
-            writel_relaxed((u32)pte, dst + 8 * i);
-            writel_relaxed((u32)(pte >> 32), dst + 8 * i + 4);
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
         }
         wmb();
     }
@@ -792,8 +799,7 @@ int nv_rs_pci_bar0_write_sysmem_ptes(struct nv_rs_pci *p, u64 offset, const u64 
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++) {
             u64 pte = (dmas[i] >> 4) | flags;
-            writel_relaxed((u32)pte, dst + 8 * i);
-            writel_relaxed((u32)(pte >> 32), dst + 8 * i + 4);
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
         }
         wmb();
     }

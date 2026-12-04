@@ -300,9 +300,9 @@ fn requested_alignment(params: &Params) -> u64 {
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
 fn resources(params: &mut Params, space: Space) -> Result<(u64, u64), NvStatus> {
-    // A depth surface (type 1) needs a valid depth bit-width (`NVOS32_ATTR_DEPTH != UNKNOWN`,
-    // attr[2:0] != 0); a plain request with attr == 0 is refused (`INVALID_ARGUMENT`).
-    if params.kind > 17 || (params.kind == 1 && (params.attr & 0x7) == 0) {
+    // A depth surface (type 1) needs a valid depth bit-width (`NVOS32_ATTR_DEPTH` in 1..=6,
+    // rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
+    if params.kind > 17 || (params.kind == 1 && !matches!(params.attr & 0x7, 1..=6)) {
         return Err(status::INVALID_ARGUMENT);
     }
     match space {
@@ -1855,6 +1855,9 @@ pub trait OsMemory {
     fn read_kernel_callback_ex(&self, _addr: u64) -> Option<(u64, u64)> {
         None
     }
+    /// Notifies the OS/kernel layer that a kernel callback event registration (`0x78`/`0x7e`)
+    /// is being destroyed so queued callbacks for `(client, handle)` can be neutralized/drained.
+    fn cancel_kernel_event(&mut self, _gpu: u32, _client: u32, _handle: u32) {}
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`, `caller.is_kernel()`) for system memory:
     /// maps the allocation into kernel virtual address space and returns `va + offset`.
     fn kernel_map_va(
@@ -2058,6 +2061,9 @@ pub struct DmaMapping {
     pub memory: u32,
     pub base: u64,
     pub last: u64,
+    /// Actual installed DMA byte span (may be smaller than `last - base + 1` when clamped
+    /// to a ranged virtual object or padded for VA reservation alignment).
+    pub mapped_size: u64,
     /// True when this dynamic DMA mapping owns/reserves VA space directly (e.g. un-ranged `0x70`
     /// `NV01_MEMORY_VIRTUAL`); false for sub-mappings inside an already-ranged `Backing::Virtual`.
     pub reserves_va: bool,
@@ -2861,15 +2867,20 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
-    /// above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range.
-    pub fn alloc_dma_va(
+    /// above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range, checking reservations
+    /// across all handles sharing the same `space_id` via `same_space`.
+    /// Returns `(base, slot)` on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_dma_va_in_space(
         &mut self,
         client: u32,
         space: u32,
         dma: u32,
         memory: u32,
         size: u64,
-    ) -> Option<u64> {
+        mapped_size: u64,
+        mut same_space: impl FnMut(u32, u32) -> bool,
+    ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
         const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
         let align: u64 = if size >= 0x20_0000 {
@@ -2878,12 +2889,36 @@ impl<A: RmAlloc> Table<A> {
             0x1_0000
         };
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
-        let ci = self.ensure_virt_cache(client, space).ok()?;
-        let clen = self.virt_caches[ci].len;
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Virtual {
+                space: owner,
+                range: Some(ext),
+                ..
+            } = object.backing
+            {
+                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
+                    return None;
+                }
+            }
+        }
+        for mapping in self.dma_mappings.iter().flatten() {
+            if mapping.reserves_va && same_space(mapping.client, mapping.space) {
+                let ext = Extent {
+                    base: mapping.base,
+                    last: mapping.last,
+                };
+                if !self.scratch.try_push(ext) {
+                    return None;
+                }
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
             DYN_VA_LIMIT,
-            &self.virt_caches[ci].extents.as_slice()[..clen],
+            &self.scratch.as_slice()[..merged_len],
             false,
             |gap_lo, gap_hi| {
                 let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
@@ -2896,16 +2931,104 @@ impl<A: RmAlloc> Table<A> {
             },
         )?;
         let last = base + span - 1;
-        self.insert_dma_mapping(DmaMapping {
+        let slot = self.insert_dma_mapping(DmaMapping {
             client,
             space,
             dma,
             memory,
             base,
             last,
+            mapped_size,
             reserves_va: true,
         })?;
-        Some(base)
+        Some((base, slot))
+    }
+    /// Allocates a guaranteed non-overlapping GPU VA range for `(client, space)` alone.
+    pub fn alloc_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+    ) -> Option<u64> {
+        self.alloc_dma_va_in_space(
+            client,
+            space,
+            dma,
+            memory,
+            size,
+            size.max(0x1000),
+            |c, s| c == client && s == space,
+        )
+        .map(|(base, _)| base)
+    }
+    /// Transactionally records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows
+    /// its exact span, returning `(new_slot, previous_mapping)` so the caller can roll back
+    /// cleanly if hardware mapping fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dma_va_transactional(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        base: u64,
+        size: u64,
+        mapped_size: u64,
+        reserves_va: bool,
+    ) -> Option<(usize, Option<DmaMapping>)> {
+        let span = size.max(0x1000);
+        let last = base.checked_add(span - 1)?;
+        let key = dma_base_key(base);
+        let mut prev = None;
+        loop {
+            let existing = if self.dma_index.is_active() {
+                self.dma_index.find(client, key, |s| {
+                    self.dma_mappings[s]
+                        .is_some_and(|m| m.client == client && m.space == space && m.base == base)
+                })
+            } else {
+                self.dma_mappings.iter().position(|slot| {
+                    slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
+                })
+            };
+            match existing {
+                Some(slot) => {
+                    let removed = self.remove_dma_mapping_at(slot);
+                    if prev.is_none() {
+                        prev = removed;
+                    }
+                }
+                None => break,
+            }
+        }
+        let new_mapping = DmaMapping {
+            client,
+            space,
+            dma,
+            memory,
+            base,
+            last,
+            mapped_size,
+            reserves_va,
+        };
+        match self.insert_dma_mapping(new_mapping) {
+            Some(slot) => Some((slot, prev)),
+            None => {
+                if let Some(old) = prev {
+                    let _ = self.insert_dma_mapping(old);
+                }
+                None
+            }
+        }
+    }
+    /// Rolls back a DMA mapping installed at `slot`, restoring `prev` if it replaced one.
+    pub fn rollback_dma_va(&mut self, slot: usize, prev: Option<DmaMapping>) {
+        let _ = self.remove_dma_mapping_at(slot);
+        if let Some(old) = prev {
+            let _ = self.insert_dma_mapping(old);
+        }
     }
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`
@@ -2921,59 +3044,105 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         reserves_va: bool,
     ) -> bool {
-        let span = size.max(0x1000);
-        let Some(last) = base.checked_add(span - 1) else {
-            return false;
-        };
-        let key = dma_base_key(base);
-        loop {
-            let existing = if self.dma_index.is_active() {
-                self.dma_index.find(client, key, |s| {
-                    self.dma_mappings[s]
-                        .is_some_and(|m| m.client == client && m.space == space && m.base == base)
-                })
-            } else {
-                self.dma_mappings.iter().position(|slot| {
-                    slot.is_some_and(|m| m.client == client && m.space == space && m.base == base)
-                })
-            };
-            match existing {
-                Some(slot) => {
-                    let _ = self.remove_dma_mapping_at(slot);
-                }
-                None => break,
-            }
-        }
-        self.insert_dma_mapping(DmaMapping {
+        self.record_dma_va_transactional(
             client,
             space,
             dma,
             memory,
             base,
-            last,
+            size,
+            size.max(0x1000),
             reserves_va,
-        })
+        )
         .is_some()
     }
-    /// Removes a dynamic DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`), recording its
-    /// exact span in `last_unmap_dma_size` for `post_unmap_memory_dma`.
-    pub fn take_dma_va(&mut self, client: u32, space: u32, va: u64) -> Option<u64> {
+    /// Removes or partially shrinks a DMA mapping on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`),
+    /// requiring `(client, space, dma, memory, base)` to match and recording the exact
+    /// unmapped span in `last_unmap_dma_size` for `post_unmap_memory_dma`.
+    /// `req_size == 0` unmaps the whole mapping; an interior partial unmap is rejected with
+    /// `status::NOT_SUPPORTED` before modifying the mapping record.
+    pub fn take_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        va: u64,
+        req_size: u64,
+    ) -> Result<Option<u64>, NvStatus> {
         self.last_unmap_dma_size = 0;
         let key = dma_base_key(va);
         let slot = if self.dma_index.is_active() {
             self.dma_index.find(client, key, |s| {
-                self.dma_mappings[s]
-                    .is_some_and(|m| m.client == client && m.space == space && m.base == va)
+                self.dma_mappings[s].is_some_and(|m| {
+                    m.client == client
+                        && m.space == space
+                        && m.dma == dma
+                        && m.memory == memory
+                        && m.base == va
+                })
             })
         } else {
             self.dma_mappings.iter().position(|slot| {
-                slot.is_some_and(|m| m.client == client && m.space == space && m.base == va)
+                slot.is_some_and(|m| {
+                    m.client == client
+                        && m.space == space
+                        && m.dma == dma
+                        && m.memory == memory
+                        && m.base == va
+                })
             })
-        }?;
-        let removed = self.remove_dma_mapping_at(slot)?;
-        let size = removed.last.saturating_sub(removed.base).saturating_add(1);
-        self.last_unmap_dma_size = size;
-        Some(size)
+        };
+        let Some(slot) = slot else {
+            let interior = self.dma_mappings.iter().flatten().any(|m| {
+                m.client == client
+                    && m.space == space
+                    && m.dma == dma
+                    && m.memory == memory
+                    && m.base < va
+                    && va <= m.last
+            });
+            if interior {
+                return Err(status::NOT_SUPPORTED);
+            }
+            return Ok(None);
+        };
+        let Some(current) = self.dma_mappings[slot] else {
+            return Ok(None);
+        };
+        let mapped_size = current.mapped_size;
+        let aligned_req = if req_size == 0 {
+            0
+        } else {
+            req_size.div_ceil(0x1000).saturating_mul(0x1000)
+        };
+        if aligned_req == 0 || aligned_req >= mapped_size {
+            let Some(removed) = self.remove_dma_mapping_at(slot) else {
+                return Ok(None);
+            };
+            self.last_unmap_dma_size = removed.mapped_size;
+            return Ok(Some(removed.mapped_size));
+        }
+        // Prefix partial unmap: keep the remaining `[new_base ..= last]` VA range reserved
+        // and publish only the requested unmap span.
+        let Some(new_base) = current.base.checked_add(aligned_req) else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        if new_base > current.last {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let Some(removed) = self.remove_dma_mapping_at(slot) else {
+            return Ok(None);
+        };
+        let mut remaining = removed;
+        remaining.base = new_base;
+        remaining.mapped_size = mapped_size - aligned_req;
+        if self.insert_dma_mapping(remaining).is_none() {
+            let _ = self.insert_dma_mapping(removed);
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        self.last_unmap_dma_size = aligned_req;
+        Ok(Some(aligned_req))
     }
     fn obj_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.obj_index.is_active() {
@@ -4658,7 +4827,10 @@ mod tests {
         table.record_dma_va(1, 0x10, 0x70, 0x9a, 0x2_0000_0000, 0x2_0000, true);
         check(&mut table, 1, 0x10);
 
-        assert_eq!(table.take_dma_va(1, 0x10, va), Some(0x1_0000));
+        assert_eq!(
+            table.take_dma_va(1, 0x10, 0x70, 0x99, va, 0),
+            Ok(Some(0x1_0000))
+        );
         check(&mut table, 1, 0x10);
 
         table.remove(1, 1).unwrap();

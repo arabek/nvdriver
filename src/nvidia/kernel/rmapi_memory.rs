@@ -303,7 +303,35 @@ impl OsMemory for KernelOs {
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no general framebuffer identity mapping.
+            return Err(status::NOT_SUPPORTED);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         let bar1_base = super::bar1_identity_base(gpu);
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let doorbell = crate::gsp_route::bar1_doorbell(gpu);
+            for ext in extents {
+                if ext.last < ext.base {
+                    return Err(status::INVALID_ARGUMENT);
+                }
+                let seg_len = (ext.last - ext.base)
+                    .checked_add(1)
+                    .ok_or(status::INVALID_ARGUMENT)?;
+                let bar1_offset = ext
+                    .base
+                    .checked_add(bar1_base)
+                    .ok_or(status::INVALID_ADDRESS)?;
+                let bar1_end = bar1_offset
+                    .checked_add(seg_len)
+                    .ok_or(status::INVALID_ADDRESS)?;
+                if doorbell.is_some_and(|d| bar1_end > d) {
+                    // The doorbell's slot of the window is not video memory.
+                    return Err(status::INVALID_ADDRESS);
+                }
+            }
+        }
         #[cfg(nv_rs_edu_guest)]
         let bar1_base = 0u64;
         // SAFETY: `extents` is a valid slice for the call duration; node mutex is held.
@@ -462,6 +490,14 @@ impl OsMemory for KernelOs {
     }
     fn kernel_unmap_io(&mut self, address: u64) {
         unsafe { nv_rs_rmapi_os_kernel_unmap_io(address) }
+    }
+    fn cancel_kernel_event(&mut self, gpu: u32, client: u32, handle: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_route::cancel_kernel_event(gpu, client, handle);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, client, handle);
+        }
     }
     fn page_dma(&mut self, gpu: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
         let mut dma = 0u64;

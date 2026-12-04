@@ -604,6 +604,7 @@ fn drop_client(gpu: u32, client: u32) {
 /// When called while holding `&mut Node`, pass `Some(&mut node.gpu_nice)` so `RMAPI_NODE_PTR`
 /// is not aliased; pass `None` only when no `Node` borrow is active.
 pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) {
+    purge_deferred_kcbs_gpu(gpu);
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
@@ -714,7 +715,17 @@ pub(crate) fn pre(
                 wr(top, 12, st);
                 return Some(0);
             }
-            pre_free_virtual_sparse(node, client, parent, object, owner);
+            if let Some(st) = pre_free_virtual_sparse(node, client, parent, object, owner) {
+                wr(top, 12, st);
+                return Some(0);
+            }
+        }
+        return None;
+    }
+    if escape == 0x58 && top.len() >= 0x30 {
+        if let Some(st) = pre_unmap_memory_dma(node, owner, top) {
+            wr(top, 0x28, st);
+            return Some(0);
         }
         return None;
     }
@@ -813,7 +824,7 @@ pub(crate) fn pre(
     // Belt-and-suspenders: never send remaining v1 pointer controls raw to GSP-RM even when
     // `nested` is empty (e.g. null-pointer / zero-count probe). Also keep host-only `_nv057857rm`
     // (`0x2080_8165`) on host `Node` so GSP-RM does not log spurious `0x57` refusals.
-    if matches!(cmd, 0x0080_1401 | 0x2080_0802 | 0x2080_8165) {
+    if matches!(cmd, 0x0080_1401 | 0x2080_8165) {
         return None;
     }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;
@@ -965,7 +976,7 @@ pub(crate) fn pre(
         // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 B: ceEngineType at +0, capsTbl[4] at +4):
         // GSP-RM serves CE_GET_ALL_CAPS (0x20802a0a, 136 B); translate through it + objs::kernel_view
         // so exposed CEs report exact 580.178.04 `subdeviceCtrlCmdCeGetCapsV2_IMPL` caps.
-        0x2080_2a03 if m.class == 0x2080 && params.len() >= 8 => {
+        0x2080_2a03 if m.class == 0x2080 && params.len() >= 6 => {
             return ce_get_caps_v2_gsp(g, client, object, top, params);
         }
         // Host-side Display Context DMA instance memory controls (580.178.04
@@ -1071,6 +1082,7 @@ pub(crate) fn pre(
                 }
                 if e.callback_fn != 0 {
                     let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                        client: e.client,
                         class: e.class,
                         h_event: e.handle,
                         data: 0,
@@ -1454,37 +1466,6 @@ pub(crate) fn pre(
         // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST (0x20800124): embedded user pointer `classList`.
         // Never forward raw userspace pointers to GSP-RM; answer via kernel-side fallback.
         0x2080_0124 => return None,
-        // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 bytes): kernel-side RM control in 580.126.09
-        // (`subdeviceCtrlCmdCeGetCapsV2_VF`). Derive from GSP-RM's `0x20802a0a` (`CE_GET_ALL_CAPS`)
-        // shaped through `objs::kernel_view`.
-        0x2080_2a03 if params.len() >= 6 => {
-            let eng = rd(params, 0);
-            if !(9..19).contains(&eng) {
-                params[4] = 0;
-                params[5] = 0;
-                wr(top, 28, ST_NOT_SUPPORTED);
-                return Some(0);
-            }
-            let idx = (eng - 9) as usize;
-            let v2 = scratch(0x88);
-            let r = g.rm_control(client, object, 0x2080_2a0a, v2);
-            if r == Ok(0) {
-                objs::kernel_view(g, 0x2080_2a0a, v2);
-                let present = u64::from(rd(v2, 0x80)) | u64::from(rd(v2, 0x84)) << 32;
-                if present & (1u64 << idx) != 0 {
-                    params[4] = v2[2 * idx];
-                    params[5] = v2[2 * idx + 1];
-                    wr(top, 28, 0);
-                } else {
-                    params[4] = 0;
-                    params[5] = 0;
-                    wr(top, 28, ST_NOT_SUPPORTED);
-                }
-            } else {
-                wr(top, 28, status(r));
-            }
-            return Some(0);
-        }
         0xa06c_0103 if params.len() >= 8 => {
             let written_us = u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32);
             let p = scratch(8);
@@ -1699,6 +1680,8 @@ pub(crate) fn pre(
 
 /// Translates `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B: `ceEngineType` at `+0`,
 /// `capsTbl[4]` at `+4`) via GSP-RM `0x2080_2a0a` (`CE_GET_ALL_CAPS`, 136 B) + `objs::kernel_view`.
+/// Verified against 580.178.04 `_nv057482rm`/`_nv057483rm`: COPY0..COPY9 (`9..19`) check the
+/// `present` bitmask at `+0x80`; absent or out-of-range engines zero `capsTbl` and return `ST_NOT_SUPPORTED`.
 #[inline(never)]
 fn ce_get_caps_v2_gsp(
     g: &mut Ga10xGpu,
@@ -1708,8 +1691,12 @@ fn ce_get_caps_v2_gsp(
     params: &mut [u8],
 ) -> Option<i32> {
     let eng = rd(params, 0);
-    if !(9..=28).contains(&eng) {
-        wr(top, 28, ST_INVALID_ARGUMENT);
+    let caps_end = params.len().min(8);
+    if !(9..19).contains(&eng) {
+        for b in &mut params[4..caps_end] {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        wr(top, 28, ST_NOT_SUPPORTED);
         return Some(0);
     }
     let idx = (eng - 9) as usize;
@@ -1720,10 +1707,19 @@ fn ce_get_caps_v2_gsp(
         return Some(0);
     }
     objs::kernel_view(g, 0x2080_2a0a, all);
+    let present = u64::from(rd(all, 0x80)) | (u64::from(rd(all, 0x84)) << 32);
+    if present & (1u64 << idx) == 0 {
+        for b in &mut params[4..caps_end] {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        wr(top, 28, ST_NOT_SUPPORTED);
+        return Some(0);
+    }
     params[4] = all[2 * idx];
     params[5] = all[2 * idx + 1];
-    params[6] = 0;
-    params[7] = 0;
+    for b in &mut params[6..caps_end] {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
     wr(top, 28, 0);
     trace(
         b"control CE_GET_CAPS_V2 via 2a0a (eng, cap0, cap1)\0",
@@ -2319,6 +2315,12 @@ pub(crate) fn post(
             if object == root {
                 free_client(&mut node.gpu_nice, root);
             } else {
+                // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
+                // returning to the caller.
+                purge_deferred_kcbs(root, object);
+                ga10x::each_active(|g| {
+                    g.ev.cancel_kernel_cb(root, object);
+                });
                 // `NV01_CONTEXT_DMA` (`0x0002`) and `NV_MEMORY_MAPPER` (`0x00fe`) live host-side
                 // in 580.196.07; clean them up before checking the GSP-RM mirror table.
                 drop_mem_mapper(root, object);
@@ -2393,9 +2395,8 @@ pub(crate) fn post(
             }
         }
         0x58 if top.len() >= 0x30 => {
-            if rd(top, 0x28) == 0 {
-                post_unmap_memory_dma(node, top);
-            }
+            // GA10x `NV_ESC_RM_UNMAP_MEMORY_DMA` is handled in `pre` (`pre_unmap_memory_dma`)
+            // so partial-unmap demotion failures preserve the mapping record and backing.
         }
         _ => {}
     }
@@ -2668,9 +2669,10 @@ fn map_dma_ga10x_no_flush(
     };
     if let Err(st) = res {
         if attempted_pages != 0 {
-            g.mem
+            let _ = g
+                .mem
                 .unmap4k_range_opt(root, va, attempted_pages, dma_sparse);
-            g.mem.fb_flush();
+            let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
         }
         return Err(st);
@@ -2713,7 +2715,7 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
         raw_va,
     ) {
         Ok(Some(root)) => {
-            g.mem.fb_flush();
+            let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
             Some(0)
         }
@@ -2724,7 +2726,8 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
 
 /// Unmaps `[raw_va .. raw_va + req_sz)` from the GA10x page tables (restoring `SPARSE_PTE` when
 /// `h_dma` is a `FLAG_SPARSE` virtual allocation) without flushing FB / invalidating TLB; returns
-/// `Some(root)` when PTEs were modified.
+/// `Ok(Some(root))` when PTEs were modified, or `Err((Some(root), errno))` if partial-unmap
+/// demotion failed (e.g. `ENOMEM`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn unmap_dma_ga10x_no_flush(
@@ -2736,7 +2739,7 @@ fn unmap_dma_ga10x_no_flush(
     h_mem: u32,
     raw_va: u64,
     req_sz: u64,
-) -> Option<u64> {
+) -> Result<Option<u64>, (Option<u64>, i32)> {
     let page_off = raw_va & 0xfff;
     let va = raw_va & !0xfff;
     let dma_obj = node.classes.memory.find(client, h_dma);
@@ -2771,7 +2774,9 @@ fn unmap_dma_ga10x_no_flush(
     } else {
         explicit_space
     };
-    let root = objs::vas_root(g, client, space)?;
+    let Some(root) = objs::vas_root(g, client, space) else {
+        return Ok(None);
+    };
     let sz = if req_sz != 0 {
         page_off.saturating_add(req_sz)
     } else if let Some(m) = mem_obj {
@@ -2782,23 +2787,27 @@ fn unmap_dma_ga10x_no_flush(
         range_sz
     };
     let Some(va_end_excl) = va.checked_add(sz) else {
-        return None;
+        return Ok(None);
     };
     if sz != 0 && va <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
-        return None;
+        return Ok(None);
     }
     let pages_n = sz.div_ceil(0x1000).min(0x10_0000);
     if pages_n == 0 {
-        return None;
+        return Ok(None);
     }
-    g.mem.unmap4k_range_opt(root, va, pages_n, dma_sparse);
-    Some(root)
+    if let Err(e) = g.mem.unmap4k_range_opt(root, va, pages_n, dma_sparse) {
+        return Err((Some(root), e));
+    }
+    Ok(Some(root))
 }
 
 /// Unmaps `hMemory` pages from the GA10x kernel-managed `0x90f1` VA space (or implicit device
-/// default VAS) on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`) and flushes the MMU TLB.
+/// default VAS) BEFORE `Node` removes the mapping record on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`).
+/// Returns `Some(status)` to fail the escape early (preserving the mapping record and backing)
+/// if partial-unmap page-table demotion fails.
 #[inline(never)]
-fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
+fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let client = rd(top, 0);
     let raw_dev = rd(top, 4);
     let h_dma = rd(top, 8);
@@ -2806,28 +2815,58 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) {
     let raw_va = rd64(top, 0x18);
     let req_sz = rd64(top, 0x20);
     let dma_obj = node.classes.memory.find(client, h_dma);
-    let mem_obj = if h_mem != 0 {
-        let resolved = node.classes.resolve_memory_handle(client, h_mem);
-        node.classes.memory.find(client, resolved)
+    let resolved_mem = if h_mem != 0 {
+        node.classes.resolve_memory_handle(client, h_mem)
+    } else {
+        0
+    };
+    let mem_obj = if resolved_mem != 0 {
+        node.classes.memory.find(client, resolved_mem)
     } else {
         None
     };
     let dev_mirror = find(client, raw_dev);
-    let Some(gpu) = dma_obj
+    let gpu = dma_obj
         .or(mem_obj)
         .map(|m| m.gpu)
-        .or_else(|| dev_mirror.map(|d| d.gpu))
-    else {
-        return;
-    };
-    let Some(g) = ga10x::get(gpu) else {
-        return;
-    };
-    if let Some(root) =
-        unmap_dma_ga10x_no_flush(node, g, client, raw_dev, h_dma, h_mem, raw_va, req_sz)
-    {
-        g.mem.fb_flush();
-        let _ = g.mem.tlb_invalidate(root);
+        .or_else(|| dev_mirror.map(|d| d.gpu))?;
+    if find_root(gpu, client).is_none_or(|r| r.owner != owner) {
+        return None;
+    }
+    let g = ga10x::get(gpu)?;
+    let va_aligned = raw_va & !0xfff;
+    // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
+    // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
+    let mut effective_sz = req_sz;
+    if let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
+        m.client == client
+            && m.dma == h_dma
+            && (resolved_mem == 0 || m.memory == resolved_mem)
+            && m.base == va_aligned
+    }) {
+        if req_sz == 0 {
+            effective_sz = dm.mapped_size;
+        } else {
+            effective_sz = req_sz
+                .div_ceil(0x1000)
+                .saturating_mul(0x1000)
+                .min(dm.mapped_size);
+        }
+    }
+    match unmap_dma_ga10x_no_flush(node, g, client, raw_dev, h_dma, h_mem, raw_va, effective_sz) {
+        Ok(Some(root)) => {
+            let _ = g.mem.fb_flush();
+            let _ = g.mem.tlb_invalidate(root);
+            None
+        }
+        Ok(None) => None,
+        Err((root_opt, _)) => {
+            if let Some(root) = root_opt {
+                let _ = g.mem.fb_flush();
+                let _ = g.mem.tlb_invalidate(root);
+            }
+            Some(ST_NO_MEMORY)
+        }
     }
 }
 
@@ -2897,7 +2936,7 @@ fn post_alloc_mem_mapper(
 #[inline(never)]
 fn flush_dirty_vas(g: &mut Ga10xGpu, dirty_root: &mut Option<u64>) {
     if let Some(root) = dirty_root.take() {
-        g.mem.fb_flush();
+        let _ = g.mem.fb_flush();
         let _ = g.mem.tlb_invalidate(root);
     }
 }
@@ -3052,13 +3091,32 @@ fn exec_mm_op(
             if va < ext.base || end_incl > ext.last {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            if let Some(root) =
-                unmap_dma_ga10x_no_flush(node, g, mm.client, mm.h_device, op.h_virt, 0, va, op.size)
-            {
-                if dirty_root.is_some_and(|r| r != root) {
-                    flush_dirty_vas(g, dirty_root);
+            match unmap_dma_ga10x_no_flush(
+                node,
+                g,
+                mm.client,
+                mm.h_device,
+                op.h_virt,
+                0,
+                va,
+                op.size,
+            ) {
+                Ok(Some(root)) => {
+                    if dirty_root.is_some_and(|r| r != root) {
+                        flush_dirty_vas(g, dirty_root);
+                    }
+                    *dirty_root = Some(root);
                 }
-                *dirty_root = Some(root);
+                Ok(None) => {}
+                Err((root_opt, _)) => {
+                    if let Some(root) = root_opt {
+                        if dirty_root.is_some_and(|r| r != root) {
+                            flush_dirty_vas(g, dirty_root);
+                        }
+                        *dirty_root = Some(root);
+                    }
+                    return Err(ST_NO_MEMORY);
+                }
             }
             Ok(true)
         }
@@ -3343,7 +3401,7 @@ fn post_alloc_virtual_sparse(
     if g.mem.sparsify_range(root, range.base, len).is_err() {
         return Some(ST_NO_MEMORY);
     }
-    g.mem.fb_flush();
+    let _ = g.mem.fb_flush();
     let _ = g.mem.tlb_invalidate(root);
     trace(
         b"sparse virtual alloc -> GA10x PT (handle, va_hi, pages, space)\0",
@@ -3356,12 +3414,17 @@ fn post_alloc_virtual_sparse(
 }
 
 /// Clears sparse PDE/PTE entries back to `0` (`INVALID`) before freeing a `FLAG_SPARSE`
-/// `0x50a0` virtual range on a GA10x GPU.
+/// `0x50a0` virtual range on a GA10x GPU. Returns `Some(ST_NO_MEMORY)` if splitting a partial
+/// sparse PDE/PTE fails so the caller preserves the reservation and can retry.
 #[inline(never)]
-fn pre_free_virtual_sparse(node: &Node, client: u32, raw_parent: u32, handle: u32, owner: u64) {
-    let Some(mem) = node.classes.memory.find(client, handle) else {
-        return;
-    };
+fn pre_free_virtual_sparse(
+    node: &Node,
+    client: u32,
+    raw_parent: u32,
+    handle: u32,
+    owner: u64,
+) -> Option<u32> {
+    let mem = node.classes.memory.find(client, handle)?;
     let (explicit_space, range) = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Virtual {
             space,
@@ -3369,14 +3432,12 @@ fn pre_free_virtual_sparse(node: &Node, client: u32, raw_parent: u32, handle: u3
             sparse: true,
             ..
         } => (space, ext),
-        _ => return,
+        _ => return None,
     };
     if find_root(mem.gpu, client).is_none_or(|r| r.owner != owner) {
-        return;
+        return None;
     }
-    let Some(g) = ga10x::get(mem.gpu) else {
-        return;
-    };
+    let g = ga10x::get(mem.gpu)?;
     let space = if explicit_space != 0 && objs::vas_root(g, client, explicit_space).is_some() {
         explicit_space
     } else if let Some(dev) = find(client, raw_parent) {
@@ -3388,13 +3449,16 @@ fn pre_free_virtual_sparse(node: &Node, client: u32, raw_parent: u32, handle: u3
     } else {
         explicit_space
     };
-    let Some(root) = objs::vas_root(g, client, space) else {
-        return;
-    };
+    let root = objs::vas_root(g, client, space)?;
     let len = range.last.saturating_sub(range.base).saturating_add(1);
-    g.mem.unsparsify_range(root, range.base, len);
-    g.mem.fb_flush();
+    let res = g.mem.unsparsify_range(root, range.base, len);
+    let _ = g.mem.fb_flush();
     let _ = g.mem.tlb_invalidate(root);
+    if res.is_err() {
+        Some(ST_NO_MEMORY)
+    } else {
+        None
+    }
 }
 
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
@@ -4055,7 +4119,7 @@ fn clear_nonstall_actions_client(client: u32) {
     }
 }
 
-const DEFERRED_KCB_CAP: usize = 64;
+const DEFERRED_KCB_CAP: usize = 256;
 
 #[derive(Clone, Copy)]
 struct DeferredKernelCb {
@@ -4068,6 +4132,7 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
     used: false,
     gpu: 0,
     cb: crate::ga10x_events::PendingKernelCb {
+        client: 0,
         class: 0,
         h_event: 0,
         data: 0,
@@ -4081,6 +4146,32 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
 
 static mut DEFERRED_KCBS: [DeferredKernelCb; DEFERRED_KCB_CAP] =
     [EMPTY_DEFERRED_KCB; DEFERRED_KCB_CAP];
+
+/// True if any deferred kernel callbacks are waiting for `gpu`.
+pub(crate) fn has_deferred_kcbs(gpu: u32) -> bool {
+    let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
+    buf.iter().any(|s| s.used && s.gpu == gpu)
+}
+
+/// Drops deferred kernel callbacks for `(client, h_event)` (or all for `client` if `h_event == 0`).
+fn purge_deferred_kcbs(client: u32, h_event: u32) {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
+    for slot in buf.iter_mut() {
+        if slot.used && slot.cb.client == client && (h_event == 0 || slot.cb.h_event == h_event) {
+            slot.used = false;
+        }
+    }
+}
+
+/// Drops all deferred kernel callbacks for `gpu` on GPU teardown.
+fn purge_deferred_kcbs_gpu(gpu: u32) {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
+    for slot in buf.iter_mut() {
+        if slot.used && slot.gpu == gpu {
+            slot.used = false;
+        }
+    }
+}
 
 /// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring`.
 /// Returns `true` if all deferred callbacks for `gpu` were queued, or `false` if the ring filled.
@@ -4100,6 +4191,23 @@ fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
 
 fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
+    // Coalesce an identical pending entry so repeated interrupts do not exhaust `DEFERRED_KCBS`.
+    for slot in buf.iter() {
+        if slot.used
+            && slot.gpu == gpu
+            && slot.cb.client == cb.client
+            && slot.cb.class == cb.class
+            && slot.cb.h_event == cb.h_event
+            && slot.cb.data == cb.data
+            && slot.cb.status == cb.status
+            && slot.cb.callback_fn == cb.callback_fn
+            && slot.cb.callback_arg == cb.callback_arg
+            && slot.cb.ev_data == cb.ev_data
+            && slot.cb.ev_data_words == cb.ev_data_words
+        {
+            return true;
+        }
+    }
     if let Some(slot) = buf.iter_mut().find(|s| !s.used) {
         *slot = DeferredKernelCb {
             used: true,
@@ -4110,6 +4218,22 @@ fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
     } else {
         false
     }
+}
+
+/// Queues `cb` into `g.ev.kcb_ring`, falling back to `DEFERRED_KCBS` when the ring is full.
+/// Sets `*kcb_ring_full = true` whenever deferral was needed; returns `false` only if
+/// `DEFERRED_KCBS` is also full so the caller can preserve/re-queue the triggering event source.
+fn queue_or_defer_kcb(
+    g: &crate::ga10x::Ga10xGpu,
+    gpu: u32,
+    cb: crate::ga10x_events::PendingKernelCb,
+    kcb_ring_full: &mut bool,
+) -> bool {
+    if !*kcb_ring_full && g.ev.queue_kernel_cb(cb) {
+        return true;
+    }
+    *kcb_ring_full = true;
+    defer_kcb(gpu, cb)
 }
 
 /// Verifies that `[offset .. offset + span)` of a `Backing::System` allocation is DMA-contiguous
@@ -4528,7 +4652,7 @@ fn disp_instmem_bind_raw(
         (client & 0x3fff) | ((u32::from(inst_32b_idx) << 14) & 0x01ff_c000) | (chn_num << 25);
     let ht_pa = g.disp_instmem_pa + u64::from(slot) * 8;
     g.mem.wr32_words(ht_pa, &[h_ctxdma, word1]);
-    g.mem.fb_flush();
+    let _ = g.mem.fb_flush();
     let iu = usize::from(inst_32b_idx);
     g.disp_inst_used[iu >> 6] |= 1u64 << (iu & 63);
     let hs = slot as usize;
@@ -4603,7 +4727,7 @@ fn disp_instmem_unbind(
         }
     }
     if cleared {
-        g.mem.fb_flush();
+        let _ = g.mem.fb_flush();
     }
     0
 }
@@ -4624,7 +4748,7 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
         }
     }
     if cleared {
-        g.mem.fb_flush();
+        let _ = g.mem.fb_flush();
     }
 }
 
@@ -4644,7 +4768,7 @@ fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
         }
     }
     if cleared {
-        g.mem.fb_flush();
+        let _ = g.mem.fb_flush();
     }
 }
 
@@ -4694,7 +4818,7 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
             (end >> 40) as u32,
         ],
     );
-    g.mem.fb_flush();
+    let _ = g.mem.fb_flush();
     0
 }
 
@@ -4777,8 +4901,24 @@ fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
 pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
     subdevice_of(client, gpu)
 }
+
+#[inline(never)]
+pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
+    purge_deferred_kcbs(client, handle);
+    if let Some(g) = ga10x::get(gpu) {
+        g.ev.cancel_kernel_cb(client, handle);
+    } else {
+        ga10x::each_active(|g| {
+            g.ev.cancel_kernel_cb(client, handle);
+        });
+    }
+}
 #[inline(never)]
 fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
+    purge_deferred_kcbs(client, 0);
+    ga10x::each_active(|g| {
+        g.ev.cancel_kernel_cb(client, 0);
+    });
     drop_mem_mapper_client(client);
     clear_nonstall_actions_client(client);
     let roots: [Option<u32>; 8] = {
@@ -5060,6 +5200,7 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
                 if f.callback_fn != 0 {
                     if let Some(g) = ga10x::get(f.gpu) {
                         let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                            client: 0,
                             class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
                             h_event: 0,
                             data: 0,
@@ -5193,11 +5334,12 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
         let node = &mut *(node as *mut Node);
         let _ = poll_semsurf_waiters_and_queue(node, Some(gpu));
         let events = &node.classes.events;
+        let mut kcb_ring_full = false;
         if let Some(g) = ga10x::get(gpu) {
             if mask & (1 << crate::ga10x_events::SLOT_GSP) != 0 {
                 let _ = g.drain_gsp_msgq();
             }
-            let mut kcb_ring_full = !flush_deferred_kcbs(g, gpu);
+            kcb_ring_full = !flush_deferred_kcbs(g, gpu);
             while !kcb_ring_full {
                 let Some(pe) = g.take_gsp_posted_event() else {
                     break;
@@ -5220,18 +5362,25 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                 0
                             };
                             let cb = crate::ga10x_events::PendingKernelCb {
+                                client: e.client,
                                 class: e.class,
                                 h_event: e.handle,
                                 data: pe.data,
-                                status: 0,
+                                status: pe.status,
                                 callback_fn: e.callback_fn,
                                 callback_arg: e.callback_arg,
                                 ev_data: [pe.plug_mask, pe.unplug_mask],
                                 ev_data_words: ev_words,
                             };
-                            if kcb_ring_full || !g.ev.queue_kernel_cb(cb) {
-                                kcb_ring_full = true;
-                                let _ = defer_kcb(gpu, cb);
+                            if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
+                                crate::ga10x_gsp::error(
+                                    g.pci,
+                                    b"kcb: deferred table full (gpu, client, event, status)\0",
+                                    u64::from(gpu),
+                                    u64::from(e.client),
+                                    u64::from(e.handle),
+                                    u64::from(pe.status),
+                                );
                             }
                         } else if let Some(os) =
                             events.os.iter().flatten().find(|o| o.serial == e.record)
@@ -5240,12 +5389,6 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         }
                     }
                 }
-            }
-            if kcb_ring_full {
-                unsafe extern "C" {
-                    fn nv_rs_rmapi_engine_events_later();
-                }
-                nv_rs_rmapi_engine_events_later();
             }
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();
@@ -5260,6 +5403,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                     }
                 }
                 if awaken_win != 0 || awaken_core != 0 || win_sem != 0 || any_rg_sem {
+                    let mut requeue_disp = false;
                     for e in events.events.iter().flatten() {
                         let nidx = e.notify_index & 0xffff;
                         if e.gpu_id != gpu || nidx > 2 {
@@ -5287,12 +5431,14 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                             m_src.class,
                             0xc370 | 0xc570 | 0xc670 | 0xc770 | 0xc970 | 0xca70 | 0xcb70
                         );
-                        let awaken_hit = nidx == 0
-                            && ((is_win && src_inst < 32 && (awaken_win & (1 << src_inst)) != 0)
-                                || (is_core && awaken_core != 0));
+                        let win_hit =
+                            is_win && src_inst < 32 && (awaken_win & (1 << src_inst)) != 0;
+                        let core_hit = is_core && awaken_core != 0;
+                        let awaken_hit = nidx == 0 && (win_hit || core_hit);
                         if awaken_hit {
                             if e.callback_fn != 0 {
-                                g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                                let cb = crate::ga10x_events::PendingKernelCb {
+                                    client: e.client,
                                     class: e.class,
                                     h_event: e.handle,
                                     data: 0,
@@ -5301,7 +5447,16 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                     callback_arg: e.callback_arg,
                                     ev_data: [0, 0],
                                     ev_data_words: 0,
-                                });
+                                };
+                                if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
+                                    if win_hit {
+                                        g.ev.requeue_awaken_win(1 << src_inst);
+                                    }
+                                    if core_hit {
+                                        g.ev.requeue_awaken_core(awaken_core);
+                                    }
+                                    requeue_disp = true;
+                                }
                             } else if let Some(os) =
                                 events.os.iter().flatten().find(|o| o.serial == e.record)
                             {
@@ -5310,7 +5465,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         }
                         if is_disp_obj && win_sem != 0 && nidx == 2 {
                             if e.callback_fn != 0 {
-                                g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                                let cb = crate::ga10x_events::PendingKernelCb {
+                                    client: e.client,
                                     class: e.class,
                                     h_event: e.handle,
                                     data: 0,
@@ -5319,7 +5475,11 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                     callback_arg: e.callback_arg,
                                     ev_data: [win_sem, 0],
                                     ev_data_words: 1,
-                                });
+                                };
+                                if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
+                                    g.ev.requeue_win_sem(win_sem);
+                                    requeue_disp = true;
+                                }
                             } else if let Some(os) =
                                 events.os.iter().flatten().find(|o| o.serial == e.record)
                             {
@@ -5336,18 +5496,21 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                         continue;
                                     }
                                     if e.callback_fn != 0 {
-                                        g.ev.queue_kernel_cb(
-                                            crate::ga10x_events::PendingKernelCb {
-                                                class: e.class,
-                                                h_event: e.handle,
-                                                data: 0,
-                                                status: 0,
-                                                callback_fn: e.callback_fn,
-                                                callback_arg: e.callback_arg,
-                                                ev_data: [head as u32, sem_idx],
-                                                ev_data_words: 2,
-                                            },
-                                        );
+                                        let cb = crate::ga10x_events::PendingKernelCb {
+                                            client: e.client,
+                                            class: e.class,
+                                            h_event: e.handle,
+                                            data: 0,
+                                            status: 0,
+                                            callback_fn: e.callback_fn,
+                                            callback_arg: e.callback_arg,
+                                            ev_data: [head as u32, sem_idx],
+                                            ev_data_words: 2,
+                                        };
+                                        if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
+                                            g.ev.requeue_rg_sem(head, 1 << sem_idx);
+                                            requeue_disp = true;
+                                        }
                                     } else if let Some(os) =
                                         events.os.iter().flatten().find(|o| o.serial == e.record)
                                     {
@@ -5356,6 +5519,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                 }
                             }
                         }
+                    }
+                    if requeue_disp {
+                        g.ev.requeue_pending(1 << crate::ga10x_events::SLOT_DISP);
                     }
                 }
             }
@@ -5374,21 +5540,22 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
             // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
             // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
             // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
-            let fired = if nidx == 0x23 {
+            let fired_bits = if nidx == 0x23 {
                 registered += 1;
-                engine_nonstall_mask != 0
+                engine_nonstall_mask
             } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
                 registered += 1;
-                (mask & (1 << slot)) != 0
+                mask & (1 << slot)
             } else {
-                false
+                0
             };
-            if !fired {
+            if fired_bits == 0 {
                 continue;
             }
             if e.callback_fn != 0 {
                 if let Some(g) = ga10x::get(gpu) {
-                    g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
+                    let cb = crate::ga10x_events::PendingKernelCb {
+                        client: e.client,
                         class: e.class,
                         h_event: e.handle,
                         data: 0,
@@ -5397,11 +5564,20 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         callback_arg: e.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
-                    });
+                    };
+                    if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
+                        g.ev.requeue_pending(fired_bits);
+                    }
                 }
             } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
                 nv_rs_rmapi_file_post(os.file);
             }
+        }
+        if kcb_ring_full {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_engine_events_later();
+            }
+            nv_rs_rmapi_engine_events_later();
         }
         registered
     }
@@ -5457,7 +5633,9 @@ pub(crate) fn mmu_v3(gpu: u32) -> bool {
 
 /// Where the doorbell page is in `gpu`'s BAR1. `None`: only in BAR0 (before Hopper).
 pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
-    ga10x::get(gpu).map(|g| g.mem.bar1_doorbell).filter(|d| *d != 0)
+    ga10x::get(gpu)
+        .map(|g| g.mem.bar1_doorbell)
+        .filter(|d| *d != 0)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

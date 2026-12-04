@@ -89,12 +89,14 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-insmod "\${MOD_DIR}/nvidia_rs.ko" \\
-    compat_chardev_major=1 \\
-    pci_target="\${PCI_BDF}" \\
-    runtime_engines=1 \\
-    gsp_abi=580 \\
-    driver_version="\${DRIVER_VER}"
+if [ ! -d /sys/module/nvidia_rs ]; then
+    insmod "\${MOD_DIR}/nvidia_rs.ko" \\
+        compat_chardev_major=1 \\
+        pci_target="\${PCI_BDF}" \\
+        runtime_engines=1 \\
+        gsp_abi=580 \\
+        driver_version="\${DRIVER_VER}"
+fi
 
 if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]; then
     echo "\${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true

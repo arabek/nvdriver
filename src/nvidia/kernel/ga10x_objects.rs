@@ -70,6 +70,7 @@ pub(crate) const fn ctx_sizes_for_family(
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
+const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
@@ -89,6 +90,12 @@ pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00ff_ffff_ffff;
 struct Tsg {
     client: u32,
     handle: u32,
+    /// True for kernel-synthesized implicit TSGs created for standalone channels;
+    /// excluded from explicit handle lookups so client TSG handles can never collide.
+    implicit: bool,
+    /// Caller admin privilege (`CAP_SYS_ADMIN`) recorded at TSG creation; channels joining
+    /// this TSG must match so GR context promotion maps the right access map for all members.
+    privileged: bool,
     engine: u32,
     vas: u32,
     mthd_size: u32,
@@ -185,7 +192,23 @@ impl Objects {
     fn tsg(&mut self, client: u32, handle: u32) -> Option<usize> {
         self.tsg
             .iter()
-            .position(|t| t.handle != 0 && t.client == client && t.handle == handle)
+            .position(|t| !t.implicit && t.handle != 0 && t.client == client && t.handle == handle)
+    }
+
+    fn chan_tsg(&mut self, c: usize) -> Option<usize> {
+        let ch = self.chan[c];
+        if ch.internal_tsg_slot != 0 {
+            let ts = (ch.internal_tsg_slot - 1) as usize;
+            if ts < MAX_TSG && self.tsg[ts].handle != 0 && self.tsg[ts].client == ch.client {
+                return Some(ts);
+            }
+            return None;
+        }
+        if ch.tsg != 0 {
+            self.tsg(ch.client, ch.tsg)
+        } else {
+            None
+        }
     }
 
     fn chan(&mut self, client: u32, handle: u32) -> Option<usize> {
@@ -623,6 +646,8 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
     t.client = 0;
+    t.implicit = false;
+    t.privileged = false;
     t.ctx_promoted = false;
     t.ctx_map_root = 0;
     t.subctx = 0;
@@ -717,10 +742,13 @@ pub(crate) fn tsg_alloc(
     } else {
         0
     };
+    let admin = unsafe { nv_rs_os_capable_admin() };
     {
         let t = &mut g.objs.tsg[slot];
         t.client = client;
         t.handle = object;
+        t.implicit = false;
+        t.privileged = admin;
         t.engine = engine;
         t.vas = vas;
         t.mthd_size = size;
@@ -843,6 +871,12 @@ pub(crate) fn channel_alloc(
         return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
     }
     let tsg_idx = g.objs.tsg(client, parent);
+    let admin = unsafe { nv_rs_os_capable_admin() };
+    if let Some(t) = tsg_idx {
+        if g.objs.tsg[t].privileged != admin {
+            return Ok(ST_INSUFFICIENT_PERMISSIONS);
+        }
+    }
     let slot = g
         .objs
         .chan
@@ -853,7 +887,6 @@ pub(crate) fn channel_alloc(
     let mut pb = crate::ga10x_mem::params(0x170)?;
     let p = &mut pb.get()[..0x170];
     fw::copy(&mut p[..0x90], user);
-    let admin = unsafe { nv_rs_os_capable_admin() };
     let mut flags = fw::rd32(p, 0x14).unwrap_or(0);
     let rq = (flags >> 4) & 1;
     // Clear USERD_INDEX_PAGE_FIXED/VALUE (21:12), USERD_INDEX_FIXED/VALUE (11:8), PRIVILEGED (5).
@@ -1403,9 +1436,6 @@ pub(crate) fn gr_object_alloc(
     let ch_vas = g.objs.chan[c].vas;
     let t = if tsg_handle == 0 {
         let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
-        if g.objs.tsg(client, implicit_tsg).is_some() {
-            return Ok(ST_INSERT_DUPLICATE_NAME);
-        }
         let ts = g
             .objs
             .tsg
@@ -1415,6 +1445,8 @@ pub(crate) fn gr_object_alloc(
         let lt = &mut g.objs.tsg[ts];
         lt.client = client;
         lt.handle = implicit_tsg;
+        lt.implicit = true;
+        lt.privileged = g.objs.chan[c].privileged;
         lt.engine = g.objs.chan[c].engine;
         lt.vas = ch_vas;
         lt.mthd = [0, 0];
@@ -1569,7 +1601,7 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            g.mem.fb_flush();
+            let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(root);
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
@@ -1853,13 +1885,14 @@ pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
 pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
     let c = g.objs.chan(client, object)?;
     let ch = g.objs.chan[c];
-    let engine_nv2080 = if ch.tsg != 0 {
-        let t = g.objs.tsg(client, ch.tsg)?;
+    let engine_nv2080 = if let Some(t) = g.objs.chan_tsg(c) {
         if g.objs.tsg[t].engine != 0 {
             g.objs.tsg[t].engine
         } else {
             1
         }
+    } else if ch.tsg != 0 {
+        return None;
     } else if ch.engine != 0 {
         ch.engine
     } else {
@@ -1870,7 +1903,8 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
         return None;
     }
     // GB20x: RUNLIST_DOORBELL (30) as well (`kfifoGenerateWorkSubmitTokenHal_GB202`); without it the work never starts
-    let gb20x = g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
+    let gb20x =
+        g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
     let token = u32::from(gb20x) << 30 | u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
@@ -1926,7 +1960,7 @@ pub(crate) fn stop_channel(
     };
     let ch = g.objs.chan[c];
     let engine = if ch.tsg != 0 {
-        g.objs.tsg(client, ch.tsg).map_or(1, |t| {
+        g.objs.chan_tsg(c).map_or(1, |t| {
             if g.objs.tsg[t].engine != 0 {
                 g.objs.tsg[t].engine
             } else {
@@ -1991,7 +2025,7 @@ pub(crate) fn channel_info(
     size: &mut [u64; 12],
 ) -> Option<(u32, u32, usize)> {
     let c = g.objs.chan(client, handle)?;
-    let t = g.objs.tsg(client, g.objs.chan[c].tsg)?;
+    let t = g.objs.chan_tsg(c)?;
     let tsg = g.objs.tsg[t];
     let engine =
         nv2080_to_rm_engine_type(if tsg.engine != 0 { tsg.engine } else { 1 }).unwrap_or(1);

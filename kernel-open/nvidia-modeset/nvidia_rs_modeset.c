@@ -28,6 +28,7 @@
 #include <linux/mutex.h>
 #include <linux/poll.h>
 #include <linux/random.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -440,6 +441,7 @@ struct nv_rs_kms_device {
 };
 
 static DEFINE_MUTEX(nv_rs_kms_lock);
+static DECLARE_RWSEM(nv_rs_drm_cbs_rwsem);
 static LIST_HEAD(nv_rs_kms_devices);
 static atomic64_t nv_rs_kms_handle_gen = ATOMIC64_INIT(1);
 static struct nv_rs_kms_drm_callbacks nv_rs_drm_cbs;
@@ -557,19 +559,15 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	struct nv_rs_kms_head_state *hs =
 		container_of(to_delayed_work(work), struct nv_rs_kms_head_state, vblank_work);
 	struct nv_rs_kms_device *dev = hs->dev;
-	void (*vblank_cb)(u32 gpu_id, u32 head) = NULL;
 
 	if (!dev || !atomic_read(&hs->vblank_enabled))
 		return;
 
 	hs->vblank_seq++;
-	mutex_lock(&nv_rs_kms_lock);
-	if (nv_rs_drm_cbs_set)
-		vblank_cb = nv_rs_drm_cbs.vblank;
-	mutex_unlock(&nv_rs_kms_lock);
-
-	if (vblank_cb)
-		vblank_cb(dev->gpu_id, hs->head);
+	down_read(&nv_rs_drm_cbs_rwsem);
+	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
+		nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head);
+	up_read(&nv_rs_drm_cbs_rwsem);
 
 	if (atomic_read(&hs->vblank_enabled) && nv_rs_kms_wq)
 		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
@@ -592,8 +590,10 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 
 	if (!dev)
 		return;
+	down_read(&nv_rs_drm_cbs_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.hotplug)
 		nv_rs_drm_cbs.hotplug(dev->gpu_id, dpy_mask);
+	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
 /* ---- Callbacks from nvidia_rs.ko ---- */
@@ -602,26 +602,34 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 {
 	if (!info)
 		return;
+	down_read(&nv_rs_drm_cbs_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_probe)
 		nv_rs_drm_cbs.gpu_probe(info->gpu_id);
+	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	down_read(&nv_rs_drm_cbs_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
+	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
 {
+	down_read(&nv_rs_drm_cbs_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_suspend)
 		nv_rs_drm_cbs.gpu_suspend(gpu_id);
+	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
 static void nv_rs_ms_cb_resume(u32 gpu_id)
 {
+	down_read(&nv_rs_drm_cbs_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
 		nv_rs_drm_cbs.gpu_resume(gpu_id);
+	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
 static const struct nv_rs_modeset_callbacks nv_rs_ms_rm_callbacks = {
@@ -654,7 +662,9 @@ static u32 kms_enumerate_gpus(u32 *gpu_ids, u32 max_gpus)
 
 static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
 {
-	mutex_lock(&nv_rs_kms_lock);
+	/* Write-lock waits for any in-flight probe/remove/suspend/resume/hotplug/vblank
+	 * callback before clearing the table. */
+	down_write(&nv_rs_drm_cbs_rwsem);
 	if (cb) {
 		nv_rs_drm_cbs = *cb;
 		nv_rs_drm_cbs_set = true;
@@ -662,7 +672,7 @@ static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
 		memset(&nv_rs_drm_cbs, 0, sizeof(nv_rs_drm_cbs));
 		nv_rs_drm_cbs_set = false;
 	}
-	mutex_unlock(&nv_rs_kms_lock);
+	up_write(&nv_rs_drm_cbs_rwsem);
 	if (!cb && nv_rs_kms_wq)
 		flush_workqueue(nv_rs_kms_wq);
 	return 0;
@@ -1878,8 +1888,8 @@ static void kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hbase + NVDISP_HEAD_SET_PCLK_MAX, pclk_hz);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_RASTER_SIZE,
-				(((m->vtotal - 1U) & 0x7fffU) << 16) |
-				((m->htotal - 1U) & 0x7fffU));
+				((m->vtotal & 0x7fffU) << 16) |
+				(m->htotal & 0x7fffU));
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_RASTER_SYNC,
 				(((sync_h - 1U) & 0x7fffU) << 16) |
@@ -1902,8 +1912,8 @@ static void kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* Program hardware cursor surface address + enable/disable on Core channel. */
 		if (commit->cursor_mem && commit->cursor_w > 0) {
 			u32 sz_code = nvdisp_cursor_size_code(commit->cursor_w);
-			/* ENABLE=1 (bit 31) | FORMAT=A8R8G8B8 (0x15 << 8) | SIZE (sz_code << 16). */
-			u32 cur_ctrl_val = 0x80000000U | (0x15U << 8) | (sz_code << 16);
+			/* ENABLE=1 (bit 31) | SIZE (sz_code << 8, bits 9:8) | FORMAT=A8R8G8B8 (0xcf, bits 7:0). */
+			u32 cur_ctrl_val = 0x800000cfU | ((sz_code & 0x3U) << 8);
 
 			if (dev->caps.core_channel_class >= 0xc97dU) {
 				u64 caddr = commit->cursor_mem->is_vidmem ?

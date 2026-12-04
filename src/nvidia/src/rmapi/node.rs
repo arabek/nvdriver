@@ -666,7 +666,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x34 && list_ptr != 0).then(|| Nested {
+            return (count != 0 && count <= 0x33 && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -1407,7 +1407,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return st;
                 }
             }
-            let (aligned_va, reply_va, dynamic_alloc) = if let Some(va) = fixed_reply_va {
+            let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
                 if matches!(backing, Backing::Video { .. })
                     && aligned_len != 0
@@ -1415,38 +1415,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 {
                     return status::NO_MEMORY;
                 }
-                if !self.classes.memory.record_dma_va(
+                let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional(
                     client,
                     space,
                     dma,
                     handle,
                     aligned_va,
                     map_len_for_va,
+                    aligned_len,
                     dma_range.is_none(),
-                ) {
+                ) else {
                     return status::NO_MEMORY;
-                }
-                (aligned_va, va, false)
+                };
+                (aligned_va, va, slot, prev)
             } else {
                 // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
                 // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
                 // uninitialized stack bytes), so always allocate a fresh non-overlapping VA
                 // above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range.
-                let Some(alloc_va) =
-                    self.classes
-                        .memory
-                        .alloc_dma_va(client, space, dma, handle, map_len_for_va)
-                else {
+                let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
+                    client,
+                    space,
+                    dma,
+                    handle,
+                    map_len_for_va,
+                    aligned_len,
+                ) else {
                     return status::NO_MEMORY;
                 };
                 if matches!(backing, Backing::Video { .. })
                     && aligned_len != 0
                     && alloc_va.checked_add(aligned_len - 1).is_none()
                 {
-                    let _ = self.classes.memory.take_dma_va(client, space, alloc_va);
+                    self.classes.memory.rollback_dma_va(slot, None);
                     return status::NO_MEMORY;
                 }
-                (alloc_va, alloc_va | page_off, true)
+                (alloc_va, alloc_va | page_off, slot, None)
             };
             let st = match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
@@ -1493,32 +1497,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 _ => status::OK,
             };
             if st != status::OK {
-                if dynamic_alloc {
-                    let _ = self.classes.memory.take_dma_va(client, space, aligned_va);
-                }
+                self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
                 return st;
             }
             top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
         } else {
             let reply_va = if let Some(va) = fixed_reply_va {
-                if !self.classes.memory.record_dma_va(
-                    client,
-                    space,
-                    dma,
-                    handle,
-                    va & !0xfff,
-                    map_len_for_va,
-                    dma_range.is_none(),
-                ) {
+                if self
+                    .classes
+                    .memory
+                    .record_dma_va_transactional(
+                        client,
+                        space,
+                        dma,
+                        handle,
+                        va & !0xfff,
+                        map_len_for_va,
+                        map_len_for_va,
+                        dma_range.is_none(),
+                    )
+                    .is_none()
+                {
                     return status::NO_MEMORY;
                 }
                 va
             } else {
-                let Some(alloc_va) =
-                    self.classes
-                        .memory
-                        .alloc_dma_va(client, space, dma, handle, map_len_for_va)
-                else {
+                let Some((alloc_va, _)) = self.classes.alloc_dma_va(
+                    client,
+                    space,
+                    dma,
+                    handle,
+                    map_len_for_va,
+                    map_len_for_va,
+                ) else {
                     return status::NO_MEMORY;
                 };
                 alloc_va | page_off
@@ -1535,13 +1546,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_CLIENT;
         }
         let dma = word(top, 8);
-        let va = quad(top, 0x18) & !0xfff;
+        let memory = word(top, 12);
+        let raw_va = quad(top, 0x18);
+        let page_off = raw_va & 0xfff;
+        let va = raw_va & !0xfff;
+        let raw_size = quad(top, 0x20);
+        let req_size = if raw_size != 0 {
+            page_off.saturating_add(raw_size)
+        } else {
+            0
+        };
         let space = match self.classes.memory.find(client, dma).map(|m| m.backing) {
             Some(Backing::Virtual { space, .. }) => space,
             _ => 0,
         };
-        let _ = self.classes.memory.take_dma_va(client, space, va);
-        status::OK
+        match self
+            .classes
+            .memory
+            .take_dma_va(client, space, dma, memory, va, req_size)
+        {
+            Ok(_) => status::OK,
+            Err(st) => st,
+        }
     }
 
     /// `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a`, `NVOS32_PARAMETERS` 0xb8 bytes, status at `+0x14`):
@@ -2071,7 +2097,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if caller.is_kernel() {
             let address = match os.kernel_map_va(object.gpu, pages, 0, size) {
                 Ok(address) => address,
-                Err(status) => return status,
+                Err(status) => {
+                    let mut bound = Bound {
+                        classes: &mut self.classes,
+                        gpus: &mut self.gpus,
+                        os,
+                        engine,
+                        nested: &mut [],
+                    };
+                    let _ = self.server.free(caller, root, alloc.new, &mut bound);
+                    return status;
+                }
             };
             top[24..32].copy_from_slice(&address.to_le_bytes());
             let _ = self.classes.memory.add_mapping(memory::Mapping {
@@ -3174,10 +3210,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
-                if self
-                    .classes
-                    .remove_semsurf_waiter(rec.id, index, wait_val, notify_handle)
-                {
+                if self.classes.remove_semsurf_waiter(
+                    request.client,
+                    rec.id,
+                    index,
+                    wait_val,
+                    notify_handle,
+                ) {
                     self.classes.update_semsurf_threshold(&rec, index, os);
                     status::OK
                 } else {

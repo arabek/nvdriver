@@ -376,6 +376,7 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 static struct nv_rs_kms_ops nv_kms;
 static DEFINE_MUTEX(nv_rs_drm_list_lock);
 static DEFINE_MUTEX(nv_rs_drm_reg_lock);
+static bool nv_rs_drm_exiting;
 static LIST_HEAD(nv_rs_drm_devices);
 static atomic64_t nv_rs_drm_file_id_gen = ATOMIC64_INIT(1);
 
@@ -815,7 +816,7 @@ static void nv_rs_fence_release_work(struct work_struct *work)
 		drm_gem_object_put(&nf->ctx_gem->base);
 		nf->ctx_gem = NULL;
 	}
-	kfree(nf);
+	dma_fence_free(&nf->base);
 	module_put(THIS_MODULE);
 }
 
@@ -2651,16 +2652,9 @@ static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev)
 #endif
 }
 
-static void nv_rs_drm_setup_fbdev(struct drm_device *dev, struct pci_dev *pdev,
-				  u8 display_present)
+static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 {
-	if (!modeset)
-		return;
-	/* Hand off simpledrm/efifb/vesafb whenever modeset=1 owns a display-capable PCI GPU,
-	 * preventing simpledrm from keeping /dev/dri/card0 claimed when fbdev=0. */
-	if (pdev && display_present)
-		nv_rs_drm_remove_conflicting_fb(pdev);
-	if (!fbdev)
+	if (!modeset || !fbdev)
 		return;
 #if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
 	drm_client_setup(dev, NULL);
@@ -2678,6 +2672,10 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	int ret;
 
 	mutex_lock(&nv_rs_drm_reg_lock);
+	if (nv_rs_drm_exiting) {
+		mutex_unlock(&nv_rs_drm_reg_lock);
+		return -ENODEV;
+	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
@@ -2729,6 +2727,10 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	nv_dev->dev->dev_private = nv_dev;
 
 	if (modeset) {
+		/* Hand off simpledrm/efifb/vesafb before KMS init and drm_dev_register so
+		 * boot firmware framebuffers release /dev/dri/card0 and display ownership first. */
+		if (nv_dev->pdev && nv_dev->caps.display_present)
+			nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
 		ret = nv_rs_setup_kms_objects(nv_dev);
 		if (ret)
 			goto err_drm_put;
@@ -2738,7 +2740,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	if (ret)
 		goto err_drm_put;
 
-	nv_rs_drm_setup_fbdev(nv_dev->dev, nv_dev->pdev, nv_dev->caps.display_present);
+	nv_rs_drm_setup_fbdev(nv_dev->dev);
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_add_tail(&nv_dev->link, &nv_rs_drm_devices);
@@ -2794,7 +2796,7 @@ static void nv_rs_drm_cb_gpu_probe(u32 gpu_id)
 {
 	int ret = nv_rs_drm_register_gpu(gpu_id, NULL);
 
-	if (ret)
+	if (ret && ret != -ENODEV)
 		pr_warn("nvidia_rs_drm: failed to register probed gpu_id=0x%x: %d\n",
 			gpu_id, ret);
 }
@@ -2893,6 +2895,7 @@ static int __init nv_rs_drm_init(void)
 	u32 count, i;
 	int ret;
 
+	nv_rs_drm_exiting = false;
 	ret = nv_rs_kms_get_ops(&nv_kms);
 	if (ret)
 		return ret;
@@ -2945,11 +2948,17 @@ static void __exit nv_rs_drm_exit(void)
 	struct nv_rs_drm_device *nv_dev, *tmp;
 	LIST_HEAD(to_free);
 
+	mutex_lock(&nv_rs_drm_reg_lock);
+	nv_rs_drm_exiting = true;
+	mutex_unlock(&nv_rs_drm_reg_lock);
+
 	nv_kms.set_drm_callbacks(NULL);
 
+	mutex_lock(&nv_rs_drm_reg_lock);
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_splice_init(&nv_rs_drm_devices, &to_free);
 	mutex_unlock(&nv_rs_drm_list_lock);
+	mutex_unlock(&nv_rs_drm_reg_lock);
 
 	list_for_each_entry_safe(nv_dev, tmp, &to_free, link) {
 		list_del(&nv_dev->link);
@@ -2989,6 +2998,7 @@ static void __exit nv_rs_drm_exit(void)
 		destroy_workqueue(nv_rs_fence_wq);
 		nv_rs_fence_wq = NULL;
 	}
+	rcu_barrier();
 
 	pr_info("nvidia_rs_drm: unloaded\n");
 }

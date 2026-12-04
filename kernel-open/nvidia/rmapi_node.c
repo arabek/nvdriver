@@ -3061,8 +3061,7 @@ put:
 static u32 nv_rs_rmapi_alloc_ensure_kernel_locked(struct nv_rs_rmapi_alloc *alloc)
 {
     if (!alloc->kernel) {
-        alloc->kernel = alloc->count == 1 ? page_address(alloc->pages[0])
-                                          : vmap(alloc->pages, alloc->count, VM_MAP, PAGE_KERNEL);
+        alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
         if (!alloc->kernel)
             return NV_RS_STATUS_NO_MEMORY;
     }

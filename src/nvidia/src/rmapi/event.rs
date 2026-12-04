@@ -215,32 +215,27 @@ impl<A: RmAlloc> Table<A> {
         let result = if self.record(client, fd).is_some() {
             status::INSUFFICIENT_RESOURCES
         } else {
-            match self.os.ensure_slot() {
-                Some(_) => {
-                    let mut serial = self.serial;
-                    loop {
-                        serial = serial.wrapping_add(1);
-                        if serial == 0 {
-                            serial = 1;
-                        }
-                        if !self.os.iter().flatten().any(|r| r.serial == serial) {
-                            break;
-                        }
-                    }
-                    self.serial = serial;
-                    if let Some(slot) = self.os.ensure_slot() {
-                        *slot = Some(OsEvent {
-                            client,
-                            fd,
-                            file,
-                            serial,
-                        });
-                        status::OK
-                    } else {
-                        status::INSUFFICIENT_RESOURCES
-                    }
+            let mut serial = self.serial;
+            loop {
+                serial = serial.wrapping_add(1);
+                if serial == 0 {
+                    serial = 1;
                 }
-                None => status::INSUFFICIENT_RESOURCES,
+                if !self.os.iter().flatten().any(|r| r.serial == serial) {
+                    break;
+                }
+            }
+            if let Some(slot) = self.os.ensure_slot() {
+                self.serial = serial;
+                *slot = Some(OsEvent {
+                    client,
+                    fd,
+                    file,
+                    serial,
+                });
+                status::OK
+            } else {
+                status::INSUFFICIENT_RESOURCES
             }
         };
         put(top, 12, result.0);
@@ -260,13 +255,14 @@ impl<A: RmAlloc> Table<A> {
             return Err(status::INVALID_ARGUMENT);
         }
         let (client, fd) = (word(top, 0), word(top, 8));
-        let result = match self.os.iter_mut().find(|slot| {
+        let idx = self.os.iter().position(|slot| {
             slot.is_some_and(|record| {
                 record.client == client && record.fd == fd && (admin || record.file == file)
             })
-        }) {
-            Some(slot) => {
-                *slot = None;
+        });
+        let result = match idx {
+            Some(i) => {
+                let _ = self.os.clear_slot(i);
                 status::OK
             }
             None => status::INVALID_EVENT,
@@ -278,9 +274,10 @@ impl<A: RmAlloc> Table<A> {
     /// `rm_client_free_os_events`: a root client was freed.
     pub fn purge_client(&mut self, client: u32) -> usize {
         let mut purged = 0;
-        for slot in self.os.iter_mut() {
-            if slot.is_some_and(|record| record.client == client) {
-                *slot = None;
+        let len = self.os.len();
+        for idx in 0..len {
+            if self.os[idx].is_some_and(|record| record.client == client) {
+                let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
         }
@@ -291,9 +288,10 @@ impl<A: RmAlloc> Table<A> {
     /// original's test also matches records whose client handle is 0.
     pub fn purge_file(&mut self, file: u64) -> usize {
         let mut purged = 0;
-        for slot in self.os.iter_mut() {
-            if slot.is_some_and(|record| record.file == file || record.client == 0) {
-                *slot = None;
+        let len = self.os.len();
+        for idx in 0..len {
+            if self.os[idx].is_some_and(|record| record.file == file || record.client == 0) {
+                let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
         }
@@ -392,12 +390,19 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// `eventDestruct_IMPL`: the registration leaves the source's list.
-    pub fn destruct(&mut self, client: u32, handle: u32) {
-        for slot in self.events.iter_mut() {
-            if slot.is_some_and(|event| event.client == client && event.handle == handle) {
-                *slot = None;
+    /// Returns the removed [`Event`] (if any) so callers can cancel/drain any queued
+    /// kernel callbacks for that registration.
+    pub fn destruct(&mut self, client: u32, handle: u32) -> Option<Event> {
+        let mut removed = None;
+        let len = self.events.len();
+        for idx in 0..len {
+            if self.events[idx]
+                .is_some_and(|event| event.client == client && event.handle == handle)
+            {
+                removed = self.events.clear_slot(idx).or(removed);
             }
         }
+        removed
     }
 }
 

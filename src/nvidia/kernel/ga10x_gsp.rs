@@ -85,6 +85,7 @@ unsafe extern "C" {
         dev: *mut u8,
         func: *mut u8,
     ) -> bool;
+    fn nv_rs_rmapi_engine_events_later();
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -432,12 +433,13 @@ pub(crate) struct PostedEvent {
     pub notify_index: u32,
     pub data: u32,
     pub info16: u16,
+    pub status: u32,
     pub notify_list: bool,
     pub plug_mask: u32,
     pub unplug_mask: u32,
 }
 
-const POSTED_EVENT_RING: usize = 32;
+const POSTED_EVENT_RING: usize = 256;
 
 /// One GA10x GPU's GSP-RM: boot state, system memory, queues.
 pub(crate) struct Ga10xGsp {
@@ -504,8 +506,8 @@ pub(crate) struct Ga10xGsp {
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
     /// Decoded `EVENT_POST_EVENT` (`0x1003`) FIFO drained by `ga10x_events` / `gsp_route`.
     posted_events: [PostedEvent; POSTED_EVENT_RING],
-    posted_head: u8,
-    posted_count: u8,
+    posted_head: u16,
+    posted_count: u16,
 }
 
 impl Ga10xGsp {
@@ -1561,7 +1563,11 @@ impl Ga10xGsp {
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
     #[inline(never)]
     fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
-        if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
+        if timeout_us == 0 {
+            if self.msgq_used() < 1 {
+                return Ok(None);
+            }
+        } else if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
             return Ok(None);
         }
         let abi = RPC_ABI;
@@ -1579,17 +1585,22 @@ impl Ga10xGsp {
             Ok(p) if (p as usize) * GSP_PAGE as usize >= hdr + rpc.length as usize => p,
             _ => (hdr + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32,
         };
-        if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
+        if timeout_us == 0 {
+            let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
+            if self.msgq_used() < pages {
+                if pages == 0 || pages > max_pages || pages >= q.count {
+                    return self.drop_message(rptr, &head);
+                }
+                return Ok(None);
+            }
+        } else if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
             return self.drop_message(rptr, &head);
         }
         let len = rpc.length as usize;
         let total = (q.count - rptr) as usize * GSP_PAGE as usize - hdr;
         let first = len.min(total);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        self.shm_read(
-            q.msgq_entry(rptr) + hdr as u64,
-            &mut elem[..first],
-        )?;
+        self.shm_read(q.msgq_entry(rptr) + hdr as u64, &mut elem[..first])?;
         if first < len {
             self.shm_read(q.msgq_entry(0), &mut elem[first..len])?;
         }
@@ -1803,11 +1814,21 @@ impl Ga10xGsp {
                         notify_index,
                         data: fw::rd32(p, 0x0c).unwrap_or(0),
                         info16: fw::rd16(p, 0x10).unwrap_or(0),
+                        status: fw::rd32(p, 0x14).unwrap_or(0),
                         notify_list: p[0x1c] != 0,
                         plug_mask,
                         unplug_mask,
                     };
-                    self.push_posted_event(ev);
+                    if !self.push_posted_event(ev) {
+                        self.error(
+                            b"msgq: posted_events FIFO full (client, event, notify_index, count)\0",
+                            u64::from(ev.client),
+                            u64::from(ev.event),
+                            u64::from(ev.notify_index),
+                            u64::from(self.posted_count),
+                        );
+                    }
+                    unsafe { nv_rs_rmapi_engine_events_later() };
                 }
             }
             function::EVENT_GSP_LOCKDOWN_NOTICE => {
@@ -1838,16 +1859,43 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    fn push_posted_event(&mut self, ev: PostedEvent) {
-        let cap = POSTED_EVENT_RING as u8;
-        if self.posted_count == cap {
-            // Drop oldest entry when full so latest hotplug/vblank/notifier events survive.
-            self.posted_head = (self.posted_head + 1) % cap;
-            self.posted_count -= 1;
+    fn push_posted_event(&mut self, ev: PostedEvent) -> bool {
+        let cap = POSTED_EVENT_RING;
+        if (self.posted_count as usize) < cap {
+            let tail = (usize::from(self.posted_head) + usize::from(self.posted_count)) % cap;
+            self.posted_events[tail] = ev;
+            self.posted_count += 1;
+            return true;
         }
-        let tail = (self.posted_head + self.posted_count) % cap;
-        self.posted_events[usize::from(tail)] = ev;
-        self.posted_count += 1;
+        // Full (can only happen while an RPC `wait()` must keep reading MSGQ to reach its reply):
+        // never overwrite a distinct completion; coalesce only with an identical pending entry.
+        for off in 0..usize::from(self.posted_count) {
+            let idx = (usize::from(self.posted_head) + off) % cap;
+            let cur = &mut self.posted_events[idx];
+            if cur.client == ev.client
+                && cur.event == ev.event
+                && cur.notify_index == ev.notify_index
+                && cur.data == ev.data
+                && cur.info16 == ev.info16
+                && cur.status == ev.status
+                && cur.notify_list == ev.notify_list
+            {
+                cur.plug_mask |= ev.plug_mask;
+                cur.unplug_mask |= ev.unplug_mask;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if any decoded `EVENT_POST_EVENT` records are queued in `posted_events`.
+    pub(crate) fn has_posted_events(&self) -> bool {
+        self.posted_count > 0
+    }
+
+    /// True if the GSP-RM message queue currently has unread pages.
+    pub(crate) fn has_pending_msgq(&self) -> bool {
+        self.running && self.msgq_used() >= 1
     }
 
     /// Pops the next queued `EVENT_POST_EVENT` (`0x1003`) record, if any.
@@ -1855,15 +1903,19 @@ impl Ga10xGsp {
         if self.posted_count == 0 {
             return None;
         }
-        let cap = POSTED_EVENT_RING as u8;
+        let cap = POSTED_EVENT_RING;
         let ev = self.posted_events[usize::from(self.posted_head)];
-        self.posted_head = (self.posted_head + 1) % cap;
+        self.posted_head = ((usize::from(self.posted_head) + 1) % cap) as u16;
         self.posted_count -= 1;
+        if self.running && self.msgq_used() >= 1 && (self.posted_count as usize) < cap {
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
         Some(ev)
     }
 
     /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
     /// (called under `nv_rs_rmapi_lock` when the GSP stall interrupt fires).
+    /// Stops before `posted_events` fills so distinct completions are never dropped.
     /// Returns the number of events processed.
     #[inline(never)]
     pub(crate) fn drain_events(&mut self) -> usize {
@@ -1871,7 +1923,10 @@ impl Ga10xGsp {
             return 0;
         }
         let mut drained = 0usize;
-        while drained < 64 && self.msgq_used() >= 1 {
+        while drained < 64
+            && (self.posted_count as usize) < POSTED_EVENT_RING
+            && self.msgq_used() >= 1
+        {
             let m = match self.recv(0) {
                 Ok(Some(m)) => m,
                 Ok(None) | Err(_) => break,
@@ -1883,6 +1938,9 @@ impl Ga10xGsp {
                 let _ = self.event(&m);
                 drained += 1;
             }
+        }
+        if self.running && self.msgq_used() >= 1 {
+            unsafe { nv_rs_rmapi_engine_events_later() };
         }
         drained
     }
@@ -2456,8 +2514,8 @@ impl Ga10xGsp {
             return Err(ETIMEDOUT);
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-        let pmu = nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false)
-            .pmu_reserved_size;
+        let pmu =
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
         let path = nv_rs_core::gpu::gsp_ucode::FMC_GB202_FIRMWARE;
         let (data, size, handle) = self.request_fw_path(path)?;
@@ -2551,7 +2609,13 @@ impl Ga10xGsp {
     fn fsp_dump(&self, what: &'static [u8], a: u64, b: u64) {
         let s = |i: u32| u64::from(self.rd(fsp::SCRATCH_GROUP_2 + i * 4));
         self.error(what, a, b, s(0), s(1));
-        self.error(b"  FSP scratch 2, 3; GSP HWCFG2\0", s(2), s(3), u64::from(self.frd(GSP, 0x0f4)), 0);
+        self.error(
+            b"  FSP scratch 2, 3; GSP HWCFG2\0",
+            s(2),
+            s(3),
+            u64::from(self.frd(GSP, 0x0f4)),
+            0,
+        );
     }
 
     #[inline(never)]

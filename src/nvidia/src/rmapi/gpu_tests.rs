@@ -6779,7 +6779,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let freed_sz = node
         .classes
         .memory
-        .take_dma_va(uclient, 0, va_a)
+        .take_dma_va(uclient, 0, 0xbeef_0202, 0x0000_0001, va_a, 0)
+        .expect("unmap dynamic VA status")
         .expect("unmap dynamic VA");
     assert_eq!(freed_sz, 0x0500_0000);
     assert_eq!(node.classes.memory.last_unmap_dma_size, 0x0500_0000);

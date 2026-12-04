@@ -4248,6 +4248,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn remove_semsurf_waiter(
         &mut self,
+        client: u32,
         semsurf_id: u32,
         index: u64,
         wait_val: u64,
@@ -4255,7 +4256,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) -> bool {
         for slot in self.semsurf_waiters.iter_mut() {
             if let Some(w) = slot {
-                if w.semsurf_id == semsurf_id
+                if w.client == client
+                    && w.semsurf_id == semsurf_id
                     && w.index == index
                     && w.wait_val == wait_val
                     && w.notify_handle == notify_handle
@@ -4270,6 +4272,43 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn has_semsurf_waiters(&self) -> bool {
         self.semsurf_waiters.iter().any(Option::is_some)
+    }
+
+    /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
+    /// same `space_id`, matching [`memory::Table::virtual_alloc_with_reserved`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
+    ) -> Option<(u64, usize)> {
+        let target_space_id = if space == 0 {
+            None
+        } else {
+            self.spaces
+                .iter()
+                .flatten()
+                .find(|e| e.client == client && e.handle == space)
+                .map(|e| e.space_id)
+        };
+        let Self {
+            memory: mem_table,
+            spaces,
+            ..
+        } = self;
+        mem_table.alloc_dma_va_in_space(client, space, dma, memory, size, mapped_size, |c, s| {
+            match target_space_id {
+                Some(id) => spaces
+                    .iter()
+                    .flatten()
+                    .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                None => c == client && s == 0,
+            }
+        })
     }
 
     /// Returns the number of `SEMSURF_STRIDE`-byte (32 B) slots in `rec`, matching
@@ -4513,8 +4552,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         out: &mut [FiredSemWaiter],
     ) -> usize {
         let mut emitted = 0usize;
-        for _pass in 0..4 {
+        let mut chain_passes = 0u32;
+        loop {
             let mut wrote_new = false;
+            let mut dirty_overflow = false;
             let mut dirty_slots = [(0u32, 0u64); 16];
             let mut dirty_count = 0usize;
             for slot in self.semsurf_waiters.iter_mut() {
@@ -4543,6 +4584,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if cur < w.wait_val {
                     continue;
                 }
+                let key = (rec.id, w.index);
+                let need_dirty = rec.monitored_fence && !dirty_slots[..dirty_count].contains(&key);
+                if need_dirty && dirty_count == dirty_slots.len() {
+                    dirty_overflow = true;
+                    break;
+                }
                 if w.new_val != 0 && w.new_val > cur {
                     if !Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os) {
                         continue;
@@ -4550,12 +4597,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     wrote_new = true;
                 }
                 *slot = None;
-                if rec.monitored_fence && dirty_count < dirty_slots.len() {
-                    let key = (rec.id, w.index);
-                    if !dirty_slots[..dirty_count].contains(&key) {
-                        dirty_slots[dirty_count] = key;
-                        dirty_count += 1;
-                    }
+                if need_dirty {
+                    dirty_slots[dirty_count] = key;
+                    dirty_count += 1;
                 }
                 let os_file = if w.os_record != 0 {
                     self.events
@@ -4582,7 +4626,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     self.update_semsurf_threshold(&rec, idx, os);
                 }
             }
-            if !wrote_new || emitted >= out.len() {
+            if emitted >= out.len() {
+                break;
+            }
+            if dirty_overflow {
+                continue;
+            }
+            chain_passes += 1;
+            if !wrote_new || chain_passes >= 4 {
                 break;
             }
         }
@@ -5508,7 +5559,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let is_gsp_rm = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| f.is_gsp_rm());
+            .is_some_and(|f| f.uses_gsp_rm());
         let limit = if is_gsp_rm && !space.externally_owned && space.limit >= KERNEL_CTX_VA_START {
             KERNEL_CTX_VA_START - 1
         } else {
@@ -5525,11 +5576,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let gsp_reserved = if self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|f| f.is_gsp_rm())
-        {
+        let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
                 last: 0x1_1fff_ffff,
@@ -6604,7 +6651,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let is_gsp = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-                    .is_some_and(|f| f.is_gsp_rm());
+                    .is_some_and(|f| f.uses_gsp_rm());
                 let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
                 // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
                 let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
@@ -6699,7 +6746,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .find(object.client, object.handle)
             .map(|entry| entry.kind)
         {
-            Some(Kind::Event) => self.classes.events.destruct(object.client, object.handle),
+            Some(Kind::Event) => {
+                if let Some(ev) = self.classes.events.destruct(object.client, object.handle) {
+                    if ev.callback_fn != 0 {
+                        self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
+                    }
+                }
+            }
             Some(Kind::EngineObject) => {
                 let classes = &mut *self.classes;
                 let view = View {
@@ -6809,7 +6862,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .drop_mappings(object.client, object.handle, |mapping| {
                     match memory.backing {
                         Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
-                        Backing::Video { .. } => os.unmap_video(memory.gpu, mapping.address),
+                        Backing::Video { .. } => {
+                            if mapping.phys_only {
+                                // Raw physical address: no CPU virtual mapping to release.
+                            } else if mapping.kernel {
+                                os.kernel_unmap_io(mapping.address);
+                            } else {
+                                os.unmap_video(memory.gpu, mapping.address);
+                            }
+                        }
                         Backing::Register { .. } => {
                             if mapping.kernel {
                                 os.kernel_unmap_io(mapping.address);
