@@ -4922,3 +4922,9 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_copy_custom_comms(
         n
     }
 }
+
+/// Returns the DMA addressable bit width derived from `NV_PMC_BOOT_0` for `rmapi_node.c`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8 {
+    nv_rs_core::uvm::va_space::GpuProperties::dma_bits_for_arch((boot0 >> 20) & 0x1f0)
+}
