@@ -2971,6 +2971,37 @@ unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
 /// is to be copied back), 0 when `*length` bytes at user address `*address` are to be
 /// copied in before `nv_rs_rmapi_execute`, or a negative errno for invalid arguments.
 ///
+/// Stateless `RM_ALLOC` (`0x2b`) parameter-copy planner; safe to call without `nv_rs_rmapi_lock`.
+/// # Safety
+/// `top` points to `top_length` readable bytes; `address` and `length` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_prepare_alloc(
+    control_node: bool,
+    top: *const u8,
+    top_length: usize,
+    address: *mut u64,
+    length: *mut usize,
+) -> i32 {
+    unsafe {
+        if (top.is_null() && top_length != 0)
+            || top_length > TOP_MAX
+            || address.is_null()
+            || length.is_null()
+        {
+            return EINVAL;
+        }
+        let slice = if top_length == 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(top, top_length)
+        };
+        let (user, len) = Node::prepare_alloc_stateless(control_node, slice);
+        ptr::write(address, user);
+        ptr::write(length, len);
+        0
+    }
+}
+
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex; `top` holds `top_length`
 /// copied bytes; the three out pointers are writable.

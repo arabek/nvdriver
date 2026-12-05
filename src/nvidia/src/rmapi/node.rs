@@ -543,6 +543,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// What has to be copied before [`Self::execute`]. Only a control request that ends
     /// before its parameter copy changes `top` (its status field).
+    /// Stateless `prepare()` fast path for `NV_ESC_RM_ALLOC` (`0x2b`): computes the
+    /// user parameter `(address, len)` to copy without needing `nv_rs_rmapi_lock`.
+    pub fn prepare_alloc_stateless(control_node: bool, top: &[u8]) -> (u64, usize) {
+        let class = if top.len() >= 16 { word(top, 12) } else { 0 };
+        let Route::Accept { class, .. } =
+            escape::route(escape::RM_ALLOC, top.len(), control_node, class)
+        else {
+            return (0, 0);
+        };
+        let address = quad(top, 16);
+        match resources::parameter_size(class, address != 0) {
+            Ok(len) => (address, len as usize),
+            Err(_) => (0, 0),
+        }
+    }
+
     pub fn prepare(&self, call: &Call, top: &mut [u8]) -> Step {
         let Call {
             caller,
@@ -4569,5 +4585,42 @@ mod version_negotiation_tests {
 
         assert_eq!(node.close(owner), 1);
         assert!(node.classes.find(client, dev).is_none());
+    }
+
+    #[test]
+    fn prepare_alloc_stateless_matches_node_prepare() {
+        let node = ControlNode::<8, 64>::new();
+        let caller = Caller {
+            owner: 1,
+            pid: 1,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        // Accepted RM_ALLOC (class 0x80 NV01_DEVICE_0, 32-byte params)
+        let mut top = [0u8; 48];
+        set_word(&mut top, 12, 0x80);
+        set_quad(&mut top, 16, 0x7f00_0000_1000);
+        let call = Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let step = node.prepare(&call, &mut top);
+        let (addr, len) = ControlNode::<8, 64>::prepare_alloc_stateless(true, &top);
+        assert_eq!(step, Step::Copy { address: addr, len });
+        assert_eq!(addr, 0x7f00_0000_1000);
+        assert!(len > 0);
+
+        // Short/rejected buffer returns (0, 0)
+        let mut short = [0u8; 8];
+        assert_eq!(
+            node.prepare(&call, &mut short),
+            Step::Copy { address: 0, len: 0 }
+        );
+        assert_eq!(
+            ControlNode::<8, 64>::prepare_alloc_stateless(true, &short),
+            (0, 0)
+        );
     }
 }

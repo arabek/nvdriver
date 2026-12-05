@@ -84,6 +84,8 @@ extern int nv_rs_rmapi_gpu_uuid(void *node, u32 gpu_id, u8 *out_uuid);
 extern int nv_rs_rmapi_prepare(void *node, u64 owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u64 *address, size_t *length, int *result);
+extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t top_length,
+                                     u64 *address, size_t *length);
 extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
 extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
@@ -3802,7 +3804,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_xfer xfer;
     struct nv_rs_rmapi_write writes[3];
     void __user *user;
-    u8 *top, *params = NULL, *nested = NULL;
+    u8 top_buf[96];
+    u8 params_buf[192];
+    u8 *top = NULL, *params = NULL, *nested = NULL;
     u64 address = 0, owner = context->owner, file_owner = context->owner;
     u64 nested_in = 0, nested_out = 0;
     size_t length = 0, nested_len = 0;
@@ -3810,7 +3814,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
     struct nv_rs_rmapi_access access = { 0 };
     u32 gpu_access;
-    int result, step;
+    int result, step = 0;
 
     result = nv_rs_plan(command, argument, NULL, &request);
     if (result == 1) {
@@ -3821,12 +3825,16 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (result)
         return result;
     user = u64_to_user_ptr(request.pointer);
-    top = kmalloc(request.size ? request.size : 1, GFP_KERNEL);
-    if (!top)
-        return -ENOMEM;
+    if (request.size <= sizeof(top_buf)) {
+        top = top_buf;
+    } else {
+        top = kmalloc(request.size, GFP_KERNEL);
+        if (!top)
+            return -ENOMEM;
+    }
     if (copy_from_user(top, user, request.size)) {
-        kfree(top);
-        return -EFAULT;
+        result = -EFAULT;
+        goto out;
     }
     if (request.command == NV_RS_ESC_REGISTER_FD) {
         result = nv_rs_rmapi_register(file, top, request.size);
@@ -3862,34 +3870,45 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
      * on all other RM escapes to avoid taking files->file_lock on every ioctl. */
     if (request.command == 0x2b && request.size >= 16 && *(u32 *)(top + 12) == 0x80u)
         iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
-    if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
-        kfree(top);
-        return -ERESTARTSYS;
-    }
-    /* A file that registered a control file acts for it (RmIoctl: clientOSInfo is
-     * nvfp->ctl_nvfp when set), so that an event object can be made through a device file
-     * under a client of the control file. The association is written once under this lock
-     * and the control file is held until release. The OS event escapes are handled in
-     * front of that (rm_ioctl) and record the calling file itself. */
-    if (context->control && request.command != NV_RS_ESC_ALLOC_OS_EVENT &&
-        request.command != NV_RS_ESC_FREE_OS_EVENT)
-        owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
-    gpu_access = nv_rs_rmapi_gpu_access(&access);
-    step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, admin, control_node,
-                               gpu_access, request.command, top, request.size, &address,
-                               &length, &result);
-    mutex_unlock(&nv_rs_rmapi_lock);
-    if (step < 0) {
-        result = step;
-        goto out;
-    }
-    if (step == 1)
-        goto copy_top;
-    if (length) {
-        params = kvmalloc(length, GFP_KERNEL);
-        if (!params) {
-            result = -ENOMEM;
+    /* Only NV_ESC_RM_CONTROL (0x2a) inspects server/cache state during prepare().
+     * NV_ESC_RM_ALLOC (0x2b) computes parameter size statelessly, and all other
+     * escapes have zero user parameter copy, cutting nv_rs_rmapi_lock acquisitions
+     * in half for hot alloc/free/map/unmap paths. */
+    if (request.command == 0x2a) {
+        if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+            result = -ERESTARTSYS;
             goto out;
+        }
+        if (context->control && request.command != NV_RS_ESC_ALLOC_OS_EVENT &&
+            request.command != NV_RS_ESC_FREE_OS_EVENT)
+            owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+        gpu_access = nv_rs_rmapi_gpu_access(&access);
+        step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, admin, control_node,
+                                   gpu_access, request.command, top, request.size, &address,
+                                   &length, &result);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (step < 0) {
+            result = step;
+            goto out;
+        }
+        if (step == 1)
+            goto copy_top;
+    } else if (request.command == 0x2b) {
+        step = nv_rs_rmapi_prepare_alloc(control_node, top, request.size, &address, &length);
+        if (step < 0) {
+            result = step;
+            goto out;
+        }
+    }
+    if (length) {
+        if (length <= sizeof(params_buf)) {
+            params = params_buf;
+        } else {
+            params = kvmalloc(length, GFP_KERNEL);
+            if (!params) {
+                result = -ENOMEM;
+                goto out;
+            }
         }
         if (copy_from_user(params, u64_to_user_ptr(address), length)) {
             result = nv_rs_rmapi_copy_fault(request.command, top, request.size, false);
@@ -3915,6 +3934,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = -ERESTARTSYS;
         goto out;
     }
+    /* Keep the owner selected during prepare() for RM_CONTROL (0x2a) so a
+     * concurrent REGISTER_FD between prepare and execute cannot split
+     * preflight and execution across two owners. Single-lock escapes resolve
+     * context->control once here under nv_rs_rmapi_lock. */
+    if (request.command != 0x2a && context->control &&
+        request.command != NV_RS_ESC_ALLOC_OS_EVENT &&
+        request.command != NV_RS_ESC_FREE_OS_EVENT)
+        owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
     /* The lock was dropped for the user copy: a GPU may have left meanwhile. */
     if (!admin && nv_rs_unpriv_profiling()) {
         if (request.command == 0x2a && request.size >= 12) {
@@ -3998,8 +4025,10 @@ copy_top:
         result = -EFAULT;
 out:
     kvfree(nested);
-    kvfree(params);
-    kfree(top);
+    if (params && params != params_buf)
+        kvfree(params);
+    if (top && top != top_buf)
+        kfree(top);
     return result;
 }
 
