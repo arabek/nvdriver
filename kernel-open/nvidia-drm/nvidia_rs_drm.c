@@ -1453,6 +1453,8 @@ static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *dat
 		if (nv_kms.export_memory_fd)
 			ret = nv_kms.export_memory_fd(nv_dev->kms_dev,
 						      nv_gem->kms_mem, export_fd);
+		else
+			ret = -EOPNOTSUPP;
 		goto out;
 	}
 	ret = nv_kms.export_memory(nv_dev->kms_dev, nv_gem->kms_mem, &export_id);
@@ -1490,7 +1492,7 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		goto out;
 	}
 	if (!p->nvkms_params_ptr || p->nvkms_params_size != sizeof(u32) ||
-	    !nv_gem->kms_mem || !nv_kms.export_memory_fd) {
+	    !nv_dev->kms_dev || !nv_gem->import_sgt || !nv_gem->import_sgt->sgl) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1503,8 +1505,14 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 			ret = -EFAULT;
 			goto out;
 		}
-		ret = nv_kms.export_memory_fd(nv_dev->kms_dev,
-					      nv_gem->kms_mem, export_fd);
+		/*
+		 * Exporting an imported PRIME DMA-BUF to an RM export FD requires
+		 * wrapping the imported pages/scatterlist in an RM external-memory
+		 * object and retaining the DMA-BUF attachment independently of this
+		 * GEM handle's lifetime; return -EOPNOTSUPP until that bridge exists.
+		 */
+		(void)export_fd;
+		ret = -EOPNOTSUPP;
 	}
 out:
 	drm_gem_object_put(obj);
@@ -2273,7 +2281,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			 * undersized scatterlists so scanout cannot read unrelated
 			 * host memory past the first segment.
 			 */
-			if (plane_gem->kind == NV_RS_GEM_DMABUF && !plane_gem->kms_mem) {
+			if (plane_gem->kind == NV_RS_GEM_DMABUF) {
 				if (!plane_gem->import_sgt ||
 				    plane_gem->import_sgt->nents != 1 ||
 				    !plane_gem->import_sgt->sgl ||
@@ -2522,14 +2530,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_modifier = ps->fb->modifier;
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->nv_gem) {
-				if (nv_fb->nv_gem->kms_mem)
-					commit.primary_mem = nv_fb->nv_gem->kms_mem;
-				else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-					 nv_fb->nv_gem->import_sgt &&
-					 nv_fb->nv_gem->import_sgt->nents == 1 &&
-					 nv_fb->nv_gem->import_sgt->sgl)
+				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+				    nv_fb->nv_gem->import_sgt &&
+				    nv_fb->nv_gem->import_sgt->nents == 1 &&
+				    nv_fb->nv_gem->import_sgt->sgl)
 					commit.primary_dma_addr =
 						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+				else if (nv_fb->nv_gem->kms_mem)
+					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 			}
 		}
 		if (cs && cs->fb && cs->visible) {
