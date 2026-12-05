@@ -15,6 +15,8 @@
 #include "../../kernel-open/nvidia/hwmon_adapter.c"
 
 static struct hwmon_device_mock mock_hwmon;
+static struct device mock_dev;
+#if IS_ENABLED(CONFIG_HWMON)
 static struct nv_rs_hwmon_sample mock_sample;
 static int mock_poll_rc;
 static int mock_poll_calls;
@@ -22,6 +24,8 @@ static int mock_poll_publishes;        /* fresh mirror temperature inside the po
 static int mock_poll_publishes_limits; /* limits-only mirror inside the poll */
 static int mock_poll_publishes_power;  /* power-only mirror inside the poll */
 static int mock_fail_with_data;        /* failed poll still fills the sample */
+static void (*mock_on_unregister)(void);
+static void (*mock_on_poll)(void);
 
 void nv_rs_rmapi_node_lock(void) {}
 void nv_rs_rmapi_node_unlock(void) {}
@@ -29,6 +33,8 @@ void nv_rs_rmapi_node_unlock(void) {}
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 {
     mock_poll_calls++;
+    if (mock_on_poll)
+        mock_on_poll();
     /* No artificial clock advance: publications made from inside the
      * poll happen in the same jiffy as the poll start, exercising the
      * per-channel publication-sequence ordering. */
@@ -73,10 +79,10 @@ struct device *hwmon_device_register_with_info(struct device *dev, const char *n
 void hwmon_device_unregister(struct device *hwmon)
 {
     (void)hwmon;
+    if (mock_on_unregister)
+        mock_on_unregister();
     mock_hwmon.registered = 0;
 }
-
-static struct device mock_dev;
 
 static long read_temp(void)
 {
@@ -137,6 +143,8 @@ static void reset_slot(void)
     mock_poll_publishes_limits = 0;
     mock_poll_publishes_power = 0;
     mock_fail_with_data = 0;
+    mock_on_unregister = NULL;
+    mock_on_poll = NULL;
     mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
@@ -530,9 +538,108 @@ static void test_stale_and_dormant_channels_never_serve_beyond_the_bound(void)
     mock_set_hwmon_poll_ms(500);
 }
 
+static long drain_read_rc;
+static u32 drain_seen_gpu_id;
+
+static void drain_probe_callback(void)
+{
+    const struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+    struct nv_rs_hwmon_sample m;
+
+    drain_seen_gpu_id = slot ? READ_ONCE(slot->gpu_id) : 0;
+    /* Concurrent sysfs read during hwmon_device_unregister() must skip polling. */
+    drain_read_rc = read_temp();
+    /* Concurrent mirror publication must also ignore removing slots. */
+    memset(&m, 0, sizeof(m));
+    m.temp_mc = 45000;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    nv_rs_hwmon_update_sample(21, &m);
+}
+
+static void test_unregister_drain_skips_poll_and_keeps_gpu_id(void)
+{
+    const struct nv_rs_hwmon_slot *slot;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 21) == 0, "register drain slot");
+    slot = dev_get_drvdata(&mock_dev);
+    drain_read_rc = 0;
+    drain_seen_gpu_id = 0;
+    mock_on_unregister = drain_probe_callback;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_on_unregister = NULL;
+
+    CHECK(drain_seen_gpu_id == 21, "gpu_id stays non-zero until hwmon_device_unregister finishes");
+    CHECK(mock_poll_calls == 0, "in-flight read during unregister does not poll");
+    CHECK(drain_read_rc == -ENODATA, "removing slot read returns -ENODATA without stale data");
+    CHECK(slot->gpu_id == 0 && !slot->in_use, "slot released cleanly after unregister drain");
+}
+
+static void mark_removing_during_poll(void)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+
+    if (slot)
+        WRITE_ONCE(slot->removing, true);
+}
+
+static void test_removal_during_failing_poll_returns_enodata(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 22) == 0, "register mid-poll slot");
+    slot = dev_get_drvdata(&mock_dev);
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 40000, "initial cached reading valid");
+
+    mock_jiffies += 600;
+    mock_poll_rc = -5;
+    mock_on_poll = mark_removing_during_poll;
+    CHECK(read_temp() == -ENODATA, "failing poll during removal returns -ENODATA");
+    mock_on_poll = NULL;
+    CHECK((atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_TEMP) == 0,
+          "failing poll during removal invalidates valid_mask");
+    WRITE_ONCE(slot->removing, false);
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+#else /* !IS_ENABLED(CONFIG_HWMON) */
+
+static int failures;
+
+#define CHECK(cond, what)                                                     \
+    do {                                                                      \
+        if (cond) {                                                           \
+            printf("PASS %s\n", what);                                        \
+        } else {                                                              \
+            printf("FAIL %s\n", what);                                        \
+            failures++;                                                       \
+        }                                                                     \
+    } while (0)
+
+static void test_disabled_hwmon_stubs(void)
+{
+    struct nv_rs_hwmon_sample m;
+
+    memset(&m, 0, sizeof(m));
+    memset(&mock_hwmon, 0, sizeof(mock_hwmon));
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 77) == 0, "disabled register_dev succeeds as no-op");
+    nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
+    nv_rs_hwmon_update_sample(77, &m);
+    nv_rs_hwmon_mark_polled(77);
+    nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
+    nv_rs_hwmon_unregister(NULL);
+}
+
+#endif /* IS_ENABLED(CONFIG_HWMON) */
+
 int main(void)
 {
     failures = 0;
+#if IS_ENABLED(CONFIG_HWMON)
     test_successful_equal_temperatures();
     test_first_read_error_and_recovery();
     test_repeated_read_errors();
@@ -555,6 +662,11 @@ int main(void)
     test_default_interval_never_starves_a_healthy_provider();
     test_cold_start_acquires_immediately();
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
+    test_unregister_drain_skips_poll_and_keeps_gpu_id();
+    test_removal_during_failing_poll_returns_enodata();
+#else
+    test_disabled_hwmon_stubs();
+#endif
     printf("%s\n", failures ? "FAILED" : "ALL PASSED");
     return failures ? 1 : 0;
 }

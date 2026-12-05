@@ -87,6 +87,7 @@ extern int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
 
 struct nv_rs_hwmon_slot {
     bool in_use;
+    bool removing;
     u32 gpu_id;
     struct device *dev;
     struct device *hwmon_dev;
@@ -192,7 +193,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     int rc;
     int i;
 
-    if (!slot || poll_ms == 0)
+    if (!slot || poll_ms == 0 || READ_ONCE(slot->removing))
         return;
     if (poll_ms > NV_RS_HWMON_POLL_MAX_MS)
         poll_ms = NV_RS_HWMON_POLL_MAX_MS;
@@ -208,8 +209,9 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         return;
 
     mutex_lock(&slot->poll_lock);
-    if (READ_ONCE(slot->attempted) &&
-        time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl)) {
+    if (READ_ONCE(slot->removing) ||
+        (READ_ONCE(slot->attempted) &&
+         time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl))) {
         mutex_unlock(&slot->poll_lock);
         return;
     }
@@ -218,11 +220,27 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     memset(&sample, 0, sizeof(sample));
     /* Lock order: poll_lock -> rmapi_node_lock -> sample_lock. */
     nv_rs_rmapi_node_lock();
+    if (READ_ONCE(slot->removing)) {
+        nv_rs_rmapi_node_unlock();
+        mutex_unlock(&slot->poll_lock);
+        return;
+    }
     spin_lock_irqsave(&slot->sample_lock, flags);
     for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++)
         seq_before[i] = slot->pub_seq[i];
     spin_unlock_irqrestore(&slot->sample_lock, flags);
     rc = nv_rs_ga10x_hwmon_poll(gpu_id, &sample);
+    if (READ_ONCE(slot->removing)) {
+        if (rc != 0 && rc != -ENODEV) {
+            spin_lock_irqsave(&slot->sample_lock, flags);
+            for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++)
+                atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
+            spin_unlock_irqrestore(&slot->sample_lock, flags);
+        }
+        nv_rs_rmapi_node_unlock();
+        mutex_unlock(&slot->poll_lock);
+        return;
+    }
     if (rc == -ENODEV) {
         /* No active acquisition attempt was possible: no GA10x/GSP
          * owner exists, either because this GPU is mirror-only (e.g.
@@ -328,7 +346,13 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     long value = 0;
 
     nv_rs_hwmon_maybe_refresh(slot);
+    if (READ_ONCE(slot->removing))
+        return -ENODATA;
     spin_lock_irqsave(&slot->sample_lock, flags);
+    if (READ_ONCE(slot->removing)) {
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return -ENODATA;
+    }
     mask = (u32)atomic_read(&slot->valid_mask);
     stamp = slot->live_stamps[idx];
     switch (idx) {
@@ -575,6 +599,7 @@ int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
 
     mutex_init(&slot->poll_lock);
     spin_lock_init(&slot->sample_lock);
+    slot->removing = false;
     slot->mirror_seq = 0;
     slot->gpu_id = gpu_id;
     slot->dev = dev;
@@ -627,15 +652,20 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
     mutex_lock(&nv_rs_hwmon_lock);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].dev == dev) {
-            struct device *hwmon = nv_rs_hwmon_slots[i].hwmon_dev;
-            nv_rs_hwmon_slots[i].hwmon_dev = NULL;
-            nv_rs_hwmon_slots[i].dev = NULL;
-            WRITE_ONCE(nv_rs_hwmon_slots[i].gpu_id, 0);
+            struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+            struct device *hwmon = slot->hwmon_dev;
+            /* Keep gpu_id and in_use intact while hwmon_device_unregister()
+             * drains sysfs readers; in-flight polls see removing (never
+             * gpu_id == 0) and register() cannot reuse this slot prematurely. */
+            WRITE_ONCE(slot->removing, true);
+            slot->hwmon_dev = NULL;
+            slot->dev = NULL;
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
             mutex_lock(&nv_rs_hwmon_lock);
-            WRITE_ONCE(nv_rs_hwmon_slots[i].in_use, false);
+            WRITE_ONCE(slot->gpu_id, 0);
+            WRITE_ONCE(slot->in_use, false);
             mutex_unlock(&nv_rs_hwmon_lock);
             return;
         }
@@ -705,7 +735,7 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use)) {
             smp_rmb();
-            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
                 unsigned long flags;
                 spin_lock_irqsave(&slot->sample_lock, flags);
                 /* Mirror snapshots are incremental: they set the
@@ -735,7 +765,7 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use)) {
             smp_rmb();
-            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
                 /* Rate-limit only: a poll completion does not claim a
                  * fresh temperature. Temperature validity and age come
                  * exclusively from a publication that carries
@@ -777,6 +807,18 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
  * No in-kernel hwmon class. Registration is a no-op success so probe continues;
  * all telemetry sinks discard their input. NVML/nvidia-smi paths are unaffected.
  */
+int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
+{
+    (void)dev;
+    (void)gpu_id;
+    return 0;
+}
+
+void nv_rs_hwmon_unregister_dev(struct device *dev)
+{
+    (void)dev;
+}
+
 int nv_rs_hwmon_register(struct pci_dev *pdev)
 {
     (void)pdev;
