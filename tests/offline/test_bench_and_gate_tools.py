@@ -65,6 +65,24 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                 out = mod.bench_llama_cpp()
                 self.assertIn("llama_skipped", out)
 
+    def test_perf_bench_requires_both_requested_llama_workloads(self):
+        mod = _load_tool("perf_bench")
+        prompt = {"n_prompt": 512, "n_gen": 0, "avg_ts": 123.456}
+        generation = {"n_prompt": 0, "n_gen": 128, "avg_ts": 45.678}
+        short_prompt = dict(prompt, n_prompt=64, avg_ts=99)
+        short_generation = dict(generation, n_gen=16, avg_ts=88)
+        asset = Path(__file__)
+        with mock.patch.object(mod, "resolve_llama_paths", return_value=(asset, asset, "")), \
+             mock.patch.object(mod.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps([generation, prompt, short_prompt, short_generation])
+            self.assertEqual(mod.bench_llama_cpp(), {"llama_pp512_tps": 123.46, "llama_tg128_tps": 45.68})
+            for rows in ([], [prompt], [generation], [short_prompt, short_generation]):
+                with self.subTest(rows=rows):
+                    run.return_value.stdout = json.dumps(rows)
+                    with self.assertRaisesRegex(RuntimeError, "missing"):
+                        mod.bench_llama_cpp()
+
     def test_perf_bench_resolves_relative_override_paths(self):
         mod = _load_tool("perf_bench")
         with mock.patch.dict(
