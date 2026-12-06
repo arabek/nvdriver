@@ -627,6 +627,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// before its parameter copy changes `top` (its status field).
     /// Stateless `prepare()` fast path for `NV_ESC_RM_ALLOC` (`0x2b`): computes the
     /// user parameter `(address, len)` to copy without needing `nv_rs_rmapi_lock`.
+    /// The size is the active interface's (`abi::parameter_size`, as in [`Self::prepare`] and
+    /// the server's own check): under a driver profile a class can be larger than in the 580
+    /// table (615.71.09: `0xa06c` 28 vs 20 bytes, `0x503b` 88 vs 72).
     pub fn prepare_alloc_stateless(control_node: bool, top: &[u8]) -> (u64, usize) {
         let class = if top.len() >= 16 { word(top, 12) } else { 0 };
         let Route::Accept { class, .. } =
@@ -635,7 +638,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return (0, 0);
         };
         let address = quad(top, 16);
-        match resources::parameter_size(class, address != 0) {
+        match crate::rmapi::abi::parameter_size(class, address != 0) {
             Ok(len) => (address, len as usize),
             Err(_) => (0, 0),
         }
@@ -678,7 +681,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match escape {
             escape::RM_ALLOC => {
                 let address = quad(top, 16);
-                match resources::parameter_size(class, address != 0) {
+                match crate::rmapi::abi::parameter_size(class, address != 0) {
                     Ok(len) => {
                         // R620 userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it inserted
                         // `hHandleVASpace` at +0x20); on a GSP-RM GPU ask for the whole struct so

@@ -76,7 +76,7 @@ ENGINE_CAPS_WORDS = 3  # [u32; 3] of StaticInfo::engine_caps (src/nvidia/src/gpu
 
 
 def engine_map(root: Path):
-    rm = root / "src/nvidia"
+    rm = root.resolve() / "src/nvidia"  # gcc runs in rm: every path handed to it is absolute
     text = (rm / "src/kernel/gpu/gpu_engine_type.c").read_text()
     m = re.search(r"^#define _NV_ENGINE_MAPPINGS[\s\S]*?(?=^/\*!)", text, re.MULTILINE)
     probe = "\n".join([
@@ -113,7 +113,7 @@ def engine_map(root: Path):
 
 
 def gmcapi_table(root: Path):
-    rm = root / "src/nvidia"
+    rm = root.resolve() / "src/nvidia"  # gcc runs in rm: every path handed to it is absolute
     # every GMCAPI interface header of the release (each declares the parameter types of its commands; a release adds
     # headers with its commands, e.g. gmcapi_gr.h in 620), not a fixed list
     headers = sorted(h.name for h in (rm / "interface/gmcapi").glob("gmcapi_*.h") if h.name != "gmcapi_table.h")

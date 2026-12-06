@@ -1,6 +1,6 @@
 # Driver profiles (GMCAPI-generation GSP-RM: 615.71.09 and later)
 
-nvdriver boots two generations of GSP-RM on the GA10x path:
+nvdriver is written for two generations of GSP-RM on the GA10x path:
 
 - **580.178.04** (default): the classic queue framing with checksums, `GET_GSP_STATIC_INFO`, the 580 RM API.
 - **The GMCAPI generation** (615.71.09 and later): MCTP/NVDM queue elements with register-held counters, GMCAPI
@@ -9,7 +9,12 @@ nvdriver boots two generations of GSP-RM on the GA10x path:
 
 The GMCAPI procedure is written once (`gpu/gsp_gmc.rs`, `gpu/msgq_gmc.rs`, `gpu/nvkv.rs`, `gpu/class_list_gmc.rs`,
 `gpu/fb_heap_gmc.rs`, `rmapi/abi.rs` with `Abi::Gmc`, the kernel's GA10x path). What one release differs in while
-that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`):
+that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`).
+
+**In this revision only 580.178.04 boots.** The GMCAPI code and the profile framework are compiled in and checked
+offline only (unit and oracle tests against NVIDIA's reference code): nothing calls `profile::select`, so
+`rmapi::abi::current()` stays `R580`, and the kernel's GA10x path does not boot the GMCAPI generation yet.
+
 
 | Part | Source in the release |
 |---|---|
@@ -32,9 +37,9 @@ Rust step out (it says so); `generate` refuses to run there.
 
 ## Selecting a profile (planned)
 
-Not available yet: the runtime selection below comes with the profile framework in the driver, which is
-not part of this pipeline. Until then the module runs the 580.178.04 path only. Planned module parameter
-`ga10x_gsp_rm` (string):
+Not available yet: the profile framework is in the driver (`profile::select`, the `PROFILES` registry), but
+nothing selects a profile and the kernel's GA10x path does not boot the GMCAPI generation in this revision. Until
+then the module runs the 580.178.04 path only. Planned module parameter `ga10x_gsp_rm` (string):
 
 - `580` (default): the 580.178.04 path, no profile.
 - `<release>`, e.g. `615.71.09`: that profile.
@@ -99,8 +104,11 @@ The report lists, per section, what changed:
 4. **GMCAPI keys and commands**: keys nvdriver uses that were dropped or changed, new system-info keys (does stock
    send them?), changed GMCAPI commands.
 5. **RM controls nvdriver answers itself** whose table entry changed.
-6. **UVM ioctls** added, removed or changed (the routes are in the profile; the handlers are not).
-7. **Reference functions** nvdriver cites (`kgsp*_IMPL`, `_kgsp*`, ...) whose body changed.
+6. **UVM ioctls** added or removed, or whose number, parameter layout or dispatch (needs a VA space, heap
+   parameters) changed (the routes are in the profile; the handlers are not).
+7. **Reference functions** nvdriver cites (`kgsp*_IMPL`, `_kgsp*`, ...) whose body changed (`body_sha256` in
+   `references.json`: comments removed and whitespace collapsed outside string and character literals, which stay
+   as written; a release extracted before that field compares its older digest).
 
 Every item of sections 2 to 7 is ported REA-first (AGENTS.md section 1) or found not to matter, then closed by
 adding its id to `analysis/driver-profiles/<release>/reviewed.json`
@@ -109,7 +117,8 @@ adding its id to `analysis/driver-profiles/<release>/reviewed.json`
 or another base changes that data, the decision no longer closes the item and it is open again. Until then the profile's `open_items` is non-zero and the
 driver warns when it is selected.
 
-Then: `python3 tools/driver_profile.py generate --check` (a separate step: `make check` does not run it),
+Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
+Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
 `cargo test --workspace`, `make modules`. A trial on the card with the release's stock driver as the baseline is
 planned; its harness is not in the tree yet.
 
@@ -117,6 +126,6 @@ planned; its harness is not in the tree yet.
 
 ```sh
 python3 tools/driver_profile.py generate            # re-render every profile from analysis/driver-profiles/*
-python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (not part of make check)
+python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (also run by make check)
 python3 tools/driver_profile.py report <release> [--base <release>]
 ```
