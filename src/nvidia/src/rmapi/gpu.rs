@@ -5698,6 +5698,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         bytes: u64,
         write_only: bool,
         bar1: bool,
+        compat_window: bool,
     ) -> NvStatus {
         let Some(device) = self
             .device_above(object)
@@ -5728,6 +5729,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     bytes,
                     write_only,
                     bar1,
+                    compat_window,
                 },
                 p2p: 0,
                 duped: false,
@@ -7005,17 +7007,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`, `regmemConstruct_IMPL`): BAR0 register space.
-            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            // NOT admin-gated: the stock userspace GL driver issues exactly this
+            // allocation (RM_ALLOC_MEMORY class 0x3f, 0x10000 bytes) inside
+            // eglCreateContext for every unprivileged client, and stock RM allows it
+            // ([O] ioctl trace, round 38: root status 0x0, uid-1000 status 0x1b here
+            // caused EGL_BAD_ALLOC). Denying it breaks all non-root GL.
             0x3f => {
-                if !scope.caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
-                }
                 let bar0_size = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .and_then(|f| f.bars)
                     .map_or(0x100_0000, |b| b.bar0_size.max(0x100_0000));
-                self.register_window(object, 0, bar0_size, false, false)
+                self.register_window(object, 0, bar0_size, false, false, true)
             }
             // `NV01_MEMORY_LOCAL_USER` (`0xc2`, `_rmAllocMemoryLocalUser`): full-FB alias handle
             // returning FB byte length in `params[0..8]` without reserving VRAM heap.
@@ -7054,15 +7057,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
                 // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
                 let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
-                self.register_window(object, base, 0x1_0000, true, bar1)
+                self.register_window(object, base, 0x1_0000, true, bar1, false)
             }
             // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
             // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
             0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
-                self.register_window(object, 0x6f_0000, 0x1000, false, false)
+                self.register_window(object, 0x6f_0000, 0x1000, false, false, false)
             }
             0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
-                self.register_window(object, 0x64_0000, 0x1000, false, false)
+                self.register_window(object, 0x64_0000, 0x1000, false, false, false)
             }
             // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
             // window (`_nv040100rm`) so kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
@@ -7087,6 +7090,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         u64::from(a.size),
                         false,
                         false,
+                        false,
                     ),
                     _ => self.child(object, Kind::BinaryApi),
                 };
@@ -7108,7 +7112,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(&mut synth, 64, 0x4000);
                 self.system_memory(object, &mut synth)
             }
-            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false, false),
+            memory::CLASS_SUBDEVICE_MASTER => {
+                self.register_window(object, 0, 0x1000, false, false, false)
+            }
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
