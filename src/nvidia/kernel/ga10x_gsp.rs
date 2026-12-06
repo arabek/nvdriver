@@ -66,8 +66,6 @@ unsafe extern "C" {
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
-    fn nv_rs_force_pcie_gen() -> u32;
-    fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_ga100_hbm_ndiv() -> u32;
     fn nv_rs_ga100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_arch_log(
@@ -122,7 +120,6 @@ const GSP: u32 = 0x11_0000;
 const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
-const GSP_RM_VERSION: &str = "580.178.04";
 /// Element framing of this path's RPC transport. `gsprm_load` boots GSP-RM 580.178.04 and checks it, so the
 /// transport speaks the 580 legacy element header whatever `gsp_abi` says: that parameter selects the firmware
 /// and framing of `gsp_bringup`'s path, not this one.

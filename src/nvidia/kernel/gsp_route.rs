@@ -4261,13 +4261,6 @@ fn channel(
     )
 }
 
-fn device_of(client: u32, gpu: u32) -> Option<u32> {
-    table()
-        .iter()
-        .find(|m| m.used && m.client == client && m.class == 0x80 && m.gpu == gpu)
-        .map(|m| m.object)
-}
-
 /// Display DMA/PIO channel classes requiring `0x2080_0a58` (`INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER`)
 /// before `GSP_RM_ALLOC` (`kdispSetPushBufferParamsToPhysical_IMPL`, `0x1a5d10`).
 #[inline]

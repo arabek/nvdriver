@@ -6,21 +6,23 @@ use crate::{
     gpu_registry, gr_bringup,
     hypervisor::BuildProduct,
     irq::ColdRegistration,
-    nvdec_bringup,
-    pci::{PmuStartup, PmuStartupOwner},
-    pmu_bringup, runtime_threads,
+    nvdec_bringup, pmu_bringup, runtime_threads,
     scheduling::{Diagnostics, ThreadServices},
     thread_state, timeout_runtime,
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     bringup::ExecutedStatus,
-    bus_stage, mc_load, mc_reset, pmu_sequence, pmu_wait,
+    bus_stage, mc_load, mc_reset,
     stage::{self, Nv033863Record, Sanity},
     thread_timeout::Node,
-    timeout,
     timer::init as timer_init,
 };
+// used only by the codegen audit's PMU wrappers (see `PmuWaitError`)
+#[cfg(feature = "codegen_audit")]
+use crate::pci::{PmuStartup, PmuStartupOwner};
+#[cfg(feature = "codegen_audit")]
+use nv_rs_core::gpu::{pmu_sequence, pmu_wait, timeout};
 use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
 unsafe extern "C" {
@@ -1726,7 +1728,6 @@ fn run_legacy_acr_hs_falcon(
 
     unsafe extern "C" {
         fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
-        fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
     }
 
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
@@ -2968,7 +2969,14 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
     }
 }
 
+/// The PMU readiness wrappers below are the native-codegen audit's targets (`codegen_audit.rs`,
+/// `tools/check_native_codegen.py`): the module itself does not call them.
+#[cfg(feature = "codegen_audit")]
 #[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "the payloads are the cause, kept for `Debug`; the audit only compiles the wrappers"
+)]
 pub(crate) enum PmuWaitError {
     Device(device_software::Error),
     TimeoutAssociation(timeout_runtime::Error),
@@ -2979,6 +2987,7 @@ pub(crate) enum PmuWaitError {
 /// # Safety
 /// The caller owns the startup phase, same-GPU PMU lifecycle, IRQ dispatcher
 /// and any firmware storage. Providers must not reacquire the operation lock.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn wait_pmu_ready(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -2992,6 +3001,7 @@ pub(crate) unsafe fn wait_pmu_ready(
     }
 }
 
+#[cfg(feature = "codegen_audit")]
 unsafe fn pmu_timeout_data(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -3012,6 +3022,7 @@ unsafe fn pmu_timeout_data(
 /// # Safety
 /// The supplied startup owns the serialized services for this GPU for the
 /// duration of the wait. Its callbacks must not reacquire the GPU operation lock.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn wait_pmu_startup<O: PmuStartupOwner + ?Sized>(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -3030,6 +3041,7 @@ pub(crate) unsafe fn wait_pmu_startup<O: PmuStartupOwner + ?Sized>(
 /// # Safety
 /// Same GPU and serialization contract as the startup wait. The completion
 /// receiver must remain valid if the command remains in flight after an error.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn submit_pmu_sync<O: PmuStartupOwner + ?Sized>(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
