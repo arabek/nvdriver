@@ -4179,8 +4179,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 set_gpu_power_limit_mw(gid, f.power_limit_mw);
                                 unsafe extern "C" {
                                     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+                                    fn nv_rs_hwmon_set_limits(
+                                        gpu_id: u32,
+                                        power_cap_mw: u32,
+                                        temp_max_c: u32,
+                                        temp_crit_c: u32,
+                                    );
                                 }
                                 nv_rs_rmapi_set_power_cap_mw(gid, f.power_limit_mw);
+                                // GPUs without a live telemetry poll never refresh `power1_cap`, so
+                                // publish the accepted (or reset-to-default) limit here as well.
+                                nv_rs_hwmon_set_limits(gid, f.power_limit_mw, 0, 0);
                             }
                         } else if (cmd & 0xffff_0000) == 0xa06f_0000
                             || (cmd & 0xffff_0000) == 0xc36f_0000
