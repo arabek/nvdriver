@@ -1175,6 +1175,15 @@ def audit_uvm_620() -> list[dict]:
         ("r620_uvm:RegisterUvmEvents", "nvUvmInterfaceRegisterUvmEvents", "register_uvm_events"),
         ("r620_uvm:DeRegisterUvmEvents", "nvUvmInterfaceDeRegisterUvmEvents", "deregister_uvm_events"),
     ]
+    # Explicit hardware-scope exclusion decisions for R620 UVM interface extensions.
+    excluded_uvm_620: dict[str, str] = {
+        "r620_uvm:AccessBitsBufDump": (
+            "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863, nv_gpu_ops.c:8280-8313,8926-8930) "
+            "hardware is Ampere+/Hopper+-only (absent on GV100) and requires live GSP-RM 0xc763 object allocation; "
+            "uvm_bridge.c + interface_dispatch.rs validate handles/modes and fail closed with NV_ERR_NOT_SUPPORTED "
+            "on unobserved slots (NVC763 AGGREGATE/DIFF/CURRENT engine unit-tested in interface_dispatch.rs)"
+        ),
+    }
     entries = []
     for op_id, sym, fn_name in ops:
         m = re.search(rf"\bfn\s+{fn_name}\b[^{{]*\{{", disp)
@@ -1182,7 +1191,10 @@ def audit_uvm_620() -> list[dict]:
         mc = re.search(rf"\b(?:NV_STATUS|void)\s+{sym}\s*\([^)]*\)\s*\{{", bridge_c)
         c_body = _extract_balanced_brace_body(bridge_c, mc.end() - 1) if mc else None
         c_stub = c_body is None or "return NV_ERR_NOT_SUPPORTED;" in c_body
-        if body is None:
+        if op_id in excluded_uvm_620:
+            status = "INTENTIONALLY_EXCLUDED"
+            note = excluded_uvm_620[op_id]
+        elif body is None:
             status = "MISSING"
             note = f"R620 UVM interface op {sym} missing"
         elif "NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body or c_stub:
