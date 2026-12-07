@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The CPU-RM class database of a GMCAPI-generation release on AD10x, for NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2.
+"""The CPU-RM class database of a GMCAPI-generation release, for NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2.
 
     python3 tools/gmc_class_db.py --root OPEN_GPU_ROOT     # JSON; tools/driver_profile.py renders it into the profile
 
@@ -23,7 +23,10 @@ from gmc_facts import checkout  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 # chip name -> PMC_BOOT_42 architecture | implementation
-CHIPS = {"AD102": 0x192, "AD103": 0x193, "AD104": 0x194, "AD106": 0x196, "AD107": 0x197}
+CHIPS = {"AD102": 0x192, "AD103": 0x193, "AD104": 0x194, "AD106": 0x196, "AD107": 0x197,
+         # Ampere: the ids the driver's own decode gives (PMC_BOOT_42 arch 0x17), verified against
+         # `chip_arch` vectors (`0x1720_00a1` is GA102).
+         "GA102": 0x172}
 # engine descriptor kinds -> Rust `Eng` variants (an unknown kind fails the extraction)
 KINDS = {
     "ENG_GPU": "Gpu", "ENG_KERNEL_FIFO": "KernelFifo", "ENG_DMA": "Dma", "ENG_BUS": "Bus", "ENG_SW": "Sw",

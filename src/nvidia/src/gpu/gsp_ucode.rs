@@ -97,6 +97,13 @@ const BOOTERS_580_196: [(&[u8], &[u8]); 3] = [
     ),
 ];
 
+/// GA102 Booter Load and Unload of 620.85.02, same `nvfw_bin_hdr` + `nvfw_hs_header_v2` +
+/// `nvfw_hs_load_header_v2` layout as 580 with a larger HS header (904 against 888 bytes) and image
+/// (60928 against 60416): `tools/extract_gsp_bindata.py --ogkm <tree> --release 620.85.02 --chip GA102`.
+/// Its RISC-V boot image is byte-identical to 580.178.04's, so `bootloader_for` needs no new entry.
+const BOOTER_LOAD_GA102_620_85_02: &[u8] = include_bytes!("ucode/620.85.02/booter_load_ga102.bin");
+const BOOTER_UNLOAD_GA102_620_85_02: &[u8] = include_bytes!("ucode/620.85.02/booter_unload_ga102.bin");
+
 /// Booter Load and Unload for a firmware family and GSP-RM release, or `None` when none is bundled.
 pub const fn booters_for(
     family: GspFirmwareChipFamily,
@@ -117,6 +124,10 @@ pub const fn booters_for(
             ][i],
         ),
         GspFwRelease::V580_196_07 => Some(BOOTERS_580_196[i]),
+        GspFwRelease::V620_85_02 => match family {
+            GspFirmwareChipFamily::Ga10x => Some((BOOTER_LOAD_GA102_620_85_02, BOOTER_UNLOAD_GA102_620_85_02)),
+            _ => None,
+        },
         _ => None,
     }
 }

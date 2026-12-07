@@ -2822,17 +2822,11 @@ impl Ga10xGsp {
             0,
         );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
-        // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        if self.gmc && self.fw_family != GspFirmwareChipFamily::Ad10x {
-            self.error(
-                b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0",
-                u64::from(boot0),
-                0,
-                0,
-                0,
-            );
-            return Err(EOPNOTSUPP);
-        }
+        // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x). The GMCAPI procedure is one
+        // procedure for all of them: in 620.85.02 `GspMsgQueueSendCommand` writes the MCTP header for
+        // every family (`message_queue_cpu.c`), and Ampere has its own HAL for the HS binary
+        // (`kgspLoadAndExecuteHsBinary_GA102`), so a profile is valid for a GA10x chip once the
+        // release's data for it is present (the Ampere class database, the release's Booters).
         if self.fw_family.boot_mode().is_none() {
             self.error(
                 b"PMC_BOOT_0: unsupported GSP booter family\0",

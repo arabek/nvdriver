@@ -6,8 +6,10 @@ Booters are written as nvfw_bin_hdr + nvfw_hs_header_v2 + nvfw_hs_load_header_v2
 signatures (the layout nouveau and linux-firmware use, and ga10x_gsp::parse_booter reads). --check compares
 instead of writing; the GA102 images already in the tree reproduce byte for byte.
 
-The images in ucode/ come from tag 580.178.04. --release 580.196.07 writes the Booters of a checkout of that tag
-into ucode/580.196.07/ (its bootloaders are byte-identical to 580.178.04's, so they are not duplicated).
+The images in ucode/ come from tag 580.178.04. --release <tag> writes the Booters of a checkout of that tag
+into ucode/<tag>/, and --chip <chip> takes only that chip's pair (a newer release packs the arrays as NvU64,
+so the bytes are read as words, not as NvU8 entries). Its bootloaders are byte-identical to 580.178.04's for
+GA102, so they are not duplicated.
 
     python3 tools/extract_gsp_bindata.py --ogkm ~/open-gpu-kernel-modules [--release 580.196.07] [--check]
 """
@@ -29,14 +31,18 @@ BOOTERS = {
 }
 ENTRY = re.compile(
     r'// FUNCTION: \w+\("(\w+)"\)\n(?://.*\n)*?// COMPRESSION: (\w+)\n(?://.*\n)*?'
-    r'static BINDATA_CONST NvU8 \w+\[\] = \s*\{([^}]*)\}'
+    r'static BINDATA_CONST (?:NV_DECLARE_ALIGNED\([^)]*\) )?\w+\[\] = \s*\{([^}]*)\}'
 )
 
 
 def labels(path):
     out = {}
     for m in ENTRY.finditer(path.read_text()):
-        raw = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", m.group(3)))
+        hexes = re.findall(r"0x([0-9a-fA-F]+)", m.group(3))
+        # 580 declares the arrays as NvU8; a newer release packs them as NvU64, so each entry is
+        # its own word in the storage order of the target (little-endian).
+        width = max(len(h) for h in hexes) // 2
+        raw = b"".join(int(h, 16).to_bytes(width, "little") for h in hexes)
         out[m.group(1)] = zlib.decompress(raw, -15) if m.group(2) == "YES" else raw
     return out
 
@@ -61,10 +67,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ogkm", required=True, type=pathlib.Path)
     ap.add_argument("--release", help="write the Booters into ucode/<release>/")
+    ap.add_argument("--chip", help="only the Booters of this chip (e.g. GA102)")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
     gen = a.ogkm / "src/nvidia/generated"
-    images = {name: booter(gen / f"g_bindata_kgspGetBinArchive{src}.c") for name, src in BOOTERS.items()}
+    want = {k: v for k, v in BOOTERS.items() if not a.chip or v.endswith(f"_{a.chip}")}
+    images = {name: booter(gen / f"g_bindata_kgspGetBinArchive{src}.c") for name, src in want.items()}
     out = UCODE / a.release if a.release else UCODE
     if not a.release:
         bl = labels(gen / "g_bindata_ksec2GetBinArchiveBlUcode_TU102.c")

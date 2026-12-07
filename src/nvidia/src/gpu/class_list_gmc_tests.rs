@@ -34,7 +34,7 @@ impl Engines for Rtx4090 {
 #[test]
 fn rtx4090_class_list_equals_stock() {
     let mut out = [0u32; CLASSLIST_MAX];
-    let n = class_list(ad10x_db(2).unwrap(), &Rtx4090, &mut out).unwrap();
+    let n = class_list(chip_db(0x192).unwrap(), &Rtx4090, &mut out).unwrap();
     assert_eq!(&out[..n], &STOCK_RTX4090[..]);
 }
 
@@ -43,7 +43,7 @@ fn removals_follow_the_engines() {
     // NVJPG goes with its caps bit; NVENC stays while one instance (NVENC1/2) is there; HDACODEC and
     // GRID_DISPLAYLESS never on a GSP client of this kind
     let mut out = [0u32; CLASSLIST_MAX];
-    let n = class_list(ad10x_db(2).unwrap(), &Rtx4090, &mut out).unwrap();
+    let n = class_list(chip_db(0x192).unwrap(), &Rtx4090, &mut out).unwrap();
     let list = &out[..n];
     assert!(!list.contains(&0xc9d1));
     assert!(list.contains(&0xc9b7));
@@ -59,7 +59,7 @@ fn removals_follow_the_engines() {
             false
         }
     }
-    let n = class_list(ad10x_db(2).unwrap(), &NoCe, &mut out).unwrap();
+    let n = class_list(chip_db(0x192).unwrap(), &NoCe, &mut out).unwrap();
     assert!(!out[..n].contains(&0xc7b5));
     assert!(!out[..n].contains(&0xc9b0));
 }
@@ -68,15 +68,25 @@ fn removals_follow_the_engines() {
 fn too_small_a_list_is_reported_with_the_count() {
     let mut out = [0u32; 10];
     assert_eq!(
-        class_list(ad10x_db(2).unwrap(), &Rtx4090, &mut out),
+        class_list(chip_db(0x192).unwrap(), &Rtx4090, &mut out),
         Err(110)
     );
 }
 
 #[test]
-fn every_ad10x_chip_has_a_database() {
-    for implementation in [2, 3, 4, 6, 7] {
-        assert!(ad10x_db(implementation).is_some_and(|db| !db.is_empty()));
+fn every_chip_of_the_active_profile_has_a_database() {
+    for chip in [0x192, 0x193, 0x194, 0x196, 0x197] {
+        assert!(chip_db(chip).is_some_and(|db| !db.is_empty()));
     }
-    assert!(ad10x_db(5).is_none());
+    assert!(chip_db(0x195).is_none());
+}
+
+#[test]
+fn the_620_profile_has_the_ampere_chip_it_boots() {
+    // GA102 is the chip the profile path now runs on; its database is the one `chip_db` must find
+    // for `PMC_BOOT_42` chip id 0x172 (Ampere architecture 0x17, implementation 2).
+    crate::profile::set_thread_override(Some(Some(crate::profile::PROFILES[1])));
+    assert!(chip_db(0x172).is_some_and(|db| !db.is_empty()));
+    assert!(chip_db(0x171).is_none());
+    crate::profile::set_thread_override(None);
 }

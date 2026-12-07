@@ -110,14 +110,13 @@ pub fn class_list_into(
     }
 }
 
-/// The class database of an AD10x chip by its PMC_BOOT_42 implementation (`0x190` architecture: AD102 0x2,
-/// AD103 0x3, AD104 0x4, AD106 0x6, AD107 0x7), from the active driver profile (`crate::profile`).
-pub fn ad10x_db(implementation: u32) -> Option<&'static [(u32, Eng)]> {
-    let chip = 0x190 | implementation;
+/// The class database of a chip by its `PMC_BOOT_42` chip id (`architecture | implementation`:
+/// AD10x `0x190|n`, Ampere `0x170|n`), from the active driver profile (`crate::profile`).
+pub fn chip_db(chip_id: u32) -> Option<&'static [(u32, Eng)]> {
     crate::profile::current()
         .class_db
         .iter()
-        .find(|c| c.chip_id == chip)
+        .find(|c| c.chip_id == chip_id)
         .map(|c| c.classes)
 }
 
