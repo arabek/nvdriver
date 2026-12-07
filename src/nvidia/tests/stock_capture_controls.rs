@@ -1,5 +1,6 @@
-//! Offline cross-check of the RM controls the stock 620.73.04 driver actually served
-//! (captures/golden/controls.tsv, recorded by tools/ioctl_capture) against our tables.
+//! Offline cross-check of the RM controls the stock driver actually served, recorded by
+//! tools/ioctl_capture and committed as one control tsv per capture (captures/golden/controls*.tsv,
+//! each naming the capture its rows came from).
 //!
 //! For every control that succeeded on the stock driver: the command must be a known
 //! export and the parameter size the stock userspace sent must equal our table size.
@@ -8,14 +9,37 @@
 use nv_rs_core::rmapi::server::{control_info, control_size_matches};
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
 
-fn rows(name: &str) -> Vec<Vec<String>> {
-    let path = format!(
-        "{}/../../captures/golden/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{path}: {e}"))
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/golden")
+}
+
+fn golden_path(name: &str) -> PathBuf {
+    golden_dir().join(name)
+}
+
+/// Every committed control tsv, oldest capture first so the failure order is stable.
+fn control_files() -> Vec<PathBuf> {
+    let dir = golden_dir();
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            name.starts_with("controls") && name.ends_with(".tsv")
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn rows(path: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| l.split('\t').map(str::to_owned).collect())
@@ -28,34 +52,40 @@ fn hex(s: &str) -> u32 {
 
 #[test]
 fn stock_controls_are_known_with_matching_sizes() {
-    let known: BTreeSet<String> = rows("known-gaps.tsv")
+    let known: BTreeSet<String> = rows(&golden_path("known-gaps.tsv"))
         .into_iter()
         .map(|r| r[0].clone())
         .collect();
     let mut found = BTreeSet::new();
-    for r in rows("controls.tsv") {
-        if hex(&r[2]) != 0 {
-            continue;
-        }
-        let (cmd, size): (u32, u32) = (hex(&r[0]), r[1].parse().unwrap());
-        let problem = if control_size_matches(cmd, size) {
-            None
-        } else {
-            match control_info(cmd) {
-                None => Some(format!("unknown control {cmd:#x}")),
-                Some(m) => Some(format!(
-                    "control {cmd:#x} stock size {size}, table size {}",
-                    m.param_size
-                )),
+    for file in control_files() {
+        for r in rows(&file) {
+            if hex(&r[2]) != 0 {
+                continue;
             }
-        };
-        if let Some(problem) = problem {
-            found.insert(format!("{cmd:#x}"));
-            eprintln!("{problem}");
+            let (cmd, size): (u32, u32) = (hex(&r[0]), r[1].parse().unwrap());
+            let problem = if control_size_matches(cmd, size) {
+                None
+            } else {
+                match control_info(cmd) {
+                    None => Some(format!("unknown control {cmd:#x}")),
+                    Some(m) => Some(format!(
+                        "control {cmd:#x} stock size {size}, table size {}",
+                        m.param_size
+                    )),
+                }
+            };
+            if let Some(problem) = problem {
+                found.insert(format!("{cmd:#x}"));
+                eprintln!("{}: {problem}", file.display());
+            }
         }
     }
     let new: Vec<_> = found.difference(&known).collect();
     let stale: Vec<_> = known.difference(&found).collect();
+    assert!(
+        !found.is_empty(),
+        "no control tsv under captures/golden/ produced any successful control"
+    );
     assert!(
         new.is_empty(),
         "new deviations from the stock transcript: {new:?}"
@@ -65,7 +95,6 @@ fn stock_controls_are_known_with_matching_sizes() {
         "known-gaps.tsv lists fixed entries, remove them: {stale:?}"
     );
 }
-
 #[test]
 fn ga107m_rtx3050_580_additional_controls_match_sizes() {
     // Observed status=0 controls from stock 580.178.04 on GA107M (RTX 3050 Mobile, 10de:25a2)

@@ -78,7 +78,12 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step and gates on a baseline.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
-- `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
+- `captures/golden/stock-<release>.json`: normalised transcript, one per capture. Committed: `stock-620.73.04.json`
+  (RTX 4060 Laptop, AD107) and `stock-620.85.02.json` (RTX A6000, GA102, kernel 7.3.7-gentoo).
+- `captures/golden/controls-<release>-<chip>.tsv`: the control set of each transcript, one file per capture,
+  each header naming the capture its rows came from. Regenerate with
+  `python3 tools/ioctl_capture/controls_tsv.py captures/golden/stock-<release>.json`; the offline test pairs
+  a tsv with its transcript by that header, so a tsv that is not this output is a stale file.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
   not match. The offline test fails on a new entry and on a stale one.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by

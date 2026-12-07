@@ -1,1 +1,2 @@
-# cmd	reason (stock 620.73.04 served it successfully; our 580-derived table differs)
+# cmd	reason (a stock capture served it successfully; our 580-derived table differs)
+0x2080852f	GSS-legacy command (bit 15): the GMCAPI generation forwards every GSS-legacy control to GSP-RM before any table lookup (abi::gss_legacy_check checks only pointer/size agreement and the copy limit), so the size the stock userspace sends is not compared with a table row. The 620.85.02 userspace sent 844 on GA102 and it succeeded; our 580-derived row for the same command is 776. On AD107 the same command answered NOT_SUPPORTED (0x56), so there was no size to compare there.

@@ -67,6 +67,23 @@ def _diff_controls_tsv(json_path: Path, tsv_path: Path) -> list[str]:
     return mismatches
 
 
+def _header_driver(tsv_path: Path) -> str:
+    """The capture a control tsv says its rows came from, read from its header line."""
+    for raw in tsv_path.read_text(encoding="utf-8").splitlines():
+        if raw.strip().startswith("#"):
+            return raw.partition("count  (")[2].split(";")[0].strip()
+    return ""
+
+
+def _golden_pairs() -> list[tuple[Path, Path]]:
+    """Every committed golden transcript and the control tsv that names it in its header."""
+    golden = ROOT / "captures" / "golden"
+    pairs: list[tuple[Path, Path]] = []
+    for jp in sorted(golden.glob("*.json")):
+        driver = json.loads(jp.read_text(encoding="utf-8"))["driver"]
+        pairs += [(jp, tp) for tp in sorted(golden.glob("controls*.tsv")) if _header_driver(tp) == driver]
+    return pairs
+
 def _make_rm_control_record(dev: str, cmd: int, size: int, status: int) -> dict:
     # NVOS54_PARAMETERS: hClient(0), hObject(4), cmd(8), flags(12), params(16..24), paramsSize(24), status(28)
     buf = struct.pack("<IIIIQII", 1, 2, cmd, 0, 0, size, status)
@@ -246,48 +263,46 @@ int main(void) {
             self.assertFalse((root / "out.jsonl").exists())
 
     def test_golden_controls_tsv_matches_stock_capture(self) -> None:
-        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
-        tsv = ROOT / "captures" / "golden" / "controls.tsv"
-        expected = _group_capture_controls(capture)
-        self.assertGreater(len(expected), 0)
-        mismatches = _diff_controls_tsv(capture, tsv)
-        self.assertEqual(mismatches, [], "\n".join(mismatches))
-
+        pairs = _golden_pairs()
+        self.assertGreaterEqual(len(pairs), 2, "every golden needs its own control tsv")
+        for capture, tsv in pairs:
+            expected = _group_capture_controls(capture)
+            self.assertGreater(len(expected), 0, capture.name)
+            mismatches = _diff_controls_tsv(capture, tsv)
+            self.assertEqual(mismatches, [], f"{tsv.name}: " + "\n".join(mismatches))
     def test_controls_tsv_detects_missing_or_altered_counts(self) -> None:
-        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
-        tsv = ROOT / "captures" / "golden" / "controls.tsv"
-        lines = tsv.read_text(encoding="utf-8").splitlines()
-        first_data_idx = next(i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#"))
-        first_cols = lines[first_data_idx].split("\t")
-        first_cmd = first_cols[0]
+        for capture, tsv in _golden_pairs():
+            lines = tsv.read_text(encoding="utf-8").splitlines()
+            first_data_idx = next(i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#"))
+            first_cols = lines[first_data_idx].split("\t")
+            first_cmd = first_cols[0]
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
 
-            # Dropping a row from controls.tsv must fail and identify the missing command.
-            dropped = root / "dropped.tsv"
-            dropped.write_text(
-                "\n".join(lines[:first_data_idx] + lines[first_data_idx + 1 :]) + "\n",
-                encoding="utf-8",
-            )
-            mismatches = _diff_controls_tsv(capture, dropped)
-            self.assertEqual(len(mismatches), 1)
-            self.assertIn(f"cmd={first_cmd}", mismatches[0])
-            self.assertIn("actual count=0", mismatches[0])
+                # Dropping a row from a control tsv must fail and name the missing command.
+                dropped = root / "dropped.tsv"
+                dropped.write_text(
+                    "\n".join(lines[:first_data_idx] + lines[first_data_idx + 1 :]) + "\n",
+                    encoding="utf-8",
+                )
+                mismatches = _diff_controls_tsv(capture, dropped)
+                self.assertEqual(len(mismatches), 1, tsv.name)
+                self.assertIn(f"cmd={first_cmd}", mismatches[0])
+                self.assertIn("actual count=0", mismatches[0])
 
-            # Changing a count by one must fail and report both expected and actual counts.
-            altered = root / "altered.tsv"
-            orig_count = int(first_cols[3], 0)
-            altered_cols = [*first_cols[:3], str(orig_count + 1)]
-            altered_lines = list(lines)
-            altered_lines[first_data_idx] = "\t".join(altered_cols)
-            altered.write_text("\n".join(altered_lines) + "\n", encoding="utf-8")
-            mismatches = _diff_controls_tsv(capture, altered)
-            self.assertEqual(len(mismatches), 1)
-            self.assertIn(f"cmd={first_cmd}", mismatches[0])
-            self.assertIn(f"expected count={orig_count}", mismatches[0])
-            self.assertIn(f"actual count={orig_count + 1}", mismatches[0])
-
+                # Changing a count by one must fail and report both expected and actual counts.
+                altered = root / "altered.tsv"
+                orig_count = int(first_cols[3], 0)
+                altered_cols = [*first_cols[:3], str(orig_count + 1)]
+                altered_lines = list(lines)
+                altered_lines[first_data_idx] = "\t".join(altered_cols)
+                altered.write_text("\n".join(altered_lines) + "\n", encoding="utf-8")
+                mismatches = _diff_controls_tsv(capture, altered)
+                self.assertEqual(len(mismatches), 1, tsv.name)
+                self.assertIn(f"cmd={first_cmd}", mismatches[0])
+                self.assertIn(f"expected count={orig_count}", mismatches[0])
+                self.assertIn(f"actual count={orig_count + 1}", mismatches[0])
 
 if __name__ == "__main__":
     unittest.main()
