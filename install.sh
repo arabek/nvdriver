@@ -40,11 +40,14 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 # carry is 580.178.04; the driver profiles and the GSP-RM lookup also support 620.x, so the
 # base is detected rather than assumed: NV_BASE_VERSION wins, then the loaded stock module,
 # then the installed source tree, then the reference release.
+# nvidia_rs.ko publishes /sys/module/nvidia as a link to its own module
+# (kernel-open/nvidia/rmapi_node.c), so a link there is our module, not the stock driver.
+stock_nvidia_resident() { [ -e /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; }
 REFERENCE_BASE_VERSION=580.178.04
 SUPPORTED_BASE_MAJOR="580 620"
 detect_base_version() {
   local v d
-  if [ -r "/sys/module/nvidia/version" ]; then
+  if [ -r "/sys/module/nvidia/version" ] && stock_nvidia_resident; then
     v=$(<"/sys/module/nvidia/version")
     if [ -n "$v" ]; then printf '%s\n' "$v"; return 0; fi
   fi
@@ -403,6 +406,9 @@ SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
+  # A reload only affects future events: nodes that already exist were created before these
+  # rules were loaded, so they are re-evaluated here.
+  sudo udevadm trigger --subsystem-match=misc --subsystem-match=drm 2>/dev/null || true
 fi
 
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
@@ -462,7 +468,7 @@ if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   fi
 fi
 if [ "$BUILD_BRIDGES" = "1" ]; then
-  if [ -e /sys/module/nvidia ]; then
+  if stock_nvidia_resident; then
     # The bridges re-export the symbol names stock nvidia owns (nvUvmInterface*, nvidia_get_rm_ops).
     # The module loader refuses a module that duplicates an already-exported symbol and reports it as
     # -ENOEXEC, which modprobe prints as "Exec format error", so a bridge cannot load while stock nvidia
@@ -477,7 +483,7 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
   fi
 fi
 if [ "$BIND_DEV_NODES" = "1" ]; then
-  if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
+  if stock_nvidia_resident; then
     # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
     # the verify step after the host configuration above has already been written.
     echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2

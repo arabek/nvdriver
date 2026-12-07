@@ -142,8 +142,12 @@ What `./install.sh` does automatically:
 
 #### What the base-driver detection changes
 
-`./install.sh` reports the base release it recognized on the `== base driver ==` line. Three
-things depend on it, and the first two are 580-specific data that a 620 base does not match:
+`./install.sh` reports the base release it recognized on the `== base driver ==` line: `NV_BASE_VERSION`,
+then the loaded stock module, then the installed `/usr/src/nvidia*` tree, then the `580.178.04`
+reference. A `/sys/module/nvidia` that is a symlink is not the stock module: `nvidia_rs.ko` publishes
+that link to its own module (`kernel-open/nvidia/rmapi_node.c`), so reading through it would report
+our own version (0.2.0) as the base. Three things depend on the base, and the first two are
+580-specific data that a 620 base does not match:
 
 - **Pre-GSP firmware packs** (`gv100.fw`, `gm20x.fw`, `gp100.fw`, `gp10x.fw`) are copied
   byte-for-byte from the object the descriptor list was recovered from, so only a genuine
@@ -343,12 +347,24 @@ symbol, e.g. `nvidia_rs_uvm_bridge: exports duplicate symbol nvUvmInterfaceAcces
 attempting it and ignoring the result. Unload stock `nvidia` (its clients must close first), or
 use `nvidia_rs.ko`'s built-in UVM with `BUILD_BRIDGES=0`.
 
+`nvidia_rs.ko` publishes `/sys/module/nvidia` as a link to its own module, so a link there is not the
+stock driver: the installer's resident check (`stock_nvidia_resident`) requires a real directory, and
+the bridges are attempted when the entry is a link.
+
 ### The verify step reports `no srcversion` instead of a mismatch
 
 `srcversion` only exists when the kernel was built with `CONFIG_MODULE_SRCVERSION_ALL`. On a kernel
 without it the verify step cannot identify which build a loaded module is, so it says so per module
 and reports the count as `N module(s), M compared by srcversion` rather than aborting on an empty
 against empty comparison. A mismatch is still an abort when a srcversion exists.
+
+### Device node permissions do not change after install.sh
+
+`udevadm control --reload-rules` only affects future events, so nodes that already exist keep the
+permissions they were created with. `./install.sh` re-evaluates them after writing
+`/etc/udev/rules.d/70-nvdriver.rules` (`udevadm trigger --subsystem-match=misc --subsystem-match=drm`);
+to do it by hand after editing the rules: `sudo udevadm control --reload-rules &&
+sudo udevadm trigger --subsystem-match=misc --subsystem-match=drm`.
 
 ### `rmmod: ERROR: Module nvidia_rs_drm is in use` during install
 

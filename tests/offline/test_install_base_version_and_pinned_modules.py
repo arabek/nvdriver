@@ -104,6 +104,9 @@ class InstallerDecisions(unittest.TestCase):
                 field = env.get('srcfield', 'SRC')
                 if field:
                     (sysdir / 'module' / m / 'srcversion').write_text(field + '\n')
+            if env.get('link_nvidia_to_rs'):
+                (sysdir / 'module/nvidia_rs/version').write_text('0.2.0\n')
+                (sysdir / 'module/nvidia').symlink_to('nvidia_rs')
             if env.get('STOCK_VERSION'):
                 (sysdir / 'module/nvidia').mkdir(parents=True, exist_ok=True)
                 (sysdir / 'module/nvidia/version').write_text(env['STOCK_VERSION'] + '\n')
@@ -131,7 +134,7 @@ class InstallerDecisions(unittest.TestCase):
                        '--setenv', 'BUILD_BRIDGES', env.get('BUILD_BRIDGES', '1'),
                        '--setenv', 'FAIL_RMMOD', env.get('FAIL_RMMOD', ''),
                        '--setenv', 'FAIL_MODPROBE', env.get('FAIL_MODPROBE', ''),
-                       *[a for k, v in env.items() if k not in ('STOCK_VERSION', 'usr_src', 'BUILD_BRIDGES', 'profiles', 'srcfield')
+                       *[a for k, v in env.items() if k not in ('STOCK_VERSION', 'usr_src', 'BUILD_BRIDGES', 'profiles', 'srcfield', 'link_nvidia_to_rs')
                         for a in ('--setenv', k, v)],
                        '/bin/bash', '/work/install.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
@@ -241,5 +244,26 @@ class InstallerDecisions(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn('not compared: no srcversion', out)
         self.assertIn('2 module(s), 0 compared by srcversion', out)
+
+    def test_the_base_is_not_read_through_nvidia_rs_own_sysfs_link(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'link_nvidia_to_rs': True})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('detected base: 580.178.04', out)
+
+    def test_udev_rules_are_reloaded_and_existing_nodes_re_triggered(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'usr_src': ('nvidia-620.85.02',)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('sudo:udevadm control --reload-rules', events, events)
+        self.assertIn('sudo:udevadm trigger --subsystem-match=misc --subsystem-match=drm', events, events)
+
+    def test_the_bridge_check_does_not_read_nvidia_rs_own_sysfs_link(self):
+        # /sys/module/nvidia is a link to nvidia_rs, so the stock driver is not resident and the
+        # bridges can be inserted; reading the link would have reported stock nvidia as resident.
+        rc, out, events = self.exercise(loaded=[CORE], env={'link_nvidia_to_rs': True})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('Skipping bridge load', out)
+        self.assertIn(f'sudo:modprobe {UVM_BRIDGE}', events, events)
+        self.assertIn(f'sudo:modprobe {MODESET_BRIDGE}', events, events)
+        self.assertNotIn('stock nvidia is still loaded', out)
 if __name__ == '__main__':
     unittest.main()
