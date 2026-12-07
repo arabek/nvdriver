@@ -1137,6 +1137,24 @@ pub(crate) fn pre(
         return Some(0);
     }
     match cmd {
+        // DiagApi `NV208F_CTRL_CMD_GPU_VERIFY_INFOROM` (`0x208f1105`) and GenericEngineApi
+        // `NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK` (`0x90e60102`): the open
+        // kernel has no host-side body for either — the first lives only in the closed blob, the second's
+        // local branch runs only under SR-IOV vGPU — so on a physical Ampere GPU the original sends both
+        // to GSP-RM. The 580 bodies answer NOT_SUPPORTED, which is what a GV100 was measured to do
+        // (`st0=0x56`); under the GMCAPI ABI these commands belong to GSP-RM, so forward them.
+        0x208f_1105 | 0x90e6_0102 if g.gmc() => {
+            let st = status(g.rm_control(client, object, cmd, params));
+            trace(
+                b"gmc pass-through to GSP-RM (object, command, size, status)\0",
+                object,
+                cmd,
+                params.len() as u32,
+                st,
+            );
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 under 615: CPU-RM's own answer from its class database (stock does not
         // ask GSP-RM, whose list differs: `nv_rs_core::gpu::class_list_gmc`)
         0x0080_0292 if g.gmc() && m.class == 0x80 => {

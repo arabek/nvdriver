@@ -53,20 +53,39 @@ counts as empty, so the first run reports the divergences instead of failing on 
 No baseline was accepted: `captures/baseline/stock-620.85.02/` is still empty.
 
 **The 548 is one cause, not 548 gaps.** CUDA checks `access("/sys/module/nvidia_uvm/initstate", R_OK)`
-before it touches UVM. `nvidia_rs` publishes `/sys/module/nvidia` as a sysfs link to itself
-(`kernel-open/nvidia/rmapi_node.c`, `sysfs_create_link_nowarn`), but nothing publishes a link for the
-UVM module (`nvidia_rs_uvm_bridge`), so the check fails, CUDA never opens the UVM device, and the
-workload stops after the first few controls. Measured in an isolated mount namespace with a fake
-`/sys/module/nvidia_uvm/initstate` (`cuInit: 0`, the workload ran to completion): the divergences are
+before it touches UVM. `nvidia_rs` published `/sys/module/nvidia` as a sysfs link to itself
+(`kernel-open/nvidia/rmapi_node.c`, `sysfs_create_link_nowarn`), but nothing published a link for the
+UVM module, so the check failed, CUDA never opened the UVM device, and the workload stopped after the
+first few controls. Measured in an isolated mount namespace with a fake
+`/sys/module/nvidia_uvm/initstate` (`cuInit: 0`, the workload ran to completion): the divergences were
 `nvidia-smi-L` 2, `nvidia-smi` 15, `cuda-basic` 2.
+
+**Fix (2026-12-07).** `kernel-open/nvidia/uvm_node.c` publishes `nvidia_uvm` as a sysfs link to the
+module, the same shape `rmapi_node.c` uses for `nvidia` — sysfs gives a module no entries it can create
+except links, so a link is the only way to answer that check without renaming the module. Measured on
+the live host after the module was rebuilt and reloaded: `/sys/module/nvidia_uvm -> nvidia_rs`,
+`cuInit: 0`, and the replay measures `nvidia-smi-L` 2, `nvidia-smi` 15, `cuda-basic` 2, the same
+numbers the namespace test predicted.
 
 What is left with that check satisfied:
 
 - `alloc class=0xc639` / `0xc640` (`AMPERE_SMC_CONFIG_SESSION`, `AMPERE_SMC_MONITOR_SESSION`): stock
   answered 0, ours `NOT_SUPPORTED` (86). They are in the root class list (`rmapi::gpu` `root_0108`) but
-  no alloc handler serves them, so the list promises them and the alloc refuses them.
+  no alloc handler served them. Implemented 2026-12-07 (`rmapi::gpu` `construct`, test
+  `ampere_smc_sessions_follow_the_capability_then_admin_rule`): the original constructor asks the
+  capability framework first (`osRmCapAcquire`) and only falls back to the admin check when that
+  framework is absent, which is the branch the stock capture took (`nvidia_caps_root == NULL`, so
+  `pOsRmCaps == NULL` -> `NOT_SUPPORTED` -> `rmclientIsAdmin`). nvidia_rs has no cap framework, so the
+  admin branch is the only reachable one: admin served, anyone else `INSUFFICIENT_PERMISSIONS` (27).
+  The golden proves the monitor session as root (alloc `0xc640` status 0); the config session was never
+  called by the captured workloads, so its status is derived from the same branch, not observed.
 - `0x208f1105` `NV208F_CTRL_CMD_GPU_VERIFY_INFOROM` and `0x90e60102`
-  `NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK`: stock 0, ours 86.
+  `NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK`: stock 0, ours 86. Both are answered
+  from the 580/GV100 observation (`st0=0x56`), which is right for a GV100 and wrong for a GA102. The
+  golden records status only and the capture shim does not record the control payload buffer, so the
+  response bytes are unproven: the open kernel has no body for `0x208f1105`, and for `0x90e60102` its
+  local branch runs only under SR-IOV vGPU, so on a physical GA102 the original sends both to GSP-RM
+  (`GSP_RM_CONTROL`) and the values are firmware-derived.
 - Path differences, not failed calls: stock called `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (nr=70) and
   `0x3d0f`, ours did not; ours answered `0x20803401`, `0x20800513`, `0x20802068` and six
   `0x2080a6xx` controls stock never sent, so `nvidia-smi` took a different branch.

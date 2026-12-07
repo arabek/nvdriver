@@ -79,11 +79,11 @@
       232
     ],
     [
-      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
+      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       232
     ],
     [
-      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
+      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
       232
     ],
     [
@@ -91,7 +91,7 @@
       216
     ]
   ],
-  "object_sha256": "36a8a54e6b69b72f6098da762ba95fbfa7f7fe2b2b34559d1baee077d29ece46",
+  "object_sha256": "84f1bf371841aa9926eba8f3b334a5a63a3b962ffbbec39c80d041b224457fdf",
   "undefined_symbols": [
     "                 U nv_rs_ada_tensor_unlock_log",
     "                 U nv_rs_bringup_bar1",
