@@ -6,7 +6,7 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
 | Layer | Needs hardware | Command | Catches |
 |---|---|---|---|
 | Offline table check | no | `cd src/nvidia && cargo test --test stock_capture_controls` | a control the stock driver serves that our tables lack or size differently |
-| Live replay gate | yes (nvidia_rs loaded) | `sh tools/ioctl_capture/replay_live.sh` | any new divergence from the stock transcript: status, missing or extra steps |
+| Live replay gate | yes (nvidia_rs loaded) | `sh tools/ioctl_capture/replay_live.sh [--golden captures/golden/stock-620.85.02.json]` | any new divergence from the stock transcript: status, missing or extra steps |
 | Re-record | yes, swaps drivers | `tools/ioctl_capture/capture_stock.sh swap / run / restore` | refreshes `captures/stock/` and the golden after a driver or firmware bump |
 
 ## Compare saved recordings offline
@@ -86,8 +86,9 @@ The comparison does not validate GPU execution or memory contents.
   a tsv with its transcript by that header, so a tsv that is not this output is a stale file.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
   not match. The offline test fails on a new entry and on a stale one.
-- `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
-  `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed).
+- `captures/baseline/<golden-stem>/*.json`: divergences of the candidate driver you accept, written locally by
+  `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed). The directory is named
+  after the golden, so a baseline accepted against one card's transcript is never read as another card's.
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
   an explicit update can add or remove accepted divergences.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
