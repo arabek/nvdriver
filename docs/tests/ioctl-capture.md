@@ -40,3 +40,33 @@ with `tools/ioctl_capture/capture_stock.sh run`, stock `nvidia` + `nvidia-uvm` l
 while the installer's config is in place). Workloads and records: `nvidia-smi -L` 40, `nvidia-smi` 105,
 `cuda-basic` 562; all exited 0. Raw `.jsonl` files are not committed (they embed the GPU UUID); the
 normalised transcript is `captures/golden/stock-620.85.02.json`.
+
+
+## The replay gate against the GA102 golden
+
+**Run:** `sh tools/ioctl_capture/replay_live.sh --golden captures/golden/stock-620.85.02.json`
+(each golden keeps its own baseline dir, `captures/baseline/<golden-stem>/`). A missing baseline
+counts as empty, so the first run reports the divergences instead of failing on the missing file.
+
+**Measured (2026-12-07, oldbox, nvidia_rs loaded with `ga10x_gsp_rm=620.85.02`, GA102):**
+`nvidia-smi-L` 6, `nvidia-smi` 19, `cuda-basic` 548 divergences, and `cuInit` returned 999.
+No baseline was accepted: `captures/baseline/stock-620.85.02/` is still empty.
+
+**The 548 is one cause, not 548 gaps.** CUDA checks `access("/sys/module/nvidia_uvm/initstate", R_OK)`
+before it touches UVM. `nvidia_rs` publishes `/sys/module/nvidia` as a sysfs link to itself
+(`kernel-open/nvidia/rmapi_node.c`, `sysfs_create_link_nowarn`), but nothing publishes a link for the
+UVM module (`nvidia_rs_uvm_bridge`), so the check fails, CUDA never opens the UVM device, and the
+workload stops after the first few controls. Measured in an isolated mount namespace with a fake
+`/sys/module/nvidia_uvm/initstate` (`cuInit: 0`, the workload ran to completion): the divergences are
+`nvidia-smi-L` 2, `nvidia-smi` 15, `cuda-basic` 2.
+
+What is left with that check satisfied:
+
+- `alloc class=0xc639` / `0xc640` (`AMPERE_SMC_CONFIG_SESSION`, `AMPERE_SMC_MONITOR_SESSION`): stock
+  answered 0, ours `NOT_SUPPORTED` (86). They are in the root class list (`rmapi::gpu` `root_0108`) but
+  no alloc handler serves them, so the list promises them and the alloc refuses them.
+- `0x208f1105` `NV208F_CTRL_CMD_GPU_VERIFY_INFOROM` and `0x90e60102`
+  `NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK`: stock 0, ours 86.
+- Path differences, not failed calls: stock called `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (nr=70) and
+  `0x3d0f`, ours did not; ours answered `0x20803401`, `0x20800513`, `0x20802068` and six
+  `0x2080a6xx` controls stock never sent, so `nvidia-smi` took a different branch.

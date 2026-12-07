@@ -14,6 +14,7 @@ Opaque handles, addresses and pids are never compared.
 import argparse
 import difflib
 import json
+import os
 import re
 import struct
 import sys
@@ -114,7 +115,9 @@ def cmd_diff(a):
         return 1
     cand = load_raw(a.candidate)
     issues = diff_workload(name, golden[name], cand)
-    if a.baseline and not a.update_baseline:
+    # A golden with no baseline yet: every divergence is new, so the first run reports them
+    # instead of failing on the missing file.
+    if a.baseline and not a.update_baseline and os.path.exists(a.baseline):
         with open(a.baseline) as fh:
             baseline = set(json.load(fh))
     else:
