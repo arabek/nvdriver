@@ -102,6 +102,8 @@ pub const CLASS_GF100_ZBC_CLEAR: u32 = 0x9096;
 pub const CLASS_MEMORY_MAPPER: u32 = 0x00fe;
 pub const CLASS_AMPERE_SMC_PARTITION_REF: u32 = 0xc637;
 pub const CLASS_AMPERE_SMC_EXEC_PARTITION_REF: u32 = 0xc638;
+pub const CLASS_AMPERE_SMC_CONFIG_SESSION: u32 = 0xc639;
+pub const CLASS_AMPERE_SMC_MONITOR_SESSION: u32 = 0xc640;
 pub const CLASS_KEPLER_DEVICE_VGPU: u32 = 0xa080;
 pub const CLASS_HOST_VGPU_DEVICE: u32 = 0xa082;
 pub const CLASS_GRID_DISPLAYLESS: u32 = 0xa083;
@@ -8858,6 +8860,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
                 st
+            }
+            // `AMPERE_SMC_CONFIG_SESSION` (`0xc639`, `migconfigsessionConstruct_IMPL`) and
+            // `AMPERE_SMC_MONITOR_SESSION` (`0xc640`, `migmonitorsessionConstruct_IMPL`): the
+            // constructor validates the caller's capability descriptor (`capDescriptor`, an fd of a
+            // `nvidia-caps` file) and only falls back to the admin check when the capability
+            // framework is absent (`pOsRmCaps == NULL`, which needs `nvidia_caps_root`). nvidia_rs
+            // has no cap framework, so that fallback is the only reachable branch:
+            // `rmclientIsAdmin` is `privLevel >= RS_PRIV_LEVEL_USER_ROOT`, so an administrator is
+            // served and anyone else gets INSUFFICIENT_PERMISSIONS. The stock capture ran as root
+            // with `NVreg_ModifyDeviceFiles: 0` and answered NV_OK, which is this branch [O].
+            CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
+                if !scope.caller.admin {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                self.child(object, Kind::BinaryApi)
             }
             CLASS_BINARY_API
             | CLASS_DEBUGGER

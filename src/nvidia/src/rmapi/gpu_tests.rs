@@ -17084,3 +17084,53 @@ mod pr10_tests {
         );
     }
 }
+
+#[test]
+fn ampere_smc_sessions_follow_the_capability_then_admin_rule() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    // `alloc()` uses the record's client handle, so the request is built here with the
+    // client each caller owns: the sessions are allocated under the client itself
+    // (`ResourceDescriptor.parents = &[0x37a701]`), which is what the capture did.
+    let alloc_under = |node: &mut Node, who: &Caller, client: u32, class: u32| -> u32 {
+        let mut request = [0u8; 0x30];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&client.to_le_bytes());
+        request[12..16].copy_from_slice(&class.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let call = Call {
+            caller: *who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let (result, top) = escape_call(node, &call, &request, &mut std::vec![0u8; 8]);
+        assert_eq!(result, 0);
+        word(&top, 40)
+    };
+    let admin = caller(0, true, 0);
+    let client = root(&mut node, &admin);
+    for class in [
+        CLASS_AMPERE_SMC_CONFIG_SESSION,
+        CLASS_AMPERE_SMC_MONITOR_SESSION,
+    ] {
+        // The stock 620.85.02 capture answered NV_OK for the monitor session as root
+        // (golden: alloc 0xc640 status 0) [O]; the config session takes the same branch [D].
+        assert_eq!(
+            alloc_under(&mut node, &admin, client, class),
+            0,
+            "{class:#x}"
+        );
+    }
+    let plain = caller(0x7001, false, 0);
+    let other = root(&mut node, &plain);
+    for class in [
+        CLASS_AMPERE_SMC_CONFIG_SESSION,
+        CLASS_AMPERE_SMC_MONITOR_SESSION,
+    ] {
+        assert_eq!(
+            alloc_under(&mut node, &plain, other, class),
+            status::INSUFFICIENT_PERMISSIONS.0,
+            "{class:#x}"
+        );
+    }
+}
