@@ -1,0 +1,211 @@
+"""Run the real installer in a private namespace with no host devices, services or firmware.
+
+Only installer decisions are tested: which base driver release it recognizes, which loaded
+module it refuses to install over, and when a bridge cannot be inserted. The fakes do not
+establish that a module actually loads, that a GPU can be claimed, or that a symbol is
+duplicated on a real kernel.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = '7.3.7-gentoo'
+CORE = 'nvidia_rs'
+DRM = 'nvidia_rs_drm'
+UVM_BRIDGE = 'nvidia_rs_uvm_bridge'
+MODESET_BRIDGE = 'nvidia_rs_modeset_bridge'
+
+HOOKS = r'''
+uname() { [ "$1" = "-r" ] && echo "$KREL" || command uname "$@"; }
+lsmod() { cat /work/modules; }
+mountpoint() { return 1; }
+mokutil() { echo 'SecureBoot disabled'; }
+make() { printf 'make:%s\n' "$*" >> /work/events; }
+python3() { printf 'python3:%s\n' "$*" >> /work/events; }
+udevadm() { :; }
+depmod() { printf 'depmod:%s\n' "$*" >> /work/events; }
+systemctl() {
+    printf 'systemctl:%s\n' "$*" >> /work/events
+    [ "$1" != "is-active" ] || [ "$PERSISTENCED" = "1" ]
+}
+tee() {
+    printf 'tee:%s\n' "$2" >> /work/events
+    cat > /dev/null
+}
+install() { printf 'install:%s\n' "$*" >> /work/events; }
+modinfo() {
+    printf 'modinfo:%s\n' "$*" >> /work/events
+    case "$1" in
+        -F) echo SRC ;;
+        -n) echo "$2" ;;
+    esac
+}
+sudo() {
+    printf 'sudo:%s\n' "$*" >> /work/events
+    case "$1" in
+        rmmod) [ "$FAIL_RMMOD" != "$2" ] ;;
+        modprobe) [ "$FAIL_MODPROBE" != "$2" ] ;;
+        # The installer pipes heredocs here; a fake that returns without draining stdin
+        # gives the writer SIGPIPE, which pipefail turns into a failure.
+        tee) cat > /dev/null ;;
+        *) : ;;
+    esac
+}
+'''
+
+# Every path the installer writes to is a tmpfs in the sandbox; the fixtures below are the
+# only host content it can see.
+WRITABLE = ['/etc/modprobe.d', '/etc/modules-load.d', '/etc/udev/rules.d',
+            '/etc/systemd/system', '/usr/local/sbin', '/lib/modules', '/lib/firmware']
+
+
+def sandbox_works():
+    bwrap = shutil.which('bwrap')
+    if not bwrap:
+        return False
+    probe = subprocess.run([bwrap, '--unshare-all', '--ro-bind', '/usr', '/usr',
+                            '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
+                            '--symlink', 'usr/lib64', '/lib64', '/usr/bin/true'],
+                           capture_output=True)
+    return probe.returncode == 0
+
+
+@unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
+class InstallerDecisions(unittest.TestCase):
+    def exercise(self, loaded=(), modules=(), env=None):
+        """loaded: modules lsmod must report. modules: which nvidia_rs modules rmmod must fail for."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            for name in ('kernel-open/nvidia_rs.ko',
+                         'kernel-open/nvidia_rs_drm.ko',
+                         'kernel-open/nvidia_rs_modeset.ko',
+                         'kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko',
+                         'kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko'):
+                (work / name).parent.mkdir(parents=True, exist_ok=True)
+                (work / name).touch()
+            (work / 'tools').mkdir()
+            (work / 'tools/extract_gv100_firmware.py').touch()
+            (work / 'modules').write_text(''.join(f'{m} 4096 1\n' for m in loaded))
+            (work / 'hooks.sh').write_text(HOOKS)
+            (work / 'events').touch()
+            sysdir = work / 'sys'
+            (sysdir / 'bus/pci/drivers/nvidia_rs').mkdir(parents=True)
+            for m in loaded:
+                (sysdir / 'module' / m).mkdir(parents=True)
+                (sysdir / 'module' / m / 'srcversion').write_text('SRC\n')
+            if env.get('STOCK_VERSION'):
+                (sysdir / 'module/nvidia').mkdir(parents=True, exist_ok=True)
+                (sysdir / 'module/nvidia/version').write_text(env['STOCK_VERSION'] + '\n')
+            usrsrc = work / 'usr/src'
+            usrsrc.mkdir(parents=True)
+            for d in env.get('usr_src', ()):
+                (usrsrc / d / 'nvidia').mkdir(parents=True, exist_ok=True)
+                (usrsrc / d / 'nvidia/nv-kernel.o_binary').touch()
+            shutil.copyfile(ROOT / 'install.sh', work / 'install.sh')
+            command = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent',
+                       '--cap-drop', 'ALL', '--ro-bind', '/usr', '/usr',
+                       '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
+                       '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+                       '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+                       *[a for d in WRITABLE for a in ('--tmpfs', d)],
+                       '--bind', str(work), '/work',
+                       '--ro-bind', str(sysdir), '/sys',
+                       '--ro-bind', str(usrsrc), '/usr/src',
+                       '--chdir', '/work', '--clearenv',
+                       '--setenv', 'PATH', '/usr/bin:/bin',
+                       '--setenv', 'BASH_ENV', '/work/hooks.sh',
+                       '--setenv', 'KREL', SRC,
+                       '--setenv', 'PERSISTENCED', '0',
+                       '--setenv', 'SKIP_VOLTA_FOREVER', '1',
+                       '--setenv', 'BUILD_BRIDGES', env.get('BUILD_BRIDGES', '1'),
+                       '--setenv', 'FAIL_RMMOD', env.get('FAIL_RMMOD', ''),
+                       '--setenv', 'FAIL_MODPROBE', env.get('FAIL_MODPROBE', ''),
+                       *[a for k, v in env.items() if k not in ('STOCK_VERSION', 'usr_src', 'BUILD_BRIDGES')
+                        for a in ('--setenv', k, v)],
+                       '/bin/bash', '/work/install.sh']
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            return proc.returncode, proc.stdout + proc.stderr, (work / 'events').read_text()
+
+    def test_recognises_the_base_from_the_loaded_stock_module(self):
+        rc, out, _ = self.exercise(loaded=[CORE], env={'STOCK_VERSION': '620.85.02'})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('detected base: 620.85.02', out)
+
+    def test_recognises_the_base_from_the_installed_tree_when_no_module_is_loaded(self):
+        rc, out, _ = self.exercise(loaded=[CORE], env={'usr_src': ('nvidia-620.85.02',)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('detected base: 620.85.02', out)
+
+    def test_falls_back_to_the_reference_release_when_neither_is_present(self):
+        rc, out, _ = self.exercise(loaded=[CORE], env={})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('detected base: 580.178.04', out)
+
+    def test_an_explicit_base_overrides_both(self):
+        rc, out, _ = self.exercise(loaded=[CORE], env={'STOCK_VERSION': '620.85.02',
+                                                       'NV_BASE_VERSION': '580.178.04'})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('detected base: 580.178.04', out)
+
+    def test_a_base_outside_the_supported_set_is_named(self):
+        rc, out, _ = self.exercise(loaded=[CORE], env={'NV_BASE_VERSION': '595.01.01'})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('outside the supported set (580 620)', out)
+
+    def test_a_620_object_is_not_fed_to_the_580_descriptor_tool(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'usr_src': ('nvidia-620.85.02',)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('it is 620.85.02, and the descriptor list is 580.178.04 data', out)
+        self.assertFalse([e for e in events.splitlines() if e.startswith('python3:')], events)
+
+    def test_a_pinned_module_aborts_with_the_module_named(self):
+        rc, out, events = self.exercise(loaded=[CORE, DRM], env={'FAIL_RMMOD': DRM})
+        self.assertEqual(rc, 1)
+        self.assertIn('still loaded', out)
+        self.assertIn(DRM, out)
+        # The installer must name the module it could not remove, not exit from a bare rmmod.
+        self.assertIn(f'sudo:rmmod {DRM}', events)
+        self.assertIn('fuser -v /dev/nvidia* /dev/dri/*', out)
+        # Nothing is installed or loaded after the abort.
+        self.assertFalse([e for e in events.splitlines() if e.startswith(('sudo:install', 'sudo:modprobe'))],
+                         events)
+
+    def test_a_removable_module_still_installs_and_loads(self):
+        rc, out, events = self.exercise(loaded=[CORE, DRM], env={})
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f'sudo:rmmod {DRM}', events)
+        self.assertIn(f'sudo:modprobe {CORE}', events)
+        self.assertIn('installed and verified', out)
+
+    def test_bridges_are_skipped_while_stock_nvidia_is_resident(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'STOCK_VERSION': '620.85.02'})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Skipping bridge load', out)
+        self.assertFalse([e for e in events.splitlines()
+                          if e in (f'sudo:modprobe {UVM_BRIDGE}', f'sudo:modprobe {MODESET_BRIDGE}')], events)
+
+    def test_bridges_are_attempted_when_stock_nvidia_is_out(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'usr_src': ('nvidia-620.85.02',)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f'sudo:modprobe {UVM_BRIDGE}', events)
+        self.assertIn(f'sudo:modprobe {MODESET_BRIDGE}', events)
+
+    def test_a_failed_bridge_load_is_reported_not_ignored(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'usr_src': ('nvidia-620.85.02',),
+                                                            'FAIL_MODPROBE': UVM_BRIDGE})
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f'WARN: {UVM_BRIDGE} did not load', out)
+        self.assertIn(f'sudo:modprobe {MODESET_BRIDGE}', events)
+
+    def test_nothing_loaded_leaves_nothing_to_verify(self):
+        rc, out, _ = self.exercise(loaded=[], env={'usr_src': ('nvidia-620.85.02',)})
+        self.assertEqual(rc, 1)
+        self.assertIn('none of the installed modules is loaded', out)
+
+
+if __name__ == '__main__':
+    unittest.main()

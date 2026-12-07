@@ -36,6 +36,34 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+# Base NVIDIA driver release this install is being run against. The reference data the tools
+# carry is 580.178.04; the driver profiles and the GSP-RM lookup also support 620.x, so the
+# base is detected rather than assumed: NV_BASE_VERSION wins, then the loaded stock module,
+# then the installed source tree, then the reference release.
+REFERENCE_BASE_VERSION=580.178.04
+SUPPORTED_BASE_MAJOR="580 620"
+detect_base_version() {
+  local v d
+  if [ -r "/sys/module/nvidia/version" ]; then
+    v=$(<"/sys/module/nvidia/version")
+    if [ -n "$v" ]; then printf '%s\n' "$v"; return 0; fi
+  fi
+  for d in /usr/src/nvidia-srv-* /usr/src/nvidia-*; do
+    [ -d "$d" ] || continue
+    v=${d##/usr/src/nvidia-}
+    v=${v#srv-}
+    if [ -n "$v" ]; then printf '%s\n' "$v"; return 0; fi
+  done
+  printf '%s\n' "$REFERENCE_BASE_VERSION"
+}
+BASE_VERSION=${NV_BASE_VERSION:-$(detect_base_version)}
+BASE_MAJOR=${BASE_VERSION%%.*}
+case " $SUPPORTED_BASE_MAJOR " in
+  *" $BASE_MAJOR "*) ;;
+  *) echo "NOTE: base driver $BASE_VERSION is outside the supported set ($SUPPORTED_BASE_MAJOR); the 580-specific reference data will not match it." >&2 ;;
+esac
+echo "== base driver =="
+echo "detected base: $BASE_VERSION (reference data in tools/ is for $REFERENCE_BASE_VERSION)"
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -203,33 +231,46 @@ if [ "$UNLOAD_STOCK" = "1" ]; then
 else
   echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
 fi
+STILL_PINNED=""
 for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
-  if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
+  grep -q "^$m " <<<"$module_list" || continue
+  sudo rmmod "$m" 2>/dev/null || STILL_PINNED="$STILL_PINNED $m"
 done
-module_list=$(lsmod)
-if grep -q '^nvidia_rs ' <<<"$module_list"; then
-  echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
-  echo "       sudo fuser -v /dev/nvidia*" >&2
+if [ -n "$STILL_PINNED" ]; then
+  echo "ABORT: these nvdriver modules are still loaded, so the running code would not be what was just built:$STILL_PINNED" >&2
+  echo "       Stop GPU users and rerun: sudo fuser -v /dev/nvidia* /dev/dri/*" >&2
+  echo "       A module pinned by a live reference cannot be removed: nvidia_rs_drm takes a module" >&2
+  echo "       reference for each live GEM/fence object (nvidia_rs_drm.c:996, 1047, 1557, 1954) and" >&2
+  echo "       releases it only when the last client closes, so an active KMS session must be closed." >&2
   exit 1
 fi
 
 echo "== install =="
-# Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
-# 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
+# Pre-GSP packed firmware (GV100 / Maxwell / Pascal) is copied byte-for-byte from the kernel
+# object the descriptor list was recovered from, so the object has to be the exact release the tool
+# was built against (580.178.04). A 620 base is a GSP-RM release: GA10x and newer take a
+# per-release GSP blob, not a pack, so a 620 object is named as such and skipped rather than fed
+# to a tool whose tables are 580 addresses.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+  if [ ! -f "target/firmware/nvidia-rs/$REFERENCE_BASE_VERSION/gv100.fw" ]; then
     for cand in \
-      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
-      if [ -r "$cand" ]; then
-        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
-        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
-          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
-        break
+      "target/reference-$REFERENCE_BASE_VERSION/kernel/nvidia/nv-kernel.o_binary" \
+      /usr/src/nvidia-srv-*/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia-*/nvidia/nv-kernel.o_binary; do
+      [ -r "$cand" ] || continue
+      cand_ver=$(basename "$(dirname "$(dirname "$cand")")")
+      cand_ver=${cand_ver#nvidia-}
+      cand_ver=${cand_ver#srv-}
+      if [ "$cand_ver" != "$REFERENCE_BASE_VERSION" ]; then
+        echo "Skipping $cand: it is $cand_ver, and the descriptor list is $REFERENCE_BASE_VERSION data."
+        continue
       fi
+      echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
+      python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
+        echo "WARN: firmware extraction from $cand did not match the $REFERENCE_BASE_VERSION digest; continuing." >&2
+      break
     done
   fi
 fi
@@ -256,15 +297,30 @@ for fwdir in /usr/src/nvidia*/firmware; do
     fi
   done
 done
-# Warn early when a host has non-580 stock GSP firmware (e.g. 595/620) but lacks the
-# 580.178.04 / 580.196.07 GSP-RM blobs required by default ga10x_gsp=1 (#501).
-if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
-   [ ! -f /lib/firmware/nvidia/580.196.07/gsp_ga10x.bin ]; then
-  other_gsp=$(ls /lib/firmware/nvidia/*/gsp_ga10x.bin 2>/dev/null | head -n 1 || true)
+# Warn early when the GSP-RM blob for the base release we are built against is missing (#501).
+# The driver asks for nvidia/<release>/gsp_ga10x.bin (gsp_tu10x.bin for Turing/GA100) for the
+# profile it selects, so the blob has to belong to that release; another release's blob is
+# rejected by the image version check, so copying it into this release's directory is not a fix.
+gsp_present=0
+gsp_dirs="/lib/firmware/nvidia/$BASE_VERSION /usr/lib/firmware/nvdriver/$BASE_VERSION"
+if [ "$BASE_MAJOR" = "580" ]; then
+  # The R580 runtime may try the other R580 release on ENOENT.
+  gsp_dirs="$gsp_dirs /lib/firmware/nvidia/580.196.07 /usr/lib/firmware/nvdriver/580.196.07"
+fi
+for gsp_dir in $gsp_dirs; do
+  for gsp_name in gsp_ga10x.bin gsp_tu10x.bin; do
+    if [ -f "$gsp_dir/$gsp_name" ]; then
+      gsp_present=1
+    fi
+  done
+done
+if [ "$gsp_present" = "0" ]; then
+  other_gsp=$(ls /lib/firmware/nvidia/*/gsp_ga10x.bin /usr/lib/firmware/nvdriver/*/gsp_ga10x.bin 2>/dev/null | head -n 1 || true)
   if [ -n "$other_gsp" ]; then
-    echo "WARN: /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin not found (only found $other_gsp)." >&2
-    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract genuine 580.178.04 gsp_ga10x.bin" >&2
-    echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
+    echo "WARN: no GSP-RM blob for base driver $BASE_VERSION (only found $other_gsp)." >&2
+    echo "      Do NOT copy another release's blob into $BASE_VERSION/; the image version check rejects it." >&2
+    echo "      Extract genuine $BASE_VERSION gsp_ga10x.bin (gsp_tu10x.bin for Turing/GA100) from" >&2
+    echo "      NVIDIA-Linux-x86_64-$BASE_VERSION.run, or point NV_BASE_VERSION at the release the profile should use." >&2
   fi
 fi
 sudo install -d -m 0755 "$INSTALL_DIR"
@@ -372,8 +428,12 @@ EOF
 fi
 
 echo "== reload =="
+# The module options are word-split on purpose, but pci_target=* must not be glob-expanded
+# against the repository directory.
+set -f
 # shellcheck disable=SC2086
 sudo modprobe nvidia_rs $MODPROBE_ARGS
+set +f
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -383,8 +443,19 @@ if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   fi
 fi
 if [ "$BUILD_BRIDGES" = "1" ]; then
-  sudo modprobe nvidia_rs_uvm_bridge || true
-  sudo modprobe nvidia_rs_modeset_bridge || true
+  if [ -e /sys/module/nvidia ]; then
+    # The bridges re-export the symbol names stock nvidia owns (nvUvmInterface*, nvidia_get_rm_ops).
+    # The module loader refuses a module that duplicates an already-exported symbol and reports it as
+    # -ENOEXEC, which modprobe prints as "Exec format error", so a bridge cannot load while stock nvidia
+    # is resident. It is skipped here with the reason instead of attempted and silently ignored.
+    echo "Skipping bridge load: stock nvidia is resident and owns the symbols the bridges export." >&2
+    echo "       dmesg names the symbol, e.g. 'exports duplicate symbol nvidia_get_rm_ops (owned by nvidia)'." >&2
+    echo "       Unload stock nvidia, or use nvidia_rs.ko's built-in UVM with BUILD_BRIDGES=0." >&2
+  else
+    for bridge in nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge; do
+      sudo modprobe "$bridge" || echo "WARN: $bridge did not load; check dmesg for a duplicate-symbol refusal." >&2
+    done
+  fi
 fi
 if [ "$BIND_DEV_NODES" = "1" ]; then
   if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
@@ -398,16 +469,25 @@ if [ "$BIND_DEV_NODES" = "1" ]; then
 fi
 
 echo "== verify =="
-loaded=$(modinfo -n nvidia_rs)
-built_src=$(modinfo -F srcversion kernel-open/nvidia_rs.ko)
-loaded_src=$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null || true)
-echo "module file: $loaded"
-echo "built srcversion: $built_src, loaded: $loaded_src"
-[ -n "$loaded_src" ] && [ "$built_src" = "$loaded_src" ] || {
-  echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
+verified=0
+for ko in "${KO_FILES[@]}"; do
+  m=$(basename "$ko" .ko)
+  [ -e "/sys/module/$m" ] || continue
+  built_src=$(modinfo -F srcversion "$ko")
+  loaded_src=$(cat "/sys/module/$m/srcversion" 2>/dev/null || true)
+  echo "module file: $(modinfo -n "$ko")"
+  echo "built srcversion: $built_src, loaded: $loaded_src"
+  [ -n "$loaded_src" ] && [ "$built_src" = "$loaded_src" ] || {
+    echo "ABORT: loaded $m srcversion differs from freshly built module" >&2
+    exit 1
+  }
+  verified=$((verified + 1))
+done
+[ "$verified" -gt 0 ] || {
+  echo "ABORT: none of the installed modules is loaded, so nothing was verified." >&2
   exit 1
 }
-echo "nvdriver installed and verified."
+echo "nvdriver installed and verified ($verified module(s))."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi

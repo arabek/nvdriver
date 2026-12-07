@@ -138,6 +138,22 @@ What `./install.sh` does automatically:
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the immediate `modprobe nvidia_rs` load only (does **not** persist across reboot). To persist options such as `v100_hbm_ndiv=0`, edit the `options nvidia_rs ...` line in `/etc/modprobe.d/nvdriver.conf` and rebuild your initramfs (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
+| `NV_BASE_VERSION=620.85.02` | `NV_BASE_VERSION=620.85.02 ./install.sh` | Force the base NVIDIA release. Without it the base is detected: the loaded stock module's version, then the installed `/usr/src/nvidia*` tree, then the `580.178.04` reference. |
+
+#### What the base-driver detection changes
+
+`./install.sh` reports the base release it recognized on the `== base driver ==` line. Two
+things depend on it, and both are 580-specific data that a 620 base does not match:
+
+- **Pre-GSP firmware packs** (`gv100.fw`, `gm20x.fw`, `gp100.fw`, `gp10x.fw`) are copied
+  byte-for-byte from the object the descriptor list was recovered from, so only a genuine
+  `580.178.04` object is fed to `tools/extract_gv100_firmware.py`. A `620.x` object is named and
+  skipped: GA10x and newer take a per-release GSP blob, not a pack.
+- **The GSP-RM blob check** looks for the blob of the detected release
+  (`/lib/firmware/nvidia/<release>/gsp_ga10x.bin`, or the retained
+  `/usr/lib/firmware/nvdriver/<release>/` copy), not only `580.178.04`. A blob from another
+  release is rejected by the image version check, so a missing one is reported rather than
+  substituted.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
@@ -307,6 +323,28 @@ sudo systemctl restart nvidia-cdi-refresh.service
 ### Bridge build fails with `modprobe: FATAL: could not get modversions ... No data available`
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
+
+### Bridge modules fail with `could not insert ...: Exec format error`
+
+The UVM and modeset bridges re-export the symbol names stock `nvidia.ko` owns (`nvUvmInterface*`,
+`nvidia_get_rm_ops`). The module loader refuses a module that duplicates an already-exported
+symbol and reports `-ENOEXEC`, which `modprobe` prints as "Exec format error"; `dmesg` names the
+symbol, e.g. `nvidia_rs_uvm_bridge: exports duplicate symbol nvUvmInterfaceAccessBitsBufAlloc
+(owned by nvidia)`. A bridge therefore only loads when stock `nvidia` is out of the kernel, so
+`./install.sh` reports the reason and skips the load while stock `nvidia` is resident instead of
+attempting it and ignoring the result. Unload stock `nvidia` (its clients must close first), or
+use `nvidia_rs.ko`'s built-in UVM with `BUILD_BRIDGES=0`.
+
+### `rmmod: ERROR: Module nvidia_rs_drm is in use` during install
+
+`./install.sh` refuses to install over a module that is still loaded, because the running code
+would then not be the module that was just built. `nvidia_rs_drm` takes a module reference for
+each live GEM or fence object and releases it only when the last client closes, so an active KMS
+session keeps it pinned. Close the GPU users and the compositor session, then rerun:
+
+```sh
+sudo fuser -v /dev/nvidia* /dev/dri/*
+```
 
 ### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
 
