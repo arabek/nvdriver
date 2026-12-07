@@ -305,7 +305,7 @@ done
 
 ### `Failed to initialize NVML: GPU access blocked by the operating system`
 
-Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` is loaded without stock `nvidia.ko`, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
+Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`, and CUDA checks `/sys/module/nvidia_uvm/initstate` before it touches UVM. `nvidia_rs.ko` publishes both names as sysfs links to its own module (`kernel-open/nvidia/rmapi_node.c`, `kernel-open/nvidia/uvm_node.c`), so the checks pass on a loaded module without a mount namespace. When the link is not there (an older build), present the entry through a mount namespace:
 
 1. Make sure `/etc/modprobe.d/nvdriver.conf` contains:
    ```text
@@ -347,9 +347,10 @@ symbol, e.g. `nvidia_rs_uvm_bridge: exports duplicate symbol nvUvmInterfaceAcces
 attempting it and ignoring the result. Unload stock `nvidia` (its clients must close first), or
 use `nvidia_rs.ko`'s built-in UVM with `BUILD_BRIDGES=0`.
 
-`nvidia_rs.ko` publishes `/sys/module/nvidia` as a link to its own module, so a link there is not the
-stock driver: the installer's resident check (`stock_nvidia_resident`) requires a real directory, and
-the bridges are attempted when the entry is a link.
+`nvidia_rs.ko` publishes `/sys/module/nvidia` and `/sys/module/nvidia_uvm` as links to its own
+module, so a link there is not the stock driver: the installer's resident check
+(`stock_module_resident`) requires a real directory, and the bridges are attempted when the entry is
+a link. `tools/bind_dev_nodes.sh` uses the same rule for the device nodes it binds.
 
 ### The verify step reports `no srcversion` instead of a mismatch
 

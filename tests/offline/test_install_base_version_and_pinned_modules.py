@@ -265,5 +265,42 @@ class InstallerDecisions(unittest.TestCase):
         self.assertIn(f'sudo:modprobe {UVM_BRIDGE}', events, events)
         self.assertIn(f'sudo:modprobe {MODESET_BRIDGE}', events, events)
         self.assertNotIn('stock nvidia is still loaded', out)
+@unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
+class DevNodeBindGuard(unittest.TestCase):
+    """The bind step decides from /sys/module whether a stock module is resident. nvidia_rs
+    publishes its own links there, so a link must not read as a stock module. The sandbox has an
+    empty /dev, so a passing guard is seen as the next check's message, not as a bind."""
+
+    def decide(self, names):
+        with tempfile.TemporaryDirectory() as td:
+            sysdir = Path(td) / 'sys'
+            (sysdir / 'module/nvidia_rs').mkdir(parents=True)
+            for name in names:
+                if name in ('nvidia', 'nvidia_uvm'):
+                    (sysdir / 'module' / name).symlink_to('nvidia_rs')
+                else:
+                    (sysdir / 'module' / name).mkdir()
+            command = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent',
+                       '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+                       '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+                       '--dev', '/dev', '--proc', '/proc',
+                       '--ro-bind', str(sysdir), '/sys',
+                       '--ro-bind', str(ROOT / 'tools/bind_dev_nodes.sh'), '/work/bind_dev_nodes.sh',
+                       '--chdir', '/work', '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
+                       '/bin/bash', '/work/bind_dev_nodes.sh', '--bind']
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            return proc.returncode, proc.stdout + proc.stderr
+
+    def test_its_own_links_do_not_read_as_a_stock_module(self):
+        rc, out = self.decide(('nvidia', 'nvidia_uvm'))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn('stock NVIDIA kernel module', out)
+        self.assertIn('/dev/nvidia-rs-rmapi-ctl not found', out)
+
+    def test_a_real_directory_still_aborts(self):
+        rc, out = self.decide(('nvidia', 'nvidia_uvm', 'nvidia_drm'))
+        self.assertEqual(rc, 1, out)
+        self.assertIn('stock NVIDIA kernel module', out)
+
 if __name__ == '__main__':
     unittest.main()

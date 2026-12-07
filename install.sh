@@ -40,9 +40,11 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 # carry is 580.178.04; the driver profiles and the GSP-RM lookup also support 620.x, so the
 # base is detected rather than assumed: NV_BASE_VERSION wins, then the loaded stock module,
 # then the installed source tree, then the reference release.
-# nvidia_rs.ko publishes /sys/module/nvidia as a link to its own module
-# (kernel-open/nvidia/rmapi_node.c), so a link there is our module, not the stock driver.
-stock_nvidia_resident() { [ -e /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; }
+# nvidia_rs.ko publishes /sys/module/nvidia and /sys/module/nvidia_uvm as links to its own
+# module (kernel-open/nvidia/rmapi_node.c, uvm_node.c), so a link there is our module, not the
+# stock driver; only a real directory means a stock module is resident.
+stock_module_resident() { [ -e "/sys/module/$1" ] && [ ! -L "/sys/module/$1" ]; }
+stock_nvidia_resident() { stock_module_resident nvidia; }
 REFERENCE_BASE_VERSION=580.178.04
 SUPPORTED_BASE_MAJOR="580 620"
 detect_base_version() {

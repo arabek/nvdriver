@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -693,6 +694,8 @@ static const struct file_operations nv_rs_uvm_fops = {
     /* Match stock 580.178.04 uvm_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 
+static bool nv_rs_sysfs_nvidia_uvm_linked;
+
 static struct miscdevice nv_rs_uvm_device = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "nvidia-rs-uvm",
@@ -702,7 +705,18 @@ static struct miscdevice nv_rs_uvm_device = {
 
 int nv_rs_uvm_node_init(void)
 {
-    return misc_register(&nv_rs_uvm_device);
+    int status = misc_register(&nv_rs_uvm_device);
+    if (status)
+        return status;
+    /* CUDA checks /sys/module/nvidia_uvm/initstate before it touches UVM and gives up
+     * without it, so the module publishes itself under that name as rmapi_node.c does for
+     * "nvidia". A link, not a directory: sysfs has no entries a module can create except links. */
+    if (THIS_MODULE->mkobj.kobj.parent &&
+        sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
+                                 &THIS_MODULE->mkobj.kobj, "nvidia_uvm") == 0) {
+        nv_rs_sysfs_nvidia_uvm_linked = true;
+    }
+    return 0;
 }
 
 static void nv_rs_uvm_drain_cpu_dma_ht(void)
@@ -731,6 +745,10 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 
 void nv_rs_uvm_node_exit(void)
 {
+    if (nv_rs_sysfs_nvidia_uvm_linked && THIS_MODULE->mkobj.kobj.parent) {
+        sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_uvm");
+        nv_rs_sysfs_nvidia_uvm_linked = false;
+    }
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);

@@ -17,6 +17,11 @@ if [ "$#" -gt 1 ]; then
 fi
 
 MODE="${1---bind}"
+# nvidia_rs publishes /sys/module/nvidia and /sys/module/nvidia_uvm as links to its own module
+# (kernel-open/nvidia/rmapi_node.c, uvm_node.c); CUDA reads those names, so the links stay. A stock
+# module shows up as a real directory, so only a directory means the stock driver is resident.
+SYSFS_MODULES="${SYSFS_MODULES:-/sys/module}"
+stock_resident() { [ -e "$SYSFS_MODULES/$1" ] && [ ! -L "$SYSFS_MODULES/$1" ]; }
 case "$MODE" in
     --bind|--unbind) ;;
     -h|--help)
@@ -74,8 +79,7 @@ unbind_one() {
 
 case "$MODE" in
     --bind)
-        if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } \
-            || [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+        if stock_resident nvidia || stock_resident nvidia_uvm || stock_resident nvidia_drm; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
@@ -120,7 +124,7 @@ case "$MODE" in
             done
         fi
         bind_one /dev/nvidia-rs-uvm /dev/nvidia-uvm
-        if [ -c /dev/nvidia-rs-modeset ] && [ ! -d /sys/module/nvidia_modeset ]; then
+        if [ -c /dev/nvidia-rs-modeset ] && ! stock_resident nvidia_modeset; then
             bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
@@ -149,7 +153,7 @@ case "$MODE" in
             [ -e "$dst" ] || continue
             unbind_one "$dst"
         done
-        if [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
+        if ! stock_resident nvidia && [ -d /dev/nvidia-caps ]; then
             for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
                 [ -c "$cap_node" ] && rm -f "$cap_node"
             done
