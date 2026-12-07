@@ -45,6 +45,12 @@ Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which t
 - `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin` are
   installed (looked up in `/lib/firmware/updates`, `/lib/firmware`, `/usr/lib/firmware`; the files are not loaded).
 
+`./install.sh` sets the option to the base release it detected, so a machine running a 620 base gets the
+620 profile rather than the newest compiled-in one (`auto` would pick 621.73.03 on this host, a release
+it does not run). The port work for a release is recorded in that release's own report and
+`reviewed.json`; a report of a newer release against it is a downstream diff, not the place to close
+items for the release in use.
+
 A release without a profile keeps the 580 path and logs the pipeline command. The selected profile is logged at
 load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release>`), with a warning when its report still has open items
 and, for an explicit `<release>` / `<major>`, when its firmware is not installed (the profile is selected anyway: the

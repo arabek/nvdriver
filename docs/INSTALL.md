@@ -142,8 +142,8 @@ What `./install.sh` does automatically:
 
 #### What the base-driver detection changes
 
-`./install.sh` reports the base release it recognized on the `== base driver ==` line. Two
-things depend on it, and both are 580-specific data that a 620 base does not match:
+`./install.sh` reports the base release it recognized on the `== base driver ==` line. Three
+things depend on it, and the first two are 580-specific data that a 620 base does not match:
 
 - **Pre-GSP firmware packs** (`gv100.fw`, `gm20x.fw`, `gp100.fw`, `gp10x.fw`) are copied
   byte-for-byte from the object the descriptor list was recovered from, so only a genuine
@@ -154,6 +154,14 @@ things depend on it, and both are 580-specific data that a 620 base does not mat
   `/usr/lib/firmware/nvdriver/<release>/` copy), not only `580.178.04`. A blob from another
   release is rejected by the image version check, so a missing one is reported rather than
   substituted.
+- **The driver profile** is selected for the detected base: `ga10x_gsp_rm=<base>` is added to the
+  modprobe options and to the `modprobe nvidia_rs` call, when that release has a compiled-in
+  profile (`src/nvidia/src/profile/v<release>.rs`). Without it the module keeps the 580.178.04
+  path, which is the wrong interface and the wrong firmware for a 620 base. `auto` is not used:
+  it resolves to the newest compiled-in profile, which may be a release this machine does not
+  run. A base with no compiled-in profile keeps the 580 path and says so. An explicit
+  `ga10x_gsp_rm` in `MODPROBE_ARGS` is never overridden. It needs `ga10x_gsp=1`, the module
+  default.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 

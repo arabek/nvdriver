@@ -1,7 +1,8 @@
 """Run the real installer in a private namespace with no host devices, services or firmware.
 
-Only installer decisions are tested: which base driver release it recognizes, which loaded
-module it refuses to install over, and when a bridge cannot be inserted. The fakes do not
+Only installer decisions are tested: which base driver release it recognizes, which driver
+profile it selects for that base, which loaded module it refuses to install over, and when a
+bridge cannot be inserted. The fakes do not
 establish that a module actually loads, that a GPU can be claimed, or that a symbol is
 duplicated on a real kernel.
 """
@@ -77,7 +78,7 @@ def sandbox_works():
 @unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
 class InstallerDecisions(unittest.TestCase):
     def exercise(self, loaded=(), modules=(), env=None):
-        """loaded: modules lsmod must report. modules: which nvidia_rs modules rmmod must fail for."""
+        """loaded: modules lsmod must report. env['profiles']: which profile files exist."""
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             for name in ('kernel-open/nvidia_rs.ko',
@@ -89,6 +90,9 @@ class InstallerDecisions(unittest.TestCase):
                 (work / name).touch()
             (work / 'tools').mkdir()
             (work / 'tools/extract_gv100_firmware.py').touch()
+            for release in env.get('profiles', ()):
+                (work / 'src/nvidia/src/profile').mkdir(parents=True, exist_ok=True)
+                (work / 'src/nvidia/src/profile' / f'v{release.replace(".", "_")}.rs').touch()
             (work / 'modules').write_text(''.join(f'{m} 4096 1\n' for m in loaded))
             (work / 'hooks.sh').write_text(HOOKS)
             (work / 'events').touch()
@@ -124,7 +128,7 @@ class InstallerDecisions(unittest.TestCase):
                        '--setenv', 'BUILD_BRIDGES', env.get('BUILD_BRIDGES', '1'),
                        '--setenv', 'FAIL_RMMOD', env.get('FAIL_RMMOD', ''),
                        '--setenv', 'FAIL_MODPROBE', env.get('FAIL_MODPROBE', ''),
-                       *[a for k, v in env.items() if k not in ('STOCK_VERSION', 'usr_src', 'BUILD_BRIDGES')
+                       *[a for k, v in env.items() if k not in ('STOCK_VERSION', 'usr_src', 'BUILD_BRIDGES', 'profiles')
                         for a in ('--setenv', k, v)],
                        '/bin/bash', '/work/install.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
@@ -206,6 +210,29 @@ class InstallerDecisions(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('none of the installed modules is loaded', out)
 
+
+    def test_a_compiled_in_profile_is_selected_for_the_detected_base(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'STOCK_VERSION': '620.85.02',
+                                                            'profiles': ('620.85.02',)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('driver profile: 620.85.02 (ga10x_gsp_rm=620.85.02)', out)
+        self.assertIn(f'sudo:modprobe {CORE} runtime_engines=1 pci_target=* ga10x_gsp_rm=620.85.02',
+                      events, events)
+
+    def test_a_base_without_a_compiled_in_profile_keeps_the_580_path(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'profiles': ('615.71.09',)})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('none compiled in for 580.178.04', out)
+        self.assertNotIn('ga10x_gsp_rm', events, events)
+
+    def test_an_explicit_ga10x_gsp_rm_is_not_overridden(self):
+        rc, out, events = self.exercise(loaded=[CORE], env={'STOCK_VERSION': '620.85.02',
+                                                            'profiles': ('620.85.02',),
+                                                            'MODPROBE_ARGS': 'ga10x_gsp_rm=auto'})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('the one in MODPROBE_ARGS is kept', out)
+        self.assertIn('ga10x_gsp_rm=auto', events, events)
+        self.assertNotIn('ga10x_gsp_rm=620.85.02', events, events)
 
 if __name__ == '__main__':
     unittest.main()

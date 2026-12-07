@@ -64,6 +64,25 @@ case " $SUPPORTED_BASE_MAJOR " in
 esac
 echo "== base driver =="
 echo "detected base: $BASE_VERSION (reference data in tools/ is for $REFERENCE_BASE_VERSION)"
+# Which driver profile nvidia_rs.ko uses. A profile is per release and only takes effect when
+# ga10x_gsp_rm names it: without it the module keeps the 580.178.04 path, whose interface and
+# firmware packs do not match a 620 base. `auto` is not used because it resolves to the newest
+# compiled-in profile, which may be a release this machine does not run. It needs ga10x_gsp=1,
+# which is the module default.
+PROFILE_FILE=src/nvidia/src/profile/v${BASE_VERSION//./_}.rs
+case "$MODPROBE_ARGS" in
+  *ga10x_gsp_rm*)
+    echo "driver profile: the one in MODPROBE_ARGS is kept"
+    ;;
+  *)
+    if [ -f "$PROFILE_FILE" ]; then
+      MODPROBE_ARGS="$MODPROBE_ARGS ga10x_gsp_rm=$BASE_VERSION"
+      echo "driver profile: $BASE_VERSION (ga10x_gsp_rm=$BASE_VERSION)"
+    else
+      echo "driver profile: none compiled in for $BASE_VERSION; keeping the 580.178.04 path"
+    fi
+    ;;
+esac
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
