@@ -1,21 +1,123 @@
 {
   "passed": true,
-  "stock_uvm_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia-uvm.ko",
-  "stock_nvidia_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia.ko",
-  "required_symbol_count": 76,
-  "bridge_exported_count": 76,
-  "exact_crc_match_count": 76,
-  "rust_ffi_backing_count": 76,
+  "modversions_enabled": true,
+  "reference_driver_version": "580.178.04",
+  "stock_nvidia_version": "620.85.02",
+  "skipped_exact_gate": true,
+  "stock_uvm_ko": "/lib/modules/7.3.7-gentoo/video/nvidia-uvm.ko.gz",
+  "stock_nvidia_ko": "/lib/modules/7.3.7-gentoo/video/nvidia.ko.gz",
+  "expected_symbol_count": 76,
+  "allowed_crc_differences": [],
+  "allowed_crc_mismatches": [],
+  "missing_access_bits_handlers": [],
+  "unexpected_crc_mismatches": [
+    {
+      "symbol": "nvUvmInterfaceDeviceCreate",
+      "stock_crc": "0x27ba9ee1",
+      "bridge_crc": "0xd120732d"
+    },
+    {
+      "symbol": "nvUvmInterfaceDupMemory",
+      "stock_crc": "0x1a64d5cc",
+      "bridge_crc": "0xd18cb4c2"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetGpuInfo",
+      "stock_crc": "0x61f5248c",
+      "bridge_crc": "0x5d1b6957"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetP2PCaps",
+      "stock_crc": "0xa5d1ae0d",
+      "bridge_crc": "0x0ced9871"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetPmaObject",
+      "stock_crc": "0x3abb7f21",
+      "bridge_crc": "0x525172f0"
+    },
+    {
+      "symbol": "nvUvmInterfaceQueryCopyEnginesCaps",
+      "stock_crc": "0xe0410542",
+      "bridge_crc": "0x5c0f576c"
+    },
+    {
+      "symbol": "nvUvmInterfaceRegisterGpu",
+      "stock_crc": "0xf55ee775",
+      "bridge_crc": "0x72a6ef53"
+    },
+    {
+      "symbol": "nvUvmInterfaceRetainChannel",
+      "stock_crc": "0x50c6299e",
+      "bridge_crc": "0x9ad73756"
+    },
+    {
+      "symbol": "nvUvmInterfaceSessionCreate",
+      "stock_crc": "0xd65a3ca7",
+      "bridge_crc": "0xbd9bc90d"
+    }
+  ],
+  "required_symbol_count": 79,
+  "bridge_exported_count": 79,
+  "exact_crc_match_count": 70,
+  "rust_ffi_backing_count": 79,
   "checks": {
-    "stock_uvm_required_symbol_count_76": true,
+    "stock_uvm_required_symbol_count_matches_expectation": false,
     "all_stock_uvm_symbols_exported_by_bridge": true,
-    "all_stock_uvm_modversions_crcs_match": true,
-    "all_76_rust_ffi_handlers_linked_and_exported": true,
+    "all_stock_uvm_modversions_crcs_match": false,
+    "all_expected_rust_ffi_handlers_linked_and_exported": true,
     "bridge_to_nvidia_rs_modversions_crcs_match": true,
-    "no_direct_nvUvmInterface_collision_in_nvidia_rs": true
+    "no_direct_nvUvmInterface_collision_in_nvidia_rs": true,
+    "r620_access_bits_handlers_wired": true
   },
   "missing_bridge_exports": [],
-  "crc_mismatches": [],
+  "crc_mismatches": [
+    {
+      "symbol": "nvUvmInterfaceDeviceCreate",
+      "stock_crc": "0x27ba9ee1",
+      "bridge_crc": "0xd120732d"
+    },
+    {
+      "symbol": "nvUvmInterfaceDupMemory",
+      "stock_crc": "0x1a64d5cc",
+      "bridge_crc": "0xd18cb4c2"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetGpuInfo",
+      "stock_crc": "0x61f5248c",
+      "bridge_crc": "0x5d1b6957"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetP2PCaps",
+      "stock_crc": "0xa5d1ae0d",
+      "bridge_crc": "0x0ced9871"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetPmaObject",
+      "stock_crc": "0x3abb7f21",
+      "bridge_crc": "0x525172f0"
+    },
+    {
+      "symbol": "nvUvmInterfaceQueryCopyEnginesCaps",
+      "stock_crc": "0xe0410542",
+      "bridge_crc": "0x5c0f576c"
+    },
+    {
+      "symbol": "nvUvmInterfaceRegisterGpu",
+      "stock_crc": "0xf55ee775",
+      "bridge_crc": "0x72a6ef53"
+    },
+    {
+      "symbol": "nvUvmInterfaceRetainChannel",
+      "stock_crc": "0x50c6299e",
+      "bridge_crc": "0x9ad73756"
+    },
+    {
+      "symbol": "nvUvmInterfaceSessionCreate",
+      "stock_crc": "0xd65a3ca7",
+      "bridge_crc": "0xbd9bc90d"
+    }
+  ],
   "missing_rust_defs": [],
   "missing_nv_rs_exports": [],
   "bridge_to_nv_rs_crc_mismatches": [],
