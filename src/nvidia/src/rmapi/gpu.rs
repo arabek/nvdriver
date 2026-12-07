@@ -10342,11 +10342,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 is null or the InfoROM object 0xf
                 //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
                 //   with ECC off and no gate still gets the all-zero OK reply below.
+                // GSP-RM is asked first (gsp_route::pre). This local fallback
+                // runs only when GSP-RM itself returned NOT_SUPPORTED, so
+                // `ecc_enabled` here is the pre-GSP/fallback signal, not a
+                // default for a live GSP reply. A GSP reply carrying enabled
+                // units never reaches this branch.
                 if !gpu.props.is_virtual
-                    && gpu.vbios_ecc_capable == Some(false)
                     && !gpu.props.simulation[3]
                     && !gpu.props.simulation[4]
+                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
                 {
+                    // No ECC unit record is enabled (or the VBIOS gate says the
+                    // board is not ECC-capable): stock answers NOT_SUPPORTED
+                    // before filling any unit status. This is the GA10x consumer
+                    // reply too, not just the pre-GSP path.
                     return status::NOT_SUPPORTED;
                 }
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
