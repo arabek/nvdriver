@@ -489,24 +489,34 @@ fi
 
 echo "== verify =="
 verified=0
+compared=0
 for ko in "${KO_FILES[@]}"; do
   m=$(basename "$ko" .ko)
   [ -e "/sys/module/$m" ] || continue
-  built_src=$(modinfo -F srcversion "$ko")
+  built_src=$(modinfo -F srcversion "$ko" || true)
   loaded_src=$(cat "/sys/module/$m/srcversion" 2>/dev/null || true)
   echo "module file: $(modinfo -n "$ko")"
-  echo "built srcversion: $built_src, loaded: $loaded_src"
-  [ -n "$loaded_src" ] && [ "$built_src" = "$loaded_src" ] || {
+  echo "built srcversion: ${built_src:-none}, loaded: ${loaded_src:-none}"
+  verified=$((verified + 1))
+  if [ -z "$built_src" ]; then
+    # A kernel built without CONFIG_MODULE_SRCVERSION_ALL has no srcversion, so the
+    # loaded module cannot be identified from it. Nothing is claimed here: the module
+    # loaded is the one modprobe inserted from the file just installed, which is the
+    # strongest statement available on such a kernel.
+    echo "  not compared: no srcversion in the module (kernel without CONFIG_MODULE_SRCVERSION_ALL)"
+    continue
+  fi
+  [ "$built_src" = "$loaded_src" ] || {
     echo "ABORT: loaded $m srcversion differs from freshly built module" >&2
     exit 1
   }
-  verified=$((verified + 1))
+  compared=$((compared + 1))
 done
 [ "$verified" -gt 0 ] || {
   echo "ABORT: none of the installed modules is loaded, so nothing was verified." >&2
   exit 1
 }
-echo "nvdriver installed and verified ($verified module(s))."
+echo "nvdriver installed and verified ($verified module(s), $compared compared by srcversion)."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi

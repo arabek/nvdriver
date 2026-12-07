@@ -343,6 +343,13 @@ symbol, e.g. `nvidia_rs_uvm_bridge: exports duplicate symbol nvUvmInterfaceAcces
 attempting it and ignoring the result. Unload stock `nvidia` (its clients must close first), or
 use `nvidia_rs.ko`'s built-in UVM with `BUILD_BRIDGES=0`.
 
+### The verify step reports `no srcversion` instead of a mismatch
+
+`srcversion` only exists when the kernel was built with `CONFIG_MODULE_SRCVERSION_ALL`. On a kernel
+without it the verify step cannot identify which build a loaded module is, so it says so per module
+and reports the count as `N module(s), M compared by srcversion` rather than aborting on an empty
+against empty comparison. A mismatch is still an abort when a srcversion exists.
+
 ### `rmmod: ERROR: Module nvidia_rs_drm is in use` during install
 
 `./install.sh` refuses to install over a module that is still loaded, because the running code

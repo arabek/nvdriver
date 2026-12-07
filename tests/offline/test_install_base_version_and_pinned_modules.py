@@ -41,7 +41,7 @@ install() { printf 'install:%s\n' "$*" >> /work/events; }
 modinfo() {
     printf 'modinfo:%s\n' "$*" >> /work/events
     case "$1" in
-        -F) echo SRC ;;
+        -F) cat /work/srcfield ;;
         -n) echo "$2" ;;
     esac
 }
@@ -96,11 +96,14 @@ class InstallerDecisions(unittest.TestCase):
             (work / 'modules').write_text(''.join(f'{m} 4096 1\n' for m in loaded))
             (work / 'hooks.sh').write_text(HOOKS)
             (work / 'events').touch()
+            (work / 'srcfield').write_text(env.get('srcfield', 'SRC') + '\n')
             sysdir = work / 'sys'
             (sysdir / 'bus/pci/drivers/nvidia_rs').mkdir(parents=True)
             for m in loaded:
                 (sysdir / 'module' / m).mkdir(parents=True)
-                (sysdir / 'module' / m / 'srcversion').write_text('SRC\n')
+                field = env.get('srcfield', 'SRC')
+                if field:
+                    (sysdir / 'module' / m / 'srcversion').write_text(field + '\n')
             if env.get('STOCK_VERSION'):
                 (sysdir / 'module/nvidia').mkdir(parents=True, exist_ok=True)
                 (sysdir / 'module/nvidia/version').write_text(env['STOCK_VERSION'] + '\n')
@@ -128,7 +131,7 @@ class InstallerDecisions(unittest.TestCase):
                        '--setenv', 'BUILD_BRIDGES', env.get('BUILD_BRIDGES', '1'),
                        '--setenv', 'FAIL_RMMOD', env.get('FAIL_RMMOD', ''),
                        '--setenv', 'FAIL_MODPROBE', env.get('FAIL_MODPROBE', ''),
-                       *[a for k, v in env.items() if k not in ('STOCK_VERSION', 'usr_src', 'BUILD_BRIDGES', 'profiles')
+                       *[a for k, v in env.items() if k not in ('STOCK_VERSION', 'usr_src', 'BUILD_BRIDGES', 'profiles', 'srcfield')
                         for a in ('--setenv', k, v)],
                        '/bin/bash', '/work/install.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
@@ -233,6 +236,10 @@ class InstallerDecisions(unittest.TestCase):
         self.assertIn('the one in MODPROBE_ARGS is kept', out)
         self.assertIn('ga10x_gsp_rm=auto', events, events)
         self.assertNotIn('ga10x_gsp_rm=620.85.02', events, events)
-
+    def test_a_kernel_without_srcversion_says_it_cannot_compare(self):
+        rc, out, events = self.exercise(loaded=[CORE, DRM], env={'srcfield': ''})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('not compared: no srcversion', out)
+        self.assertIn('2 module(s), 0 compared by srcversion', out)
 if __name__ == '__main__':
     unittest.main()
