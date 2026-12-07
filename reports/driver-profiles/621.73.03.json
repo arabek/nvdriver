@@ -33,6 +33,110 @@
    "blocking": false,
    "detail": "",
    "evidence": "3914dcc47d126799"
+  },
+  {
+   "section": "functions",
+   "id": "function:_issuePteDescRpc",
+   "text": "`_issuePteDescRpc` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e9de9ef8f4dc4f06"
+  },
+  {
+   "section": "functions",
+   "id": "function:_issueRpcLarge",
+   "text": "`_issueRpcLarge` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "f2e895292349b459"
+  },
+  {
+   "section": "functions",
+   "id": "function:_vgpuGspSendRequest",
+   "text": "`_vgpuGspSendRequest` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "522df9d9e7b94131"
+  },
+  {
+   "section": "functions",
+   "id": "function:_vgpuGspTeardownCommunicationWithPlugin",
+   "text": "`_vgpuGspTeardownCommunicationWithPlugin` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "ce5c040111272e6e"
+  },
+  {
+   "section": "functions",
+   "id": "function:kcrashcatEngineGetScratchOffsets_TU102",
+   "text": "`kcrashcatEngineGetScratchOffsets_TU102` removed; cited in src/nvidia/kernel/ga10x_gsp.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "8a9df677a5b020b5"
+  },
+  {
+   "section": "functions",
+   "id": "function:kflcnSwitchToFalcon_GA102",
+   "text": "`kflcnSwitchToFalcon_GA102` removed; cited in src/nvidia/src/gpu/gsp_hs_falcon.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "4cd84343512a9daa"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcGetGspStaticInfo_v14_00",
+   "text": "`rpcGetGspStaticInfo_v14_00` removed; cited in src/nvidia/src/gpu/gsp_msgq.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "43d896ecc1be4f3c"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcRmApiAlloc_GSP",
+   "text": "`rpcRmApiAlloc_GSP` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "d20c07fc2d8f2c78"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcRmApiDupObject_GSP",
+   "text": "`rpcRmApiDupObject_GSP` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "2c0de600b832f559"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcRmApiFree_GSP",
+   "text": "`rpcRmApiFree_GSP` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "1699be4921918b1d"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcWriteCommonHeader",
+   "text": "`rpcWriteCommonHeader` removed; cited in src/nvidia/kernel/ga10x_gsp.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "2cc729a721958f6f"
+  },
+  {
+   "section": "functions",
+   "id": "function:vgpuGspMakeBufferAddress",
+   "text": "`vgpuGspMakeBufferAddress` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "454cf3182737863b"
+  },
+  {
+   "section": "functions",
+   "id": "function:vgpuGspSetupBuffers",
+   "text": "`vgpuGspSetupBuffers` removed; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "6f4f40d6b3dd6772"
   }
  ]
 }

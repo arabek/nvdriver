@@ -348,6 +348,38 @@
   },
   {
    "section": "functions",
+   "id": "function:_issuePteDescRpc",
+   "text": "`_issuePteDescRpc` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "3fc2d1625b11455c"
+  },
+  {
+   "section": "functions",
+   "id": "function:_issueRpcLarge",
+   "text": "`_issueRpcLarge` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "d392119382e57392"
+  },
+  {
+   "section": "functions",
+   "id": "function:_vgpuGspSendRequest",
+   "text": "`_vgpuGspSendRequest` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "373b2631f2dd1953"
+  },
+  {
+   "section": "functions",
+   "id": "function:_vgpuGspTeardownCommunicationWithPlugin",
+   "text": "`_vgpuGspTeardownCommunicationWithPlugin` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "bd61596fd202028e"
+  },
+  {
+   "section": "functions",
    "id": "function:embeddedParamCopyIn",
    "text": "`embeddedParamCopyIn` body changed (src/nvidia/src/kernel/rmapi/embedded_param_copy.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs",
    "blocking": true,
@@ -361,6 +393,22 @@
    "blocking": true,
    "detail": "",
    "evidence": "d158600f7155a136"
+  },
+  {
+   "section": "functions",
+   "id": "function:kcrashcatEngineGetScratchOffsets_TU102",
+   "text": "`kcrashcatEngineGetScratchOffsets_TU102` new; cited in src/nvidia/kernel/ga10x_gsp.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "b3e7d25d07200012"
+  },
+  {
+   "section": "functions",
+   "id": "function:kflcnSwitchToFalcon_GA102",
+   "text": "`kflcnSwitchToFalcon_GA102` new; cited in src/nvidia/src/gpu/gsp_hs_falcon.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "24b10c2bf8ee5310"
   },
   {
    "section": "functions",
@@ -380,6 +428,22 @@
   },
   {
    "section": "functions",
+   "id": "function:rpcGetGspStaticInfo_v14_00",
+   "text": "`rpcGetGspStaticInfo_v14_00` new; cited in src/nvidia/src/gpu/gsp_msgq.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "483e08c981069133"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcRmApiAlloc_GSP",
+   "text": "`rpcRmApiAlloc_GSP` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "cc2b0c289b593d90"
+  },
+  {
+   "section": "functions",
    "id": "function:rpcRmApiControl_GSP",
    "text": "`rpcRmApiControl_GSP` body changed (src/nvidia/src/kernel/vgpu/rpc.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/vgpu_mediator.rs",
    "blocking": true,
@@ -388,11 +452,51 @@
   },
   {
    "section": "functions",
+   "id": "function:rpcRmApiDupObject_GSP",
+   "text": "`rpcRmApiDupObject_GSP` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "9a5e0c750a2bf433"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcRmApiFree_GSP",
+   "text": "`rpcRmApiFree_GSP` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "bc7a7a0e38ad4187"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcWriteCommonHeader",
+   "text": "`rpcWriteCommonHeader` new; cited in src/nvidia/kernel/ga10x_gsp.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "3c8c2112be62a870"
+  },
+  {
+   "section": "functions",
    "id": "function:translateAllocFlagsToVASpaceFlags",
    "text": "`translateAllocFlagsToVASpaceFlags` body changed (src/nvidia/src/kernel/gpu/mem_mgr/vaspace_api.c); cited in src/nvidia/src/rmapi/vaspace.rs",
    "blocking": true,
    "detail": "",
    "evidence": "86bd390ff013ca0d"
+  },
+  {
+   "section": "functions",
+   "id": "function:vgpuGspMakeBufferAddress",
+   "text": "`vgpuGspMakeBufferAddress` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "ff919274547e89d8"
+  },
+  {
+   "section": "functions",
+   "id": "function:vgpuGspSetupBuffers",
+   "text": "`vgpuGspSetupBuffers` new; cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "54d5b4a5f2d1b45c"
   }
  ]
 }
