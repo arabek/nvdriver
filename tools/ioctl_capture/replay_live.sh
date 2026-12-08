@@ -40,7 +40,7 @@ BASE=captures/baseline/$stem
 [ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
 mkdir -p captures/ours "$BASE"
 rc=0
-for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python3 tools/ioctl_capture/cuda_basic.py"; do
+for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python3 tools/ioctl_capture/cuda_basic.py" probe-smi-q:"nvidia-smi -q"; do
     name=${w%%:*}
     cmd=${w#*:}
     # Allow baselined failing workloads to be judged solely by replay_diff.py while

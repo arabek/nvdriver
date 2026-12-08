@@ -4054,6 +4054,1080 @@
 "size": 0,
 "status": 0
 }
+],
+"probe-smi-q": [
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 210,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 214,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 200,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 65,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 532,
+"size": 384,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 539,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 633,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 649,
+"size": 4,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 218,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 532,
+"size": 384,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 50745,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 50752,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 1,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 75,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 2,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 533,
+"size": 132,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 215,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 517,
+"size": 32,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 128,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389257,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 8320,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545260550,
+"size": 264,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545260550,
+"size": 264,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265409,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259850,
+"size": 268,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 257,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389262,
+"size": 1,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389268,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 8321,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545325320,
+"size": 1376,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265665,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265666,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259792,
+"size": 68,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 115,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536903,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536904,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536898,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389256,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 517,
+"size": 32,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2818,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259839,
+"size": 136,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259850,
+"size": 268,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545261570,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259839,
+"size": 136,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259940,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259839,
+"size": 136,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545271939,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259862,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259863,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 87
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 87
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 87
+},
+{
+"kind": "control",
+"cmd": 545264471,
+"size": 4,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 8389266,
+"size": 804,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389266,
+"size": 804,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 37095,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2431058195,
+"size": 16,
+"status": 85
+},
+{
+"kind": "control",
+"cmd": 2431058178,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545325320,
+"size": 1376,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259954,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545273345,
+"size": 72,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265724,
+"size": 28,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 222,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265666,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265666,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265666,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265683,
+"size": 76,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265683,
+"size": 76,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265689,
+"size": 32,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265689,
+"size": 32,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265689,
+"size": 32,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265689,
+"size": 32,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265705,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265712,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293614,
+"size": 1432,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293615,
+"size": 844,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300608,
+"size": 52,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300608,
+"size": 52,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300608,
+"size": 52,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300608,
+"size": 52,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293634,
+"size": 504,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296440,
+"size": 4,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 15631,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 15631,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259825,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296393,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259885,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259899,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259827,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259823,
+"size": 1824,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259827,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545272836,
+"size": 2,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545272838,
+"size": 1,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545264418,
+"size": 2056,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545264481,
+"size": 8208,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293626,
+"size": 17392,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293610,
+"size": 1784,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293638,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293612,
+"size": 1440,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293612,
+"size": 1440,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293622,
+"size": 24532,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293626,
+"size": 17392,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545302040,
+"size": 20512,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545302034,
+"size": 54352,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545302076,
+"size": 28,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545300721,
+"size": 9216,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545302088,
+"size": 4,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300647,
+"size": 17676,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300576,
+"size": 28,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296409,
+"size": 12336,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300648,
+"size": 32908,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300648,
+"size": 32908,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300648,
+"size": 32908,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300590,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300648,
+"size": 32908,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545300644,
+"size": 67396,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259939,
+"size": 320,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259939,
+"size": 320,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 534,
+"size": 128,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+}
 ]
 }
 }

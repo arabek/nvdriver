@@ -27,7 +27,8 @@ cargo test --lib fabric_probe
 
 **Measured live (2026-12-08, oldbox, RTX A6000):** with the build that has the change, the `nvidia-smi -q`
 probe answers `0x208001a3` at size 320 with status `0x0`, `state = 0` (`UNSUPPORTED`), inner status 0 and a
-zeroed block — steps 171 and 172 of `captures/ours/probe-smi-q.jsonl`. Before the change the same two steps
+zeroed block — steps 169 and 170 of `captures/ours/probe-smi-q.jsonl` (the capture re-run 2026-12-08 18:12
+with the UVM bridge loaded; the earlier capture had them at 171 and 172). Before the change the same two steps
 answered `0x56`. Stock 620.85.02 on the same card answers the same for the same probe, captured the same day
 with the stock modules loaded: status `0x0`, `state = 0`, inner status 0, block zeroed
 (`captures/stock/probe-smi-q.jsonl`, steps 168 and 169). The two sides agree.

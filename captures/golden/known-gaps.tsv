@@ -1,2 +1,11 @@
 # cmd	reason (a stock capture served it successfully; our 580-derived table differs)
+0x208001a3	The 620.85.02 struct is 320 B: NV2080_CTRL_GPU_FABRIC_CLIQUE_MAX_SIZE is 32 (ctrl2080gpu.h:4266), so the clique array is 32 x 8 B inside the block. Our row is the 580 table size, 56; the model runs the body at both sizes (docs/FABRIC_PROBE.md).
+0x20803083	The 620.85.02 struct is 40 B: ibGuid[16] + rackGuid[16] + eight single bytes, the last one (flags) added in 620 (ctrl2080nvlink.h:2754-2764). Our 580-derived row is 39.
 0x2080852f	GSS-legacy command (bit 15): the GMCAPI generation forwards every GSS-legacy control to GSP-RM before any table lookup (abi::gss_legacy_check checks only pointer/size agreement and the copy limit), so the size the stock userspace sends is not compared with a table row. The 620.85.02 userspace sent 844 on GA102 and it succeeded; our 580-derived row for the same command is 776. On AD107 the same command answered NOT_SUPPORTED (0x56), so there was no size to compare there.
+0x20808536	GSS-legacy command (bit 15), not defined anywhere in the 620.85.02 open source, so stock's own table is never consulted for it either (the GSS-legacy forward checks only pointer/size and the copy limit). Stock userspace sent 24532; our 580-derived row is 1812.
+0x2080853a	GSS-legacy command (bit 15), not defined in the 620.85.02 open source. Stock userspace sent 17392; our 580-derived row is 1456. Same rule as 0x2080852f.
+0x20809019	GSS-legacy command (bit 15), not defined in the 620.85.02 open source. Stock userspace sent 12336; our 580-derived row is 10800. Same rule as 0x2080852f.
+0x2080a06e	GSS-legacy command (bit 15), not defined in the 620.85.02 open source. Stock userspace sent 12; our 580-derived row is 1. Same rule as 0x2080852f.
+0x2080a0a7	GSS-legacy command (bit 15), not defined in the 620.85.02 open source. Stock userspace sent 17676; our 580-derived row is 14988. Same rule as 0x2080852f.
+0x2080a0a8	GSS-legacy command (bit 15), not defined in the 620.85.02 open source. Stock userspace sent 32908; our 580-derived row is 19724. Same rule as 0x2080852f.
+0x90e70102	The command is a 620 profile-table row (src/nvidia/src/profile/v620_85_02/tables.rs:1183, size 20), which control_info does not read, so the test reports it as unknown; stock's size equals that profile row.

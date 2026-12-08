@@ -26,8 +26,9 @@ capture's evidence is checked, not only the newest one.
 
 **Expected:** 2 tests pass.
 
-**Measured (2026-12-07, oldbox):** 2 passed. The GA102 capture added one deviation, recorded in
-`captures/golden/known-gaps.tsv`: `0x2080852f` — stock 620.85.02 served it with params size 844, our
+**Measured (2026-12-08, oldbox):** 2 passed with ten entries in `captures/golden/known-gaps.tsv`. The
+reasons are in that file and in the subsection below; before the probe workload it was one entry,
+`0x2080852f` — stock 620.85.02 served it with params size 844, our
 580-derived row is 776. It is a GSS-legacy command (bit 15), which the GMCAPI path forwards to GSP-RM
 before any table lookup, so the size userspace sends is not compared with a table row there; the same
 command answered `NOT_SUPPORTED` (0x56) on the AD107 capture, so that capture had no size to compare.
@@ -251,7 +252,7 @@ probe was captured on the same card with the stock 620.85.02 modules loaded
 |---|---|---|---|
 | `0x20801322` `FB_GET_OFFLINED_PAGES` (2056 B) | `0x56` | `0x0` | both NVOC bodies are stubs returning `NV_ERR_NOT_SUPPORTED` (`kern_mem_sys_ctrl.c:1661`, `g_subdevice_nvoc.h:8519`); ours answered OK. Fixed, and the arm is split from `0x20803083`, which stock answers `OK` at 40 B. Record: [docs/tests/offlined-pages-control.md](offlined-pages-control.md). |
 | `0x2080a0a4` `PERF_VPSTATES_GET_INFO` (67396 B) | `0x0` | was `0x56`, now `0x0` | closed: the command is not in the 620 open table, so stock's reply comes from GSP-RM's own table, and the model does forward it — but the block is 1956 B past one queue record and the size guard refused it as `NOT_SUPPORTED`. Stock splits a block that big into continuation records (`_issueRpcLarge`); the model now does the same. Record: [gsp-large-rpc.md](gsp-large-rpc.md), rule in [docs/GSP_LARGE_RPC.md](../GSP_LARGE_RPC.md). |
-| `0x20801303` `FB_GET_INFO_V2` (1028 B) | 2 calls | 3 calls | ours issues one extra query; the step gate compares status only, so this is a client-path difference, not a refused control. The dumper in [fb-info-entries.md](fb-info-entries.md) shows ours' three entry sets; the extra one is the Conf Compute pair `0x34`/`0x33`. |
+| `0x20801303` `FB_GET_INFO_V2` (1028 B) | 2 calls | 3 calls | ours issues one extra query; the step gate compares status only, so this is a client-path difference, not a refused control. The dumper in [fb-info-entries.md](fb-info-entries.md) shows ours' three entry sets; the extra one is the BAR1 pair `0x5`/`0x1d` (corrected 2026-12-08 18:12: reading stock's `pin` for its two queries shows `{0x16,0x8,0x9}` and the Conf Compute pair `{0x34,0x33}`, so stock did issue the Conf Compute query and only the BAR1 query is missing there). |
 | `0x20801322` | 1 call | 3 calls | ours calls it three times; with the fix the count should fall back to one, which needs the module reloaded to measure. |
 
 The other control steps match, `0x208001a3` included.
@@ -262,11 +263,12 @@ to 2. `0x20801322` now answers `0x56` and the call count fell from three to one,
 looping when the control is refused. What is left is `0x2080a0a4` (the GSP-only control above) and one extra
 `0x20801303` call. The entry dumper (record: [fb-info-entries.md](fb-info-entries.md)) shows ours' three
 query sets in this workload — `{0x16, 0x8, 0x9}` for the memory section, `{0x5, 0x1d}` for BAR1, and
-`{0x34, 0x33}` for Conf Compute — and NVML is the same binary on both sides, so the extra step is the Conf
-Compute query, which `nvmlDeviceGetConfComputeProtectedMemoryInfo` issues only after its guard (the object's
-first vtable slot with interface id `0x2080`) returns 0. Stock's run never reached it, so the guard's state
-differs; that state is a payload the probe capture does not record, so the difference is not closed. The step
-gate compares status only, so it is not a gate failure.
+`{0x34, 0x33}` for Conf Compute — and NVML is the same binary on both sides, the extra step is the BAR1 query:
+stock's `pin` for its second query is the Conf Compute pair, so stock issued that one and not the BAR1 one.
+`libnvidia-ml` 620.85.02 `nvmlDeviceGetBAR1MemoryInfo` reaches the query only when `FUN_001a7450()` is false
+(`FUN_001a6e00(&DAT_0177dc80) == 1` returns NVML_ERROR_NOT_SUPPORTED), and stock printed the BAR1 section
+without issuing the query, so the state that decides it is on NVML's side and the capture cannot show it.
+Not closed. The step gate compares status only, so it is not a gate failure.
 
 **Re-measured with the link fix loaded (2026-12-08, 17:15):** the same probe re-captured against the stock
 capture still gives the same 2 divergences, and the printed output now differs in 12 fields, every one of them
@@ -283,6 +285,33 @@ whole entry list to GSP-RM, and the link control/status group (7, 8, 9, 10, 0x17
 implemented, index 7 answers `0x10810140` (speed 1, width 8), NVML returns rc 0 value 8, and `nvidia-smi -q`
 prints `Current: 8x`, as stock does. Record:
 [pcie-link-control-status.md](pcie-link-control-status.md).
+
+### The probe as the fourth replay workload (2026-12-08, measured)
+
+`nvidia-smi -q` is one of the gate's workloads now (`probe-smi-q`, added to the loop in
+`tools/ioctl_capture/replay_live.sh`), so the golden has four workloads and
+`captures/golden/controls-620.85.02-ga102.tsv` was regenerated from it: 41 new rows. The first three
+workloads are unchanged, and the committed golden is reproducible from the raw captures in
+`captures/stock-root/` plus `captures/stock/probe-smi-q.jsonl`.
+
+Ten `known-gaps.tsv` entries came with the new rows, all checked against the 620.85.02 source: `0x208001a3`
+(the 620 struct is 320 B, `NV2080_CTRL_GPU_FABRIC_CLIQUE_MAX_SIZE` 32 at `ctrl2080gpu.h:4266`) and
+`0x20803083` (40 B, `flags` added at `ctrl2080nvlink.h:2754`) are table-size differences; the eight other
+new ones are bit-15 GSS-legacy commands the 620 open source does not define at all, so stock's size is the
+size NVML's own struct has and stock's table row is never consulted for them either; `0x90e70102`
+(`NV90E7_CTRL_CMD_BBX_GET_TIME_DATA`) is a 620 profile-table row (`profile/v620_85_02/tables.rs:1183`, size
+20) that `control_info` does not read. `python3 tests/offline/test_ioctl_capture.py` is 5 tests OK and
+`cargo test --test stock_capture_controls` is 2 passed with that list.
+
+Gate measured 2026-12-08 18:12 with `nvidia_rs` and `nvidia_rs_uvm_bridge` loaded: `nvidia-smi-L` 0,
+`nvidia-smi` 0, `cuda-basic` 0, `probe-smi-q` 1 — the extra `0x20801303` above — accepted in
+`captures/baseline/stock-620.85.02/probe-smi-q.json`. The three older baselines still listed divergences
+that no longer happen; the same run rewrote them empty.
+
+`0x205` is not a client-path gap either: the earlier probe capture had ours calling it once against stock's
+twice, but that capture ran without `nvidia_rs_uvm_bridge`. With the bridge loaded ours calls it twice and
+the count matches stock, so the second call comes from the UVM path. The probe's only remaining difference
+is the BAR1 query.
 
 ### The UVM pageable-access flag (2026-12-08, measured)
 
