@@ -2826,6 +2826,9 @@ pub struct GpuProps {
     /// Per-GPU RC watchdog (`rc_watchdog`) and eDP panel power sequencer (`edp_power`).
     pub rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog,
     pub edp_power: crate::gpu::edp_power::EdpPowerSequencer,
+    /// Fabric probe inputs for this GPU (`gpu.c:220`, `gpu_fabric_probe.c:2250`), read by
+    /// `0x208001a3`.
+    pub fabric_probe: crate::gpu::fabric_probe::Facts,
 }
 
 impl GpuProps {
@@ -2867,6 +2870,7 @@ impl GpuProps {
             ),
             rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog::new(),
             edp_power: crate::gpu::edp_power::EdpPowerSequencer::new(),
+            fabric_probe: crate::gpu::fabric_probe::Facts::new(),
         }
     }
 
@@ -10135,10 +10139,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_GPU_VALIDATE_INFOROM => status::OK,
-            CMD_GPU_GET_FABRIC_PROBE_STATE => {
-                clear(params);
-                status::OK
-            }
+            CMD_GPU_GET_FABRIC_PROBE_STATE => crate::gpu::fabric_probe::probe_info(
+                &gpu.props.fabric_probe,
+                gpu.props.is_virtual,
+                params,
+            ),
             CMD_GPU_GET_PART_NUMBER => {
                 let dev_id = (gpu.pci_device_id >> 16) as u16;
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };

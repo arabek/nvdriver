@@ -249,14 +249,22 @@ pub fn binary_api(abi: Abi, class: u32) -> Option<bool> {
 /// exactly this parameter size (a control whose block changed or that 580 lacks is answered
 /// NOT_SUPPORTED instead of being read or written with the 580 layout). Equal size is the guard
 /// here, not a proof of an equal layout.
+/// A body that writes nothing but `state` (+0) and `status` (+4), the same offsets at every block
+/// size, so the equal-size rule does not limit it: `0x208001a3` (`gpu::fabric_probe`) answers the
+/// 580 (56 B) and the 620 (320 B) block the same way.
+pub const fn layout_independent_body(cmd: u32) -> bool {
+    cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE
+}
+
 pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
     match abi {
         Abi::R580 => true,
         // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
-                && crate::rmapi::server::control_info_in(Abi::R580, cmd)
+                && (crate::rmapi::server::control_info_in(Abi::R580, cmd)
                     .is_some_and(|m| m.param_size == size)
+                    || layout_independent_body(cmd))
         }
     }
 }

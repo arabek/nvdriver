@@ -59,6 +59,7 @@ pub mod engine_construct;
 mod engine_live_support;
 pub mod engine_set;
 pub mod engine_set_tables;
+pub mod fabric_probe;
 #[cfg(test)]
 mod fake_gsp;
 pub mod falcon_boot;

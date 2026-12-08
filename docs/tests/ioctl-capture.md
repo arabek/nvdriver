@@ -221,6 +221,31 @@ chip Tesla (`poll_interval_tesla_ms` 100); the A6000 is not, and the dmesg line 
 The offline test for the `0xde` path is recorded in
 [docs/tests/rusd-0xde-shared-backing.md](rusd-0xde-shared-backing.md).
 
+### The `nvidia-smi -q` probe (2026-12-08, measured)
+
+`CAPTURE_SUDO=sudo sh tools/ioctl_capture/capture_stock.sh run ours/probe-smi-q -- timeout 60 nvidia-smi -q`
+reaches controls the three replay workloads never ask for: 183 records, 158 control steps, 83 distinct
+controls. Twelve answered `NOT_SUPPORTED` (`0x56`). Sorted against the 620.85.02 table
+(`src/nvidia/src/profile/v620_85_02/tables.rs`), eleven of them are right and one is not:
+
+| controls | 620.85.02 table | reading |
+|---|---|---|
+| `0x2080014b`, `0x20801357`, `0x90e70113`, `0x20803406`, `0x20801361`, `0x2080a0a4` | flags carry `ROUTE_TO_PHYSICAL` (0x40) | the answer came from GSP-RM, so it is stock's answer |
+| `0x20808546`, `0x20809038`, `0x2080a63c`, `0x2080a0f1`, `0x2080a648` | not in the 620 table | stock answers `NOT_SUPPORTED` here too |
+| `0x208001a3` (320 B) | flags `0x118`, no `ROUTE_TO_PHYSICAL` → host-side | divergence, see [docs/FABRIC_PROBE.md](../FABRIC_PROBE.md) |
+
+`0x2080014b` answered `0x57` (`OBJECT_NOT_FOUND`) three times, which is what the golden shows for the
+Inforom objects this card does not have (the Power Management object prints `N/A`).
+
+The divergence: stock returns `NV_OK` with `state = UNSUPPORTED` for a GPU whose fabric probe is not
+supported (`subdevice_ctrl_gpu_kernel.c:3268-3294`, and `gpuFabricProbeIsSupported` cannot hold on the
+A6000 because no NVSwitch is detected), while ours refused the control because the size guard only runs a
+580 body at 580's size (56 B) and the 620 block is 320 B. NVML prints the fabric fields from the state, so
+the printed output is the same either way; the control status is not.
+
+The offline test is recorded in [docs/tests/fabric-probe-control.md](fabric-probe-control.md). The live
+answer is not measured yet: the loaded module is the build before the change.
+
 ### The UVM pageable-access flag (2026-12-08, measured)
 
 `cuda-basic`'s last divergence was not a missing handler: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (`nr=70`) is

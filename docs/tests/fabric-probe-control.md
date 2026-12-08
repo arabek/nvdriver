@@ -1,0 +1,31 @@
+# Fabric probe control (`0x208001a3`)
+
+**Source:** `src/nvidia/src/gpu/fabric_probe_tests.rs` (in the crate; run with
+`cargo test --lib fabric_probe`).
+
+**Verifies:** the two inputs stock reads per GPU and the branches the model can reach:
+- `fabricProbeRetryDelay` as `gpu.c:220` sets it — 0 by default, 5 from an NVSwitch, and the registry key
+  winning over both, including when the key sets the delay back to 0.
+- `gpuFabricProbeIsSupported` (`gpu_fabric_probe.c:2250`) — the delay first, then the `KernelNvlink`
+  child for a physical GPU, not needed for a virtual one.
+- The reply: `state = UNSUPPORTED` with a zeroed block for the A6000's facts, and stock's degraded branch
+  (`state = COMPLETE`, inner `status = NOT_SUPPORTED`) when the probe is supported but the model has no
+  probe object. A block under 8 bytes is refused before anything is written.
+- That the body runs at both block sizes (580's 56 B and 620.85.02's 320 B), which is the exception in
+  `abi::native_body_applies`.
+
+**How to run:**
+```sh
+cargo test --lib fabric_probe
+```
+
+**Expected:** 4 tests pass.
+
+**Measured (2026-12-08, oldbox):** `test result: ok. 4 passed; 0 failed`; `cargo test --workspace`
+1932 passed, clippy and `cargo fmt` clean, `make modules` + `tools/check_kernel_module.py` green
+(largest_stack 984, functions_without_endbr 2285).
+
+**Not measured:** the live answer on the A6000. The running module is the build before this change, so the
+`nvidia-smi -q` probe still shows `NOT_SUPPORTED` for `0x208001a3`; the measurement needs the module
+reloaded with the new build, which is the user's decision. Before the change the same probe answered
+`status 0x56` at size 320 (`captures/ours/probe-smi-q.jsonl`, steps 171 and 172).
