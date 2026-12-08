@@ -251,7 +251,7 @@ probe was captured on the same card with the stock 620.85.02 modules loaded
 |---|---|---|---|
 | `0x20801322` `FB_GET_OFFLINED_PAGES` (2056 B) | `0x56` | `0x0` | both NVOC bodies are stubs returning `NV_ERR_NOT_SUPPORTED` (`kern_mem_sys_ctrl.c:1661`, `g_subdevice_nvoc.h:8519`); ours answered OK. Fixed, and the arm is split from `0x20803083`, which stock answers `OK` at 40 B. Record: [docs/tests/offlined-pages-control.md](offlined-pages-control.md). |
 | `0x2080a0a4` `PERF_VPSTATES_GET_INFO` (67396 B) | `0x0` | `0x56` | open gap: the control is not in the 620 open table, so stock's reply comes from GSP-RM's own table and the model has no GA102 body for it; `abi::native_body_applies` refuses the 580 body for the 620 table. Stock's reply is not empty (version 3 at +0, `0x3ff` at +4, counts at +36), so status parity needs a GSP-side body, not the GP100 table. |
-| `0x20801303` `FB_GET_INFO_V2` (1028 B) | 2 calls | 3 calls | ours issues one extra query (index `0x1d`); the step gate compares status only, so this is a client-path difference, not a refused control. |
+| `0x20801303` `FB_GET_INFO_V2` (1028 B) | 2 calls | 3 calls | ours issues one extra query; the step gate compares status only, so this is a client-path difference, not a refused control. The dumper in [fb-info-entries.md](fb-info-entries.md) shows ours' three entry sets; the extra one is the Conf Compute pair `0x34`/`0x33`. |
 | `0x20801322` | 1 call | 3 calls | ours calls it three times; with the fix the count should fall back to one, which needs the module reloaded to measure. |
 
 The other control steps match, `0x208001a3` included.
@@ -260,9 +260,13 @@ The other control steps match, `0x208001a3` included.
 and the same probe re-captured — 181 records, and the diff against the stock capture drops from 5 divergences
 to 2. `0x20801322` now answers `0x56` and the call count fell from three to one, as predicted: NVML stops
 looping when the control is refused. What is left is `0x2080a0a4` (the GSP-only control above) and one extra
-`0x20801303` call, which asks for `BAR1_SIZE` (0x5) and `BAR1_AVAIL_SIZE` (0x1d) — stock never asks for those
-in this workload. Not root-caused: the step gate compares status only, so the branch that sends it is a
-payload difference somewhere earlier, not a refused control.
+`0x20801303` call. The entry dumper (record: [fb-info-entries.md](fb-info-entries.md)) shows ours' three
+query sets in this workload — `{0x16, 0x8, 0x9}` for the memory section, `{0x5, 0x1d}` for BAR1, and
+`{0x34, 0x33}` for Conf Compute — and NVML is the same binary on both sides, so the extra step is the Conf
+Compute query, which `nvmlDeviceGetConfComputeProtectedMemoryInfo` issues only after its guard (the object's
+first vtable slot with interface id `0x2080`) returns 0. Stock's run never reached it, so the guard's state
+differs; that state is a payload the probe capture does not record, so the difference is not closed. The step
+gate compares status only, so it is not a gate failure.
 
 **Re-measured with the link fix loaded (2026-12-08, 17:15):** the same probe re-captured against the stock
 capture still gives the same 2 divergences, and the printed output now differs in 12 fields, every one of them
