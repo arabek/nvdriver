@@ -67,6 +67,24 @@ the live host after the module was rebuilt and reloaded: `/sys/module/nvidia_uvm
 `cuInit: 0`, and the replay measures `nvidia-smi-L` 2, `nvidia-smi` 15, `cuda-basic` 2, the same
 numbers the namespace test predicted.
 
+## Re-measured (2026-12-08)
+
+The gate ran against the loaded `nvidia_rs`, but the loaded module was the installed copy from
+19:06 (`/lib/modules/7.3.7-gentoo/updates/nvdriver/nvidia_rs.ko`, sha256 `6dce24db`), which is
+**before** the SMC and control commits, so those two fixes are not in what was measured. The build with
+them is `kernel-open/nvidia_rs.ko` (sha256 `59da2e77`); loading it needs the card free, and the card is
+held by a CUDA process.
+
+A tool artifact moved the numbers: the capture records our UVM device as `/dev/nvidia-uvm (deleted)`
+(the node was unlinked while the fd was open), and `replay_diff.py`'s node map did not recognize that,
+so every UVM step counted as a divergence. `node_kind` now strips the ` (deleted)` suffix. With that, the
+same captures measure `nvidia-smi-L` 1, `nvidia-smi` 15, `cuda-basic` 3; the gate as it ran reported 22
+and 238 for the last two.
+
+Steps measured against that module: `nvidia-smi-L` 1 (the `0xc640` alloc), `nvidia-smi` 15, `cuda-basic` 3
+(the `0x90e60102` status and the missing `UVM_PAGEABLE_MEM_ACCESS_ON_GPU`). No baseline was accepted;
+`captures/baseline/stock-620.85.02/` is still empty.
+
 What is left with that check satisfied:
 
 - `alloc class=0xc639` / `0xc640` (`AMPERE_SMC_CONFIG_SESSION`, `AMPERE_SMC_MONITOR_SESSION`): stock

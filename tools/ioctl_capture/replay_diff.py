@@ -28,7 +28,9 @@ GPU_NODE_RE = re.compile(r"^(?:nvidia|nvidia-rs-rmapi-gpu)\d+$")
 
 
 def node_kind(dev):
-    base = dev.rsplit("/", 1)[-1]
+    # A device recorded through a node that was unlinked while the fd was open shows as
+    # "<name> (deleted)"; the node kind is the name itself, not the fd path.
+    base = dev.rsplit("/", 1)[-1].removesuffix(" (deleted)")
     if base in NODE:
         return NODE[base]
     if GPU_NODE_RE.match(base):
