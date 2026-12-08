@@ -103,7 +103,27 @@ What is left with that check satisfied:
   golden records status only and the capture shim does not record the control payload buffer, so the
   response bytes are unproven: the open kernel has no body for `0x208f1105`, and for `0x90e60102` its
   local branch runs only under SR-IOV vGPU, so on a physical GA102 the original sends both to GSP-RM
-  (`GSP_RM_CONTROL`) and the values are firmware-derived.
+  (`GSP_RM_CONTROL`) and the values are firmware-derived. Implemented 2026-12-08 in `gsp_route::pre`: the
+  route forwards both under the GMCAPI path instead of answering with the GV100 observation, so a
+  non-GMCAPI GPU keeps the measured `NOT_SUPPORTED` and the recorded 580 tests stay valid. The values now
+  come from the running firmware, so nothing is invented; the live run that proves the status is still
+  pending.
 - Path differences, not failed calls: stock called `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (nr=70) and
   `0x3d0f`, ours did not; ours answered `0x20803401`, `0x20800513`, `0x20802068` and six
   `0x2080a6xx` controls stock never sent, so `nvidia-smi` took a different branch.
+
+**Recipe to re-measure once the card is free** (the two fixes are committed but not in the resident
+module, so a re-run before loading them measures nothing new):
+
+```sh
+sudo rmmod nvidia_rs            # bridges first if loaded: nvidia_rs_drm, nvidia_rs_modeset
+NV_BASE_VERSION=620.85.02 ./install.sh
+sudo modprobe nvidia_rs ga10x_gsp_rm=620.85.02
+sha256sum /lib/modules/7.3.7-gentoo/updates/nvdriver/nvidia_rs.ko   # must read 59da2e77...
+ls -l /sys/module/nvidia /sys/module/nvidia_uvm                     # both must be links to nvidia_rs
+sh tools/ioctl_capture/replay_live.sh --golden captures/golden/stock-620.85.02.json
+```
+
+Expected, not measured: the `0xc640` alloc, `0x208f1105` and `0x90e60102` match, leaving only the path
+differences — `nvidia-smi-L` 0, `nvidia-smi` 13, `cuda-basic` 1.
+
