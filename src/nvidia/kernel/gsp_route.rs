@@ -717,8 +717,8 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
 
 /// The 615 RM's two table-less forwards (`rmapi::abi`): a GSS-legacy command (bit 15; `RmGssLegacyRpcCmd`, ahead of
 /// any table) and any command on a BinaryApi object (`binapiControl_IMPL`). `Some(status)`: the answer, GSP-RM's or a
-/// check's; never nvdriver's own 580 bodies. A block GSP-RM cannot take in one RPC (stock splits it into continuation
-/// records, which the 615 queue here does not send yet) is NOT_SUPPORTED. `None`: neither rule applies.
+/// check's; never nvdriver's own 580 bodies. A block bigger than one record (`flat`) goes as `_issueRpcLarge`'s
+/// continuation records, which is what stock does. `None`: neither rule applies.
 #[inline(never)]
 fn pass_through_gmc(
     g: &mut Ga10xGpu,
@@ -751,7 +751,10 @@ fn pass_through_gmc(
         - nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
     let st = match checked {
         Err(st) => st,
-        Ok(()) if params.len() > flat => ST_NOT_SUPPORTED,
+        Ok(()) if params.len() > flat => match g.rm_control_large(client, object, cmd, params) {
+            Ok(st) => st,
+            Err(_) => ST_INVALID_STATE,
+        },
         Ok(()) => match g.rm_control(client, object, cmd, params) {
             Ok(st) => st,
             Err(_) => ST_INVALID_STATE,

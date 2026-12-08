@@ -7,6 +7,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
 - `docs/FABRIC_PROBE.md` — fabric probe facts and the `0x208001a3` reply (read before answering a host-side control as `NOT_SUPPORTED`, and when a control's parameter block differs between the 580 and 620 tables).
+- `docs/GSP_LARGE_RPC.md` — the record split for a GSP-RM control block bigger than one queue record (read before changing `pass_through_gmc`'s size guard, or before answering a diverging status for a large block).
 
 ---
 

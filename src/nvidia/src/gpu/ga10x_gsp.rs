@@ -1254,6 +1254,28 @@ pub const fn max_rpc_payload(abi: GspAbiVersion) -> usize {
     MAX_ELEMENT_BYTES - element_header_bytes(abi) - RPC_HEADER_BYTES
 }
 
+/// `_issueRpcLarge`'s record sizes for a message bigger than one record (`maxRpcSize`): the first record is
+/// `first` bytes with the RPC header counted, then `records` continuation records carry at most `step` payload
+/// bytes each. `None`: the message fits one record, so the single-record path is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LargeMessage {
+    pub first: usize,
+    pub step: usize,
+    pub records: usize,
+}
+
+pub fn large_message(total: usize, max: usize) -> Option<LargeMessage> {
+    if total <= max {
+        return None;
+    }
+    let step = max - RPC_HEADER_BYTES;
+    Some(LargeMessage {
+        first: max,
+        step,
+        records: (total - max + step - 1) / step,
+    })
+}
+
 /// Builds one command-queue element for `abi`, zeroing the bytes it uses.
 ///
 /// R580: element header + RPC header + payload, page padded, XOR checksummed ([`frame_element`]).
@@ -1398,6 +1420,7 @@ pub mod function {
     pub const DUP_OBJECT: u32 = 21;
     pub const UNLOADING_GUEST_DRIVER: u32 = 47;
     pub const GET_GSP_STATIC_INFO: u32 = 65;
+    pub const CONTINUATION_RECORD: u32 = 71;
     pub const GSP_SET_SYSTEM_INFO: u32 = 72;
     pub const SET_REGISTRY: u32 = 73;
     pub const GSP_RM_CONTROL: u32 = 76;
@@ -1982,6 +2005,18 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn a_block_bigger_than_one_record_splits_like_issueRpcLarge() {
+        // Measured on the A6000: NVML's PERF_VPSTATES_GET_INFO (0x2080a0a4) block is 67396 bytes, 1956 past one
+        // 65512-byte record, so one continuation record follows the first.
+        let p = large_message(67_468, 0xffe8).unwrap();
+        assert_eq!((p.first, p.step, p.records), (65_512, 65_480, 1));
+        assert_eq!(large_message(0xffe8, 0xffe8), None); // fits: the single-record path
+        assert_eq!(large_message(0xffe9, 0xffe8).unwrap().records, 1);
+        // RMAPI_PARAM_COPY_MAX_PARAMS_SIZE (the GSS legacy copy limit) needs 32 records
+        assert_eq!(large_message(2 * 1024 * 1024 + 72, 0xffe8).unwrap().records, 32);
+    }
 
     #[test]
     fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {

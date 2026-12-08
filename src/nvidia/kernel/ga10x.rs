@@ -466,6 +466,31 @@ impl Ga10xGpu {
             .map(|(st, _)| st)
     }
 
+    /// `GSP_RM_CONTROL` for a block bigger than one record (`gsp_route`'s `flat`): the control header is built
+    /// on the stack and the block goes as [`Ga10xGsp::rpc_gmc_large`]'s continuation records, as stock's
+    /// `_issueRpcLarge` does. The status is the control status when the transport succeeded, as
+    /// [`Self::rm_control`]'s.
+    #[inline(never)]
+    pub fn rm_control_large(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        let mut hdr = [0u8; RM_CONTROL_HEADER_BYTES];
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
+        w(&mut hdr, 0, client)?;
+        w(&mut hdr, 4, object)?;
+        w(&mut hdr, 8, cmd)?;
+        w(&mut hdr, 16, params.len() as u32)?;
+        let gsp = unsafe { &mut *self.gsp };
+        let (res, st, _) = gsp
+            .rpc_gmc_large(function::GSP_RM_CONTROL, &hdr, params)
+            .map_err(|(e, _)| e)?;
+        Ok(if res != 0 { res } else { st })
+    }
+
     /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
     /// heap allocation). Calls `fill` with the zeroed `len`-byte parameter window, sends the
     /// RPC, and returns `(rm_status, Some(&[u8]))` when `rm_status == 0` and GSP-RM copied at

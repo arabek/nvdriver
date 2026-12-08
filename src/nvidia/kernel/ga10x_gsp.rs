@@ -2548,6 +2548,157 @@ impl Ga10xGsp {
         Ok((m.result, n))
     }
 
+    /// 615: `_issueRpcLarge` for a `GSP_RM_CONTROL` whose block is bigger than one record. The first record
+    /// carries the RPC header, the control header `hdr` and as much of `params` as `max_rpc_size` allows; the
+    /// rest goes as `CONTINUATION_RECORD` records, and the reply is reassembled in the same order into `params`.
+    /// `(transport result, control status, block bytes the reply carried)`. Errors carry whether the request was
+    /// published, as [`Self::rpc_inplace_staged`]'s do: the first record is the published point, so any failure
+    /// after it is post-publication.
+    #[inline(never)]
+    pub fn rpc_gmc_large(
+        &mut self,
+        function_id: u32,
+        hdr: &[u8],
+        params: &mut [u8],
+    ) -> Result<(u32, u32, usize), (i32, bool)> {
+        use nv_rs_core::gpu::gsp_rpc::{
+            NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES, RPC_HEADER_VERSION, RPC_SIGNATURE, RpcHeader,
+        };
+        if !self.running {
+            return Err((ENODEV, false));
+        }
+        let max = gsp_gmc::gmc::max_rpc_size() as usize;
+        let h = hdr.len();
+        let total = RPC_HEADER_BYTES + h + params.len();
+        let plan = match fw::large_message(total, max) {
+            Some(p) => p,
+            None => return Err((E2BIG, false)),
+        };
+        self.gmc_head_settled().map_err(|e| (e, false))?;
+        let first_seq = self.rpc_seq;
+        let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+        let base = ELEM_PAYLOAD + RPC_HEADER_BYTES;
+        // the first record: RPC header, control header, then the part of the block that fits
+        let head_params = plan.first - RPC_HEADER_BYTES - h;
+        fw::zero(&mut elem[ELEM_PAYLOAD..ELEM_PAYLOAD + plan.first]);
+        RpcHeader::request(function_id, (plan.first - RPC_HEADER_BYTES) as u32, first_seq, 0)
+            .encode(&mut elem[ELEM_PAYLOAD..base])
+            .map_err(|_| (EINVAL, false))?;
+        fw::copy(&mut elem[base..base + h], hdr);
+        fw::copy(&mut elem[base + h..ELEM_PAYLOAD + plan.first], &params[..head_params]);
+        self.send_gmc(NVDM_TYPE_RM_RPC, plan.first as u32)
+            .map_err(|e| (e, e != ETIMEDOUT && e != E2BIG && e != EFAULT))?;
+        // the continuation records: the header is zeroed but for version, signature, length and function
+        // (`_issueRpcLarge`), so rpc_result stays 0
+        let mut sent = 1usize;
+        let mut off = head_params;
+        let mut seq = first_seq.wrapping_add(1);
+        while off < params.len() {
+            let chunk = (params.len() - off).min(plan.step);
+            fw::zero(&mut elem[ELEM_PAYLOAD..base + chunk]);
+            let r = RpcHeader {
+                header_version: RPC_HEADER_VERSION,
+                signature: RPC_SIGNATURE,
+                length: (RPC_HEADER_BYTES + chunk) as u32,
+                function: function::CONTINUATION_RECORD,
+                rpc_result: 0,
+                rpc_result_private: 0,
+                sequence: seq,
+                cpu_rm_gfid: 0,
+            };
+            r.encode(&mut elem[ELEM_PAYLOAD..base])
+                .map_err(|_| (EINVAL, true))?;
+            fw::copy(&mut elem[base..base + chunk], &params[off..off + chunk]);
+            self.send_gmc(NVDM_TYPE_RM_RPC, (RPC_HEADER_BYTES + chunk) as u32)
+                .map_err(|e| (e, true))?;
+            off += chunk;
+            seq = seq.wrapping_add(1);
+            sent += 1;
+        }
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        // the reply's first record, then the same number of continuation records as were sent
+        if let Err(e) = self.wait_gmc_record(function_id, first_seq, end) {
+            if e == ETIMEDOUT {
+                self.error(
+                    b"gmc: rpc timeout (function, sequence)\0",
+                    u64::from(function_id),
+                    u64::from(first_seq),
+                    0,
+                    0,
+                );
+                self.dump_gmc();
+            }
+            return Err((e, true));
+        }
+        let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+        let p = status_payload(elem);
+        let first = fw::RpcReply::parse(p).map_err(|_| (EIO, true))?;
+        if first.payload_len() > plan.step || first.payload_len() > p.len() || first.payload_len() < h {
+            // stock: an entryLength past maxRpcSize, or below the header, is INVALID_STATE
+            return Err((EIO, true));
+        }
+        // GSP could not reassemble the request: the reply is the header alone and NO_MEMORY
+        if sent > 1
+            && first.payload_len() == 0
+            && first.result == nv_rs_core::rmapi::status::NO_MEMORY.0
+        {
+            return Err((nv_rs_core::rmapi::status::NO_MEMORY.0 as i32, true));
+        }
+        let data = &p[RPC_HEADER_BYTES..RPC_HEADER_BYTES + first.payload_len()];
+        let status = fw::rd32(data, 12).map_err(|_| (EIO, true))?;
+        let mut result = first.result;
+        let take = first.payload_len().min(h + params.len()) - h;
+        let mut written = take;
+        if take > 0 {
+            fw::copy(&mut params[..take], &data[h..h + take]);
+        }
+        for i in 1..sent {
+            if written == params.len() {
+                break;
+            }
+            if let Err(e) = self.wait_gmc_record(
+                function::CONTINUATION_RECORD,
+                first_seq.wrapping_add(i as u32),
+                end,
+            ) {
+                return Err((e, true));
+            }
+            let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+            let p = status_payload(elem);
+            let r = fw::RpcReply::parse(p).map_err(|_| (EIO, true))?;
+            if r.payload_len() > plan.step || r.payload_len() > p.len() {
+                return Err((EIO, true));
+            }
+            result = r.result;
+            let take = r.payload_len().min(params.len() - written);
+            if take > 0 {
+                fw::copy(
+                    &mut params[written..written + take],
+                    &p[RPC_HEADER_BYTES..RPC_HEADER_BYTES + take],
+                );
+                written += take;
+            }
+        }
+        Ok((result, status, written))
+    }
+
+    /// Drains the status queue until a record of `function_id` with `seq` is taken, or the deadline passes.
+    #[inline(never)]
+    fn wait_gmc_record(&mut self, function_id: u32, seq: u32, end: u64) -> Result<(), i32> {
+        let mut out = DrainOut::default();
+        loop {
+            match self.drain_gmc(function_id, seq, end, &mut out) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => return Err(e),
+            }
+            if now_ns() > end {
+                return Err(ETIMEDOUT);
+            }
+            sleep_us(20);
+        }
+    }
+
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
     #[allow(dead_code)]
     pub fn dma_closed(&self) -> bool {
