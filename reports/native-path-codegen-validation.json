@@ -43,15 +43,15 @@
       344
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
-      328
-    ],
-    [
       "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
       328
     ],
     [
       "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      328
+    ],
+    [
+      "nv_rs_codegen_audit::native_program::qmd",
       328
     ],
     [
@@ -63,11 +63,11 @@
       280
     ],
     [
-      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::allocate_node",
+      "<nv_rs_codegen_audit::small_vm::SmallVm>::create_instance",
       264
     ],
     [
-      "<nv_rs_codegen_audit::small_vm::SmallVm>::create_instance",
+      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::allocate_node",
       264
     ],
     [
@@ -79,19 +79,19 @@
       232
     ],
     [
-      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
-      232
-    ],
-    [
       "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       232
     ],
     [
-      "nv_rs_codegen_audit::native_program::populate",
+      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
+      232
+    ],
+    [
+      "<nv_rs_core::mmu::table_store::TableStore<nv_rs_codegen_audit::dma::LinuxDma, 5>>::path",
       216
     ]
   ],
-  "object_sha256": "240b0b46484cb8222110604b14dc0f5325444ffe50f149a27173bbd81379efc5",
+  "object_sha256": "88be9d0f4dda1a8e8bd3001c47806cbdf198189777564fec1143fe00458709ce",
   "undefined_symbols": [
     "                 U nv_rs_ada_tensor_unlock_log",
     "                 U nv_rs_bringup_bar1",

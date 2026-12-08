@@ -1272,7 +1272,7 @@ pub fn large_message(total: usize, max: usize) -> Option<LargeMessage> {
     Some(LargeMessage {
         first: max,
         step,
-        records: (total - max + step - 1) / step,
+        records: (total - max).div_ceil(step),
     })
 }
 
@@ -2007,7 +2007,7 @@ mod tests {
     use std::vec::Vec;
 
     #[test]
-    fn a_block_bigger_than_one_record_splits_like_issueRpcLarge() {
+    fn a_block_bigger_than_one_record_splits_like_issue_rpc_large() {
         // Measured on the A6000: NVML's PERF_VPSTATES_GET_INFO (0x2080a0a4) block is 67396 bytes, 1956 past one
         // 65512-byte record, so one continuation record follows the first.
         let p = large_message(67_468, 0xffe8).unwrap();
@@ -2015,7 +2015,10 @@ mod tests {
         assert_eq!(large_message(0xffe8, 0xffe8), None); // fits: the single-record path
         assert_eq!(large_message(0xffe9, 0xffe8).unwrap().records, 1);
         // RMAPI_PARAM_COPY_MAX_PARAMS_SIZE (the GSS legacy copy limit) needs 32 records
-        assert_eq!(large_message(2 * 1024 * 1024 + 72, 0xffe8).unwrap().records, 32);
+        assert_eq!(
+            large_message(2 * 1024 * 1024 + 72, 0xffe8).unwrap().records,
+            32
+        );
     }
 
     #[test]
