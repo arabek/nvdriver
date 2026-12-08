@@ -141,6 +141,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_cap_fd_matches(cap: u32, descriptor: i32) -> u32;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
@@ -322,6 +323,14 @@ impl OsMemory for KernelOs {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
         let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
         (owner != 0).then_some(owner)
+    }
+    fn acquire_capability(&mut self, cap: u32, descriptor: i32) -> NvStatus {
+        // SAFETY: node mutex held; the C helper resolves the descriptor with fget/fput in the
+        // calling process, which the ioctl path guarantees is the caller.
+        match unsafe { nv_rs_rmapi_os_cap_fd_matches(cap, descriptor) } {
+            0 => status::OK,
+            error => NvStatus(error),
+        }
     }
     /// BAR1 video-memory mapping (`0x40` video memory / USERD).
     fn map_video(

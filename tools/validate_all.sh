@@ -47,6 +47,7 @@ step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step install_decisions python3 tests/offline/test_install_base_version_and_pinned_modules.py
+step test_dev_loop_scripts python3 tests/offline/test_dev_loop_and_fw_extractor.py
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh

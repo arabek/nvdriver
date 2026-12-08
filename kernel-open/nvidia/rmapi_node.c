@@ -665,6 +665,7 @@ static u64 nv_rs_rmapi_total_max_pages(void)
     return ram - ram / 8;
 }
 #define NV_RS_STATUS_INSUFFICIENT_RESOURCES 0x1a
+#define NV_RS_STATUS_INSUFFICIENT_PERMISSIONS 0x1b
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
 #define NV_RS_STATUS_NO_MEMORY 0x51
@@ -956,6 +957,11 @@ static struct proc_dir_entry *nv_rs_proc_nvidia_caps;
 #define NV_RS_CAP_MIG_MAX_GPUS             32u
 #define NV_RS_CAP_MIG_MAX_GIS              15u
 #define NV_RS_CAP_MIG_MAX_CIS              8u
+/* Capability ids from inc/kernel/os/capability.h (NV_RM_CAP_SYS_*), the ones a class
+ * constructor can ask osRmCapAcquire for; they are not the minors above. */
+#define NV_RS_CAP_SYS_SMC_CONFIG           2u
+#define NV_RS_CAP_SYS_SMC_MONITOR          3u
+#define NV_RS_CAP_SYS_FABRIC_IMEX_MGMT     4u
 #define NV_RS_CAP_MINOR_MIG_GPU_BASE       3u
 #define NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT   \
     (NV_RS_CAP_MINOR_MIG_GPU_BASE +        \
@@ -4915,6 +4921,59 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
         fput(target);
     }
     return owner;
+}
+
+/* Cap id (inc/kernel/os/capability.h) to the minor of the entry it names, as nv-caps.c
+ * assigns them from the order of its tables: nvlink first (fabric-mgmt 0), then the two mig
+ * entries (config 1, monitor 2), then the per-gpu/per-gi/per-ci access entries (3..4322),
+ * then the sys entries from 4323. Only the entries this module publishes as device nodes are
+ * named here; the per-GI/CI entries need the partition the caller names, which the RM API
+ * nodes do not have. -1 for a capability this module cannot resolve. */
+static int nv_rs_cap_minor(u32 cap)
+{
+    switch (cap) {
+    case NV_RS_CAP_SYS_SMC_CONFIG:
+        return (int)NV_RS_CAP_MINOR_MIG_CONFIG;
+    case NV_RS_CAP_SYS_SMC_MONITOR:
+        return (int)NV_RS_CAP_MINOR_MIG_MONITOR;
+    case NV_RS_CAP_SYS_FABRIC_IMEX_MGMT:
+        return (int)NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT;
+    default:
+        return -1;
+    }
+}
+
+/* `osRmCapAcquire` (os.c:5577) for a class constructor that passes a `capDescriptor`, as
+ * `migconfigsessionConstruct_IMPL` and `migmonitorsessionConstruct_IMPL` call it. The fd
+ * branch is `nv_cap_validate_file` (nv-caps.c:512): the descriptor must be a file of the
+ * nvidia-caps chrdev whose minor is the entry the capability names. Nothing is re-checked
+ * here, because the grant was decided when the node was opened, by the mode the entry
+ * publishes. Returns NV_ERR_NOT_SUPPORTED only when the capability framework is absent,
+ * which is the sole case the callers fall back to the administrator check for; on Linux the
+ * chrdev is registered at module init, so this is the reachable branch.
+ * Caller holds nv_rs_rmapi_lock, which the ioctl path holds for the whole request. */
+u32 nv_rs_rmapi_os_cap_fd_matches(u32 cap, s32 descriptor);
+u32 nv_rs_rmapi_os_cap_fd_matches(u32 cap, s32 descriptor)
+{
+    int minor;
+    struct file *target;
+
+    if (!nv_rs_caps_registered)
+        return NV_RS_STATUS_NOT_SUPPORTED;
+    minor = nv_rs_cap_minor(cap);
+    if (minor < 0)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    if (descriptor < 0)
+        return NV_RS_STATUS_INSUFFICIENT_PERMISSIONS;
+    target = fget(descriptor);
+    if (!target)
+        return NV_RS_STATUS_INSUFFICIENT_PERMISSIONS;
+    if (target->f_op != &nv_rs_caps_fops || iminor(target->f_inode) != (unsigned int)minor) {
+        fput(target);
+        return NV_RS_STATUS_INSUFFICIENT_PERMISSIONS;
+    }
+    fput(target);
+    return 0; /* NV_OK: the open of that node already proved the caller's right to it */
 }
 
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)

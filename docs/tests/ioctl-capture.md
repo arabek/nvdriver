@@ -90,13 +90,31 @@ What is left with that check satisfied:
 - `alloc class=0xc639` / `0xc640` (`AMPERE_SMC_CONFIG_SESSION`, `AMPERE_SMC_MONITOR_SESSION`): stock
   answered 0, ours `NOT_SUPPORTED` (86). They are in the root class list (`rmapi::gpu` `root_0108`) but
   no alloc handler served them. Implemented 2026-12-07 (`rmapi::gpu` `construct`, test
-  `ampere_smc_sessions_follow_the_capability_then_admin_rule`): the original constructor asks the
-  capability framework first (`osRmCapAcquire`) and only falls back to the admin check when that
-  framework is absent, which is the branch the stock capture took (`nvidia_caps_root == NULL`, so
-  `pOsRmCaps == NULL` -> `NOT_SUPPORTED` -> `rmclientIsAdmin`). nvidia_rs has no cap framework, so the
-  admin branch is the only reachable one: admin served, anyone else `INSUFFICIENT_PERMISSIONS` (27).
-  The golden proves the monitor session as root (alloc `0xc640` status 0); the config session was never
-  called by the captured workloads, so its status is derived from the same branch, not observed.
+  `ampere_smc_sessions_follow_the_capability_then_admin_rule`).
+
+  The first version of this entry said the administrator check was the only reachable branch. That was
+  wrong. `osRmCapAcquire` (`os.c:5577`) validates the caller's `capDescriptor` — a descriptor for a
+  `nvidia-caps` file whose minor is the entry the capability names (`nv_cap_validate_file`,
+  `nv-caps.c:512`) — and the administrator check runs only when the capability framework is absent
+  (`pOsRmCaps == NULL`). On Linux the framework is registered at module init (`os_nv_cap_init`,
+  `nv.c:824`), so the descriptor branch is the reachable one, and the measurement shows it: as the
+  invoking user stock answered 0 for the monitor session while ours answered 27.
+
+  Measured offline (`captures/ours/*.jsonl`, `replay_diff.py`, no hardware): as root ours requests
+  `0xc639` then `0xc640`; as the normal user both answer 27; masking `/dev/nvidia-caps` in a mount
+  namespace removes both allocs; with only `nvidia-cap2` present the config alloc disappears and the
+  monitor step matches. Userspace gates each session alloc on opening the matching cap node (`openat`
+  then `close`, no read, in the strace), and that fd is the `capDescriptor` it passes.
+
+  Two fixes followed. `tools/bind_dev_nodes.sh` made every cap node 0444 while the driver reports a
+  mode per entry (`mig/config` 256 = 0400, `mig/monitor` 292 = 0444), so a non-root caller could open
+  the config entry stock reserves to root; the script now takes each entry's own minor and mode
+  (`docs/tests/bind-cap-node-modes.md`). On the driver side the constructor now asks
+  `OsMemory::acquire_capability`, which is `nv_rs_rmapi_os_cap_fd_matches` in the kernel build
+  (`kernel-open/nvidia/rmapi_node.c`), and the administrator check stays only for the
+  framework-absent case. The golden proves the monitor session as root (alloc `0xc640` status 0); the
+  config session was never called by the workloads captured as the invoking user, so its status is
+  derived from the same branch, not observed.
 - `0x208f1105` `NV208F_CTRL_CMD_GPU_VERIFY_INFOROM` and `0x90e60102`
   `NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK`: stock 0, ours 86. Both are answered
   from the 580/GV100 observation (`st0=0x56`), which is right for a GV100 and wrong for a GA102. The

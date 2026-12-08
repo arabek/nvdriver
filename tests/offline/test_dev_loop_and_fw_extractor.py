@@ -109,6 +109,73 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
                 self.assertEqual(calls, "")
 
+    def test_cap_nodes_take_the_mode_each_capability_entry_reports(self):
+        """Each /proc/driver/nvidia/capabilities entry names its own minor and mode, so the node
+        is made with that mode: mig/config 256 (0400) stays root-only, mig/monitor 292 (0444) is
+        world-readable. A blanket 444 would let any caller open the config entry, and the SMC
+        session classes grant on the fd alone, so the mode is the whole check."""
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev", "sys", "proc", "bin"):
+                (root / name).mkdir()
+            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+            for name in ("dev", "sys", "proc"):
+                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            script = root / "bind_dev_nodes.sh"
+            script.write_text(source)
+            # Only the capability major is registered: the 195 branches take the bind path, and a
+            # symlink to a real char device passes the `[ -c ]` guard without touching a host node.
+            (root / "proc/devices").write_text(
+                "Character devices:\n241 nvidia-caps\n\nBlock devices:\n  1 ramblock\n"
+            )
+            (root / "dev/nvidia-rs-rmapi-ctl").symlink_to("/dev/null")
+            caps = root / "proc/driver/nvidia/capabilities"
+            (caps / "mig").mkdir(parents=True)
+            for name, minor, mode in (
+                ("mig/config", 1, 256),
+                ("mig/monitor", 2, 292),
+                ("fabric-imex-mgmt", 4323, 256),
+            ):
+                (caps / name).write_text(
+                    f"DeviceFileMinor: {minor}\nDeviceFileMode: {mode}\nDeviceFileModify: 0\n"
+                )
+            log = root / "commands.log"
+            # awk and stat stay real: the loop reads the entry files with awk and compares the
+            # device number of an existing node with stat.
+            for name in ("mknod", "chmod", "rm", "rmdir", "mkdir", "touch",
+                         "mountpoint", "mount", "umount"):
+                command = root / "bin" / name
+                command.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    'exit 0\n'
+                )
+                command.chmod(0o755)
+            env = os.environ.copy()
+            # The stubs come first; awk and stat stay the real ones the loop needs.
+            env.update(PATH=f"{root / 'bin'}:{env.get('PATH', '')}", NODE_COMMAND_LOG=str(log))
+            proc = subprocess.run([bash, str(script), "--bind"], env=env,
+                                  capture_output=True, text=True, timeout=5)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            calls = log.read_text()
+            # mknod reads its mode as octal, so the decimal mode the driver reports is printed in
+            # octal by the script; an existing node with the wrong mode is chmod'd, not recreated.
+            for mode, minor in (("400", 1), ("444", 2), ("400", 4323)):
+                self.assertIn(
+                    f"mknod -m {mode} {root}/dev/nvidia-caps/nvidia-cap{minor} c 241 {minor}",
+                    calls,
+                    calls,
+                )
+            # The unbind side cannot be observed here: a fake tree has no char device, so the
+            # `[ -c ]` test in its loop is false. What is checked is that it walks the glob instead
+            # of a fixed list, so a node made for a minor the entries report is removed.
+            source_after = script.read_text()
+            self.assertIn(f"for cap_node in {root}/dev/nvidia-caps/nvidia-cap*", source_after)
+            self.assertNotIn("nvidia-cap1", source_after)
+
 
 class TestExtractGv100Firmware(unittest.TestCase):
     def test_atomic_write_sets_readable_mode_and_preserves_existing_metadata(self):

@@ -104,6 +104,11 @@ pub const CLASS_AMPERE_SMC_PARTITION_REF: u32 = 0xc637;
 pub const CLASS_AMPERE_SMC_EXEC_PARTITION_REF: u32 = 0xc638;
 pub const CLASS_AMPERE_SMC_CONFIG_SESSION: u32 = 0xc639;
 pub const CLASS_AMPERE_SMC_MONITOR_SESSION: u32 = 0xc640;
+/// Capability ids from `inc/kernel/os/capability.h` (`NV_RM_CAP_SYS_*`), as the SMC session
+/// classes pass them to `osRmCapAcquire`. They are not the chrdev minors: the minors come from
+/// the order of the capability tables in `nv-caps.c` (config 1, monitor 2).
+pub const CAP_SYS_SMC_CONFIG: u32 = 2;
+pub const CAP_SYS_SMC_MONITOR: u32 = 3;
 pub const CLASS_KEPLER_DEVICE_VGPU: u32 = 0xa080;
 pub const CLASS_HOST_VGPU_DEVICE: u32 = 0xa082;
 pub const CLASS_GRID_DISPLAYLESS: u32 = 0xa083;
@@ -8864,17 +8869,40 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // `AMPERE_SMC_CONFIG_SESSION` (`0xc639`, `migconfigsessionConstruct_IMPL`) and
             // `AMPERE_SMC_MONITOR_SESSION` (`0xc640`, `migmonitorsessionConstruct_IMPL`): the
             // constructor validates the caller's capability descriptor (`capDescriptor`, an fd of a
-            // `nvidia-caps` file) and only falls back to the admin check when the capability
-            // framework is absent (`pOsRmCaps == NULL`, which needs `nvidia_caps_root`). nvidia_rs
-            // has no cap framework, so that fallback is the only reachable branch:
-            // `rmclientIsAdmin` is `privLevel >= RS_PRIV_LEVEL_USER_ROOT`, so an administrator is
-            // served and anyone else gets INSUFFICIENT_PERMISSIONS. The stock capture ran as root
-            // with `NVreg_ModifyDeviceFiles: 0` and answered NV_OK, which is this branch [O].
+            // `nvidia-caps` file whose minor is the entry the capability names) and only falls back to
+            // the admin check when the capability framework is absent (`pOsRmCaps == NULL`, which needs
+            // `nvidia_caps_root`). On Linux the framework is registered at module init, so the fd check
+            // is the reachable branch: the grant is whatever opening the node allowed, which the node's
+            // mode decided (`tools/bind_dev_nodes.sh` must create each cap node with the mode the driver
+            // reports per entry, not a blanket 444, or a non-admin caller can open the config entry the
+            // stock driver reserves to root). `rmclientIsAdmin` is `privLevel >= RS_PRIV_LEVEL_USER_ROOT`
+            // in the fallback, so an administrator is served and anyone else gets
+            // INSUFFICIENT_PERMISSIONS. Measured [O]: as root stock answered NV_OK for both sessions; as
+            // the normal user stock answered NV_OK for the monitor session and never requested the config
+            // one, while ours answered 27 for both until the fd check existed.
             CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
-                if !scope.caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
+                let cap = if object.class == CLASS_AMPERE_SMC_CONFIG_SESSION {
+                    CAP_SYS_SMC_CONFIG
+                } else {
+                    CAP_SYS_SMC_MONITOR
+                };
+                // `capDescriptor` is the whole parameter block of these classes (8 bytes), and the
+                // initialized value is `NV_U64_MAX`, which reads as -1 and fails `fget`.
+                let descriptor = if params.len() >= 8 {
+                    quad(params, 0) as i32
+                } else {
+                    -1
+                };
+                match self.os.acquire_capability(cap, descriptor) {
+                    status::OK => self.child(object, Kind::BinaryApi),
+                    status::NOT_SUPPORTED => {
+                        if !scope.caller.admin {
+                            return status::INSUFFICIENT_PERMISSIONS;
+                        }
+                        self.child(object, Kind::BinaryApi)
+                    }
+                    other => other,
                 }
-                self.child(object, Kind::BinaryApi)
             }
             CLASS_BINARY_API
             | CLASS_DEBUGGER

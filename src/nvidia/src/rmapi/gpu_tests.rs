@@ -17087,12 +17087,102 @@ mod pr10_tests {
 
 #[test]
 fn ampere_smc_sessions_follow_the_capability_then_admin_rule() {
+    use crate::rmapi::memory::{MappingContext, NoOs, OsMemory, OsToken};
+    use nv_rs_abi::NvStatus;
+
+    /// The capability framework present, as it is on Linux: `nv_cap_validate_file`
+    /// (`nv-caps.c:512`) requires the descriptor to be a file of the `nvidia-caps` chrdev whose
+    /// minor is the entry the capability names. The fake holds the fds the caller opened
+    /// (`openat` of `/dev/nvidia-caps/nvidia-cap1` then `close`, no read, in the strace of the
+    /// stock capture), so the grant is what the node's mode allowed at open time. Only
+    /// `acquire_capability` matters; the rest is the trait's required set.
+    struct CapOs {
+        fds: Vec<(i32, u32)>,
+    }
+    impl OsMemory for CapOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn acquire_capability(&mut self, cap: u32, descriptor: i32) -> NvStatus {
+            let minor = match cap {
+                CAP_SYS_SMC_CONFIG => 1,
+                CAP_SYS_SMC_MONITOR => 2,
+                _ => return status::INVALID_ARGUMENT,
+            };
+            match self.fds.iter().find(|(fd, _)| *fd == descriptor) {
+                Some(&(_, m)) if m == minor => status::OK,
+                _ => status::INSUFFICIENT_PERMISSIONS,
+            }
+        }
+    }
+
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     // `alloc()` uses the record's client handle, so the request is built here with the
     // client each caller owns: the sessions are allocated under the client itself
     // (`ResourceDescriptor.parents = &[0x37a701]`), which is what the capture did.
-    let alloc_under = |node: &mut Node, who: &Caller, client: u32, class: u32| -> u32 {
+    let alloc_under = |node: &mut Node,
+                       who: &Caller,
+                       client: u32,
+                       class: u32,
+                       descriptor: i32,
+                       os: &mut dyn OsMemory|
+     -> u32 {
         let mut request = [0u8; 0x30];
         request[0..4].copy_from_slice(&client.to_le_bytes());
         request[4..8].copy_from_slice(&client.to_le_bytes());
@@ -17103,8 +17193,21 @@ fn ampere_smc_sessions_follow_the_capability_then_admin_rule() {
             escape: escape::RM_ALLOC,
             control_node: true,
         };
-        let (result, top) = escape_call(node, &call, &request, &mut std::vec![0u8; 8]);
+        // `capDescriptor` is the whole parameter block of these classes: the fd, as an
+        // `NV_U64`, initialized to `NV_U64_MAX` by userspace when it has no capability file.
+        let mut params = descriptor.to_le_bytes().to_vec();
+        let mut top = request.to_vec();
+        let mut writes = UserWrites::default();
+        let result = match node.prepare(&call, &mut top) {
+            Step::Finish(result) => result,
+            Step::Copy { len, .. } => {
+                params.resize(params.len().max(len), 0);
+                node.execute_with(os, &call, &mut top, &mut params[..len], &mut writes)
+            }
+        };
         assert_eq!(result, 0);
+        // The escape's return is the ioctl result; the RM status of an alloc is in the reply's
+        // status field (`status_offset(RM_ALLOC, 0x30)` = 40), as `escape_call` reads it.
         word(&top, 40)
     };
     let admin = caller(0, true, 0);
@@ -17113,10 +17216,11 @@ fn ampere_smc_sessions_follow_the_capability_then_admin_rule() {
         CLASS_AMPERE_SMC_CONFIG_SESSION,
         CLASS_AMPERE_SMC_MONITOR_SESSION,
     ] {
-        // The stock 620.85.02 capture answered NV_OK for the monitor session as root
-        // (golden: alloc 0xc640 status 0) [O]; the config session takes the same branch [D].
+        // Framework absent (`NoOs` is the offline node's OS side, so the admin fallback is the
+        // branch taken): the stock 620.85.02 capture answered NV_OK for the monitor session as
+        // root (golden: alloc 0xc640 status 0) [O]; the config session takes the same branch [D].
         assert_eq!(
-            alloc_under(&mut node, &admin, client, class),
+            alloc_under(&mut node, &admin, client, class, -1, &mut NoOs),
             0,
             "{class:#x}"
         );
@@ -17127,10 +17231,57 @@ fn ampere_smc_sessions_follow_the_capability_then_admin_rule() {
         CLASS_AMPERE_SMC_CONFIG_SESSION,
         CLASS_AMPERE_SMC_MONITOR_SESSION,
     ] {
+        // Measured [O]: the stock capture as the invoking user answered NV_OK for the monitor
+        // session and never requested the config one, because its `openat` of
+        // `/dev/nvidia-caps/nvidia-cap1` was refused by the entry's mode (0400). With the
+        // framework present the fd decides, so an administrator with no descriptor is refused
+        // too [D].
         assert_eq!(
-            alloc_under(&mut node, &plain, other, class),
+            alloc_under(&mut node, &plain, other, class, -1, &mut NoOs),
             status::INSUFFICIENT_PERMISSIONS.0,
             "{class:#x}"
+        );
+    }
+
+    let mut caps = CapOs {
+        fds: std::vec![(5, 2), (9, 1)],
+    };
+    // The session classes are single-instance per client (`multi_instance` is false, so a second
+    // one under the same parent answers STATE_IN_USE before the capability check), so each case
+    // needs its own client. A descriptor of the wrong entry is refused even for an administrator:
+    // with the framework present the fd decides, and the administrator check is only the
+    // framework-absent fallback.
+    for (class, descriptor, expected, what) in [
+        (
+            CLASS_AMPERE_SMC_MONITOR_SESSION,
+            5,
+            0,
+            "the monitor fd satisfies the monitor capability",
+        ),
+        (
+            CLASS_AMPERE_SMC_CONFIG_SESSION,
+            9,
+            0,
+            "the config fd satisfies the config capability",
+        ),
+        (
+            CLASS_AMPERE_SMC_CONFIG_SESSION,
+            5,
+            status::INSUFFICIENT_PERMISSIONS.0,
+            "the monitor fd must not satisfy the config capability",
+        ),
+        (
+            CLASS_AMPERE_SMC_MONITOR_SESSION,
+            42,
+            status::INSUFFICIENT_PERMISSIONS.0,
+            "an unknown descriptor is refused even for an administrator",
+        ),
+    ] {
+        let fresh = root(&mut node, &admin);
+        assert_eq!(
+            alloc_under(&mut node, &admin, fresh, class, descriptor, &mut caps),
+            expected,
+            "{what}"
         );
     }
 }

@@ -130,7 +130,21 @@ case "$MODE" in
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
         if [ -n "$caps_major" ]; then
             mkdir -p -m 755 /dev/nvidia-caps
-            for minor in 1 2 4323; do
+            # Each capability entry publishes its own minor and the mode its node must have
+            # (/proc/driver/nvidia/capabilities/...): mig/config 256 (0400), mig/monitor 292
+            # (0444), fabric-imex-mgmt 256 (0400). The mode is what decides who may open the node,
+            # and the SMC session classes validate the descriptor against the entry they name, not
+            # the caller's administrator status, so a blanket 444 would give anyone the config
+            # capability the stock driver reserves to root. mknod reads its mode as octal, so the
+            # decimal number the driver reports is printed in octal here.
+            for entry in /proc/driver/nvidia/capabilities/mig/config \
+                /proc/driver/nvidia/capabilities/mig/monitor \
+                /proc/driver/nvidia/capabilities/fabric-imex-mgmt; do
+                [ -f "$entry" ] || continue
+                minor=$(awk '/^DeviceFileMinor:/{print $2; exit}' "$entry")
+                mode=$(awk '/^DeviceFileMode:/{print $2; exit}' "$entry")
+                [ -n "$minor" ] && [ -n "$mode" ] || continue
+                mode_oct=$(printf '%o' "$mode")
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
                 if [ -L "$cap_node" ] || { [ -e "$cap_node" ] && [ ! -c "$cap_node" ]; }; then
                     rm -f "$cap_node"
@@ -143,7 +157,9 @@ case "$MODE" in
                     fi
                 fi
                 if [ ! -c "$cap_node" ]; then
-                    mknod -m 444 "$cap_node" c "$caps_major" "$minor"
+                    mknod -m "$mode_oct" "$cap_node" c "$caps_major" "$minor"
+                elif [ "$(stat -Lc '%a' "$cap_node")" != "$mode_oct" ]; then
+                    chmod "$mode_oct" "$cap_node"
                 fi
             done
         fi
@@ -154,7 +170,7 @@ case "$MODE" in
             unbind_one "$dst"
         done
         if ! stock_resident nvidia && [ -d /dev/nvidia-caps ]; then
-            for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
+            for cap_node in /dev/nvidia-caps/nvidia-cap*; do
                 [ -c "$cap_node" ] && rm -f "$cap_node"
             done
             rmdir /dev/nvidia-caps 2>/dev/null || true

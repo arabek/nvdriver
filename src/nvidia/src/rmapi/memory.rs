@@ -2108,6 +2108,17 @@ pub trait OsMemory {
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
         None
     }
+    /// `osRmCapAcquire` (`os.c:5577`) for one capability id, asked by a class constructor that
+    /// takes a `capDescriptor`. `nv_cap_validate_file` (`nv-caps.c:512`) requires the descriptor to
+    /// be a file of the `nvidia-caps` chrdev whose minor is the entry the capability names, so the
+    /// grant is whatever the open allowed: the entry's mode decided it and the driver does not
+    /// re-check permission here. `NOT_SUPPORTED` is the platform without the capability framework,
+    /// which is the only case a caller falls back to the administrator check; on Linux the framework
+    /// is registered at module init (`os_nv_cap_init`, `nv.c:824`), so the fd branch is the reachable
+    /// one.
+    fn acquire_capability(&mut self, _cap: u32, _descriptor: i32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
     /// Hardware: a CPU mapping of video memory through BAR1 (`kbusMapFbAperture`); the
     /// address `NV_ESC_RM_MAP_MEMORY` returns.
     fn map_video(
