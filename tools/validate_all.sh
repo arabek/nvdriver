@@ -76,12 +76,24 @@ if ! step guest_build sh tools/vm/build_guest_test.sh; then
     skip_step initramfs "guest build failed"
     skip_step guest "guest build failed"
     skip_step guest_iommu "guest build failed"
-elif ! step initramfs sh tools/vm/build_initramfs.sh; then
-    skip_step guest "initramfs build failed"
-    skip_step guest_iommu "initramfs build failed"
 else
-    step guest python3 tools/vm/run_guest.py
-    step guest_iommu python3 tools/vm/run_guest.py --iommu
+    sh tools/vm/build_initramfs.sh >"$LOGS/initramfs.log" 2>&1
+    st=$?
+    if [ "$st" -eq 0 ]; then
+        echo "PASS initramfs"
+        step guest python3 tools/vm/run_guest.py
+        step guest_iommu python3 tools/vm/run_guest.py --iommu
+    elif [ "$st" -eq 2 ]; then
+        # A host with neither busybox nor its configured initrd generator cannot run the guest tests.
+        echo "SKIP initramfs (see $LOGS/initramfs.log)"
+        skip_step guest "no initramfs builder"
+        skip_step guest_iommu "no initramfs builder"
+    else
+        echo "FAIL initramfs (see $LOGS/initramfs.log)"
+        rc=1
+        skip_step guest "initramfs build failed"
+        skip_step guest_iommu "initramfs build failed"
+    fi
 fi
 step result_gate python3 tests/vm/test_result_gate.py
 # The live step runs target/compat32-rust-driver; build it on a fresh tree (a failure shows up as FAIL live).

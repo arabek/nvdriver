@@ -60,6 +60,13 @@ python3 tools/vm/run_guest.py --iommu
 python3 tests/vm/test_result_gate.py
 ```
 
+`build_initramfs.sh` picks its builder from the host's installkernel configuration: `initrd_generator` from `install.conf`
+with installkernel's precedence (`$INSTALLKERNEL_CONF_ROOT`, `/etc/kernel`, `/run/kernel`,
+`/usr/local/lib/kernel`, `/usr/lib/kernel`, then the sorted drop-ins), busybox when it is installed, otherwise
+dracut when it is installed. A host with neither prints the reason and exits 2, which `tools/validate_all.sh`
+counts as SKIP. The choice and the archive each builder publishes are checked by
+`docs/tests/vm-initramfs-dracut.sh` (record: `docs/tests/vm-initramfs-dracut.md`).
+
 > [!IMPORTANT]
 > Before any hardware run (Step 2 or Step 3), run the full 36/36 validation gate on a quiet tree (`sh tools/validate_all.sh`, which runs all offline checks, component suites, software QEMU EDU guests, and the empty-`pci_target` live control check via `sudo -n python3 tools/run_live_control.py`). Use the strictly offline commands above only while iterating locally before you are ready to run the full gate.
 

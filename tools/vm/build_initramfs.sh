@@ -38,15 +38,68 @@ while :; do
     sleep 1
     lock_waited=$((lock_waited + 1))
 done
-mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 
 # A static busybox needs nothing else in the initramfs: prefer it when installed (Void: busybox-static installs
 # /usr/bin/busybox.static next to the dynamic busybox).
 BUSYBOX_BIN=${BUSYBOX:-$(command -v busybox.static 2>/dev/null || command -v busybox 2>/dev/null || echo /usr/bin/busybox)}
-if [ ! -f "$BUSYBOX_BIN" ] || [ ! -r "$BUSYBOX_BIN" ]; then
-    echo "error: busybox not found at $BUSYBOX_BIN (set BUSYBOX=...)" >&2
-    exit 1
+DRACUT_BIN=$(command -v dracut 2>/dev/null || true)
+
+# The builder is the one the host's installkernel is configured to use. installkernel takes the first
+# install.conf from $INSTALLKERNEL_CONF_ROOT, /etc/kernel, /run/kernel, /usr/local/lib/kernel, /usr/lib/kernel,
+# then sources the drop-ins in filename order, first directory that has a name winning, so a drop-in can
+# override the main file; initrd_generator is what selects the generator. A host configured with
+# initrd_generator=none, as this one is, generates no initramfs at all, so only a busybox staging tree can be
+# built there.
+read_generator() {
+    grep -E '^[[:space:]]*initrd_generator=' "$1" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'
+}
+conf_roots="${INSTALLKERNEL_CONF_ROOT:-} /etc/kernel /run/kernel /usr/local/lib/kernel /usr/lib/kernel"
+initrd_generator=
+for root in $conf_roots; do
+    if [ -f "$root/install.conf" ]; then
+        initrd_generator=$(read_generator "$root/install.conf")
+        break
+    fi
+done
+for name in $(for root in $conf_roots; do
+    for dropin in "$root"/install.conf.d/*.conf; do
+        [ -e "$dropin" ] && echo "${dropin##*/}"
+    done
+done | sort -Vu); do
+    for root in $conf_roots; do
+        if [ -e "$root/install.conf.d/$name" ]; then
+            g=$(read_generator "$root/install.conf.d/$name")
+            if [ -n "$g" ]; then
+                initrd_generator=$g
+            fi
+            break
+        fi
+    done
+done
+
+if [ "$initrd_generator" = dracut ] && [ -n "$DRACUT_BIN" ]; then
+    builder=dracut
+elif [ -f "$BUSYBOX_BIN" ] && [ -r "$BUSYBOX_BIN" ]; then
+    builder=busybox
+elif [ -n "$DRACUT_BIN" ]; then
+    builder=dracut
+else
+    # Exit 2 is the gate's SKIP status (tools/validate_all.sh): a host with neither builder cannot run the
+    # guest tests, and that is not a regression.
+    echo "error: no initramfs builder: installkernel's initrd_generator is ${initrd_generator:-unset}, busybox is not at $BUSYBOX_BIN (set BUSYBOX=...), and dracut is not installed" >&2
+    exit 2
 fi
+
+# The staging tree outlives a build, so it belongs to whichever builder filled it: a tree left by the other
+# builder would publish its content too (busybox applets inside a dracut archive, or dracut's binaries inside a
+# busybox one). When the builder changes the tree is rebuilt from scratch; the same builder keeps what it
+# staged. The stamp is outside the tree so it is not archived.
+stamp="$OUT/.builder"
+if [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$builder" ]; then
+    rm -rf "$FS"
+fi
+mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
+echo "$builder" > "$stamp"
 
 # Library directories that are symlinks on the host are symlinks in the initramfs too. The guest has no
 # ld.so.cache, so its dynamic loader looks only in its built-in directories: Void's glibc searches /usr/lib64/,
@@ -145,9 +198,42 @@ stage_elf_deps() {
     done
 }
 
+# dracut has no busybox: its archive carries the host shell, coreutils and kmod. Build it for the running
+# kernel, then inject the harness on top, because the NV_RS_VM_* markers must come from this script's /init
+# and not from dracut's own boot script. dracut's output is a cpio, compressed or not by its config, so the
+# magic bytes decide how it is read. --force and --no-hostonly are the options this relies on; they were not
+# verified against dracut's docs in this session (no network), and this path has not run on a host that has
+# dracut installed.
+stage_dracut_archive() {
+    root=$1
+    if ! command -v cpio >/dev/null 2>&1; then
+        echo "error: cpio is required to inject the harness into the dracut archive" >&2
+        return 1
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        dracut_run=$DRACUT_BIN
+    else
+        dracut_run="sudo -n $DRACUT_BIN"
+    fi
+    if ! $dracut_run --force --no-hostonly "$OUT/dracut.img" "$(uname -r)" >"$OUT/dracut.log" 2>&1; then
+        echo "error: dracut failed (see $OUT/dracut.log)" >&2
+        return 1
+    fi
+    case $(od -An -N2 -tx1 "$OUT/dracut.img" | tr -d ' \n') in
+        1f8b) gzip -dc "$OUT/dracut.img" > "$OUT/dracut.cpio" ;;
+        *)    cat "$OUT/dracut.img" > "$OUT/dracut.cpio" ;;
+    esac
+    ( cd "$root" && cpio -d -i < "$OUT/dracut.cpio" )
+    rm -f "$OUT/dracut.cpio"
+}
+
 drop_stale_lib_dir_links "$FS"
-cp "$BUSYBOX_BIN" "$FS/bin/busybox"
-stage_elf_deps "$BUSYBOX_BIN" "$FS"
+if [ "$builder" = dracut ]; then
+    stage_dracut_archive "$FS"
+else
+    cp "$BUSYBOX_BIN" "$FS/bin/busybox"
+    stage_elf_deps "$BUSYBOX_BIN" "$FS"
+fi
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 stage_elf_deps "$FS/rmapi_test" "$FS"
@@ -159,9 +245,18 @@ elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$
 elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
 else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
 if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
-cat > "$FS/init" <<'INIT'
+if [ "$builder" = busybox ]; then
+    cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
+INIT
+else
+    # dracut's archive has the tools as real binaries, so there are no applets to install.
+    cat > "$FS/init" <<'INIT'
+#!/bin/sh
+INIT
+fi
+cat >> "$FS/init" <<'INIT'
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
