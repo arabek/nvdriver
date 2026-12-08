@@ -35,6 +35,7 @@ struct nv_rs_external_map_diagnostic {
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);
+extern void nv_rs_uvm_set_environment(u32 mm_notifiers, u32 disable_hmm, u32 cc_enabled);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
@@ -705,6 +706,12 @@ static struct miscdevice nv_rs_uvm_device = {
 
 int nv_rs_uvm_node_init(void)
 {
+    /* `UVM_CAN_USE_MMU_NOTIFIERS()` (uvm_linux.h:125) is a Kconfig read the Rust model cannot make, so it
+     * is published here once, before any file can exist. Stock's `uvm_enable_va_space_mm`
+     * (uvm_va_space_mm.c:159) is 1 and is not a parameter of this module, `uvm_disable_hmm` is 0, and
+     * confidential computing is off, so `uvm_hmm_is_enabled_system_wide()` (uvm_hmm.c:142) — the same mm
+     * read — is the branch that decides pageable access on this build. */
+    nv_rs_uvm_set_environment(IS_ENABLED(CONFIG_MMU_NOTIFIER), 0, 0);
     int status = misc_register(&nv_rs_uvm_device);
     if (status)
         return status;

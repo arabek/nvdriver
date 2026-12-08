@@ -3303,7 +3303,10 @@ void nv_rs_rmapi_os_free_pages(u64 token)
 
 u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
 {
-    const u64 count = 4;
+    /* Stock charges one page for the RUSD buffer: `memdescCreate` of `sizeof(NV00DE_SHARED_DATA)`
+     * (0xc70 on every profile compiled here), so a single page covers it. If a release grows the
+     * struct past a page this count has to grow with it. */
+    const u64 count = 1;
     const size_t bytes = count << PAGE_SHIFT;
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_dma_map *dm;

@@ -13,9 +13,11 @@ that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.r
 
 580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x and
 Ampere when `ga10x_gsp_rm` selects a profile ([Selecting a profile](#selecting-a-profile)). RM User Shared Data
-(`0xde`) is not served on that path yet: the buffer is never filled, so NVML falls back to the controls
-the polled fields would have answered — the 11 remaining `nvidia-smi` divergences are that gap, measured
-in [docs/tests/ioctl-capture.md](tests/ioctl-capture.md).
+(`0xde`) is served on that path from the profile's `rusd` facts: the buffer is made at boot, linked to
+GSP-RM with `cmd_init`, and polled at `poll_interval_default_ms` (the Tesla interval on a
+Tesla-branded chip). `shared_data_bytes` is the object's size, so the mapping NVML asks for must be
+exactly `sizeof(NV00DE_SHARED_DATA)` — a longer one is refused. Measured for the GA102 in
+[docs/tests/ioctl-capture.md](tests/ioctl-capture.md).
 
 
 | Part | Source in the release |

@@ -2999,6 +2999,43 @@ fn environment_of_the_proprietary_build() {
 }
 
 #[test]
+fn pageable_access_follows_the_mm_and_hmm_branches() {
+    // `uvm_va_space_init_pageable_mem_access_enabled` (uvm_va_space.c:189): the system-wide mm read first,
+    // then `uvm_disable_hmm`, then ATS or `uvm_hmm_is_enabled_system_wide()` (uvm_hmm.c:142). ATS is not
+    // modelled, so the HMM branch is the one `open_build` can satisfy; on a kernel with
+    // CONFIG_MMU_NOTIFIER it makes both flags true, which is what the 620.85.02 golden shows.
+    assert_eq!(Environment::open_build(false, true, true), ENV);
+    assert!(Environment::open_build(true, false, false).pageable_memory);
+    assert!(!Environment::open_build(true, true, false).pageable_memory);
+    assert!(!Environment::open_build(true, false, true).pageable_memory);
+
+    // The same file answers 0 with no mm association and 1 with one.
+    let answer = |env: &Environment| -> u8 {
+        let (mut file, mut mock) = (File::<8, 4>::open(), Mock::default());
+        let mut init = vec![0u8; 0x10];
+        file.ioctl(
+            env,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &mut init,
+            MmTarget::NotUvm,
+        )
+        .unwrap();
+        let mut block = vec![0u8; 8];
+        file.ioctl(
+            env,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS,
+            &mut block,
+            MmTarget::NotUvm,
+        )
+        .unwrap();
+        block[0]
+    };
+    assert_eq!((answer(&ENV), answer(&MM_ENV)), (0, 1));
+}
+
+#[test]
 fn pageable_on_gpu_atomics_and_maintenance_ioctls_match_580() {
     let (mut file, mut mock) = (File::<8, 4>::open(), Mock::default());
     let run = |file: &mut File<8, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]| -> u32 {

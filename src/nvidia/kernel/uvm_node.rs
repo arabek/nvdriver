@@ -799,6 +799,11 @@ static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
 
+/// The system-wide facts the handlers run with, published once at module init by
+/// `nv_rs_uvm_set_environment`. `UVM_CAN_USE_MMU_NOTIFIERS()` is a Kconfig read the model cannot make,
+/// so the C side reports it; until then the proprietary-build values stand.
+static mut ENVIRONMENT: Environment = Environment::PROPRIETARY_BUILD;
+
 fn valid(file: *mut UvmFile) -> bool {
     !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
 }
@@ -1999,6 +2004,24 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     }
 }
 
+/// Publishes the system-wide environment from the reads only the C layer can make:
+/// `IS_ENABLED(CONFIG_MMU_NOTIFIER)` (`UVM_CAN_USE_MMU_NOTIFIERS()`, `uvm_linux.h:125`) and the stock
+/// defaults of `uvm_disable_hmm` and `g_uvm_global.conf_computing_enabled`. Called once at module init,
+/// before any file exists, so no handler can see a half-written environment.
+///
+/// # Safety
+/// Called before the first `nv_rs_uvm_file_init`, and never from a handler.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_set_environment(
+    mm_notifiers: u32,
+    disable_hmm: u32,
+    cc_enabled: u32,
+) {
+    unsafe {
+        ENVIRONMENT = Environment::open_build(mm_notifiers != 0, disable_hmm != 0, cc_enabled != 0);
+    }
+}
+
 /// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
 /// or `-ENOSYS` for an unknown command.
 ///
@@ -2055,7 +2078,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = match (&mut *file).ioctl(
-            &Environment::PROPRIETARY_BUILD,
+            &*ptr::addr_of!(ENVIRONMENT),
             &mut backend,
             command,
             slice,
@@ -2145,7 +2168,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&*ptr::addr_of!(ENVIRONMENT), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };

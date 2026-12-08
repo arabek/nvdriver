@@ -32,6 +32,11 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    /// `gpuCreateRusdMemory_IMPL`'s memdesc: coherent system memory so GSP's telemetry
+    /// writes are seen by a userspace reader of the mapping without a sync (`__GFP_ZERO`, so the
+    /// buffer arrives zeroed as `portMemSet(pMapBuffer, 0, sizeof(NV00DE_SHARED_DATA))` leaves it).
+    fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, token_out: *mut u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
 const MAX_GPUS: usize = 8;
@@ -187,6 +192,12 @@ pub(crate) struct Ga10xGpu {
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
     pub hwmon_temp_max_c: u32,
     pub hwmon_temp_crit_c: u32,
+    /// `RM_USER_SHARED_DATA` (`0xde`) telemetry buffer (`pGpu->userSharedData`): the page token
+    /// `rmapi` maps for `0xde` clients (0 when the buffer was not made), `lastPolledDataMask`, and
+    /// the interval GSP-RM polls at.
+    pub rusd_token: u64,
+    pub rusd_mask: u64,
+    pub rusd_interval_ms: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1197,6 +1208,7 @@ impl Ga10xGpu {
             self.mem.int_top,
             self.mem.info.pma_total,
         );
+        self.rusd_boot()?;
         self.mem.bar1_identity()?;
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
@@ -1468,10 +1480,103 @@ impl Ga10xGpu {
     /// Returns `(clean_teardown, pending_hbm_baseline)`: `clean_teardown` is `true` only when
     /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
     /// recoverable HBM baseline restore failures.
+    /// `gpuCreateRusdMemory_IMPL` + `gpuRusdInitPhysical_KERNEL` + `_gpushareddataInitPollingFrequency`,
+    /// in `memmgrConstruct`'s order. The buffer is GPU-wide: a GSP client's own `0xde` allocation
+    /// cannot make one (`gpushareddataConstruct_IMPL` asserts `!RMCFG_FEATURE_PLATFORM_GSP`), so every
+    /// `0xde` client maps this buffer and GSP-RM writes the polled fields into it.
+    #[inline(never)]
+    fn rusd_boot(&mut self) -> Result<(), i32> {
+        let rusd = &nv_rs_core::profile::current().rusd;
+        let (mut token, mut dma) = (0u64, 0u64);
+        let st = unsafe { nv_rs_rmapi_os_alloc_rusd(self.gpu_id, &mut token, &mut dma) };
+        if st != 0 {
+            ga10x_gsp::error(self.pci, b"rusd: buffer (NV_STATUS)\0", st as u64, 0, 0, 0);
+            return Err(ENOMEM);
+        }
+        self.rusd_token = token;
+        self.rusd_interval_ms = if self.mem.info.is_tesla {
+            rusd.poll_interval_tesla_ms
+        } else {
+            rusd.poll_interval_default_ms
+        };
+        // `NV2080_CTRL_INTERNAL_INIT_USER_SHARED_DATA_PARAMS`: `bInit` at +0, `physAddr` at +8.
+        let mut p = [0u8; 16];
+        p[0] = 1;
+        let _ = fw::wr64(&mut p, 8, dma);
+        let st = self.rusd_rpc(rusd.cmd_init, &mut p);
+        if st != 0 {
+            ga10x_gsp::error(self.pci, b"rusd: link rpc (token, NV_STATUS)\0", token, st as u64, 0, 0);
+            return Err(ENODEV);
+        }
+        // `_gpushareddataInitPollingFrequency` sends the RPC for `lastPolledDataMask`, which is 0 at
+        // boot; the interval is the profile's default, the Tesla one on a Tesla-branded chip.
+        let st = self.rusd_send_poll(0);
+        if st != 0 {
+            ga10x_gsp::error(self.pci, b"rusd: initial poll rpc (NV_STATUS)\0", st as u64, 0, 0, 0);
+            return Err(ENODEV);
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"rusd: buffer token, dma address, poll interval ms\0",
+            token,
+            dma,
+            u64::from(self.rusd_interval_ms),
+            0,
+        );
+        Ok(())
+    }
+
+    /// `GSP_RM_CONTROL` on the internal `(client, subdevice)` pair the static config reported
+    /// (`pGpu->hInternalClient` / `pGpu->hInternalSubdevice`, `gpu.c:1011-1013`).
+    #[inline(never)]
+    fn rusd_rpc(&mut self, cmd: u32, params: &mut [u8]) -> u32 {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        match self.rm_control(c, s, cmd, params) {
+            Ok(st) => st,
+            Err(_) => 0x40, // NV_ERR_INVALID_STATE: the RPC never reached GSP-RM
+        }
+    }
+
+    /// `_gpushareddataSendDataPollRpc`: `polledDataMask` at +0, `pollIntervalMs` at +8. `rusd_mask` is
+    /// `lastPolledDataMask` and moves only when GSP-RM answers `NV_OK`, as stock keeps the interval
+    /// and the mask unchanged on a failed request.
+    #[inline(never)]
+    fn rusd_send_poll(&mut self, mask: u64) -> u32 {
+        let rusd = &nv_rs_core::profile::current().rusd;
+        let mut p = [0u8; 16];
+        let _ = fw::wr64(&mut p, 0, mask);
+        let _ = fw::wr32(&mut p, 8, self.rusd_interval_ms);
+        let st = self.rusd_rpc(rusd.cmd_set_data_poll, &mut p);
+        if st == 0 {
+            self.rusd_mask = mask;
+        }
+        st
+    }
+
+    /// `_gpushareddataDestroyGsp`: `bInit = 0` unlinks the buffer on GSP before the engine is reset.
+    #[inline(never)]
+    fn rusd_destroy(&mut self) {
+        if self.rusd_token == 0 {
+            return;
+        }
+        let rusd = &nv_rs_core::profile::current().rusd;
+        let mut p = [0u8; 16];
+        let st = self.rusd_rpc(rusd.cmd_init, &mut p);
+        ga10x_gsp::note(
+            self.pci,
+            b"rusd: unlink rpc (token, NV_STATUS)\0",
+            self.rusd_token,
+            st as u64,
+            0,
+            0,
+        );
+    }
+
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
+        self.rusd_destroy();
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
             self.mem.free(pa, sz);
@@ -1489,6 +1594,12 @@ impl Ga10xGpu {
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 self.sys.close();
+                if self.rusd_token != 0 {
+                    // The buffer goes only here: while an unconfirmed falcon can still write to it the
+                    // pages must stay ours, as for the rest of the GPU's system memory.
+                    unsafe { nv_rs_rmapi_os_free_pages(self.rusd_token) };
+                    self.rusd_token = 0;
+                }
                 drop(unsafe { Heap::from_raw(self.gsp) });
             } else {
                 dma_leaked = true;
@@ -1537,6 +1648,25 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// The RUSD telemetry buffer token `rmapi` maps for a `0xde` client on `gpu_id`
+/// (`Engine::user_shared_data_backing`); `None` when the GPU has no buffer.
+pub(crate) fn rusd_backing(gpu_id: u32) -> Option<u64> {
+    get(gpu_id).and_then(|g| (g.rusd_token != 0).then_some(g.rusd_token))
+}
+
+/// `_handlePollMaskHelper` for the union of `gpu_id`'s `0xde` clients' polled masks. The caller holds
+/// the RM API node's lock, as every `Engine` method does. `NOT_SUPPORTED` when the GPU has no RUSD
+/// buffer, which is the trait default for a provider without a live poller.
+pub(crate) fn rusd_poll(gpu_id: u32, mask: u64) -> nv_rs_abi::NvStatus {
+    let Some(g) = get(gpu_id) else {
+        return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+    };
+    if g.rusd_token == 0 {
+        return nv_rs_core::rmapi::status::NOT_SUPPORTED;
+    }
+    nv_rs_abi::NvStatus(g.rusd_send_poll(mask))
 }
 
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).

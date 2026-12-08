@@ -11169,12 +11169,22 @@ mod pr10_tests {
         assert_eq!(os.retained_shared, vec![0xdead_beef]);
         assert_eq!(eng.rusd_polls, vec![(gpu_id, 0x03), (gpu_id, 0x0f)]);
 
+        // The object's size is `sizeof(NV00DE_SHARED_DATA)` (`memdescCreate` of the profile's
+        // `shared_data_bytes`), not a rounded page: a mapping of the whole buffer is accepted and one
+        // past the end is refused.
+        assert_eq!(
+            node.classes.memory.find(cl, 0xde01).unwrap().size,
+            u64::from(crate::profile::current().rusd.shared_data_bytes)
+        );
+
         // CPU map rejects write-only (flags & 3 == 2) and forces read-only on default flags.
         let mut map_wo = [0u8; 0x38];
         map_wo[0..4].copy_from_slice(&cl.to_le_bytes());
         map_wo[4..8].copy_from_slice(&dev.to_le_bytes());
         map_wo[8..12].copy_from_slice(&0xde01u32.to_le_bytes());
-        map_wo[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+        map_wo[24..32].copy_from_slice(
+            &u64::from(crate::profile::current().rusd.shared_data_bytes).to_le_bytes(),
+        );
         map_wo[44..48].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(
             run_escape(
@@ -11204,6 +11214,23 @@ mod pr10_tests {
             0
         );
         assert_eq!(os.user_maps.last().map(|&(_, prot)| prot), Some(1));
+
+        let mut oversize = map_ro;
+        oversize[24..32].copy_from_slice(
+            &(u64::from(crate::profile::current().rusd.shared_data_bytes) + 1).to_le_bytes(),
+        );
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_MAP_MEMORY,
+                &mut oversize,
+                &mut []
+            ),
+            status::INVALID_LIMIT.0
+        );
 
         // CMD_CLS_00DE_0001 updates handle mask and rolls back on engine failure.
         let mut ctrl_top = [0u8; 32];

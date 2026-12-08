@@ -87,6 +87,22 @@ impl Environment {
         cpu_va_bits: 48,
         global_status: status::OK,
     };
+
+    /// The environment of a build the open tree compiles, where `UVM_CAN_USE_MMU_NOTIFIERS()`
+    /// (`uvm_linux.h:125`) is a Kconfig read the Rust model cannot make, so `mm_notifiers` comes from
+    /// the C side at module init. `uvm_enable_va_space_mm` (`uvm_va_space_mm.c:159`) is 1, and
+    /// `pageable_memory` is `uvm_va_space_init_pageable_mem_access_enabled` (`uvm_va_space.c:189`):
+    /// the ATS branch needs per-GPU platform info, which is not modelled, so only
+    /// `uvm_hmm_is_enabled_system_wide()` (`uvm_hmm.c:142`) can hold — the same mm read, plus
+    /// `uvm_disable_hmm` (0) and `g_uvm_global.conf_computing_enabled` (0 unless CC mode).
+    pub const fn open_build(mm_notifiers: bool, disable_hmm: bool, cc_enabled: bool) -> Self {
+        Self {
+            va_space_mm: mm_notifiers,
+            pageable_memory: mm_notifiers && !disable_hmm && !cc_enabled,
+            cpu_va_bits: Self::PROPRIETARY_BUILD.cpu_va_bits,
+            global_status: status::OK,
+        }
+    }
 }
 
 /// `uvm_rm_user_object_t`: an RM object named by the caller.

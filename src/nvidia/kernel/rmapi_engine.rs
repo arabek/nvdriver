@@ -5125,6 +5125,18 @@ impl Engine for LiveEngine {
             }
         }
     }
+
+    /// The GPU-wide RUSD telemetry buffer (`ga10x::rusd_boot` made it). Only a GPU GSP-RM runs for
+    /// owns one, so a GPU `ga10x` does not know keeps the trait default of `None`.
+    fn user_shared_data_backing(&self, gpu: u32) -> Option<u64> {
+        crate::ga10x::rusd_backing(gpu)
+    }
+
+    /// `_handlePollMaskHelper` for `gpu`: the union mask goes to GSP-RM as
+    /// `NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL`.
+    fn request_user_shared_data_poll(&mut self, gpu: u32, polled_data_mask: u64) -> NvStatus {
+        crate::ga10x::rusd_poll(gpu, polled_data_mask)
+    }
 }
 
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
@@ -6095,6 +6107,16 @@ impl LiveEnginePool {
 impl Engine for LiveEnginePool {
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
+    }
+
+    /// RUSD goes to the GPU's GSP-RM state, not to a `LiveEngine` slot: a GA10x GPU is served by
+    /// `ga10x` without an engine instance in this pool, so these do not route through `by_gpu`.
+    fn user_shared_data_backing(&self, gpu: u32) -> Option<u64> {
+        crate::ga10x::rusd_backing(gpu)
+    }
+
+    fn request_user_shared_data_poll(&mut self, gpu: u32, polled_data_mask: u64) -> NvStatus {
+        crate::ga10x::rusd_poll(gpu, polled_data_mask)
     }
 
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {

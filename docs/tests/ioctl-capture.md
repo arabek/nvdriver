@@ -162,8 +162,8 @@ ga10x_gsp_rm=620.85.02`):
 | workload | divergences | what is left |
 |---|---|---|
 | `nvidia-smi-L` | 0 | — |
-| `nvidia-smi` | 11 | `0x20803401` ×2, `0x20800513` ×3, `0x20802068`, `0x2080a637`/`0x2080a613`/`0x2080a647` (ours 86), `0x2080a61f`, `0x2080a097` |
-| `cuda-basic` | 1 | `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (`nr=70`) not issued by ours |
+| `nvidia-smi` | 0 | — (11 then: the RUSD gap, now closed, see the next subsection) |
+| `cuda-basic` | 0 | — (1 then: the pageable-access flag, now closed, see the last subsection) |
 
 Fixed by this run against the previous baseline: `0xc639` in both `nvidia-smi` workloads,
 `0x208f1105` and `0x90e60102` (the mirror arm answers them as GSP-RM does). The cap nodes now carry the
@@ -190,5 +190,62 @@ of these; ours never fills it, so ours issues exactly the fallbacks for those fi
 `0x2080a097` (POWER). `nvidia-smi` shows this to the user: power reads `N/A` against ours and `10W`
 against stock on the same card. Serving `0xde` on the GA10x path — the buffer, `0x20800afe`
 (`INTERNAL_INIT_USER_SHARED_DATA`, `physAddr`) and `0x20800aff` (`SET_DATA_POLL`) — is what closes them;
-the profile already carries the facts (`Rusd` in `src/nvidia/src/profile.rs`, unused so far).
+the profile already carries the facts (`Rusd` in `src/nvidia/src/profile.rs`).
+
+### Serving RUSD on the GA10x path (2026-12-08, measured)
+
+Done, and the 11 are gone. `ga10x::rusd_boot` runs in `memmgrConstruct`'s order: the buffer, then
+`0x20800afe` with `bInit = 1` and the buffer's bus address, then `_gpushareddataInitPollingFrequency`'s
+poll RPC with `lastPolledDataMask` 0. The buffer is GPU-wide — a GSP client's own `0xde` allocation cannot
+make one (`gpushareddataConstruct_IMPL` asserts `!RMCFG_FEATURE_PLATFORM_GSP`) — so it is made at boot and
+every `0xde` client shares it. It is coherent system memory (`dma_alloc_coherent`, `__GFP_ZERO`) so GSP's
+writes reach a userspace reader of the mapping without a sync, as stock's cached sysmem does.
+
+Measured on oldbox, A6000, after reloading `nvidia_rs` with the build that has the path:
+
+```
+nvidia_rs 0000:0e:00.0: ga10x: rusd: buffer token, dma address, poll interval ms 1 1d9ec000 fa 0
+```
+
+`nvidia-smi` reads `30% 36C P8 10W / 300W` — power read `N/A` before, so the polled fields now come from
+the buffer instead of the fallback controls. Replay against the same golden: `nvidia-smi-L` 0,
+`nvidia-smi` 0 (was 11), `cuda-basic` 1, whose one remaining divergence was `nr=70` (see the last
+subsection, where it is closed).
+
+The object's size is the profile's `shared_data_bytes`, not a rounded page: `sizeof(NV00DE_SHARED_DATA)` is
+3184 = `0xc70`, measured by compiling the release's own `cl00de.h`, and the stock capture shows NVML
+mapping exactly `0xc70` with `NV_ESC_RM_MAP_MEMORY` (`nr=78`), so a longer mapping is refused as
+`INVALID_LIMIT`. The poll interval is `poll_interval_default_ms` (250) unless the static config brands the
+chip Tesla (`poll_interval_tesla_ms` 100); the A6000 is not, and the dmesg line above shows `0xfa`.
+
+The offline test for the `0xde` path is recorded in
+[docs/tests/rusd-0xde-shared-backing.md](rusd-0xde-shared-backing.md).
+
+### The UVM pageable-access flag (2026-12-08, measured)
+
+`cuda-basic`'s last divergence was not a missing handler: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (`nr=70`) is
+implemented, but libcuda never reached it. The branch is the reply of the earlier
+`UVM_PAGEABLE_MEM_ACCESS` (`nr=39`), which CUDA asks first: stock answers `pageableMemAccess = 1`, ours
+answered 0, so CUDA never asks per GPU.
+
+Stock's value is `va_space->pageable.access_enabled` (`uvm.c:1007`), set once per VA space by
+`uvm_va_space_init_pageable_mem_access_enabled` (`uvm_va_space.c:189`): the system-wide mm read, then
+`uvm_disable_hmm`, then ATS or `uvm_hmm_is_enabled_system_wide()` (`uvm_hmm.c:142`), which is the same mm
+read plus confidential computing. On this host `CONFIG_MMU_NOTIFIER=y`, so the open tree's
+`UVM_CAN_USE_MMU_NOTIFIERS()` (`uvm_linux.h:125`) is 1 and the HMM branch holds. The model's runtime
+`Environment` carried the proprietary package's values, where that macro is 0, so the answer was 0;
+`Environment::open_build` now takes the Kconfig read from the C side at module init (`uvm_node.c`
+`nv_rs_uvm_node_init`), and the stock defaults of `uvm_enable_va_space_mm` (1) and `uvm_disable_hmm` (0)
+stand because this module does not expose them.
+
+The same flag decides `UVM_MM_INITIALIZE` (`nr=75`): without an mm association stock answers
+`NV_WARN_NOTHING_TO_DO` (`0x10006`), which is what ours wrote there before the fix. The step gate records an
+ioctl step by its return value, and stock's `__UVM_ROUTE_CMD_STACK` macro always returns 0 and puts the
+status in `params->rmStatus`, so a `rmStatus` difference inside the block is invisible to the gate — this
+one was the cause of the missing `nr=70`.
+
+Measured with the build that has the fix, against the same golden: `nvidia-smi-L` 0, `nvidia-smi` 0,
+`cuda-basic` 0 — `nr=75` answers `00000000` and `nr=39` answers `01000000` in ours, as stock does, and
+`nr=70` is now issued at step 101 with `pageableMemAccess = 1` and status 0 on both sides. The offline
+test is recorded in [docs/tests/uvm-pageable-access.md](uvm-pageable-access.md).
 

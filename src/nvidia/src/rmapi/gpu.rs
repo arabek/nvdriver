@@ -9106,7 +9106,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // `NV_MEMORY_EXPORT` (`0x00e0`).
             0x00e0 => self.child(object, Kind::BinaryApi),
-            // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
+            // `RM_USER_SHARED_DATA` (`0xde`): a client view of the GPU-wide RUSD buffer, sized
+            // `sizeof(NV00DE_SHARED_DATA)` (the profile's `shared_data_bytes`), shared by every `0xde`
+            // object so one retain covers them all.
             memory::CLASS_USER_SHARED_DATA => {
                 let initial_mask = if params.len() >= 8 {
                     u64::from_le_bytes([
@@ -9149,7 +9151,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     client: object.client,
                                     handle: object.handle,
                                     gpu: gpu_id,
-                                    size: 0x4000,
+                                    size: u64::from(
+                                        crate::profile::current().rusd.shared_data_bytes,
+                                    ),
                                     backing: shared_backing,
                                     p2p: 0,
                                     duped: false,
