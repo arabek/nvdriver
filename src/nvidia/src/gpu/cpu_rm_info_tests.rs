@@ -33,6 +33,7 @@ fn rtx4090_bus_info_of_the_615_cpu_rm() {
     let caps = LinkCaps {
         gpu: 0x45_6904,
         root: 0x73_7904,
+        ..Default::default()
     };
     patch_bus_info_list(&mut b, 4, entries.len(), || {
         asked += 1;
@@ -60,13 +61,43 @@ fn indices_left_to_gsp_rm_and_config_space_not_read_without_need() {
     patch_bus_info_list(&mut b, 4, 2, || panic!("no link caps needed"));
     assert_eq!((data(&b, 0), data(&b, 1)), (0x31_3000, 5));
     let mut b = list(&entries[2..]);
-    patch_bus_info_list(&mut b, 4, 3, || LinkCaps { gpu: 7, root: 8 });
+    patch_bus_info_list(&mut b, 4, 3, || LinkCaps {
+        gpu: 7,
+        root: 8,
+        ..Default::default()
+    });
     assert_eq!((data(&b, 0), data(&b, 1), data(&b, 2)), (7, 8, 7));
     // a count past the buffer stops at its end
     let mut short = [0u8; 4 + 8];
     short[4] = 0x0b;
     patch_bus_info_list(&mut short, 4, 5, LinkCaps::default);
     assert_eq!(short[8], 5);
+}
+
+#[test]
+fn link_control_status_of_the_a6000_answers_from_config_space() {
+    // measured on the RTX A6000 (0000:0e:00.0) 2026-12-08: PCIe capability at config 0x78, Link Control
+    // 0x140 and Link Status 0x1081 (Gen1, x8), so index 7 answers the +0x10 dword 0x1081_0140; the root
+    // port 0000:00:03.2 (capability 0x58, Link Control 0xc40, Link Status 0x3081) answers 8 and 10.
+    let caps = LinkCaps {
+        gpu: 0x0445_4103,
+        root: 0x04_2580,
+        gpu_ctrl_status: 0x1081_0140,
+        root_ctrl_status: 0x3081_0c40,
+    };
+    let entries = [(7, 0), (8, 0), (9, 0), (10, 0), (0x17, 0)];
+    let mut b = list(&entries);
+    patch_bus_info_list(&mut b, 4, entries.len(), || caps);
+    let want = [
+        0x1081_0140,
+        0x3081_0c40,
+        0x1081_0140,
+        0x3081_0c40,
+        0x1081_0140,
+    ];
+    for (i, w) in want.iter().enumerate() {
+        assert_eq!(data(&b, i), *w, "entry {i}");
+    }
 }
 
 #[test]

@@ -264,11 +264,21 @@ looping when the control is refused. What is left is `0x2080a0a4` (the GSP-only 
 in this workload. Not root-caused: the step gate compares status only, so the branch that sends it is a
 payload difference somewhere earlier, not a refused control.
 
-The printed output of the two runs differs in 14 fields, all of them live readings rather than table values:
-performance state (stock P8, ours P2), clocks (stock 210/210/405/555 MHz idle, ours 1800/1800/7601/1590),
-power draw, temperature, uptime, throughput, memory used (stock 0 MiB, ours 378 MiB), PCIe generation current
-(stock 1, ours 3) and link width (stock `8x`, ours `Unknown Error`). The last two are the only ones that look
-like model answers rather than the card's state at capture time.
+**Re-measured with the link fix loaded (2026-12-08, 17:15):** the same probe re-captured against the stock
+capture still gives the same 2 divergences, and the printed output now differs in 12 fields, every one of them
+a live reading: timestamp, Time Run and GPU Uptime, Tx and Rx throughput, SW power capping, memory
+reserved/used/free, temperature, average and instantaneous power draw. Performance state and clocks read the
+same because both sides were idle at capture time, and the PCIe generation and link width now match stock.
+
+The link width had been the one field that was a model answer rather than the card's state. NVML asks
+`BUS_GET_INFO` (`0x20801802`) index 0 for the bus type (3), then index 7, which the CPU-RM answers with the
+PCIe capability's `+0x10` dword: Link Control in the low half, Link Status in the high half. The model sent the
+whole entry list to GSP-RM, and the link control/status group (7, 8, 9, 10, 0x17) is not in `getBusInfos`'
+`bSendRpc` list, so index 7 came back 0 and `nvmlDeviceGetCurrPcieLinkWidth` returned 999
+(`NVML_ERROR_UNKNOWN`), which `nvidia-smi -q` prints as `Unknown Error`. With the config-space read
+implemented, index 7 answers `0x10810140` (speed 1, width 8), NVML returns rc 0 value 8, and `nvidia-smi -q`
+prints `Current: 8x`, as stock does. Record:
+[pcie-link-control-status.md](pcie-link-control-status.md).
 
 ### The UVM pageable-access flag (2026-12-08, measured)
 

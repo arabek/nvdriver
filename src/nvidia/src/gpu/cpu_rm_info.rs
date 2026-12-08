@@ -17,18 +17,27 @@
 //!   `DMA_GPU_GART_CAPS_SNOOP`: 5 on a PCIe host;
 //! * `NONCOHERENT_DMA_FLAGS` (0xc): CTXDMA and GPUGART unconditionally (`BIF_DMA_CAPS_NOSNOOP_CTXDMA`,
 //!   `DMA_GPU_GART_CAPS_NOSNOOP`): 5.
+//! * the link control/status group (7, 8, 9, 10, 0x17): `kbifControlGetPCIEInfo` reads the PCIe capability's
+//!   dword at +0x10, Link Control in the low half and Link Status in the high half, and returns it unchanged
+//!   (`kbifGetGpuLinkControlStatus`, `clPcieReadPortConfigReg(CL_PCIE_LINK_CTRL_STATUS)`). The GPU's own answers
+//!   7, 9 and 0x17, the root port's 8 and 10. These indices are not in getBusInfos' bSendRpc list, so GSP-RM does not answer them for the CPU-RM: the model reads the registers itself.
 //!
 //! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`): `DMABUF_CAPABILITY` (0x3d) is YES
 //! when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always builds its dma-buf exporter, so the
 //! kernel has it) and the CPU is not ppc64le.
 
-/// The registers the CPU-RM reads from PCI config space for the link-capability indices.
+/// The registers the CPU-RM reads from PCI config space for the link-capability and link
+/// control/status indices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkCaps {
     /// The GPU's PCIe Link Capabilities register.
     pub gpu: u32,
     /// The root port's above the GPU (0 without one).
     pub root: u32,
+    /// The GPU's Link Control/Status dword (PCIe capability + 0x10).
+    pub gpu_ctrl_status: u32,
+    /// The root port's Link Control/Status dword (0 without a root port).
+    pub root_ctrl_status: u32,
 }
 
 pub const BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS: u32 = 0x03;
@@ -39,6 +48,13 @@ pub const BUS_INFO_INDEX_COHERENT_DMA_FLAGS: u32 = 0x0b;
 pub const BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS: u32 = 0x0c;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS: u32 = 0x16;
 pub const GPU_INFO_INDEX_DMABUF_CAPABILITY: u32 = 0x3d;
+
+/// The link control/status indices, answered with the capability's +0x10 dword unchanged.
+pub const BUS_INFO_INDEX_PCIE_GPU_LINK_CTRL_STATUS: u32 = 0x07;
+pub const BUS_INFO_INDEX_PCIE_ROOT_LINK_CTRL_STATUS: u32 = 0x08;
+pub const BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CTRL_STATUS: u32 = 0x09;
+pub const BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CTRL_STATUS: u32 = 0x0a;
+pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CTRL_STATUS: u32 = 0x17;
 
 /// CTXDMA (0:0) | GPUGART (2:2)
 const DMA_FLAGS_CTXDMA_GPUGART: u32 = 0x5;
@@ -52,6 +68,11 @@ pub const fn bus_info_needs_link_caps(index: u32) -> bool {
             | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS
+            | BUS_INFO_INDEX_PCIE_GPU_LINK_CTRL_STATUS
+            | BUS_INFO_INDEX_PCIE_ROOT_LINK_CTRL_STATUS
+            | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CTRL_STATUS
+            | BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CTRL_STATUS
+            | BUS_INFO_INDEX_PCIE_BOARD_LINK_CTRL_STATUS
     )
 }
 
@@ -65,6 +86,11 @@ pub const fn bus_info(index: u32, caps: LinkCaps) -> Option<u32> {
         BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS | BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CAPS => {
             Some(caps.root)
         }
+        BUS_INFO_INDEX_PCIE_GPU_LINK_CTRL_STATUS
+        | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CTRL_STATUS
+        | BUS_INFO_INDEX_PCIE_BOARD_LINK_CTRL_STATUS => Some(caps.gpu_ctrl_status),
+        BUS_INFO_INDEX_PCIE_ROOT_LINK_CTRL_STATUS
+        | BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CTRL_STATUS => Some(caps.root_ctrl_status),
         BUS_INFO_INDEX_COHERENT_DMA_FLAGS | BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS => {
             Some(DMA_FLAGS_CTXDMA_GPUGART)
         }

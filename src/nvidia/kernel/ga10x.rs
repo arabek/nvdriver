@@ -26,7 +26,13 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
-    fn nv_rs_ga10x_link_caps(pci: *mut c_void, gpu: *mut u32, root: *mut u32);
+    fn nv_rs_ga10x_link_caps(
+        pci: *mut c_void,
+        gpu: *mut u32,
+        root: *mut u32,
+        gpu_ctrl_status: *mut u32,
+        root_ctrl_status: *mut u32,
+    );
     fn nv_rs_runtime_park(pci: *mut c_void);
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
@@ -309,11 +315,19 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
     }
 
-    /// The GPU's and its root port's PCIe Link Capabilities registers, read now (`cpu_rm_info`).
+    /// The GPU's and its root port's PCIe Link Capabilities registers and Link Control/Status dwords,
+    /// read now (`cpu_rm_info`).
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
-        let (mut gpu, mut root) = (0u32, 0u32);
-        unsafe { nv_rs_ga10x_link_caps(self.pci, &mut gpu, &mut root) };
-        nv_rs_core::gpu::cpu_rm_info::LinkCaps { gpu, root }
+        let (mut gpu, mut root, mut gpu_cs, mut root_cs) = (0u32, 0u32, 0u32, 0u32);
+        unsafe {
+            nv_rs_ga10x_link_caps(self.pci, &mut gpu, &mut root, &mut gpu_cs, &mut root_cs)
+        };
+        nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+            gpu,
+            root,
+            gpu_ctrl_status: gpu_cs,
+            root_ctrl_status: root_cs,
+        }
     }
 
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
