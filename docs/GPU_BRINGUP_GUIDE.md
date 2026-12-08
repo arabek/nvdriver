@@ -67,6 +67,14 @@ dracut when it is installed. A host with neither prints the reason and exits 2, 
 counts as SKIP. The choice and the archive each builder publishes are checked by
 `docs/tests/vm-initramfs-dracut.sh` (record: `docs/tests/vm-initramfs-dracut.md`).
 
+Two `build_guest_test.sh` gotchas, both measured on oldbox (2026-12-08):
+- `RUSTC` resolves through rustup first, like `utils.mk`. The toolchain pinned by `rust-toolchain.toml`
+  owns the `x86_64-unknown-none` core, so a distro rustc earlier in PATH fails the bare-metal crate
+  compile with `can't find crate for core`.
+- The hand-maintained `-u` list must name every Rust export a compiled guest source calls; modpost
+  refuses the module otherwise (`symbol ... undefined`). It drifts whenever `src/nvidia/Makefile` gains an
+  export, because the guest build copies `rmapi_node.c` but not the Makefile's list.
+
 > [!IMPORTANT]
 > Before any hardware run (Step 2 or Step 3), run the full 36/36 validation gate on a quiet tree (`sh tools/validate_all.sh`, which runs all offline checks, component suites, software QEMU EDU guests, and the empty-`pci_target` live control check via `sudo -n python3 tools/run_live_control.py`). Use the strictly offline commands above only while iterating locally before you are ready to run the full gate.
 
