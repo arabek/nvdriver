@@ -31,7 +31,7 @@
       8
     ]
   ],
-  "object_sha256": "3484e6c3e85c548a952785aba0a9a55f7a0307b928c7f0eb49390fae83869522",
+  "object_sha256": "a0e45565a7ff8dc0d72c99564115ecd3d3264ee25fcde944f5a187f28a4fcee1",
   "undefined_symbols": [
     "                 U nv_rs_clock_store_alloc",
     "                 U nv_rs_clock_store_free",
