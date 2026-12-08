@@ -306,7 +306,8 @@ size NVML's own struct has and stock's table row is never consulted for them eit
 Gate measured 2026-12-08 18:12 with `nvidia_rs` and `nvidia_rs_uvm_bridge` loaded: `nvidia-smi-L` 0,
 `nvidia-smi` 0, `cuda-basic` 0, `probe-smi-q` 1 — the extra `0x20801303` above — accepted in
 `captures/baseline/stock-620.85.02/probe-smi-q.json`. The three older baselines still listed divergences
-that no longer happen; the same run rewrote them empty.
+that no longer happen; the same run rewrote them empty. Re-measured 18:47 with the committed build after
+the module was reloaded: the same four numbers, gate exit 0.
 
 `0x205` is not a client-path gap either: the earlier probe capture had ours calling it once against stock's
 twice, but that capture ran without `nvidia_rs_uvm_bridge`. With the bridge loaded ours calls it twice and
