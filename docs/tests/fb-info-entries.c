@@ -20,8 +20,21 @@ int ioctl(int fd, unsigned long req, void *arg) {
         unsigned char *t = arg;
         memcpy(&cmd, t + 8, 4); memcpy(&pptr, t + 16, 8); memcpy(&psz, t + 24, 4);
     }
-    if (cmd != 0x20801303 || !pptr) return real_ioctl(fd, req, arg);
+    if (cmd != 0x20801303) {
+        int rc = real_ioctl(fd, req, arg);
+        if (cmd) {
+            printf("control 0x%x size %u status %u\n", cmd, psz, *(unsigned *)((char *)arg + 28));
+            if (cmd == 0x3d0f) {
+                unsigned v = 0;
+                memcpy(&v, (char *)(uintptr_t)pptr, 4);
+                printf("  memacct impl %u\n", v);
+            }
+            fflush(stdout);
+        }
+        return rc;
+    }
     unsigned char *p = (unsigned char *)(uintptr_t)pptr;
+    if (!p) return real_ioctl(fd, req, arg);
     uint32_t n = 0; memcpy(&n, p, 4);
     if (n > 128) n = 128;
     uint32_t idx[128];

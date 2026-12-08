@@ -11,7 +11,10 @@ step can be attributed to a specific NVML function.
 ```sh
 gcc -shared -fPIC -O1 -o tmp/dump_fb_entries.so docs/tests/fb-info-entries.c -ldl
 LD_PRELOAD=$(pwd)/tmp/dump_fb_entries.so timeout 60 nvidia-smi -q
+LD_PRELOAD=$(pwd)/tmp/dump_fb_entries.so timeout 90 ./tmp/cuda-device-props
 ```
+
+The dumper prints every control id it sees, and for `0x3d0f` (memacct impl) it prints the value too.
 
 **Measured (2026-12-08, oldbox, RTX A6000, ours loaded):** three queries, all status 0.
 
@@ -33,3 +36,28 @@ its query sites use fixed entry sets (libnvidia-ml 620.85.02: `FUN_00235340` ask
 was not 1, yet no query was issued, so stock answered that section from a cached read. The state is on
 NVML's side and the capture cannot show which input set it, so this is not closed: closing it needs a
 capture that records the payloads NVML reads, on both sides, which needs the stock modules loaded again.
+
+## The same dumper on the CUDA runtime path
+
+Run it against [cuda-device-props.c](cuda-device-props.md)'s binary to see the controls the CUDA runtime
+issues. Measured 2026-12-08, oldbox, ours loaded:
+
+```text
+control 0x3d0f size 4 status 0
+  memacct impl 2          -> NV0000_CTRL_CMD_OS_UNIX_MEMACCT_IMPL_OS, matches stock
+FB_GET_INFO_V2 count 4 status 0
+  [0] index 0x16 data 0x2bdbc00   heap free, KiB
+  [1] index 0x44 data 0x0          reclaimable
+  [2] index 0x9  data 0x2c7bac0   heap size, KiB
+  [3] index 0x10 data 0x0          FB tax
+cudaMemGetInfo: 0 total=0 MiB free=0 MiB
+```
+
+The FB values are nonzero and consistent with stock's `nvidia-smi -q` for this GPU, so the zero in
+[cuda-device-props.md](cuda-device-props.md) is not an FB-entry answer. `libcudart.so.13` forwards
+`cudaMemGetInfo` to a libcuda function pointer (`FUN_001153a0`), and its pseudocode has two branches: the
+plain path calls the pointer with the caller's arguments, the other builds the answer from device-state
+vtable calls when a per-device flag (`*(state + 0x108) + 0x78`) is nonzero. Which input sets that flag is
+not established, and `libcuda.so.620.85.02` cannot be analyzed here (Ghidra exceeds
+`REA_GHIDRA_STARTUP_TIMEOUT_MS`). Settling it needs the same binary run against the stock 620.85.02
+modules, i.e. a driver swap.
