@@ -142,6 +142,32 @@ ls -l /sys/module/nvidia /sys/module/nvidia_uvm                     # both must 
 sh tools/ioctl_capture/replay_live.sh --golden captures/golden/stock-620.85.02.json
 ```
 
-Expected, not measured: the `0xc640` alloc, `0x208f1105` and `0x90e60102` match, leaving only the path
-differences — `nvidia-smi-L` 0, `nvidia-smi` 13, `cuda-basic` 1.
+Expected at the time of writing, not measured then: the `0xc640` alloc, `0x208f1105` and `0x90e60102`
+match, leaving only the path differences — `nvidia-smi-L` 0, `nvidia-smi` 13, `cuda-basic` 1. That
+prediction is now measured, and the numbers moved: see the next section.
+
+## Measured with the root golden (2026-12-08, oldbox, A6000)
+
+The golden was re-recorded as root (`capture_stock.sh run` with `CAPTURE_SUDO=sudo`, stock 620.85.02
+modules built from the cached runfile in `tmp/open-gpu-kernel-modules-620.85.02/kernel-open`), because
+the replay gate runs as root and the userspace branch that requests the config session depends on the
+uid. Records: `nvidia-smi -L` 41, `nvidia-smi` 106, `cuda-basic` 562; the added steps are exactly
+`alloc class=0xc639 status=0` in the first two. The committed control tsv is unchanged by the
+re-capture (`controls_tsv.py` output differs only in its header line).
+
+Replay against that golden with the build that has the cap-descriptor check and the
+`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` mirror arm (`runtime_engines=1 pci_target=0000:0e:00.0
+ga10x_gsp_rm=620.85.02`):
+
+| workload | divergences | what is left |
+|---|---|---|
+| `nvidia-smi-L` | 0 | — |
+| `nvidia-smi` | 12 | `0x3d0f` (stock 2, ours 1), `0x20803401` ×2, `0x20800513` ×3, `0x20802068`, `0x2080a637`/`0x2080a613`/`0x2080a647` (ours 86), `0x2080a61f`, `0x2080a097` |
+| `cuda-basic` | 1 | `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (`nr=70`) not issued by ours |
+
+Fixed by this run against the previous baseline: `0xc639` in both `nvidia-smi` workloads,
+`0x208f1105` and `0x90e60102` (the mirror arm answers them as GSP-RM does). The cap nodes now carry the
+modes the driver reports per entry (`nvidia-cap1` 0400, `nvidia-cap2` 0444, `nvidia-cap4323` 0400), so
+the non-root case is right too: as root both sides request the config session, as the invoking user
+neither does.
 
