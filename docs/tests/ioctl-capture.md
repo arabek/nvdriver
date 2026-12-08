@@ -162,7 +162,7 @@ ga10x_gsp_rm=620.85.02`):
 | workload | divergences | what is left |
 |---|---|---|
 | `nvidia-smi-L` | 0 | — |
-| `nvidia-smi` | 12 | `0x3d0f` (stock 2, ours 1), `0x20803401` ×2, `0x20800513` ×3, `0x20802068`, `0x2080a637`/`0x2080a613`/`0x2080a647` (ours 86), `0x2080a61f`, `0x2080a097` |
+| `nvidia-smi` | 11 | `0x20803401` ×2, `0x20800513` ×3, `0x20802068`, `0x2080a637`/`0x2080a613`/`0x2080a647` (ours 86), `0x2080a61f`, `0x2080a097` |
 | `cuda-basic` | 1 | `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (`nr=70`) not issued by ours |
 
 Fixed by this run against the previous baseline: `0xc639` in both `nvidia-smi` workloads,
@@ -170,4 +170,25 @@ Fixed by this run against the previous baseline: `0xc639` in both `nvidia-smi` w
 modes the driver reports per entry (`nvidia-cap1` 0400, `nvidia-cap2` 0444, `nvidia-cap4323` 0400), so
 the non-root case is right too: as root both sides request the config session, as the invoking user
 neither does.
+
+### `0x3d0f` and the RUSD fallback (2026-12-08)
+
+`0x3d0f` (`NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL`) answered a hard-coded `NONE` (0). Stock answers
+`memacctActiveImplementation()` (`memacct.c:430`), which is `osCgroupImplementation()` cached once at
+first use (`os.c:2224`, `os-interface.c:3523`): on this host the dmem subsys is enabled on the default
+hierarchy, so stock answers `IMPL_OS` (2) and NVML issues the control twice instead of once. Reading the
+static keys at module init and answering them (`kernel-open/nvidia/rmapi_node.c`
+`nv_rs_rmapi_os_cgroup_impl`, stored through `SystemProps.cgroup_impl`) makes the count match: 12 → 11
+divergences, `nvidia-smi` 117 steps against the golden's 106.
+
+The 11 left are one cause, not eleven controls. NVML allocs `RM_USER_SHARED_DATA` (`0xde`) with
+`polledDataMask = 0x1e` (PERF|MEMORY|POWER|THERMAL), maps the buffer (`NV_ESC_RM_MAP_MEMORY`, `nr=78`),
+and reads the polled fields; when a field's `lastModifiedTimestamp` is invalid it falls back to the
+control that would have produced it. Stock's buffer is filled by GSP-RM's poller, so stock issues none
+of these; ours never fills it, so ours issues exactly the fallbacks for those five mask bits:
+`0x20803401` (MEMORY), `0x20802068` (PERF), `0x20800513` (THERMAL), the `0x2080a6xx` PMGR set and
+`0x2080a097` (POWER). `nvidia-smi` shows this to the user: power reads `N/A` against ours and `10W`
+against stock on the same card. Serving `0xde` on the GA10x path — the buffer, `0x20800afe`
+(`INTERNAL_INIT_USER_SHARED_DATA`, `physAddr`) and `0x20800aff` (`SET_DATA_POLL`) — is what closes them;
+the profile already carries the facts (`Rusd` in `src/nvidia/src/profile.rs`, unused so far).
 

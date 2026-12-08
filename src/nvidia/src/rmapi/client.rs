@@ -717,6 +717,15 @@ pub trait SystemView {
     fn attached(&self, index: usize) -> Option<AttachedGpu>;
     /// `os_imex_channel_count()` when `os_imex_channel_is_supported`, otherwise 0.
     fn imex_channel_count(&self) -> u32;
+    /// `memacctActiveImplementation()` (`memacct.c:430`), the answer of
+    /// `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (`0x3d0f`). Stock caches
+    /// `osCgroupImplementation()` (`os.c:2224`, `os-interface.c:3523`) once at first use, so it is a
+    /// module-wide fact, not a per-process one: the dmem subsys enabled on the default hierarchy is
+    /// `IMPL_OS` (2), else the misc subsys is `IMPL_FALLBACK` (1), else `IMPL_NONE` (0). Off Linux
+    /// `os_cgroup_implementation()` is a `#define` returning NONE, which is this default.
+    fn memacct_impl(&self) -> u32 {
+        0
+    }
     /// Host CPU info reported by 0x102 (`NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO`), or `None`
     /// when host CPU facts were not probed (0x102 returns `NOT_SUPPORTED`).
     fn cpu_info(&self) -> Option<HostCpuInfo> {

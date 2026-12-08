@@ -3157,6 +3157,9 @@ pub struct SystemProps {
     pub grid_supported: bool,
     /// The chipset object (system+0x208): inputs of the host capabilities (0x801402).
     pub chipset: Chipset,
+    /// `os_cgroup_implementation()` read once at module init (`os-interface.c:3523`): the cgroup
+    /// implementation `memacctActiveImplementation()` reports. 0 off Linux, 1 misc subsys, 2 dmem.
+    pub cgroup_impl: u32,
     /// Whether `cpu_info` has been populated from the host OS.
     pub cpu_info_valid: bool,
     /// Host CPU facts reported by `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
@@ -3171,6 +3174,7 @@ impl SystemProps {
             cc: [false; 4],
             grid_supported: false,
             chipset: Chipset::new(),
+            cgroup_impl: 0,
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
         }

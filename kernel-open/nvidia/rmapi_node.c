@@ -5,6 +5,7 @@
 #include <linux/bitops.h>
 #include <linux/cache.h>
 #include <linux/capability.h>
+#include <linux/cgroup.h>
 #include <linux/cdev.h>
 #include <linux/cpumask.h>
 #include <linux/cred.h>
@@ -124,6 +125,7 @@ struct nv_rs_rmapi_cpu_info {
 };
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
+extern int nv_rs_rmapi_set_cgroup_impl(void *node, u32 impl);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
@@ -4976,6 +4978,24 @@ u32 nv_rs_rmapi_os_cap_fd_matches(u32 cap, s32 descriptor)
     return 0; /* NV_OK: the open of that node already proved the caller's right to it */
 }
 
+/* `os_cgroup_implementation()` (stock `os-interface.c:3523`) read once at module init. Stock caches it
+ * in `g_memacct.impl` at first use (`memacct.c:421`), so `memacctActiveImplementation()` answers the
+ * same value to every process: it is a module-wide fact about the mounted hierarchy, not a per-process
+ * one, which is why reading it at init is faithful. The OS_CGROUP_IMPL_* values and the SDK
+ * NV0000_CTRL_CMD_OS_UNIX_MEMACCT_IMPL_* constants are the same numbers, so no mapping is needed. */
+static u32 nv_rs_rmapi_os_cgroup_impl(void)
+{
+#if IS_ENABLED(CONFIG_CGROUP_DMEM)
+    if (cgroup_subsys_enabled(dmem_cgrp_subsys))
+        return 2; /* IMPL_OS: the dmem subsys is enabled on the default hierarchy */
+#endif
+#if IS_ENABLED(CONFIG_CGROUP_MISC)
+    if (cgroup_subsys_enabled(misc_cgrp_subsys))
+        return 1; /* IMPL_FALLBACK */
+#endif
+    return 0; /* IMPL_NONE, the value stock reports off Linux too */
+}
+
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context;
@@ -6892,6 +6912,7 @@ int nv_rs_rmapi_node_init(void)
             nv_rs_rmapi_set_host_bridge(state, bridge->vendor, bridge->device);
             pci_dev_put(bridge);
         }
+        nv_rs_rmapi_set_cgroup_impl(state, nv_rs_rmapi_os_cgroup_impl());
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))

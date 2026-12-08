@@ -1973,12 +1973,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 })
             }
             // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
-            // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).
+            // report `memacctActiveImplementation()` (`memacct.c:430`), which is the cgroup
+            // implementation the module cached at first use, not a fixed `NONE`.
             0x0000_3d0f => {
                 if params.len() < 4 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                params[0..4].copy_from_slice(&system.memacct_impl().to_le_bytes());
                 status::OK
             }
             // The other RmClientResource commands have no body yet, unless the class

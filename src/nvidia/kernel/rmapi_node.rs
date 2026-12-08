@@ -4657,6 +4657,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
     }
 }
 
+/// Stores the cgroup implementation the C adapter read at module init, the answer of
+/// `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (`0x3d0f`). Stock reads `os_cgroup_implementation()`
+/// once and caches it in `g_memacct.impl` (`memacct.c:421`), so the value is fixed for the whole
+/// module lifetime; the C side (`nv_rs_rmapi_os_cgroup_impl`) is the same read.
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_cgroup_impl(node: *mut Node, impl_value: u32) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.props.cgroup_impl = impl_value;
+        0
+    }
+}
+
 /// Sets the PCIe P2P override bitmask (`force_p2p` module param; default `0x11`,
 /// `0x211` enables PCIe P2P Atomics).
 ///

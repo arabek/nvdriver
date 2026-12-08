@@ -453,6 +453,9 @@ impl SystemView for GpuTable {
     fn imex_channel_count(&self) -> u32 {
         self.imex_channels
     }
+    fn memacct_impl(&self) -> u32 {
+        self.props.cgroup_impl
+    }
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
     }
