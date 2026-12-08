@@ -8,6 +8,7 @@
 *.mod.c
 *.cmd
 *.o.d
+*.dwo
 Module.symvers
 modules.order
 *.o_binary
@@ -33,6 +34,7 @@ __pycache__/
 /captures/stock/
 /captures/baseline/
 /captures/desktop/
+/captures/stock-root/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
