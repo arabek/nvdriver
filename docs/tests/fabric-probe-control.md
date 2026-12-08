@@ -25,7 +25,9 @@ cargo test --lib fabric_probe
 1932 passed, clippy and `cargo fmt` clean, `make modules` + `tools/check_kernel_module.py` green
 (largest_stack 984, functions_without_endbr 2285).
 
-**Not measured:** the live answer on the A6000. The running module is the build before this change, so the
-`nvidia-smi -q` probe still shows `NOT_SUPPORTED` for `0x208001a3`; the measurement needs the module
-reloaded with the new build, which is the user's decision. Before the change the same probe answered
-`status 0x56` at size 320 (`captures/ours/probe-smi-q.jsonl`, steps 171 and 172).
+**Measured live (2026-12-08, oldbox, RTX A6000):** with the build that has the change, the `nvidia-smi -q`
+probe answers `0x208001a3` at size 320 with status `0x0`, `state = 0` (`UNSUPPORTED`), inner status 0 and a
+zeroed block — steps 171 and 172 of `captures/ours/probe-smi-q.jsonl`. Before the change the same two steps
+answered `0x56`. Stock 620.85.02 on the same card answers the same for the same probe, captured the same day
+with the stock modules loaded: status `0x0`, `state = 0`, inner status 0, block zeroed
+(`captures/stock/probe-smi-q.jsonl`, steps 168 and 169). The two sides agree.

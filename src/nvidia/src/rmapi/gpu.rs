@@ -10149,7 +10149,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
             }
-            CMD_FB_GET_OFFLINED_PAGES | CMD_NVLINK_GET_PLATFORM_INFO => {
+            // `0x20801322` (`NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES`): every NVOC body of it in
+            // 620.85.02 is a stub that returns NV_ERR_NOT_SUPPORTED (`subdeviceCtrlCmdFbGetOfflinedPages_VF`,
+            // kern_mem_sys_ctrl.c:1661; the other hal, `..._92bfc3`, g_subdevice_nvoc.h:8519), so the
+            // control is refused on the A6000 and the block is left as the client sent it. Measured
+            // 2026-12-08 against stock 620.85.02 on this card.
+            CMD_FB_GET_OFFLINED_PAGES => status::NOT_SUPPORTED,
+            // `0x20803083` (`NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO`, 40 B): answered OK with a
+            // zeroed block, which is what the A6000 probe shows from both sides.
+            CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
             }

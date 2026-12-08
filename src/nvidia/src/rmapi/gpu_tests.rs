@@ -17319,3 +17319,49 @@ fn ampere_smc_sessions_follow_the_capability_then_admin_rule() {
         );
     }
 }
+
+// `0x20801322` (`NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES`, 2056 B) is a stub in 620.85.02: both NVOC
+// hals return NV_ERR_NOT_SUPPORTED and write nothing, so the block stays as the client sent it.
+// Stock 620.85.02 on the A6000 answers 0x56 there (probe `nvidia-smi -q`, 2026-12-08).
+#[test]
+fn ga102_refuses_offlined_pages_like_stock_does() {
+    let mut node = Box::new(Node::new());
+    node.gpus
+        .add(gsp_gpu(0, 0x0e00, 0x2230, 0x1720_00a1))
+        .unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    let mut pages = std::vec![0xa5u8; 2056];
+    assert_eq!(
+        ctrl(&mut node, CMD_FB_GET_OFFLINED_PAGES, &mut pages),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(
+        pages.iter().all(|&b| b == 0xa5),
+        "the stub writes no reply bytes"
+    );
+}

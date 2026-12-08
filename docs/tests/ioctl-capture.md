@@ -225,26 +225,36 @@ The offline test for the `0xde` path is recorded in
 
 `CAPTURE_SUDO=sudo sh tools/ioctl_capture/capture_stock.sh run ours/probe-smi-q -- timeout 60 nvidia-smi -q`
 reaches controls the three replay workloads never ask for: 183 records, 158 control steps, 83 distinct
-controls. Twelve answered `NOT_SUPPORTED` (`0x56`). Sorted against the 620.85.02 table
-(`src/nvidia/src/profile/v620_85_02/tables.rs`), eleven of them are right and one is not:
-
-| controls | 620.85.02 table | reading |
-|---|---|---|
-| `0x2080014b`, `0x20801357`, `0x90e70113`, `0x20803406`, `0x20801361`, `0x2080a0a4` | flags carry `ROUTE_TO_PHYSICAL` (0x40) | the answer came from GSP-RM, so it is stock's answer |
-| `0x20808546`, `0x20809038`, `0x2080a63c`, `0x2080a0f1`, `0x2080a648` | not in the 620 table | stock answers `NOT_SUPPORTED` here too |
-| `0x208001a3` (320 B) | flags `0x118`, no `ROUTE_TO_PHYSICAL` → host-side | divergence, see [docs/FABRIC_PROBE.md](../FABRIC_PROBE.md) |
+controls. Nine distinct controls (16 steps) answer `NOT_SUPPORTED` in ours. Read against the 620.85.02 table
+(`src/nvidia/src/profile/v620_85_02/tables.rs`) they were taken as GSP-RM's or as table-absent controls; the
+stock capture below measures them, and all but `0x2080a0a4` are what stock answers.
 
 `0x2080014b` answered `0x57` (`OBJECT_NOT_FOUND`) three times, which is what the golden shows for the
 Inforom objects this card does not have (the Power Management object prints `N/A`).
 
-The divergence: stock returns `NV_OK` with `state = UNSUPPORTED` for a GPU whose fabric probe is not
-supported (`subdevice_ctrl_gpu_kernel.c:3268-3294`, and `gpuFabricProbeIsSupported` cannot hold on the
-A6000 because no NVSwitch is detected), while ours refused the control because the size guard only runs a
-580 body at 580's size (56 B) and the 620 block is 320 B. NVML prints the fabric fields from the state, so
-the printed output is the same either way; the control status is not.
+The one the table reading got wrong was the fabric probe: stock returns `NV_OK` with `state = UNSUPPORTED`
+for a GPU whose probe is not supported (`subdevice_ctrl_gpu_kernel.c:3268-3294`, and
+`gpuFabricProbeIsSupported` cannot hold on the A6000 because no NVSwitch is detected), while ours refused it
+because the size guard only runs a 580 body at 580's size (56 B) and the 620 block is 320 B. NVML prints the
+fabric fields from the state, so the printed output is the same either way; the control status is not. See
+[docs/FABRIC_PROBE.md](../FABRIC_PROBE.md); the offline test is
+[docs/tests/fabric-probe-control.md](fabric-probe-control.md) and both sides are measured there.
 
-The offline test is recorded in [docs/tests/fabric-probe-control.md](fabric-probe-control.md). The live
-answer is not measured yet: the loaded module is the build before the change.
+### The same probe against the stock blob (2026-12-08, measured)
+
+The golden holds only the three replay workloads, so stock's answer for the probe was not recorded. The same
+probe was captured on the same card with the stock 620.85.02 modules loaded
+(`CAPTURE_SUDO=sudo sh tools/ioctl_capture/capture_stock.sh run stock/probe-smi-q -- timeout 60 nvidia-smi -q`,
+180 records) and diffed step by step against ours: 5 divergences, four of them controls.
+
+| control | stock | ours | reading |
+|---|---|---|---|
+| `0x20801322` `FB_GET_OFFLINED_PAGES` (2056 B) | `0x56` | `0x0` | both NVOC bodies are stubs returning `NV_ERR_NOT_SUPPORTED` (`kern_mem_sys_ctrl.c:1661`, `g_subdevice_nvoc.h:8519`); ours answered OK. Fixed, and the arm is split from `0x20803083`, which stock answers `OK` at 40 B. Record: [docs/tests/offlined-pages-control.md](offlined-pages-control.md). |
+| `0x2080a0a4` `PERF_VPSTATES_GET_INFO` (67396 B) | `0x0` | `0x56` | open gap: the control is not in the 620 open table, so stock's reply comes from GSP-RM's own table and the model has no GA102 body for it; `abi::native_body_applies` refuses the 580 body for the 620 table. Stock's reply is not empty (version 3 at +0, `0x3ff` at +4, counts at +36), so status parity needs a GSP-side body, not the GP100 table. |
+| `0x20801303` `FB_GET_INFO_V2` (1028 B) | 2 calls | 3 calls | ours issues one extra query (index `0x1d`); the step gate compares status only, so this is a client-path difference, not a refused control. |
+| `0x20801322` | 1 call | 3 calls | ours calls it three times; with the fix the count should fall back to one, which needs the module reloaded to measure. |
+
+The other control steps match, `0x208001a3` included.
 
 ### The UVM pageable-access flag (2026-12-08, measured)
 
