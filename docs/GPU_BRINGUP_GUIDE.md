@@ -77,6 +77,10 @@ Two `build_guest_test.sh` gotchas, both measured on oldbox (2026-12-08):
 
 > [!IMPORTANT]
 > Before any hardware run (Step 2 or Step 3), run the full 36/36 validation gate on a quiet tree (`sh tools/validate_all.sh`, which runs all offline checks, component suites, software QEMU EDU guests, and the empty-`pci_target` live control check via `sudo -n python3 tools/run_live_control.py`). Use the strictly offline commands above only while iterating locally before you are ready to run the full gate.
+> The `live` step refuses to run while `nvidia_rs` is already loaded (it insmods the built module itself), so
+> a gate run against a loaded development module reports `FAIL live` with "Refusing to replace an already
+> loaded module". Unload the module first (bridges, then the GPU unbind and `rmmod`), run the gate, then
+> reload it; or run the gate with `--offline` and the live step separately.
 
 Key kernel-module hygiene invariants enforced automatically by `tools/check_kernel_module.py`:
 - **0** unsupported GOT relocations (`R_X86_64_GOTPCREL`)
