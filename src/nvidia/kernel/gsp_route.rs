@@ -4284,6 +4284,16 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_media_class(class)
 }
 
+/// `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` (bit6, `resource_desc_flags.h`): the original issues the alloc RPC
+/// for these classes when the client is a GSP client (`alloc_free.c`), so the handle must also exist in
+/// GSP-RM with the same client / object handles. The proxy classes (DiagApi `0x208f`, GenericEngineApi
+/// `0x90e6`) are in it and have no host-side state at all.
+const RS_FLAGS_ALLOC_RPC_TO_PHYS_RM: u32 = 1 << 6;
+
+fn rpc_to_phys_rm(class: u32) -> bool {
+    nv_rs_core::resources::lookup(class).is_some_and(|d| d.flags & RS_FLAGS_ALLOC_RPC_TO_PHYS_RM != 0)
+}
+
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
 #[inline(never)]
 fn post_alloc(
@@ -4708,6 +4718,33 @@ fn post_alloc(
                 return Some(status(r));
             }
             fw::copy(&mut params[..len], p);
+            Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
+        }
+        // Classes whose resource descriptor carries `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`: for a GSP client the
+        // original allocates them in physical RM (`alloc_free.c`), so the handle exists in GSP-RM with the
+        // same handles. The proxy classes (DiagApi `0x208f`, GenericEngineApi `0x90e6`) are in it and have
+        // no host-side state: their control impl is `gpuresControl_IMPL`, which RPCs every
+        // `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` command.
+        c if rpc_to_phys_rm(c) => {
+            let par = find(client, parent)?;
+            let g = ga10x::get(par.gpu)?;
+            if !ensure_client(g, client, owner) {
+                return Some(ST_INVALID_STATE);
+            }
+            let len = params.len().min(1024);
+            let p = scratch(len);
+            fw::copy(p, &params[..len]);
+            let r = g.rm_alloc(client, parent, object, class, p);
+            trace(
+                b"alloc rpc-to-physical-rm (client, object, class, status)\0",
+                client,
+                object,
+                class,
+                err(r),
+            );
+            if r != Ok(0) {
+                return Some(status(r));
+            }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
         c if gsp_only(c) => None,

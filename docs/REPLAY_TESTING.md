@@ -151,3 +151,17 @@ an argument it checks only a 620 tree, found through `NV_RS_OGKM_620`, `OPEN_GPU
   53 listed) and on 580.178.04 (53, 3, 50).
 - Not covered: plain `T *` members (only `NvP64` is looked at), allocation parameters, and
   `gsp_route` (the GA10x runtime), which has its own handling of controls with user pointers.
+
+## Allocation mirror for `RPC_TO_PHYS_RM` classes
+
+`gsp_route::post_alloc` answers a class from the host only when its resource descriptor says so. For the
+classes carrying `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` (bit 6 of `resource_desc_flags.h`) the original issues the
+alloc RPC for a GSP client (`alloc_free.c`), so the handle must exist in GSP-RM with the same client and
+object handles: the mirror arm is keyed on that flag, read from `nv_rs_core::resources::lookup`, not on a
+hard-coded class list. The proxy classes are the ones this reaches — DiagApi `0x208f` and
+GenericEngineApi `0x90e6` — and they have no host-side state at all; their control impl is
+`gpuresControl_IMPL`, which RPCs every `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` command, so the controls under them
+only answer once the mirror has put the handle in GSP-RM.
+
+Measured on the GA102 (2026-12-08, `docs/tests/ioctl-capture.md`): `0x208f1105` and `0x90e60102` match the
+golden after this arm, which is what the flag predicts.
