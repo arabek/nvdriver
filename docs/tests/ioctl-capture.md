@@ -256,6 +256,20 @@ probe was captured on the same card with the stock 620.85.02 modules loaded
 
 The other control steps match, `0x208001a3` included.
 
+**Re-measured with the fixed build (2026-12-08, 16:22):** the module was reloaded with the offlined-pages fix
+and the same probe re-captured — 181 records, and the diff against the stock capture drops from 5 divergences
+to 2. `0x20801322` now answers `0x56` and the call count fell from three to one, as predicted: NVML stops
+looping when the control is refused. What is left is `0x2080a0a4` (the GSP-only control above) and one extra
+`0x20801303` call, which asks for `BAR1_SIZE` (0x5) and `BAR1_AVAIL_SIZE` (0x1d) — stock never asks for those
+in this workload. Not root-caused: the step gate compares status only, so the branch that sends it is a
+payload difference somewhere earlier, not a refused control.
+
+The printed output of the two runs differs in 14 fields, all of them live readings rather than table values:
+performance state (stock P8, ours P2), clocks (stock 210/210/405/555 MHz idle, ours 1800/1800/7601/1590),
+power draw, temperature, uptime, throughput, memory used (stock 0 MiB, ours 378 MiB), PCIe generation current
+(stock 1, ours 3) and link width (stock `8x`, ours `Unknown Error`). The last two are the only ones that look
+like model answers rather than the card's state at capture time.
+
 ### The UVM pageable-access flag (2026-12-08, measured)
 
 `cuda-basic`'s last divergence was not a missing handler: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (`nr=70`) is

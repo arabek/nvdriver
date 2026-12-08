@@ -23,6 +23,6 @@ passed, clippy and `cargo fmt` clean, `make modules` + `tools/check_kernel_modul
 984, functions_without_endbr 2285).
 
 **Live side:** stock 620.85.02 on the A6000 answers `0x56` for this control
-(`captures/stock/probe-smi-q.jsonl`, step 142); ours answered `0x0` before the fix. The call count is not
-re-measured yet: ours issued three calls against stock's one, so the probe needs re-capturing with the fixed
-build.
+(`captures/stock/probe-smi-q.jsonl`, step 142); ours answered `0x0` before the fix. Re-measured with the
+fixed build (2026-12-08, 16:22): ours answers `0x56` too, and the number of calls in the probe falls from
+three to one, matching stock — NVML stops looping once the control is refused.
