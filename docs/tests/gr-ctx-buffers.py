@@ -19,6 +19,7 @@ import json
 import os
 import struct
 import sys
+import time
 
 libc = ctypes.CDLL("libc.so.6")
 
@@ -61,7 +62,10 @@ channel = None
 with open(capture, "rb") as f:
     f.seek(start)
     for raw in f:
-        r = json.loads(raw)
+        try:
+            r = json.loads(raw)
+        except json.JSONDecodeError:
+            continue  # the shim may still be flushing this record
         if r.get("nr") != "0x2b" or not r.get("in"):
             continue
         b = bytes.fromhex(r["in"])
@@ -92,6 +96,12 @@ if rm_fd is None or subdevice is None:
     sys.exit(1)
 print("RESULT channel client=0x%x subdevice=0x%x channel=0x%x parent class=0x%x fd=%d" % (
     client, subdevice, channel_handle, handles[parent], rm_fd), flush=True)
+
+hold = int(os.environ.get("GR_MEASURE_HOLD", "0"))
+if hold:
+    # tools/gr_ctx_measure.sh reads these handles and runs the control from the kernel RM entry
+    # point while this process is still alive, so the client, subdevice and channel still exist.
+    time.sleep(hold)
 
 
 class Os54(ctypes.Structure):

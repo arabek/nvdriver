@@ -60,6 +60,14 @@ swap)
         [ -f "$ko" ] || ko=""
         if [ -n "$ko" ]; then
             bounded 120 sudo insmod "$ko" || exit 1
+            continue
+        fi
+        # modprobe is blocked for nvidia and nvidia_uvm by install rules (/bin/false), so the
+        # installed module is insmod'ed directly instead; the installed files use the hyphen form.
+        inst="/lib/modules/$(uname -r)/video/$(printf '%s' "$m" | tr '_' '-').ko.gz"
+        if [ -f "$inst" ]; then
+            zcat "$inst" > "$SHIM_DIR/${m}.ko" 2>/dev/null || cp "$inst" "$SHIM_DIR/${m}.ko"
+            bounded 120 sudo insmod "$SHIM_DIR/${m}.ko" || exit 1
         else
             bounded 120 sudo modprobe "$m" || exit 1
         fi

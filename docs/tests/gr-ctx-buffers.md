@@ -42,21 +42,24 @@ against the model's table: engine 0 `158300/1000`, 9 `11c00/1000`, 0x10 `5000/10
 0x12 `20000/100`, 0x13 `851200/1000`, 0x14 `80000/100`, 0x15 `0`, 0x16 `464/1000`, 0x17 `10000/1000`,
 0x18 `80000/1000`, 0x19 `0`.
 
-| side | `0x20801218` total | status |
-| --- | --- | --- |
-| stock 620.85.02 | `0xF74000` | 0 |
-| `nvidia_rs`, before the traced rules | `0xBB6000` | 0 |
-| `nvidia_rs`, after the traced rules (2026-12-09) | `0xF81000` | 0 |
+| side | `0x20801218` total | status | how read |
+| --- | --- | --- | --- |
+| stock 620.85.02 | `0xF74000` | 0 | kernel client, `docs/tests/gr-ctx-kernel-measure.c` |
+| `nvidia_rs`, before the traced rules | `0xBB6000` | 0 | user process |
+| `nvidia_rs`, with the PTE-kind clause in the page rule | `0xF81000` | 0 | user process |
 
-The remaining `0xD000` is per-buffer runtime state, not a size: which buffers reach the big page, and
-which buffers are actually allocated. Only a kernel client can read `0x20801219`, so the table itself
-is not observable from user space on either driver.
+The `0xD000` in the third row is the BUNDLE CB: the PTE-kind clause rounded `0x3000` up to the 64 KB big
+page. The traced rule (`_memmgrPickDefaultGpuPageSize`, `mem_mgr.c:1831`) does not consult the PTE kind for
+RM's own pitch buffers, so BUNDLE keeps the 4 KB page and the model's total is `0xF74000`; that is a
+prediction, not yet re-measured on the model side. Only a kernel client can read `0x20801219`, so the table
+itself is not observable from user space on either driver — see
+[gr-ctx-kernel-measure.md](gr-ctx-kernel-measure.md) for the measured stock table.
 
 ## Deliberate divergence: the BAR1 window
 
 `nvidia_rs` maps the full BAR1 window (`bar1_mapped` = full VRAM, `kernel-open/nvidia/pci_adapter.c`
 expands ReBAR by default); the stock binary driver leaves BAR1 at 256 MiB unless
 `NVreg_EnableResizableBar` is set. This is recorded in `docs/PARITY_AND_UNLOCKS.md` as an unlock and is
-**not** to be matched: the traced page-size rule (`memmgrSetMemDescPageSize_GM107`,
-`mem_mgr_gm107.c:1215`) does not consult the window at all — it decides from size, PTE kind and
-physAddr alignment — so the model applies the same rule and keeps its full window.
+**not** to be matched: the traced page-size rule (`_memmgrPickDefaultGpuPageSize`, `mem_mgr.c:1831`) does not
+consult the window at all — it decides from size, format and whether the allocation is a client allocation —
+so the model applies the same rule and keeps its full window.

@@ -304,17 +304,22 @@ impl Ga10xGpu {
         ]
     }
 
-    /// Page size `memmgrSetMemDescPageSize_GM107` (mem_mgr_gm107.c:1215) gives an FBMEM buffer for the DEFAULT
-    /// page-size attribute: 2 MB when the size reaches `RM_PAGE_SIZE_HUGE` and the GPU supports huge pages
-    /// (`bHugePageSupported` is NV_TRUE for GA102 in `g_kern_gmmu_nvoc.c`); else the big page (GA102's
-    /// `defaultBigPageSize` is 64 KB) when the size reaches `kgmmuGetMinBigPageSize` (0x8000, always that value)
-    /// or the PTE kind is compressible; else 4 KB. The allocator aligns the buffer to that page size, so the
-    /// reported alignment is `max(static align, page size)` and the reported size is the size rounded to it.
-    /// MAIN and PATCH do not use this: their allocators force `RM_ATTR_PAGE_SIZE_4KB`.
-    pub fn ctx_buffer_page_size(&self, size: u64, compressible: bool) -> u64 {
+    /// Page size `memmgrDeterminePageSize` (mem_mgr.c:1870) gives an FBMEM buffer for the DEFAULT page-size
+    /// attribute, through `_memmgrPickDefaultGpuPageSize` (mem_mgr.c:1831): 2 MB when the size reaches
+    /// `RM_PAGE_SIZE_HUGE` and huge pages are supported (`bHugePageSupported` is NV_TRUE for GA102 in
+    /// `g_kern_gmmu_nvoc.c`); else the big page (`kgmmuGetMaxBigPageSize_HAL`, 64 KB for GA102) when the format
+    /// is not pitch, or the size reaches `kgmmuGetMinBigPageSize` (0x8000, always that value), or the
+    /// allocation is a client allocation, or SMMU-on-GPU is set; else 4 KB. RM's own ctx buffers are pitch and
+    /// allocated with `hClient == 0`, so only the size decides: the PTE kind does not enter this decision, so a
+    /// compressible buffer under 0x8000 keeps the 4 KB page (the BUNDLE CB measured 0x3000 with page 0x1000 on
+    /// stock). The page size is set on the memdesc at allocation time, so the reported alignment is
+    /// `max(static align, page size)` and the reported size is the size rounded to it
+    /// (`memmgrAllocDetermineAlignment_GM107`, mem_mgr_gm107.c:61). MAIN, PATCH and PM do not use this: their
+    /// allocators force `RM_ATTR_PAGE_SIZE_4KB`.
+    pub fn ctx_buffer_page_size(&self, size: u64) -> u64 {
         if size >= 0x200000 {
             0x200000
-        } else if size >= 0x8000 || compressible {
+        } else if size >= 0x8000 {
             0x10000
         } else {
             0x1000
@@ -1152,11 +1157,8 @@ impl Ga10xGpu {
         );
         const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
         const ENG: [usize; 6] = [0x11, 0x12, 0x13, 0x14, 0x18, 0x18];
-        // PTE kinds the ctx buffer allocators give each buffer: BUNDLE, PAGEPOOL, ATTRIBUTE and RTV get the
-        // compressible kind through kgraphicsSetContextBufferPteKind; the two access maps do not.
-        const COMPR: [bool; 6] = [true, true, true, true, false, false];
         for i in 0..6 {
-            let page = self.ctx_buffer_page_size(u64::from(self.gr_size[ENG[i]]), COMPR[i]);
+            let page = self.ctx_buffer_page_size(u64::from(self.gr_size[ENG[i]]));
             let al = u64::from(self.gr_align[ENG[i]]).max(page);
             let sz = fw::align_up(u64::from(self.gr_size[ENG[i]]), al);
             self.gr_global_page[IDS[i]] = page;
@@ -1166,7 +1168,9 @@ impl Ga10xGpu {
                 self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, al).ok_or(ENOMEM)?;
             }
         }
-        // FECS is allocated in system memory (ADDRLIST_SYSMEM_ONLY), so its page size is the OS page size.
+        // FECS is allocated in system memory (ADDRLIST_SYSMEM_ONLY): `_memmgrPickDefaultSysmemPageSize`
+        // (mem_mgr.c:1787) takes a large page only when `bSysmemPageSizeDefaultAllowLargePages` and the
+        // allocation is a client allocation, so an RM-internal one keeps the OS page size.
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
         self.gr_global_page[9] = 0x1000;
         self.gr_global_size[9] = fecs;
