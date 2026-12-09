@@ -451,5 +451,31 @@ class StageBusyboxTests(unittest.TestCase):
             self.assertIn("ldd failed while inspecting busybox", str(ctx.exception))
 
 
+    def test_stop_stray_guest_matches_only_the_guest_and_kills_with_sudo(self) -> None:
+        proc = Path(tempfile.mkdtemp(prefix="vfio-proc-"))
+        try:
+            for pid, cmdline in ((53639, b"qemu-system-x86_64\x00-device\x00vfio-pci,host=0000:0e:00.0,bus=rp0\x00"),
+                                 (53700, b"grep\x000000:0e:00.0\x00")):
+                d = proc / str(pid)
+                d.mkdir()
+                (d / "cmdline").write_bytes(cmdline)
+            self.assertTrue(vfio.is_guest_cmdline(
+                ["qemu-system-x86_64", "-device", "vfio-pci,host=0000:0e:00.0"], "0000:0e:00.0"))
+            self.assertFalse(vfio.is_guest_cmdline(["grep", "0000:0e:00.0"], "0000:0e:00.0"))
+            self.assertEqual(vfio.stray_guest_pids("0000:0e:00.0", proc), [53639])
+
+            calls: list[list[str]] = []
+            def fake_kill(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            self.assertEqual(vfio.stop_stray_guest("0000:0e:00.0", proc, kill=fake_kill), [53639])
+            self.assertEqual(calls, [["sudo", "-n", "kill", "53639"]])
+            self.assertEqual(vfio.stop_stray_guest("0000:0e:00.1", proc, kill=fake_kill), [])
+            self.assertEqual(len(calls), 1, "nothing is killed when no guest holds the BDF")
+        finally:
+            shutil.rmtree(proc)
+
+
 if __name__ == "__main__":
     unittest.main()

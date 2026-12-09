@@ -137,6 +137,52 @@ def check_clean_unload(out: str, driver: str) -> bool:
     return evaluate_clean_unload(driver, out)
 
 
+def is_guest_cmdline(args: Sequence[str], bdf: str) -> bool:
+    """Whether a process command line is a QEMU guest holding the passed-through device `bdf`.
+
+    Only the guest binary itself matches, not a process that merely mentions the BDF, so the cleanup
+    cannot stop an unrelated process.
+    """
+    if not args:
+        return False
+    return os.path.basename(args[0]).startswith("qemu") and any(bdf in a for a in args)
+
+
+def stray_guest_pids(bdf: str, proc_root: Path = Path("/proc")) -> List[int]:
+    """Pids of QEMU guests still running with `bdf` passed through.
+
+    A guest launched through sudo survives the launcher's subprocess timeout: killing `sudo` does not
+    kill its child, so the orphan keeps the IOMMU group open and the next run fails with
+    "Could not open '/dev/vfio/<group>': Device or resource busy".
+    """
+    pids: List[int] = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        if is_guest_cmdline(args, bdf):
+            pids.append(int(entry.name))
+    return pids
+
+
+def stop_stray_guest(bdf: str, proc_root: Path = Path("/proc"),
+                     kill=subprocess.run) -> List[int]:
+    """Stop a guest still holding `bdf` and return the pids it stopped."""
+    pids = stray_guest_pids(bdf, proc_root)
+    if not pids:
+        return []
+    kill(["sudo", "-n", "kill"] + [str(p) for p in pids], check=False, timeout=20)
+    return pids
+
+
 def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
@@ -1164,10 +1210,18 @@ def main() -> int:
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
+    ap.add_argument("--stop-guest", action="store_true",
+                    help="stop a QEMU guest still holding --bdf with sudo kill, and run nothing else "
+                         "(a guest launched through sudo survives the launcher's timeout and keeps the "
+                         "IOMMU group open)")
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else resolve_default_bdfs()
+    if args.stop_guest:
+        stopped = [p for b in bdfs for p in stop_stray_guest(b)]
+        print(json.dumps({"stop_guest": True, "bdfs": bdfs, "stopped_pids": stopped}, indent=2))
+        return 0
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
@@ -1267,6 +1321,9 @@ def main() -> int:
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
         suite_json is None or suite_json.get("passed") is True
     )
+    # Stop the guest before the report is written, so a run that timed out does not leave the IOMMU
+    # group held by an orphan QEMU and fail the next run.
+    stopped = [p for b in bdfs for p in stop_stray_guest(b)]
     report = {
         "passed": passed,
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
@@ -1280,6 +1337,7 @@ def main() -> int:
         "rmmod_ok": rmmod_ok,
         "clean_unload": clean_unload,
         "suite_result": suite_json,
+        "guests_stopped": stopped,
         "log": str(log_out),
     }
     report_out.write_text(json.dumps(report, indent=2) + "\n")

@@ -43,8 +43,10 @@ be the refreshed `bzImage` from that build.
 - `-cpu host,host-phys-bits=on,host-phys-bits-limit=39` keeps the 64-bit PCI hole inside the host DMAR
   aperture; a wider window makes every BAR map fail with `VFIO_MAP_DMA ... EINVAL`.
 - A `sudo`-launched QEMU survives the Python subprocess timeout (sudo execs as root), so an orphaned VM
-  keeps holding `/dev/vfio/34` and the next run fails with `Device or resource busy`. Check for orphan VMs
-  before blaming the harness.
+  keeps holding `/dev/vfio/34` and the next run fails with `Device or resource busy`. The runner now stops
+  any guest still holding the BDF before it writes its report (`stop_stray_guest`, matched by
+  `is_guest_cmdline`), and `--stop-guest` runs just that cleanup. Measured: an orphan from a timed-out run
+  produced exactly that `Device or resource busy` failure, and `--stop-guest` freed the group.
 
 ## Archive format
 
@@ -64,9 +66,14 @@ and the boot fails with `gsp firmware: request_firmware ... fffffffffffffffe`.
 
 Two divergence classes measured there are environment, not model logic. The guest's PCIe topology answers
 one fewer `BUS_GET_INFO` than the host capture did (both arms answer 3). Userspace asks for the Ampere SMC
-session classes only when it can open a capability descriptor: the stock driver creates
-`/dev/nvidia-caps/nvidia-cap1` and `nvidia-cap2` at first open, `nvidia_rs` creates no `nvidia-caps` node,
-so those allocs are never requested in the model's run.
+session classes only when it can open a capability descriptor. The nodes are not made by the driver:
+`nvidia-modprobe` makes them (`/dev/nvidia-caps/nvidia-cap%d` in its strings) from the minors the driver
+publishes in procfs, and the model has both halves of that — the `nvidia-caps` chrdev (major 243 in the
+guest's `/proc/devices`) and the minors files. Measured in the model's guest: the harness's synthetic
+`/proc/driver` bind mount hides the model's procfs, and with the overlay dropped the minors files are
+visible but no node is created and the allocs stay absent, while the stock arm's run does get its nodes
+(`nvidia-modprobe -c=0 -u` alone creates none in either arm, so the node appears through the workload path).
+What stock does there and the model does not is still open.
 
 **Not established:** that the gzip path works before the kernel is rebuilt; that the `ours` arm matches the
 golden on any workload; and that the remaining open parity items (model side of `0x20801218`/`0x20801219`,
