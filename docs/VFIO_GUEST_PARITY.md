@@ -63,6 +63,17 @@ gzip archive the harness publishes fails to unpack: `Initramfs unpacking failed:
 `CONFIG_DECOMPRESS_GZIP` to `/usr/src/linux/.config`; until that build lands, a plain (uncompressed) newc
 cpio built from the same staged root is the only archive this kernel unpacks.
 
+## Boot modes
+
+Guests boot two ways and both are gate steps: QEMU's direct `-kernel` loader, and OVMF (UEFI) through pflash.
+The EFI path needs a project-local OVMF copy (`tmp/efi/`): the variable store must be writable, and the
+installed files under `/usr/share/edk2/OvmfX64/` are read-only for an unprivileged run, so writing to the
+shared store would change the host's firmware variables. Each run gets its own store copy, so it cannot
+inherit EFI variables written by the previous run; the code half stays read-only because OVMF executes it
+in place. The memory map differs between the paths, so results are recorded per path in
+`docs/tests/vm-efi-guest.md`, and `run_guest.py` records `boot_mode` plus the pflash drives so an EFI
+record cannot be a loader run renamed.
+
 ## Measured (2026-12-09, oldbox, kernel 7.3.7-gentoo build #4)
 
 Both arms run end to end in the guest with the A6000 passed through: boot, virtio + 9p modules, GSP

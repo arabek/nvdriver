@@ -39,12 +39,27 @@ class ResultGate(unittest.TestCase):
             self.assertTrue(validate_guest_results(results, modified_serial, False))
 
     def test_recorded_runs_and_tampered_evidence(self):
-        for iommu, suffix in ((False, ""), (True, "-iommu")):
+        for iommu, suffix in ((False, ""), (True, "-iommu"), (False, "-efi"), (True, "-iommu-efi")):
             report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text())
             serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text()
             results = report["guest_results"]
             with self.subTest(iommu=iommu, mutation="unchanged"):
                 self.assertEqual(validate_guest_results(results, serial, iommu), [])
+            boot_mode = report["boot_mode"]
+            pflash = [a for a in report["command"] if a.startswith("if=pflash")]
+            expected_mode = "efi" if suffix.endswith("-efi") else "loader"
+            with self.subTest(iommu=iommu, boot_mode=boot_mode, evidence="recorded boot path"):
+                self.assertEqual(boot_mode, expected_mode)
+                if expected_mode == "efi":
+                    self.assertEqual(len(pflash), 2, "an EFI record must carry the code file and a variable store")
+                    self.assertTrue(all("tmp/efi" in a for a in pflash),
+                                    "both pflash files must come from the project-local copy")
+                    self.assertTrue(pflash[0].startswith("if=pflash,format=raw,readonly=on"),
+                                    "OVMF executes the code half in place, so it stays read-only")
+                    self.assertFalse(pflash[1].startswith("if=pflash,format=raw,readonly=on"),
+                                      "the variable store must be writable")
+                else:
+                    self.assertEqual(pflash, [], "a direct-loader record must not claim firmware drives")
             for field, value in (("checks", 143), ("checks", 145), ("rust_backing_checks", 34),
                                  ("native_memory_checks", 0), ("native_memory_checks", None), ("native_memory_checks", 23), ("native_memory_checks", 25), ("native_memory_checks", 24.0),
                                  ("gpu_cleanup_retries", 0), ("gpu_cleanup_retries", None),

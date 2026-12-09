@@ -6,6 +6,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import subprocess
 import sys
 
@@ -31,9 +32,44 @@ def _parse_ram_mb(raw):
     return str(value)
 
 
+EFI_DIR = Path(__file__).resolve().parents[2] / "tmp/efi"
+EFI_CODE_CANDIDATES = (EFI_DIR / "OVMF_CODE.fd", Path("/usr/share/edk2/OvmfX64/OVMF_CODE.fd"))
+EFI_VARS_CANDIDATES = (EFI_DIR / "OVMF_VARS.fd", Path("/usr/share/edk2/OvmfX64/OVMF_VARS.fd"))
+
+
+def efi_pflash_args(root: Path, vars_name: str = "OVMF_VARS.fd") -> list[str]:
+    """QEMU pflash drives for a UEFI guest, from a project-local copy of OVMF.
+
+    The variable store must be writable, so the harness uses its own copy: the installed OVMF files are
+    read-only for an unprivileged run, and writing to the shared store would change the host's firmware
+    variables. The code half is opened read-only because OVMF executes it in place.
+    """
+    code = next((p for p in EFI_CODE_CANDIDATES if p.is_file()), None)
+    vars_src = next((p for p in EFI_VARS_CANDIDATES if p.is_file()), None)
+    if code is None or vars_src is None:
+        raise SystemExit(
+            "no OVMF for --efi; looked for a code file in "
+            + ", ".join(str(p) for p in EFI_CODE_CANDIDATES)
+            + " and a variable store in "
+            + ", ".join(str(p) for p in EFI_VARS_CANDIDATES)
+        )
+    dest = root / "tmp/efi" / vars_name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest != vars_src:
+        shutil.copyfile(vars_src, dest)
+    return [
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+        "-drive", f"if=pflash,format=raw,file={dest}",
+    ]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--iommu", action="store_true")
+    parser.add_argument("--efi", action="store_true",
+                        help="boot through OVMF (UEFI) instead of QEMU's direct kernel loader; the guest "
+                             "gets its memory map from the UEFI memory map, so a run can differ from the "
+                             "loader path")
     options = parser.parse_args(argv)
     R = Path(__file__).resolve().parents[2]
     O = R / "target/vm"
@@ -63,10 +99,17 @@ def main(argv=None):
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
-    suffix = "-iommu" if options.iommu else ""
+    suffix = ("-iommu" if options.iommu else "") + ("-efi" if options.efi else "")
+    firmware = []
+    if options.efi:
+        # Each run gets its own variable store copy, so a run cannot inherit EFI variables written by the
+        # previous one.
+        pflash = efi_pflash_args(R, f"OVMF_VARS{suffix}.fd")
+        args += pflash
+        firmware = [Path(a.split("file=", 1)[1]) for a in pflash[1::2]]
     timeout = False
     validation_errors = []
-    required_inputs = (O / "vmlinuz", O / "initramfs.cpio.gz", R / "target/vm-module/nv_rs_edu_test.ko")
+    required_inputs = (O / "vmlinuz", O / "initramfs.cpio.gz", R / "target/vm-module/nv_rs_edu_test.ko") + tuple(firmware)
     missing = [str(p.relative_to(R)) for p in required_inputs if not p.is_file()]
     if missing:
         out = ""
@@ -119,6 +162,7 @@ def main(argv=None):
         "guest_results": results,
         "command": args,
         "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
+        "boot_mode": "efi" if options.efi else "loader",
         "inputs": input_hashes,
         "specification": "https://www.qemu.org/docs/master/specs/edu.html",
     }

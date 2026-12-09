@@ -77,6 +77,8 @@ if ! step guest_build sh tools/vm/build_guest_test.sh; then
     skip_step initramfs "guest build failed"
     skip_step guest "guest build failed"
     skip_step guest_iommu "guest build failed"
+    skip_step guest_efi "guest build failed"
+    skip_step guest_iommu_efi "guest build failed"
 else
     sh tools/vm/build_initramfs.sh >"$LOGS/initramfs.log" 2>&1
     st=$?
@@ -84,16 +86,29 @@ else
         echo "PASS initramfs"
         step guest python3 tools/vm/run_guest.py
         step guest_iommu python3 tools/vm/run_guest.py --iommu
+        # The EFI steps need the project-local OVMF copy: the variable store must be writable, so
+        # the installed files are not usable by an unprivileged run.
+        if [ -f "tmp/efi/OVMF_CODE.fd" ] && [ -f "tmp/efi/OVMF_VARS.fd" ]; then
+            step guest_efi python3 tools/vm/run_guest.py --efi
+            step guest_iommu_efi python3 tools/vm/run_guest.py --iommu --efi
+        else
+            skip_step guest_efi "no project-local OVMF copy in tmp/efi"
+            skip_step guest_iommu_efi "no project-local OVMF copy in tmp/efi"
+        fi
     elif [ "$st" -eq 2 ]; then
         # A host with neither busybox nor its configured initrd generator cannot run the guest tests.
         echo "SKIP initramfs (see $LOGS/initramfs.log)"
         skip_step guest "no initramfs builder"
         skip_step guest_iommu "no initramfs builder"
+        skip_step guest_efi "no initramfs builder"
+        skip_step guest_iommu_efi "no initramfs builder"
     else
         echo "FAIL initramfs (see $LOGS/initramfs.log)"
         rc=1
         skip_step guest "initramfs build failed"
         skip_step guest_iommu "initramfs build failed"
+        skip_step guest_efi "initramfs build failed"
+        skip_step guest_iommu_efi "initramfs build failed"
     fi
 fi
 step result_gate python3 tests/vm/test_result_gate.py
