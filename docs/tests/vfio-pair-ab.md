@@ -92,3 +92,24 @@ workload records 15 records instead of 39/104/562/178.
 **Not established:** that the guest is a faithful environment for the capability framework (the stock arm
 gets its nodes from the driver, the model has none), and that the `PERF_BOOST` ordering difference is the
 model's intended order — no stock capture of the ordering decision was read for this run.
+
+## Boot modes (2026-12-09, kernel build #8, `--modparams ga10x_gsp_rm=620`)
+
+The same four workloads through QEMU's direct loader and through OVMF gave the same counts, so the boot
+mode does not change the result once the card's 64-bit BARs can be placed:
+
+| workload | loader stock / ours | EFI stock / ours |
+|---|---|---|
+| nvidia-smi-L | 41 / 39 | 41 / 39 |
+| nvidia-smi | 106 / 104 | 106 / 104 |
+| cuda-basic | 562 / 562 | 562 / 562 |
+| probe-smi-q | 180 / 178 | 180 / 178 |
+
+The EFI path needs a 64-bit PCI window that can hold BAR1 (64 GiB) and BAR3 (32 MiB) with BAR1 on its own
+alignment boundary. With QEMU's default 64G the window came out 4 GiB and neither BAR could be assigned,
+and each arm failed in its own way: the stock arm's probe refused the card (`NVRM: BAR1 is 0M @ 0x0`, then
+`insmod /kmods/nvidia.ko: No such device`), while the model insmod'ed but its GSP-RM boot was not confirmed
+(`gmc: GSP-RM boot on this GPU failed or was not confirmed stopped in this module load`), so every workload
+failed (`No devices found`, `cuInit: 100`). The runner now raises the window for EFI runs
+(`required_efi_hole64_gb` = BAR sum + largest BAR + slack = 129 GiB here) and both arms then ran with the
+counts above. `run_vfio_guest.py` records `hole64_gb` in its report.

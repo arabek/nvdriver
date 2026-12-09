@@ -918,6 +918,54 @@ DEFAULT_PHYS_BITS_LIMIT = 39
 DEFAULT_GUEST_CPU = f"host,host-phys-bits=on,host-phys-bits-limit={DEFAULT_PHYS_BITS_LIMIT}"
 
 
+IORESOURCE_PREFETCH = 0x2000
+IORESOURCE_MEM_64 = 0x100000
+
+
+def bar_sizes_mib(bdf: str, sys_root: Path = Path("/sys")) -> List[Tuple[int, int]]:
+    """(size in MiB, resource flags) per BAR of `bdf`, as the host kernel sized them (sysfs `resource`)."""
+    path = sys_root / "bus/pci/devices" / bdf / "resource"
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return []
+    out: List[Tuple[int, int]] = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            start, end, flags = int(parts[0], 16), int(parts[1], 16), int(parts[2], 16)
+        except ValueError:
+            continue
+        out.append(((end - start + 1) // (1024 * 1024), flags))
+    return out
+
+
+def required_efi_hole64_gb(bdfs: Sequence[str], hole64_gb: int, sys_root: Path = Path("/sys")) -> int:
+    """The 64-bit PCI hole an EFI guest needs, in GiB.
+
+    OVMF sizes the 64-bit window from the fw_cfg value, which QEMU only writes when it differs from its
+    default, and the window must hold every 64-bit prefetchable BAR of the passed-through card. Measured on
+    the A6000 (BAR1 64 GiB, BAR3 32 MiB): with QEMU's default 64G the window came out 4 GiB, so neither BAR
+    could be assigned - the stock arm failed its probe with `BAR1 is 0M @ 0x0` and the model's workloads
+    failed with GSP-RM boot not confirmed. With a window larger than the BAR sum, BAR1 landed at
+    0xc000000000 and both arms ran. The loader path is not affected: the kernel gets the hole from the
+    loader's memory map and assigns BAR1 there.
+    """
+    sizes = [(size, flags) for bdf in bdfs for size, flags in bar_sizes_mib(bdf, sys_root)
+             if size > 0 and (flags & IORESOURCE_MEM_64) and (flags & IORESOURCE_PREFETCH)]
+    if not sizes:
+        return hole64_gb
+    total = sum(s for s, _ in sizes)
+    largest = max(s for s, _ in sizes)
+    # The largest 64-bit BAR must sit on its own alignment boundary inside the window, so the window has to
+    # hold the sum plus one alignment gap, plus slack. Measured: a window exactly the size of the BAR sum
+    # (66 GiB for the A6000) still failed with `can't assign; no space`, while 128 GiB placed BAR1 at
+    # 0x1000000000 and the arms ran.
+    return max(hole64_gb, (total + largest + 1024) // 1024)
+
+
 def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
     """Minimum guest physical address width needed for RAM + aligned 64-bit PCI hole.
 
@@ -1313,6 +1361,8 @@ def main() -> int:
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = max(64, 64 * len(bdfs))
+    if args.efi:
+        hole64_gb = required_efi_hole64_gb(bdfs, hole64_gb)
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = build_qemu_cmd(
         bdfs,
@@ -1376,6 +1426,7 @@ def main() -> int:
         "bdfs": bdfs,
         "driver": args.driver,
         "boot_mode": "efi" if args.efi else "loader",
+        "hole64_gb": hole64_gb,
         "host_unload_plan": [list(a) for a in host_plan],
         "elapsed_ms": elapsed_ms,
         "timed_out": timed_out,

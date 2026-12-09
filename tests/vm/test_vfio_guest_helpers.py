@@ -502,6 +502,31 @@ class StageBusyboxTests(unittest.TestCase):
         finally:
             shutil.rmtree(tree)
 
+    def test_efi_hole64_covers_the_card_64bit_bars(self) -> None:
+        tree = Path(tempfile.mkdtemp(prefix="vfio-bars-"))
+        try:
+            dev = tree / "bus/pci/devices/0000:0e:00.0"
+            dev.mkdir(parents=True)
+            # The A6000 as the host sized it: BAR0 16 MiB (not 64-bit), BAR1 64 GiB, BAR3 32 MiB.
+            rows = [
+                (0x00000000, 0x00ffffff, 0x40200),
+                (0x1000000000, 0x1fffffffff, 0x14220c),
+                (0, 0, 0),
+                (0x2000000000, 0x2001ffffff, 0x14220c),
+            ]
+            (dev / "resource").write_text("\n".join(
+                f"{s:#018x} {e:#018x} {f:#018x}" for s, e, f in rows) + "\n")
+            self.assertEqual(vfio.bar_sizes_mib("0000:0e:00.0", tree),
+                             [(16, 0x40200), (65536, 0x14220c), (0, 0), (32, 0x14220c)])
+            self.assertEqual(vfio.required_efi_hole64_gb(["0000:0e:00.0"], 64, tree), 129,
+                             "64 GiB + 32 MiB plus one alignment gap, and not QEMU's default 64G")
+            self.assertEqual(vfio.required_efi_hole64_gb(["0000:0e:00.0"], 256, tree), 256,
+                             "a window already large enough for the BAR sum plus the alignment gap is left alone")
+            self.assertEqual(vfio.required_efi_hole64_gb(["0000:0e:00.1"], 64, tree), 64,
+                             "a card with no readable resource file keeps the requested window")
+        finally:
+            shutil.rmtree(tree)
+
     def test_stop_stray_guest_matches_only_the_guest_and_kills_with_sudo(self) -> None:
         proc = Path(tempfile.mkdtemp(prefix="vfio-proc-"))
         try:

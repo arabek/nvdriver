@@ -40,3 +40,9 @@ plus a reserved block at `0x3f8ed000-0x3fb6cfff`. Top of address space is the sa
 **Not established:** that a different memory layout changes any driver behaviour. The EDU test counts
 adapters, page tables and DMA, and does not read the memory map, so equal counts here only show the test
 is not sensitive to the layout; the GPU guest runs are where a layout difference could show up.
+
+**Measured on the GPU guests (2026-12-09, build #8):** the same workloads give the same counts on both paths
+once the 64-bit window is large enough — see `docs/tests/vfio-pair-ab.md`. With the default 64G window the
+EFI guest cannot place the card's 64 GiB BAR1, and that alone changes the outcome: the stock arm's probe
+refuses the card and the model's GSP-RM boot is not confirmed. The layout difference by itself (26 vs 16
+E820 entries) changed nothing in the EDU test.
