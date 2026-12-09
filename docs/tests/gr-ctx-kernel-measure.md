@@ -63,13 +63,35 @@ total is `sum(sizes) + sum(distinct alignments)` = `0xD63000 + 0x211000 = 0xF740
 The run's output is from the boot that ended at 13:28 (the machine reset before the leg finished); it is
 preserved in `journalctl -b -1` and the handles in `captures/gr-ctx-kernel-measure.stdout`.
 
+## The reported fields, from the binary
+
+`kgrctxFillCtxBufferInfo_IMPL` (`0x37a900`) is what fills one entry, and it is exact:
+
+- bufferType = the caller's id; handle = the memdesc pointer; pageCount = memdesc field 3; aperture =
+  `memdescGetAddressSpace`; kind = `memdescGetPteKindForGpu`; physAddr = `kgmmuEncodePhysAddr` of the root
+  memdesc's first page; contig = `memdescGetContiguity`; pageSize = `memdescGetPageSize` (resolved if 0);
+  size = memdesc field 7; **alignment = `align_up(memdesc field 5, pageSize)`**, or `pageSize` when field 5
+  is 0.
+
+So every reported alignment is `max(static align, page size)` as the model computes it — which is what the
+measured table shows for all nine entries.
+
+## Second run (2026-12-09 15:57, stock side) — same table
+
+The leg ran again through `tools/gr_ctx_measure.sh` and produced the identical table (status 0, count 10,
+total `0xF74000`), only the FECS physAddr moved (`0xe5d380000`). The machine crashed about two minutes later,
+during the restore step after the stock modules were unloaded; no dump was captured. See `.agents/HANDOFF.md`.
+
 ## Still open
 
-- FECS reports alignment `0x10000` while the traced rule gives `0x1000`: `memmgrAllocDetermineAlignment_GM107`
-  (`mem_mgr_gm107.c:61`) with the resolved 4 KB attr yields `0xFFF`, and the sysmem path
-  (`kgraphicsAllocGlobalCtxBuffers_GP100` → `memdescCreate` with `fecsBufferAlign` from the static table,
-  `mem_mgr.c` engine `0x17` = `0x10000/0x1000`) does not raise it. The model reports `0x1000` there. It
-  does not change the total, since `0x10000` is already a distinct alignment from the other entries.
+- FECS reports alignment `0x10000` while the traced rule gives `0x1000`. Under the formula above this means
+  stock's FECS memdesc carries `Alignment = 0x10000`, but `kgraphicsAllocGlobalCtxBuffers_GP100` passes
+  `fecsBufferAlign` from the static table straight into `memdescCreate` (`mem_desc.c:410` sets
+  `pMemDesc->Alignment = Alignment`), and the table entry the test reads for the FECS engine is
+  `0x10000/0x1000` (size/align). So either the FECS engine id is not the entry the test read as `0x17`, or
+  the alloc path raises the alignment after `memdescCreate`. Needs the engine-id enum value from the closed
+  driver to settle. It does not change the total, since `0x10000` is already a distinct alignment from the
+  other entries.
 - The model side has not been re-measured with the traced page-size rule (the BUNDLE CB keeps `0x3000`
   with the 4 KB page, so the predicted total is `0xF74000`). Blocked on the machine: no GPU work until the
   user confirms the crash cause and approves it.
