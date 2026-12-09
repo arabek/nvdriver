@@ -2318,9 +2318,17 @@ fn class_list_v1_gsp(
 /// `A8R8G8B8` solid-fill scrub inside `vkAllocateMemory` on 32-bit block-linear allocations,
 /// which triggers `Xid 13: 2D KIND Violation` on dedicated `VK_FORMAT_D24_UNORM_S8_UINT`
 /// (`NV_MMU_PTE_KIND_S8Z24 = 0x03`).
+/// Measured on the A6000: stock `0x12`, ours `0x1a` before. `capsTbl[2] & 0x08`
+/// (`NV0080_CTRL_FB_CAPS_PLC_BUG_3046774`) is cleared because stock answers this control from the
+/// host body, not from the firmware: `deviceCtrlCmdFbGetCapsV2_IMPL` builds the table from
+/// `pKernelMemorySystem->bDisablePlcForCertainOffsetsBug3046774` (`mem_mgr_ctrl.c:116-118`), and
+/// nothing in the open driver ever sets that field (`g_kern_mem_sys_nvoc.c:245-253` initializes it
+/// false for both variant branches; the other uses only read it), so stock never reports the bit even
+/// though GSP-RM does.
 fn patch_fb_caps_gsp(caps: &mut [u8]) {
     if caps.len() >= 3 {
         caps[2] |= 0x02;
+        caps[2] &= !0x08;
     }
 }
 
