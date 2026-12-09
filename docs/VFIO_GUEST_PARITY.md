@@ -72,7 +72,9 @@ shared store would change the host's firmware variables. Each run gets its own s
 inherit EFI variables written by the previous run; the code half stays read-only because OVMF executes it
 in place. The memory map differs between the paths, so results are recorded per path in
 `docs/tests/vm-efi-guest.md`, and `run_guest.py` records `boot_mode` plus the pflash drives so an EFI
-record cannot be a loader run renamed.
+record cannot be a loader run renamed. `run_vfio_guest.py --efi` and `run_vfio_pair.py --efi` boot the
+passed-through card the same way; `efi_pflash_args` lives in `tools/vm/guest_firmware.py` so both runners
+share one copy rule.
 
 ## Measured (2026-12-09, oldbox, kernel 7.3.7-gentoo build #4)
 

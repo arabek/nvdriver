@@ -28,6 +28,9 @@ import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guest_firmware import efi_pflash_args
+
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
@@ -963,6 +966,7 @@ def build_qemu_cmd(
     rombar_off: bool = True,
     romfile: Optional[str] = None,
     launcher: Sequence[str] = ("qemu-system-x86_64",),
+    firmware: Sequence[str] = (),
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
 
@@ -1009,6 +1013,7 @@ def build_qemu_cmd(
         # stall (no error, no markers) rather than a failed boot. Removing the emulated VGA keeps
         # the serial console the console, and the guest boots and prints.
         qemu_cmd += ["-vga", "none"]
+    qemu_cmd += list(firmware)
     qemu_cmd += [
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
@@ -1213,6 +1218,10 @@ def main() -> int:
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
+    ap.add_argument("--efi", action="store_true",
+                    help="boot through OVMF (UEFI) instead of QEMU's direct kernel loader; the guest gets "
+                         "its memory map from the UEFI memory map, so a run can differ from the loader path. "
+                         "Needs the project-local OVMF copy in tmp/efi (the variable store must be writable)")
     ap.add_argument(
         "--home-mount",
         metavar="PATH",
@@ -1267,7 +1276,7 @@ def main() -> int:
         print(f"ABORT: driver tasks in state D, which cannot be killed: {stuck}")
         return 1
 
-    tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
+    tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}" + ("-efi" if args.efi else "")
     out_dir = OUT / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     initramfs_path = out_dir / "initramfs.cpio.gz"
@@ -1316,6 +1325,7 @@ def main() -> int:
         rombar_off=args.rombar_off,
         romfile=args.romfile,
         launcher=qemu_launcher(bdfs),
+        firmware=efi_pflash_args(ROOT, f"OVMF_VARS-{tag}.fd") if args.efi else (),
     )
 
     if args.dry_run:
@@ -1365,6 +1375,7 @@ def main() -> int:
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,
         "driver": args.driver,
+        "boot_mode": "efi" if args.efi else "loader",
         "host_unload_plan": [list(a) for a in host_plan],
         "elapsed_ms": elapsed_ms,
         "timed_out": timed_out,

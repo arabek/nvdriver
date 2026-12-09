@@ -92,7 +92,8 @@ def build_guest_capture_cmd(arm, workloads, timeout_s) -> str:
     return "\n".join(lines)
 
 
-def build_guest_args(arm, bdf, cmd, guest_timeout, dry_run, unload, modparams: str = "") -> list[str]:
+def build_guest_args(arm, bdf, cmd, guest_timeout, dry_run, unload, modparams: str = "",
+                    efi: bool = False) -> list[str]:
     """Arguments for one guest run. `arm` is the driver name the guest runner takes."""
     driver = "stock" if arm == "stock" else "rust"
     args = [sys.executable, str(GUEST_RUNNER), "--bdf", bdf, "--driver", driver,
@@ -103,6 +104,8 @@ def build_guest_args(arm, bdf, cmd, guest_timeout, dry_run, unload, modparams: s
         args.append("--no-unload")
     if modparams:
         args += ["--modparams", modparams]
+    if efi:
+        args.append("--efi")
     return args
 
 
@@ -116,7 +119,8 @@ def baseline_path(golden: Path, workload: str) -> Path:
     return ROOT / "captures/baseline" / golden.stem / f"{workload}.json"
 
 
-def plan_pair(bdf, arms, workloads, golden, timeout_s, guest_timeout, unload, dry_run=False, modparams: str = ""):
+def plan_pair(bdf, arms, workloads, golden, timeout_s, guest_timeout, unload, dry_run=False,
+          modparams: str = "", efi: bool = False):
     """The full A/B plan: one guest run per arm, then one diff per arm per workload."""
     bad = [a for a in arms if a not in ARMS]
     if bad:
@@ -129,7 +133,7 @@ def plan_pair(bdf, arms, workloads, golden, timeout_s, guest_timeout, unload, dr
         plan.append({
             "arm": arm,
             "guest_args": build_guest_args(arm, bdf, build_guest_capture_cmd(arm, chosen, timeout_s),
-                                           guest_timeout, dry_run, unload, modparams),
+                                           guest_timeout, dry_run, unload, modparams, efi),
             "captures": {w[0]: ROOT / "captures/guest" / arm / f"{w[0]}.jsonl" for w in chosen},
             "baseline": {w[0]: baseline_path(golden, w[0]) for w in chosen},
         })
@@ -177,6 +181,10 @@ def run_self_check() -> int:
            "modparams pass through to the guest insmod")
     _check("--modparams" not in build_guest_args("stock", DEFAULT_BDF, "true", 300, True, False),
            "no modparams passed when none are given")
+    _check("--efi" not in build_guest_args("stock", DEFAULT_BDF, "true", 300, True, False),
+           "the direct loader is used when --efi is not given")
+    _check("--efi" in build_guest_args("stock", DEFAULT_BDF, "true", 300, True, False, "", True),
+           "--efi passes through to the guest runner")
     _check(baseline_path(Path("captures/golden/stock-620.85.02.json"), "cuda-basic")
            == ROOT / "captures/baseline/stock-620.85.02/cuda-basic.json", "baseline per golden stem")
 
@@ -247,6 +255,8 @@ def main(argv=None) -> int:
                         "ours arm needs ga10x_gsp_rm=620 where only the 620.85.02 firmware is installed")
     ap.add_argument("--no-unload", action="store_true", help="do not let the guest runner unload host modules")
     ap.add_argument("--dry-run", action="store_true", help="print both plans; build no shim, touch no sysfs")
+    ap.add_argument("--efi", action="store_true", help="boot each arm's guest through OVMF (UEFI) rather than "
+                        "QEMU's direct kernel loader; passed through to the guest runner")
     args = ap.parse_args(argv)
     if args.self_check:
         return run_self_check()
@@ -254,12 +264,13 @@ def main(argv=None) -> int:
     bdf = args.bdf or resolve_default_bdfs()[0]
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     plan = plan_pair(bdf, arms, args.workload, Path(args.golden), args.timeout, args.guest_timeout,
-                     not args.no_unload, args.dry_run, args.modparams)
+                     not args.no_unload, args.dry_run, args.modparams, args.efi)
 
     if not args.dry_run:
         build_shim()
 
-    report = {"bdf": bdf, "golden": str(args.golden), "dry_run": args.dry_run, "arms": {}}
+    report = {"bdf": bdf, "golden": str(args.golden), "dry_run": args.dry_run,
+            "boot_mode": "efi" if args.efi else "loader", "arms": {}}
     rc_total = 0
     for entry in plan:
         arm_report = run_arm(entry, args.dry_run)

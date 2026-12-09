@@ -298,6 +298,15 @@ class BuildQemuCmdTests(unittest.TestCase):
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")
 
+    def test_firmware_drives_are_recorded_only_for_an_efi_run(self) -> None:
+        self.assertFalse([a for a in self._cmd(["0000:01:00.0"]) if a.startswith("if=pflash")])
+        cmd = self._cmd(["0000:01:00.0"], firmware=[
+            "-drive", "if=pflash,format=raw,readonly=on,file=/repo/tmp/efi/OVMF_CODE.fd",
+            "-drive", "if=pflash,format=raw,file=/repo/tmp/efi/OVMF_VARS-efi.fd",
+        ])
+        pflash = [a for a in cmd if a.startswith("if=pflash")]
+        self.assertEqual(len(pflash), 2, "the code half and the writable variable store")
+
     def test_command_uses_the_launcher_prefix(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], launcher=["sudo", "-n", "qemu-system-x86_64"])
         self.assertEqual(cmd[:3], ["sudo", "-n", "qemu-system-x86_64"])
