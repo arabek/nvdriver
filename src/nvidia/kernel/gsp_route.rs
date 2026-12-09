@@ -1294,11 +1294,12 @@ pub(crate) fn pre(
         }
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
         0x2080_1218 if params.len() >= 16 => {
-            let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
+            let (mut ids, mut pa, mut size, mut align) =
+                ([0u32; 12], [0u64; 12], [0u64; 12], [0u64; 12]);
             if let Some((_, _, n)) =
-                objs::channel_info(g, client, rd(params, 0), &mut ids, &mut pa, &mut size)
+                objs::channel_info(g, client, rd(params, 0), &mut ids, &mut pa, &mut size, &mut align)
             {
-                let total: u64 = size[..n].iter().sum();
+                let total = objs::ctx_buffer_total(&align, &size, n);
                 wr(params, 8, total as u32);
                 wr(params, 12, (total >> 32) as u32);
                 wr(top, 28, 0);
@@ -6721,9 +6722,9 @@ pub(crate) fn ga10x_retain_into(
     let Some(g) = ga10x::get(m.gpu) else {
         return false;
     };
-    let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
+    let (mut ids, mut pa, mut size, mut align) = ([0u32; 12], [0u64; 12], [0u64; 12], [0u64; 12]);
     let Some((runlist, tsg, n)) =
-        objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size)
+        objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size, &mut align)
     else {
         return false;
     };
@@ -6735,7 +6736,7 @@ pub(crate) fn ga10x_retain_into(
         out.resources[i] = nv_rs_core::uvm::va_space::ChannelResource {
             id: ids[i],
             descriptor: pa[i],
-            alignment: 4096,
+            alignment: align[i],
             size: size[i],
             page_size: 4096,
         };

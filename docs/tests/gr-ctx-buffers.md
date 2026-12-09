@@ -1,0 +1,62 @@
+# GR context-buffer table for one channel (`gr-ctx-buffers.py`)
+
+Verifies that both drivers report the same per-buffer table and the same total for one graphics
+channel: `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO` (`0x20801219`) entry by entry, and
+`NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE` (`0x20801218`) as the summed VA.
+
+## Run
+
+```sh
+sh tools/ioctl_capture/capture_stock.sh run gr-ctx-buffers -- python3 docs/tests/gr-ctx-buffers.py
+```
+
+or, to see the output directly, run the test with the capture shim only:
+
+```sh
+NV_CAPTURE_OUT=captures/gr-ctx-buffers-ours.jsonl LD_PRELOAD=captures/.build/nv_ioctl_capture.so \
+  python3 docs/tests/gr-ctx-buffers.py
+```
+
+libcuda builds the client, device, subdevice, TSG and channel; a raw RM channel alloc needs a GP
+FIFO mapped in the VA space, so the test lets libcuda make the channel and reads it back by handle.
+
+## Gotchas found running it
+
+- `0x20801219` is kernel-privileged: `rmControlValidateClientPrivilegeAccess` (`control.c:699/711`)
+  requires `RS_PRIV_LEVEL_KERNEL`, and a root user process only reaches `RS_PRIV_LEVEL_USER_ROOT`, so
+  both drivers answer `0x1b` (`INSUFFICIENT_PERMISSIONS`). Confirmed by running the test on both sides.
+- The same table *is* readable from user space through the NON_PRIVILEGED device control
+  `0x801707` (`NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES`, flags `0x50148`); `0x20800a32` is
+  INTERNAL (flags `0x1c1c0`) and answers `0x56` for user clients on both drivers.
+- `NVOS54_PARAMETERS` needs the `pad` word between `cmd` and `pParams`:
+  `Os54(hClient, hObject, cmd, 0, pParams, paramsSize, status)`. Without that pad every raw-ioctl
+  control returns `0x1f`.
+- Entry offsets in `NV2080_CTRL_GR_CTX_BUFFER_INFO` (80 bytes): alignment 0, size 8, physAddr 32,
+  bufferId 40, bufferExternalId 44, aperture 48, pteKind 52, pageSize 56, contig 57, isGlobal 58,
+  isDevDesc 59.
+
+## Measured
+
+Stock 620.85.02 (GA102, RTX A6000) static table read through `0x801707`, matched entry by entry
+against the model's table: engine 0 `158300/1000`, 9 `11c00/1000`, 0x10 `5000/1000`, 0x11 `3000/100`,
+0x12 `20000/100`, 0x13 `851200/1000`, 0x14 `80000/100`, 0x15 `0`, 0x16 `464/1000`, 0x17 `10000/1000`,
+0x18 `80000/1000`, 0x19 `0`.
+
+| side | `0x20801218` total | status |
+| --- | --- | --- |
+| stock 620.85.02 | `0xF74000` | 0 |
+| `nvidia_rs`, before the traced rules | `0xBB6000` | 0 |
+| `nvidia_rs`, after the traced rules (2026-12-09) | `0xF81000` | 0 |
+
+The remaining `0xD000` is per-buffer runtime state, not a size: which buffers reach the big page, and
+which buffers are actually allocated. Only a kernel client can read `0x20801219`, so the table itself
+is not observable from user space on either driver.
+
+## Deliberate divergence: the BAR1 window
+
+`nvidia_rs` maps the full BAR1 window (`bar1_mapped` = full VRAM, `kernel-open/nvidia/pci_adapter.c`
+expands ReBAR by default); the stock binary driver leaves BAR1 at 256 MiB unless
+`NVreg_EnableResizableBar` is set. This is recorded in `docs/PARITY_AND_UNLOCKS.md` as an unlock and is
+**not** to be matched: the traced page-size rule (`memmgrSetMemDescPageSize_GM107`,
+`mem_mgr_gm107.c:1215`) does not consult the window at all — it decides from size, PTE kind and
+physAddr alignment — so the model applies the same rule and keeps its full window.

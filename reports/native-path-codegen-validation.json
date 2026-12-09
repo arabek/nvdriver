@@ -24,7 +24,7 @@
     ],
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      520
+      616
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -43,11 +43,11 @@
       344
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
       328
     ],
     [
-      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       328
     ],
     [
@@ -79,11 +79,11 @@
       232
     ],
     [
-      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
+      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
       232
     ],
     [
-      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
+      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       232
     ],
     [
@@ -91,7 +91,7 @@
       216
     ]
   ],
-  "object_sha256": "d509adcf55ee93968db7d3ec5ad2b7c5fc8442d106970aff99b8b0414bc2e3b9",
+  "object_sha256": "424118a88588c1dcdc23178cb8aec1de71d7c83b82ee3f5e5d70d06d1d9b7b4c",
   "undefined_symbols": [
     "                 U nv_rs_ada_tensor_unlock_log",
     "                 U nv_rs_bringup_bar1",

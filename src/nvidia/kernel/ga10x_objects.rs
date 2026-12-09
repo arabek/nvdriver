@@ -2293,6 +2293,7 @@ pub(crate) fn channel_info(
     ids: &mut [u32; 12],
     pa: &mut [u64; 12],
     size: &mut [u64; 12],
+    align: &mut [u64; 12],
 ) -> Option<(u32, u32, usize)> {
     let c = g.objs.chan(client, handle)?;
     let t = g.objs.chan_tsg(c)?;
@@ -2306,27 +2307,60 @@ pub(crate) fn channel_info(
     };
     let mut k = 0usize;
     if tsg.ctx_promoted {
-        for (id, sz) in [
-            (0u32, fw::align_up(tsg.ctx_size[0], 0x1000)),
-            (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
-            (2, fw::align_up(tsg.ctx_size[2], 0x1000)),
+        // kgrctxGetCtxBuffers order: MAIN, PATCH, PM, then the global buffers in GR_GLOBALCTX_BUFFER enum
+        // order. The local buffers are allocated with RM_PAGE_SIZE, so their reported alignment is 4 KB.
+        for (id, sz, al) in [
+            (0u32, fw::align_up(tsg.ctx_size[0], 0x1000), 0x1000u64),
+            (2, fw::align_up(tsg.ctx_size[2], 0x1000), 0x1000),
+            (1, fw::align_up(tsg.ctx_size[1], 0x1000), 0x1000),
         ] {
             ids[k] = id;
             pa[k] = tsg.ctx[id as usize];
             size[k] = sz;
+            align[k] = al;
             k += 1;
         }
-        for id in [3usize, 4, 5, 6, 9, 10, 11] {
+        for id in [3usize, 4, 5, 6, 7, 8, 9, 10, 11] {
             if g.gr_global_pa[id] == 0 {
                 continue;
             }
             ids[k] = id as u32;
             pa[k] = g.gr_global_pa[id] | if id == 9 { 1 << 63 } else { 0 };
             size[k] = g.gr_global_size[id];
+            align[k] = g.gr_global_align[id];
             k += 1;
         }
     }
     Some((runlist, t as u32, k))
+}
+
+/// subdeviceCtrlCmdKGrGetCtxBufferSize_IMPL: the VA a client needs for the buffers. kgrctxGetCtxBufferInfo
+/// (kernel_graphics_context.c:976) first sorts the entries by alignment descending - a bubble sort, so equal
+/// alignments keep the kgrctxGetCtxBuffers order - and the control then walks the sorted entries, adding each
+/// alignment once when it differs from the previous entry's and adding each size rounded up to its own alignment.
+pub(crate) fn ctx_buffer_total(align: &[u64; 12], size: &[u64; 12], n: usize) -> u64 {
+    let mut order: [usize; 12] = [0; 12];
+    for i in 0..n {
+        order[i] = i;
+    }
+    for _ in 0..n {
+        for j in 0..n - 1 {
+            if align[order[j]] < align[order[j + 1]] {
+                order.swap(j, j + 1);
+            }
+        }
+    }
+    let mut total = 0u64;
+    let mut prev = 0u64;
+    for &k in &order[..n] {
+        let a = align[k];
+        if a != prev {
+            total += a;
+            prev = a;
+        }
+        total += if a != 0 { fw::align_up(size[k], a) } else { size[k] };
+    }
+    total
 }
 
 /// The binding: PROMOTE_CTX with each buffer's GPU VA (bInitialize 0, bNonmapped 0) on the client's subdevice, as

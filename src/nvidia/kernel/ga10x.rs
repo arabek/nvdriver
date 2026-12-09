@@ -168,6 +168,13 @@ pub(crate) struct Ga10xGpu {
     /// memory), FECS_EVENT 9 (system memory), PRIV_ACCESS_MAP 10, UNRESTRICTED_PRIV_ACCESS_MAP 11 (video memory).
     pub gr_global_pa: [u64; 12],
     pub gr_global_size: [u64; 12],
+    /// The alignment each global buffer was allocated with, as `kgrctxFillCtxBufferInfo` reports it: the static-info
+    /// alignment raised to the buffer's page size.
+    pub gr_global_align: [u64; 12],
+    /// The page size `memmgrDeterminePageSize` gives each global buffer for the DEFAULT page-size attribute on
+    /// FBMEM (`mem_mgr.c:1840`): 2 MB when the size reaches it, else the big page when the size reaches
+    /// `kgmmuGetMinBigPageSize` (0x8000), else 4 KB. MAIN, PATCH and PM are forced to 4 KB by their allocators.
+    pub gr_global_page: [u64; 12],
     pub gr_global_init: bool,
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
@@ -295,6 +302,23 @@ impl Ga10xGpu {
             pick(self.gr_size[9], fallback[1]),
             pick(self.gr_size[0x10], fallback[2]),
         ]
+    }
+
+    /// Page size `memmgrSetMemDescPageSize_GM107` (mem_mgr_gm107.c:1215) gives an FBMEM buffer for the DEFAULT
+    /// page-size attribute: 2 MB when the size reaches `RM_PAGE_SIZE_HUGE` and the GPU supports huge pages
+    /// (`bHugePageSupported` is NV_TRUE for GA102 in `g_kern_gmmu_nvoc.c`); else the big page (GA102's
+    /// `defaultBigPageSize` is 64 KB) when the size reaches `kgmmuGetMinBigPageSize` (0x8000, always that value)
+    /// or the PTE kind is compressible; else 4 KB. The allocator aligns the buffer to that page size, so the
+    /// reported alignment is `max(static align, page size)` and the reported size is the size rounded to it.
+    /// MAIN and PATCH do not use this: their allocators force `RM_ATTR_PAGE_SIZE_4KB`.
+    pub fn ctx_buffer_page_size(&self, size: u64, compressible: bool) -> u64 {
+        if size >= 0x200000 {
+            0x200000
+        } else if size >= 0x8000 || compressible {
+            0x10000
+        } else {
+            0x1000
+        }
     }
 
     /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM
@@ -1128,16 +1152,25 @@ impl Ga10xGpu {
         );
         const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
         const ENG: [usize; 6] = [0x11, 0x12, 0x13, 0x14, 0x18, 0x18];
+        // PTE kinds the ctx buffer allocators give each buffer: BUNDLE, PAGEPOOL, ATTRIBUTE and RTV get the
+        // compressible kind through kgraphicsSetContextBufferPteKind; the two access maps do not.
+        const COMPR: [bool; 6] = [true, true, true, true, false, false];
         for i in 0..6 {
-            let sz = fw::align_up(u64::from(self.gr_size[ENG[i]]), 0x1000);
+            let page = self.ctx_buffer_page_size(u64::from(self.gr_size[ENG[i]]), COMPR[i]);
+            let al = u64::from(self.gr_align[ENG[i]]).max(page);
+            let sz = fw::align_up(u64::from(self.gr_size[ENG[i]]), al);
+            self.gr_global_page[IDS[i]] = page;
             self.gr_global_size[IDS[i]] = sz;
+            self.gr_global_align[IDS[i]] = al;
             if sz != 0 {
-                let align = u64::from(self.gr_align[ENG[i]]).max(0x1000);
-                self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, al).ok_or(ENOMEM)?;
             }
         }
+        // FECS is allocated in system memory (ADDRLIST_SYSMEM_ONLY), so its page size is the OS page size.
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
+        self.gr_global_page[9] = 0x1000;
         self.gr_global_size[9] = fecs;
+        self.gr_global_align[9] = u64::from(self.gr_align[0x17]).max(0x1000);
         ga10x_gsp::note(
             self.pci,
             b"GR0 global buffers: bundle CB, pagepool, attribute CB, RTV CB\0",
@@ -1149,6 +1182,22 @@ impl Ga10xGpu {
         if fecs != 0 {
             self.gr_global_pa[9] = self.sys.alloc(fecs)?;
         }
+        for engine in 0usize..GR_ENGINE_IDS {
+            crate::gsp_route::trace(
+                b"GR0 static ctx buffer: engine, size, align\0",
+                engine as u32,
+                self.gr_size[engine],
+                self.gr_align[engine],
+                0,
+            );
+        }
+        crate::gsp_route::trace(
+            b"GR0 subctx: maxSubctx, perSubctxHeader\0",
+            self.gr_max_subctx,
+            u64::from(self.gr_per_subctx_header) as u32,
+            0,
+            0,
+        );
         Ok(())
     }
 

@@ -42,7 +42,8 @@ swap)
     done
     [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
     for m in nvidia.ko nvidia-uvm.ko; do
-        [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
+        [ -f "$STOCK_SRC/$m" ] || [ -e "/lib/modules/$(uname -r)/video/${m}.gz" ] || {
+            echo "missing $STOCK_SRC/$m and no installed stock module for modprobe"; exit 2; }
     done
     sudo systemctl stop nvidia-persistenced 2>/dev/null
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
@@ -53,8 +54,16 @@ swap)
         [ -e "/sys/module/$m" ] || continue
         bounded 90 sudo rmmod "$m" || exit 1
     done
-    bounded 120 sudo insmod "$STOCK_SRC/nvidia.ko" || exit 1
-    bounded 60 sudo insmod "$STOCK_SRC/nvidia-uvm.ko" || exit 1
+    # The stock modules may be the installed ones rather than a build tree: modprobe takes them.
+    for m in nvidia nvidia_uvm; do
+        ko="$STOCK_SRC/${m}.ko"
+        [ -f "$ko" ] || ko=""
+        if [ -n "$ko" ]; then
+            bounded 120 sudo insmod "$ko" || exit 1
+        else
+            bounded 120 sudo modprobe "$m" || exit 1
+        fi
+    done
     sleep 2
     ls -l /dev/nvidia* && cat /proc/driver/nvidia/version
     ;;
