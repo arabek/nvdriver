@@ -1,0 +1,62 @@
+# VFIO guest parity harness
+
+How the 620.85.02 parity leg runs on `oldbox`: both the stock driver and `nvidia_rs` run only inside
+disposable QEMU/KVM guests with the RTX A6000 passed through by `vfio-pci`. No driver is ever loaded on
+the host — host module swaps hard-crashed this machine twice on 2026-12-09, so the host-side rule is:
+`ensure_vfio_bound` unloads host modules *before* any unbind and refuses to unbind a driver still live on
+the device; it fails closed on an unreadable or nonzero refcnt.
+
+Card `0000:0e:00.0`, IOMMU group 34 (single device, isolated); the guest sees it as `0000:01:00.0`,
+device `0x2230`. The guest boots the same kernel build the modules are keyed to (`vermagic=7.3.7-gentoo`
+plus MODVERSIONS CRCs), so there is no separate guest kernel; the image comes from the build tree's
+`arch/x86/boot/bzImage` because there is no readable `/boot/vmlinuz`.
+
+## Guest boot order — invariants
+
+- The 9p shares ride on virtio, and busybox `insmod` resolves no dependencies, so `virtio_ring`, `virtio`,
+  `virtio_pci_modern_dev`, `virtio_pci` must be loaded before `9pnet_virtio`. On this kernel they are
+  modules (`modules.builtin` has no virtio entry), and without them the mount silently fails: the guest
+  then reports the driver's tools as `not found`.
+- Driver modules are staged in `/kmods` but insmod'ed **after** the 9p mounts. The stock driver reads its
+  GSP firmware through the direct firmware loader, whose paths are `/lib/firmware/updates/<UTS>`,
+  `/lib/firmware/updates`, `/lib/firmware/<UTS>`, `/lib/firmware`
+  (`drivers/base/firmware_loader/main.c`, `fw_path[]`). In the guest root `/lib` is a symlink to
+  `usr/lib`, so `/lib/firmware` only exists once the `hostusr` share is mounted at `/usr`. Loading earlier
+  gives `Direct firmware load for nvidia/620.85.02/gsp_ga10x.bin failed with error -2` and
+  `RmInitAdapter failed! (0x61:0x56:2114)`, and the load block's second insmod then reports
+  `File exists`. `docs/tests/vm-vfio-init-order.py` holds this order.
+- Stock modules installed for the running kernel are `*.ko.gz`; busybox `insmod` cannot decompress, so the
+  harness stages decompressed copies.
+
+## QEMU options — why they are what they are
+
+- `-vga none` is required whenever a display-class device is passed through with `-display none`: QEMU
+  makes the passed-through card its primary display, which leaves the guest with no console output at all.
+  The run then looks like a stall — no error, no markers — rather than a failed boot.
+- `rombar=0` is the default for the same reason on this card: reading the passed-through VBIOS ROM BAR at
+  startup stalls QEMU with no output. `--keep-rombar` turns it back off for a run that needs the ROM.
+- `-cpu host,host-phys-bits=on,host-phys-bits-limit=39` keeps the 64-bit PCI hole inside the host DMAR
+  aperture; a wider window makes every BAR map fail with `VFIO_MAP_DMA ... EINVAL`.
+- A `sudo`-launched QEMU survives the Python subprocess timeout (sudo execs as root), so an orphaned VM
+  keeps holding `/dev/vfio/34` and the next run fails with `Device or resource busy`. Check for orphan VMs
+  before blaming the harness.
+
+## Archive format
+
+This kernel's initramfs decompressor is LZO-only (`CONFIG_RD_LZO=y`, `CONFIG_DECOMPRESS_LZO=y`), so the
+gzip archive the harness publishes fails to unpack: `Initramfs unpacking failed: decompressor failed` →
+`VFS: Unable to mount root fs on unknown-block(0,0)`. The user is adding `CONFIG_RD_GZIP` and
+`CONFIG_DECOMPRESS_GZIP` to `/usr/src/linux/.config`; until that build lands, a plain (uncompressed) newc
+cpio built from the same staged root is the only archive this kernel unpacks.
+
+## Measured (2026-12-09, oldbox, kernel 7.3.7-gentoo build #4)
+
+Stock arm, `nvidia-smi-L`, guest with the A6000 passed through: boot, virtio + 9p modules, GSP firmware
+found, `NV_RS_VFIO_INSMOD_OK`, `GPU 0: NVIDIA RTX A6000 (UUID: GPU-d940bc0b-...)`, capture written,
+`NV_RS_VFIO_RMMOD_OK`, clean power-off. Diff against the golden:
+`nvidia-smi-L: stock 41 steps, ours 41, divergences 0 (new 0, fixed 0)`.
+
+**Not established:** that the gzip path works before the kernel is rebuilt; that the `ours` arm matches the
+golden on any workload; and that the remaining open parity items (model side of `0x20801218`/`0x20801219`,
+the FECS alignment, `0x20801303` heap entries 22 and 9, the BAR1 query count) are unaffected by running in
+a guest rather than on the host.

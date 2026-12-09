@@ -36,6 +36,39 @@ INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
 
+# This leg runs on oldbox, whose only passable card is the RTX A6000 (GA102). The geodd03 V100 default
+# is gone because the leg moved to guests on this machine; --bdf and NV_RS_VM_BDF still override.
+DEFAULT_BDF = "0000:0e:00.0"
+
+
+def resolve_default_bdfs(env: Optional[dict] = None) -> List[str]:
+    """Passthrough BDFs from NV_RS_VM_BDF (comma or space separated), else this host's card."""
+    raw = (env if env is not None else os.environ).get("NV_RS_VM_BDF", "")
+    parts = [p for p in re.split(r"[,\s]+", raw) if p]
+    return parts or [DEFAULT_BDF]
+
+
+def resolve_kernel_image(kbase: Path, env: Optional[dict] = None, build_link: Optional[Path] = None,
+                         boot_dir: Path = Path("/boot")) -> Optional[Path]:
+    """Guest kernel image: build_initramfs.sh's order, plus the kernel build tree.
+
+    The installed image on this host is in the ESP, which is root-only, so the copy QEMU can
+    read is the build tree's `arch/x86/boot/bzImage` reached through the module tree's `build`
+    symlink. QEMU loads that as a bzImage: the EFI stub keeps the legacy boot header.
+    """
+    e = env if env is not None else os.environ
+    if e.get("NV_RS_VMLINUZ"):
+        return Path(e["NV_RS_VMLINUZ"])
+    for cand in (kbase / "vmlinuz", boot_dir / f"vmlinuz-{kbase.name}"):
+        if cand.exists():
+            return cand
+    link = build_link if build_link is not None else kbase / "build"
+    if link.exists():
+        cand = Path(os.path.realpath(link)) / "arch/x86/boot/bzImage"
+        if cand.exists():
+            return cand
+    return None
+
 # Only needed when --extra-blk is used; missing (built-in) entries are skipped.
 OPTIONAL_KMODS = [
     ("virtio", "kernel/drivers/virtio/virtio.ko"),
@@ -45,6 +78,14 @@ OPTIONAL_KMODS = [
 ]
 
 KMODS_ORDER = [
+    # The 9p shares ride on virtio and busybox insmod resolves no dependencies, so the virtio chain
+    # must be staged and loaded before 9pnet_virtio. A kernel that builds virtio in skips these as
+    # builtin; on a kernel that builds them as modules the 9p mount fails without them (the guest then
+    # sees no /usr share and reports the driver's tools as "not found").
+    ("virtio_ring", "kernel/drivers/virtio/virtio_ring.ko", True),
+    ("virtio", "kernel/drivers/virtio/virtio.ko", True),
+    ("virtio_pci_modern_dev", "kernel/drivers/virtio/virtio_pci_modern_dev.ko", True),
+    ("virtio_pci", "kernel/drivers/virtio/virtio_pci.ko", True),
     ("netfs", "kernel/fs/netfs/netfs.ko", True),
     ("fscache", "kernel/fs/fscache/fscache.ko", False),  # merged into netfs in Linux 6.8+
     ("9pnet", "kernel/net/9p/9pnet.ko", True),
@@ -59,6 +100,10 @@ STOCK_KMODS = [
     ("ecc", "kernel/crypto/ecc.ko"),
     ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
 ]
+
+# The stock driver modules as installed for the running kernel. On this host they are compressed
+# and busybox insmod cannot decompress, so the runner stages decompressed copies into /kmods.
+STOCK_DRIVER_KMODS = ["video/nvidia.ko", "video/nvidia-uvm.ko"]
 
 def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
@@ -322,27 +367,119 @@ def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     return link.resolve().name
 
 
-def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
-    iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
+# Dependents before the module they depend on, so a plan can be executed in list order.
+# nvidia_uvm, nvidia_peermem and nvidia_drm depend on nvidia; nvidia depends on nvidia_modeset.
+HOST_DRIVER_MODULES = ["nvidia_uvm", "nvidia_peermem", "nvidia_drm", "nvidia_rs", "nvidia", "nvidia_modeset"]
+
+
+def module_present(name: str, sys_root: Path = Path("/sys")) -> bool:
+    """Whether a driver module is loaded on the host."""
+    return (sys_root / "module" / name).exists()
+
+
+def module_refcount(name: str, sys_root: Path = Path("/sys")) -> Optional[int]:
+    """Module refcount, or None when the module is not loaded or refcnt cannot be read."""
+    refcnt = sys_root / "module" / name / "refcnt"
+    if not refcnt.exists():
+        return None
+    try:
+        return int(refcnt.read_text().strip())
+    except ValueError:
+        return None
+
+
+def stuck_nvidia_processes(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
+    """Processes in uninterruptible sleep (state D) whose name looks like the driver's.
+
+    The 2026-11-19 incident left `nv_open_q` in state D holding the driver's locks; unloading a
+    module while such a task exists is what turned that into a reboot that never happened.
+    `proc_root` is injectable so the scan is testable without the host's /proc."""
+    stuck = []
+    for entry in sorted(proc_root.iterdir()):
+        if not entry.name.isdigit() or not entry.is_dir():
+            continue
+        stat = entry / "stat"
+        if not stat.is_file():
+            continue
+        try:
+            text = stat.read_text()
+        except OSError:
+            continue
+        # comm is between the first '(' and the last ')', so it can contain spaces
+        # and parentheses; the state is the first token after the closing ')'.
+        start = text.find("(")
+        end = text.rfind(")")
+        if start < 0 or end <= start:
+            continue
+        comm = text[start + 1:end]
+        rest = text[end + 1:].split()
+        if not rest:
+            continue
+        state = rest[0]
+        if state == "D" and re.search(r"nvidia|nv_open", comm):
+            stuck.append((int(entry.name), comm, state))
+    return stuck
+
+
+def plan_host_unload(sys_root: Path = Path("/sys")) -> List[Tuple[str, str]]:
+    """(module, action) plan for the host's driver modules, in executable order.
+
+    `action` is "rmmod" or "refuse: <reason>". A module with a non-zero refcount is refused rather
+    than forced: forcing one is what leaves a driver holding locks inside an unkillable task. A
+    module whose refcnt cannot be read is refused too, so the plan never guesses."""
+    plan = []
+    for name in HOST_DRIVER_MODULES:
+        if not module_present(name, sys_root):
+            continue
+        rc = module_refcount(name, sys_root)
+        if rc is None:
+            plan.append((name, "refuse: refcnt unreadable"))
+        elif rc > 0:
+            plan.append((name, f"refuse: refcnt={rc}"))
+        else:
+            plan.append((name, "rmmod"))
+    return plan
+
+def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False, unload_modules: bool = True,
+                      sys_root: Path = Path("/sys"), timeout_s: int = 90) -> List[Tuple[str, str]]:
+    """Put every member of `bdf`'s IOMMU group on vfio-pci, unloading host driver modules first.
+
+    The unload comes before any unbind: unbinding a device from a driver that is still live on it
+    is the path that crashed this host twice. A module that will not unload is a stop signal, not
+    something to work around, so this raises instead of forcing; `force_unbind` only permits the
+    unbind of a driver that is no longer live on the device. Returns the (module, action) plan it
+    executed, so the caller can report what it changed on the host."""
+    iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group" / "devices"
     if not iommu_dir.exists():
-        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
+        raise RuntimeError(f"{bdf} has no IOMMU group (is amd_iommu=on / intel_iommu=on active?)")
     members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+
+    actions: List[Tuple[str, str]] = []
+    if unload_modules:
+        for name, action in plan_host_unload(sys_root):
+            actions.append((name, action))
+            if action != "rmmod":
+                if not force_unbind:
+                    raise RuntimeError(f"refusing to pass {bdf}: module {name} {action}")
+                continue
+            sh(f"sudo -n timeout {timeout_s} rmmod {name} >/dev/null")
 
     # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
     if not force_unbind:
         for dev in members:
-            if bound_driver(dev) == "nvidia":
+            if bound_driver(dev, sys_root) == "nvidia":
                 check_no_active_gpu_clients(dev)
 
-    # Bind every member of the same-slot IOMMU group to vfio-pci so VFIO group ownership succeeds.
     for dev in members:
-        drv = bound_driver(dev)
+        drv = bound_driver(dev, sys_root)
         if drv == "vfio-pci":
             continue
+        if drv in ("nvidia", "nvidia_rs") and not force_unbind:
+            raise RuntimeError(f"refusing to pass {bdf}: {dev} is still bound to {drv}")
         if drv is not None:
             sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
-        if not Path("/sys/bus/pci/drivers/vfio-pci").exists():
+        if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
             # The driver directory this bind writes to does not exist until the module is
             # loaded, and a host that has never used passthrough will not have it loaded.
             sh("sudo -n modprobe vfio-pci")
@@ -353,9 +490,9 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
             # Writing driver_override can make the driver core bind the device on its own, in
             # which case the explicit bind returns EBUSY even though the device is where we
             # want it. Only re-raise if it really did not end up on vfio-pci.
-            if bound_driver(dev) != "vfio-pci":
+            if bound_driver(dev, sys_root) != "vfio-pci":
                 raise
-
+    return actions
 
 def stage_busybox(fs: Path, src: Path | None = None) -> None:
     """Copy busybox into the initramfs and, when it is dynamically linked (Debian's is),
@@ -504,7 +641,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     kbase = Path(f"/lib/modules/{kver}")
     builtin_file = kbase / "modules.builtin"
     builtin_lines = set(builtin_file.read_text().splitlines()) if builtin_file.exists() else set()
-    staged_kmods: List[str] = []
+    premount_kmods: List[str] = []
     for mod_name, rel, required in KMODS_ORDER:
         kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
         if kind == "builtin":
@@ -517,14 +654,25 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             continue
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
-        staged_kmods.append(ko_name)
+        premount_kmods.append(ko_name)
     if driver == "stock":
         for mod_name, rel in STOCK_KMODS:
             kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
             if kind not in ("builtin", "missing") and src is not None:
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
-                staged_kmods.append(ko_name)
+                premount_kmods.append(ko_name)
+        # The driver modules themselves, decompressed: busybox insmod cannot read a .ko.gz, so
+        # the installed copies under <kbase>/video must be staged, not mounted through 9p.
+        # They are staged but NOT insmod'ed here: the stock driver reads its GSP firmware through
+        # the 9p-mounted /usr (/lib is a symlink to usr/lib), so a driver module insmod'ed before the
+        # mounts fails with "Direct firmware load ... failed with error -2", and a second insmod in
+        # the load block then reports "File exists". The load block insmod'es them after the mounts.
+        for rel in STOCK_DRIVER_KMODS:
+            kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
+            if kind in ("builtin", "missing") or src is None:
+                continue
+            stage_host_kmod(kind, src, fs / "kmods" / f"{Path(rel).stem}.ko")
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -533,15 +681,22 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    if not VMLINUZ.exists():
+    kernel_image = resolve_kernel_image(kbase)
+    if kernel_image is None:
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
         sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+    elif kernel_image != VMLINUZ:
+        # The build tree's bzImage is the only copy this user can read; QEMU loads it as a
+        # bzImage, so a copy is cheaper than a sudo read on every build.
+        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(kernel_image, VMLINUZ)
 
-    kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
+    kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in premount_kmods)
 
     if driver == "stock":
         load_block = f"""
-STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
+STOCK_DIR="/kmods"
+[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 [ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
 {stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
@@ -630,7 +785,7 @@ mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
-export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
+export LD_LIBRARY_PATH="/usr/lib64:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
 echo "NV_RS_VFIO_PCI_DEVICES:"
 ls -la /sys/bus/pci/devices/
@@ -729,7 +884,7 @@ def build_qemu_cmd(
     vmlinuz: Path,
     initramfs: Path,
     cpu: str | None = None,
-    rombar_off: bool = False,
+    rombar_off: bool = True,
     romfile: Optional[str] = None,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
@@ -767,6 +922,12 @@ def build_qemu_cmd(
                 "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
                 "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
             ]
+    if bdfs:
+        # A passed-through display-class device becomes QEMU's primary display, and with
+        # -display none that leaves the guest with no console output at all: the run looks like a
+        # stall (no error, no markers) rather than a failed boot. Removing the emulated VGA keeps
+        # the serial console the console, and the guest boots and prints.
+        qemu_cmd += ["-vga", "none"]
     qemu_cmd += [
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
@@ -919,7 +1080,44 @@ def run_self_check() -> int:
         except RuntimeError as exc:
             _check("Incomplete /dev/nvidia* holder scan" in str(exc), "worker fail closed error message")
 
-    print(json.dumps({"self_check": "PASS", "checks": 5}, indent=2))
+    # 6. Host unload plan: dependents before the module they depend on, refcount gate, fail closed.
+    with tempfile.TemporaryDirectory() as td:
+        sysr = Path(td)
+        (sysr / "module/nvidia").mkdir(parents=True)
+        (sysr / "module/nvidia_uvm").mkdir(parents=True)
+        (sysr / "module/nvidia_uvm/refcnt").write_text("0\n")
+        (sysr / "module/nvidia/refcnt").write_text("3\n")
+        _check(plan_host_unload(sysr) == [("nvidia_uvm", "rmmod"), ("nvidia", "refuse: refcnt=3")],
+               "unload plan order and refcount gate")
+        (sysr / "module/nvidia/refcnt").write_text("unreadable\n")
+        _check(plan_host_unload(sysr) == [("nvidia_uvm", "rmmod"), ("nvidia", "refuse: refcnt unreadable")],
+               "unreadable refcount fails closed")
+
+    # 7. State-D driver task scan, default BDF, guest kernel image.
+    with tempfile.TemporaryDirectory() as td:
+        proc = Path(td)
+        (proc / "200").mkdir()
+        (proc / "200/stat").write_text("200 (bash) S 1 200 200 0 -1 0\n")
+        (proc / "201").mkdir()
+        (proc / "201/stat").write_text("201 (nv_open_q) D 1 201 201 0 -1 0\n")
+        (proc / "202").mkdir()
+        (proc / "202/stat").write_text("202 (nvidia worker) D 1 202 202 0 -1 0\n")
+        _check(sorted(stuck_nvidia_processes(proc)) == [(201, "nv_open_q", "D"), (202, "nvidia worker", "D")],
+               "state D driver tasks, comm with spaces")
+        _check(resolve_default_bdfs({}) == ["0000:0e:00.0"], "oldbox default BDF")
+        _check(resolve_default_bdfs({"NV_RS_VM_BDF": "0000:0e:00.0,0000:0e:00.1"}) ==
+               ["0000:0e:00.0", "0000:0e:00.1"], "NV_RS_VM_BDF list")
+        _check(resolve_kernel_image(Path(td) / "kver", {"NV_RS_VMLINUZ": "/tmp/k"}) == Path("/tmp/k"),
+               "NV_RS_VMLINUZ wins")
+        kbase = Path(td) / "7.3.7-gentoo"
+        kbase.mkdir()
+        src = Path(td) / "src"
+        (src / "arch/x86/boot").mkdir(parents=True)
+        (src / "arch/x86/boot/bzImage").write_text("bzImage")
+        os.symlink(src, kbase / "build")
+        _check(resolve_kernel_image(kbase, {}, boot_dir=Path(td) / "boot") == src / "arch/x86/boot/bzImage",
+               "build-tree bzImage through the module tree's build symlink")
+    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
     return 0
 
 
@@ -930,7 +1128,7 @@ def main() -> int:
         "--bdf",
         action="append",
         default=None,
-        help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
+        help="Host PCI BDF to pass through (may be repeated; default: NV_RS_VM_BDF or 0000:0e:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
@@ -949,9 +1147,18 @@ def main() -> int:
         "(9p is single-threaded and far too slow for multi-GiB model loads); repeatable",
     )
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
-    ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
+    ap.add_argument("--rombar-off", dest="rombar_off", action="store_true", default=True,
+                    help="Pass rombar=0 to QEMU vfio-pci (on by default: reading the passed-through card's "
+                    "VBIOS ROM BAR at startup stalls QEMU on the A6000, with no output at all)")
+    ap.add_argument("--keep-rombar", dest="rombar_off", action="store_false",
+                    help="read the device VBIOS ROM instead of forcing rombar=0")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
+    ap.add_argument("--no-unload", action="store_true",
+                    help="Do not unload the host's driver modules before binding vfio-pci "
+                         "(off by default: the harness unloads them itself, and refuses to force)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Build the initramfs and print the QEMU command; touch no sysfs and start no VM")
     ap.add_argument(
         "--cmd",
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
@@ -960,11 +1167,15 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
-    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    bdfs = args.bdf if args.bdf else resolve_default_bdfs()
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
         print(f"ABORT: host kernel has oops taint bit set ({taint})")
+        return 1
+    stuck = stuck_nvidia_processes()
+    if stuck:
+        print(f"ABORT: driver tasks in state D, which cannot be killed: {stuck}")
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
@@ -997,8 +1208,10 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    for bdf in bdfs:
-        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
+    host_plan = []
+    if not args.dry_run:
+        for bdf in bdfs:
+            host_plan += ensure_vfio_bound(bdf, force_unbind=args.force_unbind, unload_modules=not args.no_unload)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = max(64, 64 * len(bdfs))
@@ -1014,6 +1227,11 @@ def main() -> int:
         rombar_off=args.rombar_off,
         romfile=args.romfile,
     )
+
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "bdfs": bdfs, "driver": args.driver,
+                          "initramfs": str(initramfs_path), "qemu_cmd": qemu_cmd}, indent=2))
+        return 0
 
     t0 = time.monotonic()
     timed_out = False
@@ -1054,6 +1272,7 @@ def main() -> int:
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,
         "driver": args.driver,
+        "host_unload_plan": [list(a) for a in host_plan],
         "elapsed_ms": elapsed_ms,
         "timed_out": timed_out,
         "qemu_rc": rc,

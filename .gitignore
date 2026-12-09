@@ -28,6 +28,7 @@ __pycache__/
 
 /_stage/
 /tmp/
+/.agents/
 
 /captures/.build/
 /captures/ours/
@@ -35,6 +36,8 @@ __pycache__/
 /captures/baseline/
 /captures/desktop/
 /captures/stock-root/
+/captures/guest/
+/reports/vfio-pair.json
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr

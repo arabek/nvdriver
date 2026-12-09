@@ -300,7 +300,8 @@ class BuildQemuCmdTests(unittest.TestCase):
 
     def test_single_gpu_gets_root_port_without_pcie_switch(self) -> None:
         cmd = self._cmd(["0000:01:00.0"])
-        self.assertIn("vfio-pci,host=0000:01:00.0,bus=rp0", cmd)
+        # The device argument carries rombar=0, so match the device rather than an exact element.
+        self.assertTrue([a for a in cmd if a.startswith("vfio-pci,host=0000:01:00.0,bus=rp0")])
         self.assertNotIn("x3130-upstream", " ".join(cmd))
 
     def test_multi_gpu_gets_common_pcie_switch(self) -> None:
@@ -311,6 +312,15 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertIn("vfio-pci,host=0000:b3:00.0,bus=sw_dn1", joined)
         self.assertIn("q35-pcihost.pci-hole64-size=128G", joined)
 
+    def test_vfio_device_needs_the_emulated_vga_removed(self) -> None:
+        # With -display none QEMU makes a passed-through display-class device the primary display,
+        # which leaves the guest with no console output at all: the run looks like a stall, with no
+        # error and no markers. Without a passed-through device the emulated VGA is harmless.
+        joined = " ".join(self._cmd(["0000:01:00.0"]))
+        self.assertIn("-vga none", joined)
+        self.assertLess(joined.index("-display none"), joined.index("-vga none"))
+        self.assertNotIn("-vga none", " ".join(self._cmd([])))
+
     def test_boot_artifacts_and_mounts_are_wired(self) -> None:
         joined = " ".join(self._cmd(["0000:01:00.0"]))
         self.assertIn("-kernel /repo/target/vm/vmlinuz", joined)
@@ -318,6 +328,13 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertIn("console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc", joined)
         self.assertIn("local,path=/repo,mount_tag=repo", joined)
         self.assertIn("local,path=/usr,mount_tag=hostusr", joined)
+
+    def test_rombar_is_off_by_default(self) -> None:
+        # QEMU reads a passed-through card's VBIOS ROM at startup; on the A6000 that leaves the run
+        # with no console output at all, so rombar=0 is the default and --keep-rombar turns it back on.
+        joined = " ".join(self._cmd(["0000:01:00.0"]))
+        self.assertIn("vfio-pci,host=0000:01:00.0,bus=rp0,rombar=0", joined)
+        self.assertNotIn("rombar", " ".join(self._cmd(["0000:01:00.0"], rombar_off=False)))
 
     def test_extra_args_are_appended_before_kernel(self) -> None:
         cmd = self._cmd(
