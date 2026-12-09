@@ -39,11 +39,12 @@ Before the fix the pre-mount block contained `insmod /kmods/nvidia.ko` and `insm
 and the guest failed with `Direct firmware load for nvidia/620.85.02/gsp_ga10x.bin failed with error -2`,
 `RmInitAdapter failed! (0x61:0x56:2114)`, then `insmod: can't insert '/kmods/nvidia.ko': File exists`.
 
-The QEMU display/ROM assertions and the guest-stop assertions live in `tests/vm/test_vfio_guest_helpers.py`
-(`-vga none` present when a device is passed through and absent when none is; `rombar=0` by default and
-absent with `rombar_off=False`; `is_guest_cmdline` matches only the QEMU process, not another process that
-mentions the BDF, and `stop_stray_guest` calls `sudo -n kill` on the matched pids only):
-`python3 tests/vm/test_vfio_guest_helpers.py` → `Ran 25 tests ... OK`.
+The QEMU display/ROM assertions, the guest-stop assertions and the launcher assertions live in
+`tests/vm/test_vfio_guest_helpers.py` (`-vga none` present when a device is passed through and absent when
+none is; `rombar=0` by default and absent with `rombar_off=False`; `is_guest_cmdline` matches only the QEMU
+process, not another process that mentions the BDF; `stop_stray_guest` calls `sudo -n kill` on the matched
+pids only; `qemu_launcher` returns plain QEMU when KVM and the vfio group node are both openable and
+`sudo -n` when either is not): `python3 tests/vm/test_vfio_guest_helpers.py` → `Ran 27 tests ... OK`.
 
 **Not established:** that a guest boots from the archive this produces — the test only inspects the
 generated `/init` and the staging tree, it does not run QEMU.

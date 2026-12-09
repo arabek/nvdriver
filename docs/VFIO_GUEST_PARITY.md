@@ -47,6 +47,13 @@ be the refreshed `bzImage` from that build.
   any guest still holding the BDF before it writes its report (`stop_stray_guest`, matched by
   `is_guest_cmdline`), and `--stop-guest` runs just that cleanup. Measured: an orphan from a timed-out run
   produced exactly that `Device or resource busy` failure, and `--stop-guest` freed the group.
+- QEMU runs unprivileged when the user can open what the guest needs (`qemu_launcher`), which also means a
+  timeout kills the guest process itself instead of leaving a root-owned orphan. On `oldbox` the EDU guest
+  already runs as the user (`/dev/kvm` is `root:kvm` 0660 and the user is in `kvm`), but the vfio guest
+  cannot: udev grants no group for the per-group node — `50-udev-default.rules` only sets the container
+  `/dev/vfio/vfio` to 0666 — so `/dev/vfio/34` measured `crw------- root root` and the runner still uses
+  `sudo -n` for that path. A udev rule giving the group node to a group the user is in would make the
+  vfio path unprivileged too.
 
 ## Archive format
 

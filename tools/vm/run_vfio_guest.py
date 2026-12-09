@@ -183,6 +183,36 @@ def stop_stray_guest(bdf: str, proc_root: Path = Path("/proc"),
     return pids
 
 
+def vfio_group_node(bdf: str, sys_root: Path = Path("/sys"),
+                    vfio_root: Path = Path("/dev/vfio")) -> Optional[Path]:
+    """The `/dev/vfio/<group>` node QEMU must open to use `bdf`, or None if the group is unreadable."""
+    link = sys_root / "bus/pci/devices" / bdf / "iommu_group"
+    try:
+        group = link.resolve().name
+    except OSError:
+        return None
+    return vfio_root / group
+
+
+def qemu_launcher(bdfs: Sequence[str], kvm: Path = Path("/dev/kvm"),
+                  sys_root: Path = Path("/sys"), vfio_root: Path = Path("/dev/vfio")) -> List[str]:
+    """How to invoke QEMU for a guest run: unprivileged when the user can open what the guest needs.
+
+    `/dev/kvm` is group-accessible (root:kvm) and the running user is in `kvm`, so KVM alone does not need
+    root. The vfio group node does: udev grants no group for it (`50-udev-default.rules` only sets the
+    container node `/dev/vfio/vfio` to 0666), so `/dev/vfio/<group>` is 0600 root:root and a guest with a
+    passed-through device still needs root unless a udev rule or group membership is added. A guest with no
+    passed-through device (the EDU test) runs as the user.
+    """
+    if not os.access(kvm, os.R_OK | os.W_OK):
+        return ["sudo", "-n", "qemu-system-x86_64"]
+    for bdf in bdfs:
+        node = vfio_group_node(bdf, sys_root, vfio_root)
+        if node is None or not os.access(node, os.R_OK | os.W_OK):
+            return ["sudo", "-n", "qemu-system-x86_64"]
+    return ["qemu-system-x86_64"]
+
+
 def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
@@ -932,10 +962,15 @@ def build_qemu_cmd(
     cpu: str | None = None,
     rombar_off: bool = True,
     romfile: Optional[str] = None,
+    launcher: Sequence[str] = ("qemu-system-x86_64",),
 ) -> list[str]:
-    """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
+    """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
+
+    `launcher` is the invocation prefix from `qemu_launcher`; it is passed in rather than decided here so
+    this function stays syscall-free.
+    """
     qemu_cmd = [
-        "sudo", "-n", "qemu-system-x86_64",
+        *launcher,
         "-machine", "q35,accel=kvm",
         "-cpu", cpu or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
         "-m", str(ram_mb),
@@ -1280,6 +1315,7 @@ def main() -> int:
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
+        launcher=qemu_launcher(bdfs),
     )
 
     if args.dry_run:

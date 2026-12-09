@@ -298,6 +298,13 @@ class BuildQemuCmdTests(unittest.TestCase):
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")
 
+    def test_command_uses_the_launcher_prefix(self) -> None:
+        cmd = self._cmd(["0000:01:00.0"], launcher=["sudo", "-n", "qemu-system-x86_64"])
+        self.assertEqual(cmd[:3], ["sudo", "-n", "qemu-system-x86_64"])
+        cmd = self._cmd(["0000:01:00.0"])
+        self.assertEqual(cmd[0], "qemu-system-x86_64",
+                         "unprivileged by default, so a timeout kills the guest process itself")
+
     def test_single_gpu_gets_root_port_without_pcie_switch(self) -> None:
         cmd = self._cmd(["0000:01:00.0"])
         # The device argument carries rombar=0, so match the device rather than an exact element.
@@ -450,6 +457,41 @@ class StageBusyboxTests(unittest.TestCase):
                 vfio.stage_busybox(self.fs, src=src)
             self.assertIn("ldd failed while inspecting busybox", str(ctx.exception))
 
+
+    def test_qemu_launcher_is_unprivileged_only_when_kvm_and_the_group_node_are_openable(self) -> None:
+        tree = Path(tempfile.mkdtemp(prefix="vfio-node-"))
+        try:
+            group = tree / "34"          # the group dir is named by its number, not by the link name
+            group.mkdir()
+            dev = tree / "bus/pci/devices/0000:0e:00.0"
+            dev.mkdir(parents=True)
+            (dev / "iommu_group").symlink_to(group)
+            vfio_root = tree / "vfio"
+            vfio_root.mkdir()
+            node = vfio_root / group.name
+            node.write_text("")
+            kvm = tree / "kvm"
+            kvm.write_text("")
+
+            def deny(*paths: Path):
+                def access(path, mode):
+                    return Path(path) not in paths
+                return access
+
+            with mock.patch.object(vfio.os, "access", side_effect=deny()):
+                self.assertEqual(vfio.qemu_launcher(["0000:0e:00.0"], kvm, tree, vfio_root),
+                                 ["qemu-system-x86_64"])
+            with mock.patch.object(vfio.os, "access", side_effect=deny(node)):
+                self.assertEqual(vfio.qemu_launcher(["0000:0e:00.0"], kvm, tree, vfio_root),
+                                 ["sudo", "-n", "qemu-system-x86_64"],
+                                 "the group node is 0600 root:root, so a passed-through guest needs root")
+            with mock.patch.object(vfio.os, "access", side_effect=deny(kvm)):
+                self.assertEqual(vfio.qemu_launcher(["0000:0e:00.0"], kvm, tree, vfio_root),
+                                 ["sudo", "-n", "qemu-system-x86_64"], "no KVM access needs root")
+            self.assertEqual(vfio.qemu_launcher(["0000:0e:00.0"], kvm, tree / "missing", vfio_root),
+                             ["sudo", "-n", "qemu-system-x86_64"], "an absent group node needs root")
+        finally:
+            shutil.rmtree(tree)
 
     def test_stop_stray_guest_matches_only_the_guest_and_kills_with_sudo(self) -> None:
         proc = Path(tempfile.mkdtemp(prefix="vfio-proc-"))
