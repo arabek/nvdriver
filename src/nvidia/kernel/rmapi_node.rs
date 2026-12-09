@@ -4675,6 +4675,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_cgroup_impl(node: *mut Node, impl_value
     }
 }
 
+/// Stores the `NVreg_EnableStreamMemOPs` DWORD read at module init. Only its bit 0 becomes system
+/// property +0x67, the answer of `NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE` (`0x27b`): stock sets the
+/// property only when bit 0 is 1 (`system.c:760-767`), so a value such as 2 leaves the answer 0.
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_memop(node: *mut Node, dword: u32) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.props.memop = dword & 1 != 0;
+        0
+    }
+}
+
 /// Sets the PCIe P2P override bitmask (`force_p2p` module param; default `0x11`,
 /// `0x211` enables PCIe P2P Atomics).
 ///

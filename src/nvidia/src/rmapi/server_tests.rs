@@ -43,6 +43,7 @@ const EMPTY: Table = Table {
     probed: &[],
     attached: &[],
     imex: 0,
+    memop: false,
 };
 
 fn client<const C: usize, const R: usize>(

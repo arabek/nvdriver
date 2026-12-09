@@ -562,6 +562,10 @@ static bool unpriv_profiling = true;
 module_param(unpriv_profiling, bool, 0444);
 MODULE_PARM_DESC(unpriv_profiling, "Allow non-root userspace CUPTI/ncu/nsys hardware performance counters (RMRestrictProfilingToAdminUsers=0; default: 1)");
 bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
+static unsigned int enable_stream_memops;
+module_param_named(NVreg_EnableStreamMemOPs, enable_stream_memops, uint, 0444);
+MODULE_PARM_DESC(NVreg_EnableStreamMemOPs, "Stock registry key EnableStreamMemOPs: bit 0 sets system property +0x67, the answer of NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE (0x27b); default 0");
+u32 nv_rs_enable_stream_memops(void) { return enable_stream_memops; }
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)
 {

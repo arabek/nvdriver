@@ -1601,6 +1601,7 @@ pub(crate) mod tests {
         pub probed: &'static [ProbedGpu],
         pub attached: &'static [AttachedGpu],
         pub imex: u32,
+        pub memop: bool,
     }
     impl SystemView for Table {
         fn probed(&self, index: usize) -> Option<ProbedGpu> {
@@ -1612,6 +1613,9 @@ pub(crate) mod tests {
         fn imex_channel_count(&self) -> u32 {
             self.imex
         }
+        fn memop(&self) -> bool {
+            self.memop
+        }
     }
     const ONE: Table = Table {
         probed: &[ProbedGpu {
@@ -1621,7 +1625,19 @@ pub(crate) mod tests {
         }],
         attached: &[],
         imex: 0,
+        memop: false,
     };
+    #[test]
+    fn memop_mask_follows_the_registry_property() {
+        // stock sets property +0x67 only when NVreg_EnableStreamMemOPs bit 0 is 1 (system.c:760-767),
+        // so the control answers the property, not the raw DWORD
+        let on = Table { memop: true, ..ONE };
+        let mut block = [0u8; 4];
+        assert_eq!(memop_enable(&on, &mut block), status::OK);
+        assert_eq!(get(&block, 0), 1);
+        assert_eq!(memop_enable(&ONE, &mut block), status::OK);
+        assert_eq!(get(&block, 0), 0);
+    }
     #[test]
     fn one_probed_gpu_that_is_not_attached() {
         let mut block = [0xa5u8; 384];

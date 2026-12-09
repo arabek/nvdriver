@@ -127,6 +127,7 @@ extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_inf
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_cgroup_impl(void *node, u32 impl);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+extern int nv_rs_rmapi_set_memop(void *node, u32 dword);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -1047,7 +1048,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "UsePageAttributeTable: 4294967295\n"
                "EnableMSI: %u\n"
                "EnablePCIeGen3: 0\n"
-               "EnableStreamMemOPs: 0\n"
+               "EnableStreamMemOPs: %u\n"
                "EnableUserNUMAManagement: 1\n"
                "RmProfilingAdminOnly: %u\n"
                "PreserveVideoMemoryAllocations: 0\n"
@@ -1069,6 +1070,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "TemporaryFilePath: \"\"\n"
                "ExcludedGpus: \"\"\n",
                enable_msi,
+               nv_rs_enable_stream_memops(),
                nv_rs_unpriv_profiling() ? 0u : 1u,
                enable_gpu_fw,
                reg_dwords ? reg_dwords : "",
@@ -6918,6 +6920,7 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_set_cgroup_impl(state, nv_rs_rmapi_os_cgroup_impl());
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        nv_rs_rmapi_set_memop(state, nv_rs_enable_stream_memops());
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);

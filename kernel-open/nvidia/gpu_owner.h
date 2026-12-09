@@ -40,6 +40,8 @@ void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss
 bool nv_rs_dyn_bar1_p2p(void);
 bool nv_rs_disable_ecc(void);
 bool nv_rs_unpriv_profiling(void);
+/* NVreg_EnableStreamMemOPs as read at module init; property +0x67 is its bit 0. */
+u32 nv_rs_enable_stream_memops(void);
 u32 nv_rs_v100_hbm_ndiv(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
