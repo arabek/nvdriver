@@ -92,7 +92,7 @@ def build_guest_capture_cmd(arm, workloads, timeout_s) -> str:
     return "\n".join(lines)
 
 
-def build_guest_args(arm, bdf, cmd, guest_timeout, dry_run, unload) -> list[str]:
+def build_guest_args(arm, bdf, cmd, guest_timeout, dry_run, unload, modparams: str = "") -> list[str]:
     """Arguments for one guest run. `arm` is the driver name the guest runner takes."""
     driver = "stock" if arm == "stock" else "rust"
     args = [sys.executable, str(GUEST_RUNNER), "--bdf", bdf, "--driver", driver,
@@ -101,6 +101,8 @@ def build_guest_args(arm, bdf, cmd, guest_timeout, dry_run, unload) -> list[str]
         args.append("--dry-run")
     if not unload:
         args.append("--no-unload")
+    if modparams:
+        args += ["--modparams", modparams]
     return args
 
 
@@ -114,7 +116,7 @@ def baseline_path(golden: Path, workload: str) -> Path:
     return ROOT / "captures/baseline" / golden.stem / f"{workload}.json"
 
 
-def plan_pair(bdf, arms, workloads, golden, timeout_s, guest_timeout, unload, dry_run=False):
+def plan_pair(bdf, arms, workloads, golden, timeout_s, guest_timeout, unload, dry_run=False, modparams: str = ""):
     """The full A/B plan: one guest run per arm, then one diff per arm per workload."""
     bad = [a for a in arms if a not in ARMS]
     if bad:
@@ -127,7 +129,7 @@ def plan_pair(bdf, arms, workloads, golden, timeout_s, guest_timeout, unload, dr
         plan.append({
             "arm": arm,
             "guest_args": build_guest_args(arm, bdf, build_guest_capture_cmd(arm, chosen, timeout_s),
-                                           guest_timeout, dry_run, unload),
+                                           guest_timeout, dry_run, unload, modparams),
             "captures": {w[0]: ROOT / "captures/guest" / arm / f"{w[0]}.jsonl" for w in chosen},
             "baseline": {w[0]: baseline_path(golden, w[0]) for w in chosen},
         })
@@ -170,6 +172,11 @@ def run_self_check() -> int:
     args = build_guest_args("ours", DEFAULT_BDF, "true", 300, True, False)
     _check(args[args.index("--driver") + 1] == "rust", "ours arm maps to the guest runner's rust driver")
     _check("--dry-run" in args and "--no-unload" in args, "dry-run and no-unload pass through")
+    args = build_guest_args("ours", DEFAULT_BDF, "true", 300, True, False, "ga10x_gsp_rm=620")
+    _check(args[args.index("--modparams") + 1] == "ga10x_gsp_rm=620",
+           "modparams pass through to the guest insmod")
+    _check("--modparams" not in build_guest_args("stock", DEFAULT_BDF, "true", 300, True, False),
+           "no modparams passed when none are given")
     _check(baseline_path(Path("captures/golden/stock-620.85.02.json"), "cuda-basic")
            == ROOT / "captures/baseline/stock-620.85.02/cuda-basic.json", "baseline per golden stem")
 
@@ -236,6 +243,8 @@ def main(argv=None) -> int:
     ap.add_argument("--golden", default=str(DEFAULT_GOLDEN), help="golden transcript to diff against")
     ap.add_argument("--timeout", type=int, default=60, help="per-workload timeout inside the guest")
     ap.add_argument("--guest-timeout", type=int, default=300, help="QEMU wall-clock timeout per arm")
+    ap.add_argument("--modparams", default="", help="extra module parameters for the guest insmod; the "
+                        "ours arm needs ga10x_gsp_rm=620 where only the 620.85.02 firmware is installed")
     ap.add_argument("--no-unload", action="store_true", help="do not let the guest runner unload host modules")
     ap.add_argument("--dry-run", action="store_true", help="print both plans; build no shim, touch no sysfs")
     args = ap.parse_args(argv)
@@ -245,7 +254,7 @@ def main(argv=None) -> int:
     bdf = args.bdf or resolve_default_bdfs()[0]
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     plan = plan_pair(bdf, arms, args.workload, Path(args.golden), args.timeout, args.guest_timeout,
-                     not args.no_unload, args.dry_run)
+                     not args.no_unload, args.dry_run, args.modparams)
 
     if not args.dry_run:
         build_shim()

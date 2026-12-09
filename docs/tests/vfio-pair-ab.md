@@ -9,8 +9,9 @@ golden with the per-golden baseline, so a known gap is not counted as new. Each 
 The capture file is removed before each workload because the shim opens its output with `fopen(..., "a")`:
 a capture left by an earlier run would be appended to and `records=` would no longer describe this run.
 
-**Run:** `python3 tools/vm/run_vfio_pair.py --arms stock,ours` (guest runs; needs the guest archive to be
-unpackable by the running kernel — see `docs/VFIO_GUEST_PARITY.md`).
+**Run:** `python3 tools/vm/run_vfio_pair.py --arms stock,ours --modparams ga10x_gsp_rm=620` (guest runs;
+the archive must be unpackable by the running kernel and both arms' modules must be built against it — see
+`docs/VFIO_GUEST_PARITY.md`).
 
 **Expected:** `--self-check` prints `PASS` (its `checks` counts the five numbered groups, 14 assertions); a real run reports per-workload diffs.
 
@@ -46,6 +47,29 @@ probe-smi-q: stock 180 steps, ours 178, divergences 4 (new 3, fixed 0)
   NEW probe-smi-q: missing in ours: control cmd=0x20801802 status=0
 ```
 
+**Measured (2026-12-09 2026-12-09 18:00, oldbox, kernel build #6, `nvidia_rs.ko` rebuilt against it, `--modparams ga10x_gsp_rm=620`):**
+
+Same stock-arm result as build #4. `ours` arm:
+
+```
+nvidia-smi-L: stock 41 steps, ours 39, divergences 2 (new 2, fixed 0)
+  NEW nvidia-smi-L: missing in ours: alloc class=0xc639 status=0
+  NEW nvidia-smi-L: missing in ours: alloc class=0xc640 status=0
+nvidia-smi: stock 106 steps, ours 104, divergences 2 (new 2, fixed 0)
+  NEW nvidia-smi: missing in ours: alloc class=0xc639 status=0
+  NEW nvidia-smi: missing in ours: alloc class=0xc640 status=0
+cuda-basic: stock 562 steps, ours 562, divergences 0 (new 0, fixed 0)
+probe-smi-q: stock 180 steps, ours 178, divergences 4 (new 3, fixed 0)
+  NEW probe-smi-q: missing in ours: alloc class=0xc639 status=0
+  NEW probe-smi-q: missing in ours: alloc class=0xc640 status=0
+  NEW probe-smi-q: missing in ours: control cmd=0x20801802 status=0
+```
+
+The `PERF_BOOST` ordering difference did not reproduce on this run. Without `--modparams` the `ours` arm
+does not reach the workloads at all: the module asks for `nvidia/580.178.04/gsp_ga10x.bin` (only
+`nvidia/620.85.02/` is installed), the first open fails with `boot failed fffffffffffffffe`, and each
+workload records 15 records instead of 39/104/562/178.
+
 **Reading the two new classes of divergence:**
 
 - `BUS_GET_INFO` (`0x20801802`): the golden has 4 calls, both guest arms have 3, so this is the guest's
@@ -61,7 +85,9 @@ probe-smi-q: stock 180 steps, ours 178, divergences 4 (new 3, fixed 0)
   administrator when the framework is absent (`src/nvidia/src/rmapi/gpu_tests.rs:17255`), so this is the
   missing Linux-facing device node, not the permission logic.
 - `PERF_BOOST` (`0x2080200a`) in `cuda-basic`: the same control at the same count, at a different position
-  (golden 434, ours 423) — an ordering difference, not a missing or extra call.
+  (golden 434, ours 423) — an ordering difference, not a missing or extra call. It did not reproduce on the
+  build #6 run, so it is not attributed to the model's ordering decision; no stock capture of the ordering
+  decision was read.
 
 **Not established:** that the guest is a faithful environment for the capability framework (the stock arm
 gets its nodes from the driver, the model has none), and that the `PERF_BOOST` ordering difference is the
