@@ -63,6 +63,31 @@ total is `sum(sizes) + sum(distinct alignments)` = `0xD63000 + 0x211000 = 0xF740
 The run's output is from the boot that ended at 13:28 (the machine reset before the leg finished); it is
 preserved in `journalctl -b -1` and the handles in `captures/gr-ctx-kernel-measure.stdout`.
 
+## Guest route (no host module swap), measured 2026-12-09 18:20
+
+`sh tools/vm/gr_ctx_measure_guest.sh stock|model` builds the module against the running kernel, boots a
+QEMU/KVM guest with the A6000 passed through, and hands `tools/vm/gr_ctx_guest_leg.sh` to the guest as its
+command. The leg runs `docs/tests/gr-ctx-buffers.py` with `GR_MEASURE_HOLD`, takes its handles from the
+process output, reads the RM entry symbol from `/proc/kallsyms`, insmods the module with it, and prints the
+table from dmesg. The symbol differs by side: stock exports `nvidia_get_rm_ops`, the model does not use that
+name (`src/nvidia/kernel/modeset_ffi.rs:6`) and exports `nv_rs_modeset_get_rm_ops`; both take the ops struct
+as the single argument and read `version_string` from it, so the module's call shape is the same for both.
+
+Stock side in the guest — the table is identical to the host run entry for entry and the total is the same:
+status `0x0`, count 10, total `0xF74000`, FECS entry (type 9) `align=0x10000 page=0x1000`. So the guest is a
+faithful environment for this control, and the guest route is the route to use from now on: it needs no
+module swap.
+
+Model side in the same guest — `0x20801219 status=0x23` (`NV_ERR_INVALID_CLIENT`), all 64 entries zero, and
+`0x20801218` was not reached. The model requires the caller to own the client it names
+(`Server::client_owned_by`, `src/nvidia/src/rmapi/server.rs:660`), and the kernel RM entry calls with
+`owner = KERNEL_MODESET_OWNER` (`src/nvidia/kernel/rmapi_node.rs:3738`), so a kernel caller acting on a user
+process's client is refused. Stock's control path has no ownership check at all:
+`serverGetClientUnderLock(&g_resServ, pRmCtrlParams->hClient, &pClient)` (`control.c:143`) resolves any
+client, and `rmControlValidateClientPrivilegeAccess` (`control.c:678`) checks privilege only. The model's
+refusal is therefore a divergence, not a stock behavior, and the predicted total `0xF74000` is still not
+measured on the model side.
+
 ## The reported fields, from the binary
 
 `kgrctxFillCtxBufferInfo_IMPL` (`0x37a900`) is what fills one entry, and it is exact:
