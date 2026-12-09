@@ -837,8 +837,7 @@ impl NvlinkState {
         if !self.has_state() {
             return 0;
         }
-        let mut tbl =
-            CAPS_SUPPORTED | CAPS_P2P_SUPPORTED | CAPS_SYSMEM_ACCESS | CAPS_P2P_ATOMICS;
+        let mut tbl = CAPS_SUPPORTED | CAPS_P2P_SUPPORTED | CAPS_SYSMEM_ACCESS | CAPS_P2P_ATOMICS;
         if self.ip_ver > 1 {
             tbl |= CAPS_SYSMEM_ATOMICS;
         }
@@ -1004,7 +1003,15 @@ pub fn encode_status_620(
         if enabled & (1u64 << idx) == 0 {
             continue;
         }
-        write_status_entry(out, 40 + idx * 216, state, idx, local_gpu_id, local_pci, 216);
+        write_status_entry(
+            out,
+            40 + idx * 216,
+            state,
+            idx,
+            local_gpu_id,
+            local_pci,
+            216,
+        );
     }
     NvStatus::OK
 }
@@ -1031,7 +1038,15 @@ pub fn encode_status_580(
         if enabled & (1u64 << idx) == 0 {
             continue;
         }
-        write_status_entry(out, 32 + idx * 208, state, idx, local_gpu_id, local_pci, 208);
+        write_status_entry(
+            out,
+            32 + idx * 208,
+            state,
+            idx,
+            local_gpu_id,
+            local_pci,
+            208,
+        );
     }
     NvStatus::OK
 }
@@ -1236,7 +1251,10 @@ mod tests {
         let state = ga102_state();
         // The per-link caps rule and the global caps the CE gate needs.
         assert_eq!(state.link_caps(0), 0x1180);
-        assert_eq!(state.global_caps() & (CAPS_SUPPORTED | CAPS_SYSMEM_ACCESS), 0x05);
+        assert_eq!(
+            state.global_caps() & (CAPS_SUPPORTED | CAPS_SYSMEM_ACCESS),
+            0x05
+        );
 
         let mut out = [0u8; STATUS_PARAMS_BYTES_620];
         assert_eq!(
@@ -1246,7 +1264,10 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0x0f);
         assert_eq!(out[8], 2);
         assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), 0x0f);
-        assert_eq!(u64::from_le_bytes(out[27_688..27_696].try_into().unwrap()), 0x0f);
+        assert_eq!(
+            u64::from_le_bytes(out[27_688..27_696].try_into().unwrap()),
+            0x0f
+        );
         for idx in 0..4 {
             let base = 40 + idx * 216;
             let word = |off: usize| {
@@ -1274,20 +1295,35 @@ mod tests {
             assert_eq!(out[base + 58], 255); // remote link INVALID
             assert_eq!(out[base + 59], idx as u8);
             assert_eq!(word(208), idx as u32); // nvlpwIdx
-            // remoteDeviceInfo: deviceType NONE (255), no PCI flags.
+                                               // remoteDeviceInfo: deviceType NONE (255), no PCI flags.
             assert_eq!(word(96), 0);
-            assert_eq!(u64::from_le_bytes(out[base + 120..base + 128].try_into().unwrap()), 255);
+            assert_eq!(
+                u64::from_le_bytes(out[base + 120..base + 128].try_into().unwrap()),
+                255
+            );
             // localDeviceInfo at +152: the A6000's own DBDF and PCI id.
             assert_eq!(word(152), 1);
             assert_eq!(word(156), 0);
-            assert_eq!(u16::from_le_bytes(out[base + 160..base + 162].try_into().unwrap()), 0x0e);
-            assert_eq!(u16::from_le_bytes(out[base + 162..base + 164].try_into().unwrap()), 0);
+            assert_eq!(
+                u16::from_le_bytes(out[base + 160..base + 162].try_into().unwrap()),
+                0x0e
+            );
+            assert_eq!(
+                u16::from_le_bytes(out[base + 162..base + 164].try_into().unwrap()),
+                0
+            );
             assert_eq!(word(168), 0x2230_10de);
-            assert_eq!(u64::from_le_bytes(out[base + 176..base + 184].try_into().unwrap()), 2);
+            assert_eq!(
+                u64::from_le_bytes(out[base + 176..base + 184].try_into().unwrap()),
+                2
+            );
         }
         // Links outside the enabled mask stay zero.
         let base = 40 + 4 * 216;
-        assert_eq!(u32::from_le_bytes(out[base..base + 4].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(out[base..base + 4].try_into().unwrap()),
+            0
+        );
     }
 
     #[test]
