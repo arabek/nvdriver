@@ -62,6 +62,11 @@ fi
 echo "NV_RS_GRCTX_TABLE"
 dmesg | grep -E 'kernel client|ENTRY ' | tail -80
 kill "$pid" 2>/dev/null
+# Wait for the process to actually exit before returning. Its client close is what drops the driver
+# module's refcount, and the guest's clean-unload check runs right after this script returns, so a
+# still-running process makes the unload fail with EBUSY (measured: refcount 29 at the script's exit,
+# 0 two seconds later).
+wait "$pid" 2>/dev/null
 # Unload before the guest's own driver unload: the guest's clean-unload check unloads the
 # driver modules, and a measurement module still holding the RM client makes that fail.
 rmmod gr_ctx_measure 2>/dev/null || true

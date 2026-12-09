@@ -113,3 +113,9 @@ and each arm failed in its own way: the stock arm's probe refused the card (`NVR
 failed (`No devices found`, `cuInit: 100`). The runner now raises the window for EFI runs
 (`required_efi_hole64_gb` = BAR sum + largest BAR + slack = 129 GiB here) and both arms then ran with the
 counts above. `run_vfio_guest.py` records `hole64_gb` in its report.
+
+**Measured again (2026-12-09 23:29, build #8, loader mode, after the machine recovered):** the same counts as
+the table above and the same new divergences — `alloc class=0xc639` and `0xc640` in `nvidia-smi-L`, `nvidia-smi`
+and `probe-smi-q`, `control cmd=0x20801802` in `probe-smi-q`. `cuda-basic` is clean on this run (0 divergences),
+so the `PERF_BOOST` ordering difference still does not reproduce. Both arms report `rmmod_ok` and
+`clean_unload` true; the result is in `reports/vfio-pair.json`.

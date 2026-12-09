@@ -85,8 +85,14 @@ Model side in the same guest — `0x20801219 status=0x23` (`NV_ERR_INVALID_CLIEN
 process's client is refused. Stock's control path has no ownership check at all:
 `serverGetClientUnderLock(&g_resServ, pRmCtrlParams->hClient, &pClient)` (`control.c:143`) resolves any
 client, and `rmControlValidateClientPrivilegeAccess` (`control.c:678`) checks privilege only. The model's
-refusal is therefore a divergence, not a stock behavior, and the predicted total `0xF74000` is still not
-measured on the model side.
+refusal is therefore a divergence, not a stock behavior; the client rule was fixed (see the model side below)
+and the predicted total `0xF74000` is now measured on the model side.
+
+Two harness fixes came from running the leg. The leg must `wait` for the measurement process to exit before
+returning: its client close is what drops the module's refcount, and the guest's clean-unload check runs right
+after the leg returns, so a still-running process makes `rmmod` fail with EBUSY (measured: refcount 29 at the
+leg's exit, 0 two seconds later; the leg now reports `rmmod_ok` and `clean_unload` true). The runner's log path
+must translate both `:` and `.` in the BDF — `tr ':_' '__'` left the `.` and produced a path that does not exist.
 
 ## The reported fields, from the binary
 
@@ -109,14 +115,15 @@ during the restore step after the stock modules were unloaded; no dump was captu
 
 ## Still open
 
-- FECS reports alignment `0x10000` while the traced rule gives `0x1000`. Under the formula above this means
-  stock's FECS memdesc carries `Alignment = 0x10000`, but `kgraphicsAllocGlobalCtxBuffers_GP100` passes
-  `fecsBufferAlign` from the static table straight into `memdescCreate` (`mem_desc.c:410` sets
-  `pMemDesc->Alignment = Alignment`), and the table entry the test reads for the FECS engine is
-  `0x10000/0x1000` (size/align). So either the FECS engine id is not the entry the test read as `0x17`, or
-  the alloc path raises the alignment after `memdescCreate`. Needs the engine-id enum value from the closed
-  driver to settle. It does not change the total, since `0x10000` is already a distinct alignment from the
-  other entries.
+- FECS reports alignment `0x10000` while the traced rule gives `0x1000`, and this is **not attributable to
+  the traced rule**: stock's own readable form of the same static table — `0x801707`, engine `0x17`
+  (`..._ENGINE_ID_GRAPHICS_FECS_EVENT`) — says `size 0x10000 / align 0x1000`, measured on the stock arm in the
+  guest, and `kgraphicsAllocGlobalCtxBuffers_GP100` passes that alignment straight into `memdescCreate` (`MOV
+  ECX, [RAX+0xbc]` at `0x10ccdb1` loads the table entry's alignment, `mem_desc.c:410` stores it as
+  `pMemDesc->Alignment`). So `align_up(0x1000, pageSize)` cannot give `0x10000` and no traced path raises it.
+  Recorded as an unexplained divergence in stock's reported entry, not as a model bug: the model reports what
+  the traced rule gives, `0x1000`. It does not change the total, since `0x10000` is a distinct alignment group
+  either way.
 - The model side was measured with the traced page-size rule on 2026-12-09 through the guest route: the
   total is `0xF74000` as predicted (see the model-side section below).
 
@@ -147,8 +154,7 @@ kernel client: 0x20801218 status=0x0 total=0xf74000
 ```
 
 Against the stock table, sizes, page sizes, aperture, contig, the global/local/devdesc flags, and the
-sorted order all match. Two rules the measurement corrected, and both are in the tree but **not yet
-re-measured**:
+sorted order all match. Two rules the measurement corrected, both re-measured after the fix:
 
 1. `pageCount` is the *requested* size rounded up to a page, not floor-divided. Entry 0 was requested as
    `0x851200`, which is 2130 pages rounded up (`0x852000`); the first run's floor division gave 2129.
@@ -161,9 +167,28 @@ re-measured**:
 The only remaining field difference is the FECS alignment (`0x10000` stock, `0x1000` here), already
 recorded above, and `bufferHandle`, which stock fills with the memdesc pointer and the model has none of.
 
-**Re-measurement blocked:** after gate run #8 the A6000 stopped responding to MMIO. Every guest since
-fails on both arms — the stock arm reports `NVRM: The NVIDIA GPU 0000:01:00.0 ... has fallen off the bus
-and is not responding to commands` and its probe fails with `-1`; the model's probe reads `0xFFFFFFFF`
-from BAR0, returns `-ENODEV`, so no GPU node is created and the leg cannot run. The host still reads
-config space (`10de:2230`) and the per-assignment FLR completes, so this is the card's state, not the
-harness or the module.
+### Re-measured in both boot modes (2026-12-09 23:35)
+
+The card is back. The post-reboot check is clean (`tainted` 4160, no driver task in state `D`), config space
+reads `10de:2230`, IOMMU group 34 is still isolated, and BAR0 reads normally again, so the leg runs on both
+arms. The model side through the guest route gives the same table entry for entry under the direct loader and
+under OVMF; only `pa` differs (`0x8000000008400000` under the loader, `0x8000000006c00000` under OVMF):
+
+```text
+kernel client: 0x20801219 status=0x0 count=10
+ENTRY  0 type= 5 align=0x200000 size=0xa00000 page=0x200000 pagecount=2130 ap=VIDMEM kind=0x6 global=1 devdesc=1 pa=0xb12c00000
+ENTRY  1 type= 4 align=0x10000  size=0x20000   page=0x10000  pagecount=32   ap=VIDMEM kind=0x6 global=1 devdesc=1 pa=0xb12a60000
+ENTRY  2 type= 6 align=0x10000  size=0x80000   page=0x10000  pagecount=128  ap=VIDMEM kind=0x6 global=1 devdesc=1 pa=0xb12a80000
+ENTRY  3 type=10 align=0x10000  size=0x80000   page=0x10000  pagecount=128  ap=VIDMEM kind=0x6 global=1 devdesc=1 pa=0xb12b00000
+ENTRY  4 type=11 align=0x10000  size=0x80000   page=0x10000  pagecount=128  ap=VIDMEM kind=0x6 global=1 devdesc=1 pa=0xb12b80000
+ENTRY  5 type= 0 align=0x1000   size=0x199000  page=0x1000   pagecount=409  ap=VIDMEM kind=0x0 global=0 local=1 devdesc=0 pa=0xb13614000
+ENTRY  6 type= 2 align=0x1000   size=0x5000    page=0x1000   pagecount=5    ap=VIDMEM kind=0x0 global=0 local=1 devdesc=0 pa=0xb137bf000
+ENTRY  7 type= 1 align=0x1000   size=0x12000   page=0x1000   pagecount=18   ap=VIDMEM kind=0x0 global=0 local=1 devdesc=0 pa=0xb137ad000
+ENTRY  8 type= 3 align=0x1000   size=0x3000    page=0x1000   pagecount=3    ap=VIDMEM kind=0x6 global=1 devdesc=1 pa=0xb12a5c000
+ENTRY  9 type= 9 align=0x1000   size=0x10000   page=0x1000   pagecount=16   ap=SYSMEM kind=0x0 global=1 devdesc=1 pa=0x8000000008400000
+kernel client: 0x20801218 status=0x0 total=0xf74000
+```
+
+`pagecount=2130` for entry 0 and `kind=0` for the three local buffers: both corrected rules are measured, not
+just implemented. Entry order differs from stock only because the FECS entry sits in a different alignment
+group; every other field matches.

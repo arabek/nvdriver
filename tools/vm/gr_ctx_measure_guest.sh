@@ -45,6 +45,8 @@ python3 tools/vm/run_vfio_guest.py --bdf "$BDF" --driver "$driver" --no-unload \
 
 suffix=""
 [ -n "$boot" ] && suffix="-efi"
-log="reports/vfio-guest-$(echo "$BDF" | tr : _)-${driver}${suffix}.log"
+# run_vfio_guest.py builds the log name from the BDF with both ':' and '.' replaced, so the
+# translation has to cover both: `tr ':_' '__'` left the '.' and produced a path that does not exist.
+log="reports/vfio-guest-$(echo "$BDF" | tr ':_.' '___')-${driver}${suffix}.log"
 echo "NV_RS_GRCTX_LOG $log"
 grep -E 'NV_RS_GRCTX|kernel client|ENTRY ' "$log" | head -100
