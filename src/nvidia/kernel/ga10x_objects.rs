@@ -2400,9 +2400,13 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
                 }
             }
         }
-        // 615: `kceAssignCeCaps_GP100` (AD10x) adds the NVLink caps, SYSMEM_READ/WRITE among them, only with a
-        // KernelNvlink, which this board has not; stock answers e2 for the async CEs [O]
-        if !g.gmc() {
+        // `kceGetCeFromNvlinkConfig` gives the sysmem read and write caps only when the global NVLink
+        // caps report SUPPORTED + SYSMEM_ACCESS, and `kceGetSysmemRWLCEs` resolves to `..._GV100` for
+        // GA102: the first two non-GRCE LCEs are LCE 2 (read) and LCE 3 (write).
+        // `kmigmgrIsMIGNvlinkP2PSupported` is TRUE while no MIG is enabled, so the board qualifies on the
+        // GMCAPI path too; stock answers e3 e3 e6 ea for LCE0..3 on this board [O].
+        let sysmem = nv_rs_core::gpu::nvlink::CAPS_SUPPORTED | nv_rs_core::gpu::nvlink::CAPS_SYSMEM_ACCESS;
+        if g.nvlink.global_caps() & sysmem == sysmem {
             if let Some(i) = rd {
                 p[2 * i] |= 0x04; // SYSMEM_READ
             }

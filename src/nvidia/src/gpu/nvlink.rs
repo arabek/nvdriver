@@ -705,6 +705,365 @@ impl NvswitchRoutingTable {
     }
 }
 
+// ---- The NVLink state captured from GSP-RM, and the R620 status layout ----
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) parameter block in the R620 export
+/// table: 27,704 bytes, `enabledLinks` a 2-mask bit vector, `linkInfo` at `+40`, entry 216.
+pub const STATUS_PARAMS_BYTES_620: usize = 27_704;
+/// `..._INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO` (`0x20800a87`) block size.
+pub const DEVICE_INFO_PARAMS_BYTES: usize = 2_136;
+/// `..._INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO` (`0x20800a93`) block size.
+pub const LINK_CLOCK_PARAMS_BYTES: usize = 7_728;
+/// Links the captured state holds: GA102 answers 4, GA100's profile has 12.
+pub const STATE_MAX_LINKS: usize = 16;
+
+/// `NV2080_CTRL_NVLINK_CAPS` bit values (`ctrl2080nvlink.h`), as the two-byte table read as a word.
+pub const CAPS_SUPPORTED: u32 = 0x01;
+pub const CAPS_P2P_SUPPORTED: u32 = 0x02;
+pub const CAPS_SYSMEM_ACCESS: u32 = 0x04;
+pub const CAPS_P2P_ATOMICS: u32 = 0x08;
+pub const CAPS_SYSMEM_ATOMICS: u32 = 0x10;
+pub const CAPS_SLI_BRIDGE_SENSABLE: u32 = 0x80;
+pub const CAPS_POWER_STATE_L0: u32 = 0x01 << 8;
+pub const CAPS_POWER_STATE_L2: u32 = 0x04 << 8;
+pub const CAPS_VALID: u32 = 0x10 << 8;
+
+/// One `NV2080_CTRL_INTERNAL_NVLINK_GET_LINK_AND_CLOCK_VALUES` entry (60 bytes): the per-link state
+/// the firmware keeps, which `_getNvlinkStatus` copies out field by field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvlinkLinkState {
+    pub connected_system: bool,
+    pub lane_reversal: bool,
+    pub sub_link_width: u8,
+    pub link_state: u8,
+    pub tx: u8,
+    pub rx: u8,
+    pub clock_khz: u32,
+    pub line_rate_mbps: u32,
+    pub clock_mhz: u32,
+    pub data_rate_kibps: u32,
+    pub ref_clk_type: u8,
+    pub req_link_clock_mhz: u32,
+    pub min_l1: u32,
+    pub max_l1: u32,
+    pub units: u32,
+    pub nvlpw_idx: u32,
+}
+
+impl NvlinkLinkState {
+    pub const fn empty() -> Self {
+        Self {
+            connected_system: false,
+            lane_reversal: false,
+            sub_link_width: 0,
+            link_state: 0,
+            tx: 0,
+            rx: 0,
+            clock_khz: 0,
+            line_rate_mbps: 0,
+            clock_mhz: 0,
+            data_rate_kibps: 0,
+            ref_clk_type: 0,
+            req_link_clock_mhz: 0,
+            min_l1: 0,
+            max_l1: 0,
+            units: 0,
+            nvlpw_idx: 0,
+        }
+    }
+}
+
+/// The NVLink state the kernel side reads from GSP-RM at attach with the two internal controls.
+/// Every field is what the firmware answered for this session except `l2_power_state`, a host-side
+/// flag measured on the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvlinkState {
+    pub discovered_mask: u64,
+    /// `registryLinkMask`: the links the chiplib ARCH_CONNECTION table enables. GA102
+    /// enables every discovered link, so the enabled mask equals the discovered one [O].
+    pub registry_mask: u64,
+    pub nvlpw_mask: u64,
+    /// `ipVerNvlink` in the R620 numbering: 6 = 3.1.
+    pub ip_ver: u8,
+    pub max_links: u8,
+    pub links_per_spigot: u8,
+    pub ref_clk_khz: u32,
+    /// `bL2PowerStateEnabled`: measured false on the RTX A6000.
+    pub l2_power_state: bool,
+    pub links: [NvlinkLinkState; STATE_MAX_LINKS],
+}
+
+impl Default for NvlinkState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NvlinkState {
+    pub const fn new() -> Self {
+        Self {
+            discovered_mask: 0,
+            registry_mask: 0,
+            nvlpw_mask: 0,
+            ip_ver: 0,
+            max_links: 0,
+            links_per_spigot: 0,
+            ref_clk_khz: 0,
+            l2_power_state: false,
+            links: [NvlinkLinkState::empty(); STATE_MAX_LINKS],
+        }
+    }
+
+    /// Without the device-info answer there is no state to report.
+    pub const fn has_state(&self) -> bool {
+        self.discovered_mask != 0
+    }
+
+    /// `enabledLinks` = `registryLinkMask & discoveredLinks` (`knvlinkStateLoad`, `kernel_nvlink.c:2312`).
+    pub const fn enabled_mask(&self) -> u64 {
+        self.registry_mask & self.discovered_mask
+    }
+
+    /// `knvlinkFilterBridgeLinks` maps GA102 to `..._TU102`, which copies `discoveredLinks` into
+    /// `bridgeSensableLinks`: every Turing-and-later link is sensable by receiver detect.
+    pub const fn bridge_sensable_mask(&self) -> u64 {
+        self.discovered_mask
+    }
+
+    /// `_calculateNvlinkCaps` with MIG off (`kmigmgrIsMIGNvlinkP2PSupported` is TRUE while no MIG is
+    /// enabled): the four access caps are set, so `kceGetCeFromNvlinkConfig` can give the sysmem read
+    /// and write LCEs. `SLI_BRIDGE_SENSABLE` when any link is sensable.
+    pub const fn global_caps(&self) -> u32 {
+        if !self.has_state() {
+            return 0;
+        }
+        let mut tbl =
+            CAPS_SUPPORTED | CAPS_P2P_SUPPORTED | CAPS_SYSMEM_ACCESS | CAPS_P2P_ATOMICS;
+        if self.ip_ver > 1 {
+            tbl |= CAPS_SYSMEM_ATOMICS;
+        }
+        if self.bridge_sensable_mask() != 0 {
+            tbl |= CAPS_SLI_BRIDGE_SENSABLE;
+        }
+        tbl | CAPS_POWER_STATE_L0 | CAPS_VALID
+    }
+
+    /// `_getNvlinkStatus`'s per-link `capsTbl`. No link of this board has a remote end, so the sysmem
+    /// and P2P bits stay clear: `VALID`, the bridge-sense bit, and the version's power states.
+    pub const fn link_caps(&self, idx: usize) -> u32 {
+        let mut tbl = CAPS_VALID | CAPS_POWER_STATE_L0;
+        if self.l2_power_state {
+            tbl |= CAPS_POWER_STATE_L2;
+        }
+        if self.bridge_sensable_mask() & (1u64 << idx) != 0 {
+            tbl |= CAPS_SLI_BRIDGE_SENSABLE;
+        }
+        tbl
+    }
+}
+
+/// Writes the `0x20800a93` request: the bit vector the firmware fills entries for (`links.lenMasks`
+/// `+8`, `masks[0]` `+16`, `enabledNvlpwMask` `+32`) and `bSublinkStateInst` `+44`. Stock sets the
+/// flag TRUE and asks for the enabled links; the firmware answers only the entries of the mask.
+pub fn encode_link_clock_request(mask: u64, out: &mut [u8]) -> NvStatus {
+    if out.len() < LINK_CLOCK_PARAMS_BYTES {
+        return NvStatus(0x3a);
+    }
+    put64(out, 0, mask);
+    put32(out, 8, 2); // MAX_MASK_SIZE of the R620 bit vector
+    put64(out, 16, mask);
+    put64(out, 32, mask);
+    out[44] = 1;
+    NvStatus::OK
+}
+
+/// Decodes the `0x20800a87` reply into the device half of the state: `discoveredLinks` bit vector at
+/// `+16` (`masks[0]` `+24`), `ipVerNvlink` `+40`, `maxSupportedLinks` `+44`, `linksPerSpigot` `+48`,
+/// `discoveredNvlpwMask` at `+56` (`masks[0]` `+64`).
+pub fn decode_device_info(reply: &[u8], state: &mut NvlinkState) -> bool {
+    if reply.len() < DEVICE_INFO_PARAMS_BYTES {
+        return false;
+    }
+    state.discovered_mask = get64(reply, 24);
+    state.nvlpw_mask = get64(reply, 64);
+    state.ip_ver = get8(reply, 40);
+    state.max_links = get32(reply, 44) as u8;
+    state.links_per_spigot = get32(reply, 48) as u8;
+    true
+}
+
+/// Decodes the `0x20800a93` reply: `enabledNvlpwMask` `+32`, `nvlinkRefClkSpeedKHz` `+40`, and the
+/// entries at `+48` (60 bytes each).
+pub fn decode_link_clock(reply: &[u8], state: &mut NvlinkState) -> bool {
+    if reply.len() < LINK_CLOCK_PARAMS_BYTES {
+        return false;
+    }
+    state.nvlpw_mask = get64(reply, 32);
+    state.ref_clk_khz = get32(reply, 40);
+    for (idx, link) in state.links.iter_mut().enumerate() {
+        let base = 48 + idx * 60;
+        link.connected_system = get8(reply, base) != 0;
+        link.sub_link_width = get8(reply, base + 3);
+        link.link_state = get8(reply, base + 4);
+        link.tx = get8(reply, base + 8);
+        link.rx = get8(reply, base + 12);
+        link.lane_reversal = get8(reply, base + 16) != 0;
+        link.clock_khz = get32(reply, base + 20);
+        link.line_rate_mbps = get32(reply, base + 24);
+        link.clock_mhz = get32(reply, base + 28);
+        link.data_rate_kibps = get32(reply, base + 32);
+        link.ref_clk_type = get8(reply, base + 36);
+        link.req_link_clock_mhz = get32(reply, base + 40);
+        link.min_l1 = get32(reply, base + 44);
+        link.max_l1 = get32(reply, base + 48);
+        link.units = get32(reply, base + 52);
+        link.nvlpw_idx = get32(reply, base + 56);
+    }
+    true
+}
+
+/// One `NV2080_CTRL_NVLINK_LINK_INFO` entry, the fields `_getNvlinkStatus` writes for a link that
+/// has no remote end. `entry_bytes` is 216 in the R620 layout and 208 in R580, which has no
+/// `nvlpwIdx`; `connected`, `loopProperty`, `remoteDeviceLinkNumber` and
+/// `remoteDeviceInfo.deviceType` keep the values the function sets before its connection branch.
+fn write_status_entry(
+    out: &mut [u8],
+    base: usize,
+    state: &NvlinkState,
+    idx: usize,
+    local_gpu_id: u32,
+    local_pci: u32,
+    entry_bytes: usize,
+) {
+    let link = &state.links[idx];
+    put32(out, base, state.link_caps(idx));
+    out[base + 4] = 1; // phyType = NVHS
+    out[base + 5] = link.sub_link_width;
+    put32(out, base + 8, u32::from(link.link_state));
+    out[base + 12] = link.rx;
+    out[base + 13] = link.tx;
+    out[base + 14] = link.lane_reversal as u8;
+    out[base + 15] = state.ip_ver; // nvlinkVersion
+    out[base + 16] = state.ip_ver; // nciVersion
+    out[base + 17] = 1; // phyVersion = NVHS 1.0
+    put32(out, base + 20, link.clock_khz);
+    put32(out, base + 24, link.clock_khz / 16); // commonKHz
+    put32(out, base + 28, state.ref_clk_khz); // the block's refClk, not a per-link value
+    put32(out, base + 32, link.clock_khz / 16 / 1000); // commonMhz
+    put32(out, base + 36, link.line_rate_mbps);
+    put32(out, base + 40, link.clock_mhz);
+    out[base + 44] = link.ref_clk_type;
+    put32(out, base + 48, link.data_rate_kibps);
+    put32(out, base + 52, link.req_link_clock_mhz);
+    out[base + 56] = 0; // connected = FALSE
+    out[base + 57] = 0; // loopProperty = NONE
+    out[base + 58] = 255; // remoteDeviceLinkNumber = INVALID
+    out[base + 59] = idx as u8; // localDeviceLinkNumber
+    put32(out, base + 80, 0); // laneRxdetStatusMask
+    put32(out, base + 84, link.min_l1);
+    put32(out, base + 88, link.max_l1);
+    put32(out, base + 92, link.units);
+    // remoteDeviceInfo at +96 (56 B): deviceType NONE (255), no PCI flags, no sid.
+    put64(out, base + 120, 255);
+    // localDeviceInfo at +152: PCI flags when the GPU has a PCI id, DBDF from gpu_id.
+    let info = base + 152;
+    if local_pci != 0 {
+        put32(out, info, 1); // DEVICE_ID_FLAGS_PCI
+    }
+    put32(out, info + 4, (local_gpu_id >> 16) & 0xffff);
+    put16(out, info + 8, ((local_gpu_id >> 8) & 0xff) as u16);
+    put16(out, info + 10, (local_gpu_id & 0xff) as u16);
+    put16(out, info + 12, 0);
+    put32(out, info + 16, local_pci);
+    put64(out, info + 24, 2); // DEVICE_TYPE_GPU
+    if entry_bytes > 208 {
+        put32(out, base + 208, link.nvlpw_idx);
+    }
+}
+
+/// `0x20803002` in the R620 layout from the captured state. `bSublinkStateInst` (+32) is caller
+/// input the original never writes, so it survives the zeroing.
+pub fn encode_status_620(
+    state: &NvlinkState,
+    local_gpu_id: u32,
+    local_pci: u32,
+    out: &mut [u8],
+) -> NvStatus {
+    if out.len() < STATUS_PARAMS_BYTES_620 {
+        return NvStatus(0x3a);
+    }
+    let sublink_inst = out[32];
+    zero(out, 0, out.len());
+    out[32] = sublink_inst;
+    let enabled = state.enabled_mask();
+    put32(out, 0, enabled as u32);
+    put32(out, 8, 2); // enabledLinks.lenMasks
+    put64(out, 16, enabled);
+    put64(out, 27_688, state.nvlpw_mask); // enabledNvlpwMask
+    for idx in 0..STATE_MAX_LINKS {
+        if enabled & (1u64 << idx) == 0 {
+            continue;
+        }
+        write_status_entry(out, 40 + idx * 216, state, idx, local_gpu_id, local_pci, 216);
+    }
+    NvStatus::OK
+}
+
+/// `0x20803002` in the R580 layout, for a caller that negotiated no interface version: the same
+/// entry fields in 208-byte entries from `+32`, one mask, and no trailing `enabledNvlpwMask`.
+pub fn encode_status_580(
+    state: &NvlinkState,
+    local_gpu_id: u32,
+    local_pci: u32,
+    out: &mut [u8],
+) -> NvStatus {
+    if out.len() < STATUS_PARAMS_BYTES_580 {
+        return NvStatus(0x3a);
+    }
+    let sublink_inst = out[24];
+    zero(out, 0, out.len());
+    out[24] = sublink_inst;
+    let enabled = state.enabled_mask();
+    put32(out, 0, enabled as u32);
+    put32(out, 8, 1); // R580 MAX_MASK_SIZE
+    put64(out, 16, enabled);
+    for idx in 0..STATE_MAX_LINKS {
+        if enabled & (1u64 << idx) == 0 {
+            continue;
+        }
+        write_status_entry(out, 32 + idx * 208, state, idx, local_gpu_id, local_pci, 208);
+    }
+    NvStatus::OK
+}
+
+fn get8(b: &[u8], off: usize) -> u8 {
+    b.get(off).copied().unwrap_or(0)
+}
+
+fn get32(b: &[u8], off: usize) -> u32 {
+    b.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .unwrap_or(0)
+}
+
+fn get64(b: &[u8], off: usize) -> u64 {
+    b.get(off..off + 8)
+        .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+        .unwrap_or(0)
+}
+
+fn put32(out: &mut [u8], off: usize, v: u32) {
+    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put16(out: &mut [u8], off: usize, v: u16) {
+    out[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put64(out: &mut [u8], off: usize, v: u64) {
+    out[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,5 +1195,123 @@ mod tests {
             rt.alloc_sharp_group(u64::MAX - 0x100, 0x1000, 1, 1),
             Err(NvStatus(0x1f))
         );
+    }
+
+    #[test]
+    fn link_clock_request_uses_the_r620_bit_vector_offsets() {
+        let mut b = [0u8; LINK_CLOCK_PARAMS_BYTES];
+        assert_eq!(encode_link_clock_request(0x0f, &mut b), NvStatus::OK);
+        assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 0x0f);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(b[16..24].try_into().unwrap()), 0x0f);
+        assert_eq!(u64::from_le_bytes(b[32..40].try_into().unwrap()), 0x0f);
+        assert_eq!(b[44], 1);
+    }
+
+    /// The state as GSP-RM answered the two internal controls for this session on the RTX A6000,
+    /// with the host-side flags measured on the same board (docs/tests/nvlink-status.md).
+    fn ga102_state() -> NvlinkState {
+        let mut state = NvlinkState::new();
+        state.discovered_mask = 0x0f;
+        state.registry_mask = 0x0f; // the chiplib enables every discovered link
+        state.nvlpw_mask = 0x0f;
+        state.ip_ver = 6; // 3.1
+        state.max_links = 4;
+        state.links_per_spigot = 1;
+        state.ref_clk_khz = 156_250;
+        for (idx, link) in state.links.iter_mut().enumerate().take(4) {
+            link.sub_link_width = 4;
+            link.tx = 7;
+            link.rx = 7;
+            link.clock_khz = 25_781_250;
+            link.ref_clk_type = 1; // NVHS
+            link.req_link_clock_mhz = 25_781;
+            link.nvlpw_idx = idx as u32;
+        }
+        state
+    }
+
+    #[test]
+    fn ga102_status_encoder_reproduces_the_stock_620_reply() {
+        let state = ga102_state();
+        // The per-link caps rule and the global caps the CE gate needs.
+        assert_eq!(state.link_caps(0), 0x1180);
+        assert_eq!(state.global_caps() & (CAPS_SUPPORTED | CAPS_SYSMEM_ACCESS), 0x05);
+
+        let mut out = [0u8; STATUS_PARAMS_BYTES_620];
+        assert_eq!(
+            encode_status_620(&state, 0x0000_0e00, 0x2230_10de, &mut out),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0x0f);
+        assert_eq!(out[8], 2);
+        assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), 0x0f);
+        assert_eq!(u64::from_le_bytes(out[27_688..27_696].try_into().unwrap()), 0x0f);
+        for idx in 0..4 {
+            let base = 40 + idx * 216;
+            let word = |off: usize| {
+                u32::from_le_bytes(out[base + off..base + off + 4].try_into().unwrap())
+            };
+            assert_eq!(word(0), 0x1180, "link {idx} capsTbl");
+            assert_eq!(out[base + 4], 1); // phyType NVHS
+            assert_eq!(out[base + 5], 4); // subLinkWidth
+            assert_eq!(word(8), 0); // linkState INIT
+            assert_eq!(out[base + 12], 7); // rx
+            assert_eq!(out[base + 13], 7); // tx
+            assert_eq!(out[base + 15], 6); // nvlinkVersion 3.1
+            assert_eq!(out[base + 16], 6); // nciVersion 3.1
+            assert_eq!(out[base + 17], 1); // phyVersion 1.0
+            assert_eq!(word(20), 25_781_250);
+            assert_eq!(word(24), 1_611_328); // clockKHz / 16
+            assert_eq!(word(28), 156_250);
+            assert_eq!(word(32), 1_611);
+            assert_eq!(word(36), 0);
+            assert_eq!(word(40), 0);
+            assert_eq!(out[base + 44], 1); // refClkType NVHS
+            assert_eq!(word(48), 0);
+            assert_eq!(word(52), 25_781);
+            assert_eq!(out[base + 56], 0); // connected FALSE
+            assert_eq!(out[base + 58], 255); // remote link INVALID
+            assert_eq!(out[base + 59], idx as u8);
+            assert_eq!(word(208), idx as u32); // nvlpwIdx
+            // remoteDeviceInfo: deviceType NONE (255), no PCI flags.
+            assert_eq!(word(96), 0);
+            assert_eq!(u64::from_le_bytes(out[base + 120..base + 128].try_into().unwrap()), 255);
+            // localDeviceInfo at +152: the A6000's own DBDF and PCI id.
+            assert_eq!(word(152), 1);
+            assert_eq!(word(156), 0);
+            assert_eq!(u16::from_le_bytes(out[base + 160..base + 162].try_into().unwrap()), 0x0e);
+            assert_eq!(u16::from_le_bytes(out[base + 162..base + 164].try_into().unwrap()), 0);
+            assert_eq!(word(168), 0x2230_10de);
+            assert_eq!(u64::from_le_bytes(out[base + 176..base + 184].try_into().unwrap()), 2);
+        }
+        // Links outside the enabled mask stay zero.
+        let base = 40 + 4 * 216;
+        assert_eq!(u32::from_le_bytes(out[base..base + 4].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn ga102_status_encoder_answers_the_r580_layout() {
+        let state = ga102_state();
+        let mut out = [0u8; STATUS_PARAMS_BYTES_580];
+        assert_eq!(
+            encode_status_580(&state, 0x0000_0e00, 0x2230_10de, &mut out),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0x0f);
+        assert_eq!(out[8], 1); // R580 MAX_MASK_SIZE
+        assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), 0x0f);
+        for idx in 0..4 {
+            let base = 32 + idx * 208;
+            let word = |off: usize| {
+                u32::from_le_bytes(out[base + off..base + off + 4].try_into().unwrap())
+            };
+            assert_eq!(word(0), 0x1180, "link {idx} capsTbl");
+            assert_eq!(word(20), 25_781_250);
+            assert_eq!(out[base + 59], idx as u8);
+            // R580 has no nvlpwIdx: the entry ends with localDeviceInfo, whose
+            // fabricRecoveryStatusMask is the last field.
+            assert_eq!(word(200), 0);
+        }
     }
 }

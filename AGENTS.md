@@ -8,6 +8,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
 - `docs/FABRIC_PROBE.md` — fabric probe facts and the `0x208001a3` reply (read before answering a host-side control as `NOT_SUPPORTED`, and when a control's parameter block differs between the 580 and 620 tables).
 - `docs/GSP_LARGE_RPC.md` — the record split for a GSP-RM control block bigger than one queue record (read before changing `pass_through_gmc`'s size guard, or before answering a diverging status for a large block).
+- `docs/NVLINK_STATUS.md` — the NVLink state captured at attach and the `0x20803002` field rules (read before answering a NVLink control, or before changing the CE sysmem-caps gate in `kernel_view`).
 
 ---
 

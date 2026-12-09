@@ -1049,6 +1049,29 @@ pub(crate) fn pre(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
+    // NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS (0x2080_3002): GSP-RM formats the reply from its own
+    // `bIsNvlinkReady`, which is false for this session (`knvlinkCoreGetRemoteDeviceInfo` answers
+    // NOT_READY), so it reports no enabled link. The kernel side kept the state the firmware answered
+    // for the two internal controls at attach, so it formats the reply with `_getNvlinkStatus`'s rules.
+    if cmd == 0x2080_3002 && m.class == 0x2080 && g.nvlink.has_state() {
+        let nv = &g.nvlink;
+        let st = if params.len() == nv_rs_core::gpu::nvlink::STATUS_PARAMS_BYTES_620 {
+            nv_rs_core::gpu::nvlink::encode_status_620(nv, g.gpu_id, g.pci_id, params)
+        } else if params.len() == nv_rs_core::gpu::nvlink::STATUS_PARAMS_BYTES_580 {
+            nv_rs_core::gpu::nvlink::encode_status_580(nv, g.gpu_id, g.pci_id, params)
+        } else {
+            return None;
+        };
+        wr(top, 28, st.0);
+        trace(
+            b"kernel-side nvlink status from the captured state (command, enabled mask, status)\0",
+            cmd,
+            nv.enabled_mask() as u32,
+            st.0,
+            0,
+        );
+        return Some(0);
+    }
     // the host-only controls below (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too:
     // 0x2080_8165 has bit 15 set, so the GSS-legacy rule of `pass_through_gmc` would otherwise send it to GSP-RM
     if g.gmc() && !nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {

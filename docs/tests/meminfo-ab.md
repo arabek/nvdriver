@@ -65,10 +65,26 @@ pointer artifacts:
 |---|---|---|---|
 | `0x27b` | `NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE` | `1` | `0` — closed, see [memop-enable.md](memop-enable.md) |
 | `0x801307` | `NV0080_CTRL_CMD_FB_GET_CAPS_V2` | byte 2 `0x12` | `0x1a` — ours sets `PLC_BUG_3046774` (`0x08`), stock's host field is false on GA102 |
-| `0x20803002` | `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` | populated (`enabledLinkMask 0x0f`, `enabledLinks 0x02`) | all zero |
+| `0x20803002` | `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` | populated (`enabledLinkMask 0x0f`, `enabledLinks 0x02`) | all zero — closed, see [nvlink-status.md](nvlink-status.md) |
 | `0x20801218` | `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE` | `000000000040f700` | `000000000050bb00` |
-| `0x20802a0a` | `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` | bytes 4 `e6`, 6 `ea` | `e2`, `e2` |
+| `0x20802a0a` | `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` | bytes 4 `e6`, 6 `ea` | `e2`, `e2` — closed: the sysmem bits follow the NVLink caps, not `!gmc()` |
 | `0x20801823` | `NV2080_CTRL_CMD_BUS_GET_INFO_V2` | bytes 34 `30`, 41 `3d` | `32`, `4d` |
 | `0xc36f0108` | `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` | differs by a constant `+6` | handle-allocation artifact |
 
 The captures are `captures/meminfo-ab-stock.jsonl` and `captures/meminfo-ab-ours.jsonl`.
+
+## Re-measured 2026-12-09 after the NVLink and CE fixes
+
+Same stock capture, new ours capture (`captures/meminfo-ours-now.jsonl`, 387 records): **26 differing
+control records** instead of 31 — `0xc36f0108` ×16 (handle artifact), `0x20801218` ×8,
+`0x20801303` ×2. `0x20803002` and `0x20802a0a` now match, and `0x20801823` matches on both entries
+(it was transient hardware state).
+
+- `0x20802a0a`: ours now answers `e3 e3 e6 ea` for LCE0..3, identical to stock. The gate was wrong, not
+  the caps: `kceGetCeFromNvlinkConfig` needs the global NVLink caps `SUPPORTED` + `SYSMEM_ACCESS`, and
+  `kceGetSysmemRWLCEs` resolves to `..._GV100` for GA102, so LCE 2 is read and LCE 3 write.
+- `0x20803002`: 0 differing fields on the field-by-field decode (was 78), because the kernel answers it
+  from the state captured at attach instead of letting the firmware format it. See
+  [nvlink-status.md](nvlink-status.md) and [../NVLINK_STATUS.md](../NVLINK_STATUS.md).
+
+Still open: `0x20801218` (GR context buffer list) and `0x20801303` (client-VRAM heap accounting).

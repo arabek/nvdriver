@@ -204,6 +204,12 @@ pub(crate) struct Ga10xGpu {
     pub rusd_token: u64,
     pub rusd_mask: u64,
     pub rusd_interval_ms: u32,
+    /// The NVLink state GSP-RM answered for the two internal controls at attach
+    /// (`nvlink_capture`): read by `0x20803002` and by the CE sysmem-caps gate.
+    pub nvlink: nv_rs_core::gpu::nvlink::NvlinkState,
+    /// `device << 16 | vendor` from `nv_rs_ga10x_pci_info`, the `pciDeviceId` the NVLink status
+    /// entry reports for the local end.
+    pub pci_id: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1200,6 +1206,52 @@ impl Ga10xGpu {
         );
         Ok(())
     }
+    /// The NVLink state stock's host body reads from GSP-RM before formatting
+    /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x2080_3002`): the two internal controls
+    /// `..._GET_NVLINK_DEVICE_INFO` (`0x2080_0a87`, 2136 B) and `..._GET_LINK_AND_CLOCK_INFO`
+    /// (`0x2080_0a93`, 7728 B), captured at attach. Stock reports `enabledLinks` from its own
+    /// `KernelNvlink`; here that mask is the chiplib's registry mask, which for GA102 enables every
+    /// discovered link [O], because the firmware's `bIsNvlinkReady` gate is false for our session
+    /// (`knvlinkCoreGetRemoteDeviceInfo` answers NOT_READY) and GSP-RM would report no enabled link.
+    #[inline(never)]
+    fn nvlink_capture(&mut self) {
+        use nv_rs_core::gpu::nvlink;
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let mut p = match crate::ga10x_mem::params(nvlink::DEVICE_INFO_PARAMS_BYTES) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let b = &mut p.get()[..nvlink::DEVICE_INFO_PARAMS_BYTES];
+        fw::zero(b);
+        if self.rm_control(c, s, 0x2080_0a87, b).unwrap_or(u32::MAX) != 0 {
+            return;
+        }
+        if !nvlink::decode_device_info(b, &mut self.nvlink) {
+            return;
+        }
+        // `knvlinkStateLoad`: `enabledLinks = registryLinkMask & discoveredLinks`.
+        self.nvlink.registry_mask = self.nvlink.discovered_mask;
+        let enabled = self.nvlink.enabled_mask();
+        let mut q = match crate::ga10x_mem::params(nvlink::LINK_CLOCK_PARAMS_BYTES) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let b = &mut q.get()[..nvlink::LINK_CLOCK_PARAMS_BYTES];
+        fw::zero(b);
+        nvlink::encode_link_clock_request(enabled, b);
+        if self.rm_control(c, s, 0x2080_0a93, b).unwrap_or(u32::MAX) != 0 {
+            return;
+        }
+        nvlink::decode_link_clock(b, &mut self.nvlink);
+        ga10x_gsp::note(
+            self.pci,
+            b"nvlink state captured: discovered, enabled, ipVer, refClkKHz\0",
+            self.nvlink.discovered_mask,
+            enabled,
+            u64::from(self.nvlink.ip_ver),
+            u64::from(self.nvlink.ref_clk_khz),
+        );
+    }
     /// Turing and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's internal
     /// subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
@@ -1228,6 +1280,7 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
+        self.pci_id = u32::from(pci.device) << 16 | u32::from(pci.vendor);
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
         self.mem.v3 = self.boot_id().arch_family().map(|f| f.mmu_format())
             == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
@@ -1252,6 +1305,7 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;
+        self.nvlink_capture();
         // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
         if !self.display_fused_off()
