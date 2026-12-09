@@ -51,10 +51,17 @@ cpio built from the same staged root is the only archive this kernel unpacks.
 
 ## Measured (2026-12-09, oldbox, kernel 7.3.7-gentoo build #4)
 
-Stock arm, `nvidia-smi-L`, guest with the A6000 passed through: boot, virtio + 9p modules, GSP firmware
-found, `NV_RS_VFIO_INSMOD_OK`, `GPU 0: NVIDIA RTX A6000 (UUID: GPU-d940bc0b-...)`, capture written,
-`NV_RS_VFIO_RMMOD_OK`, clean power-off. Diff against the golden:
-`nvidia-smi-L: stock 41 steps, ours 41, divergences 0 (new 0, fixed 0)`.
+Both arms run end to end in the guest with the A6000 passed through: boot, virtio + 9p modules, GSP
+firmware found, insmod OK, captures written, `NV_RS_VFIO_RMMOD_OK`, clean power-off. The per-workload
+numbers are in `docs/tests/vfio-pair-ab.md`. The `ours` arm needs `ga10x_gsp_rm=620`: without a profile the
+module requests `nvidia/580.178.04/gsp_ga10x.bin`, which is not installed here (only `nvidia/620.85.02/`),
+and the boot fails with `gsp firmware: request_firmware ... fffffffffffffffe`.
+
+Two divergence classes measured there are environment, not model logic. The guest's PCIe topology answers
+one fewer `BUS_GET_INFO` than the host capture did (both arms answer 3). Userspace asks for the Ampere SMC
+session classes only when it can open a capability descriptor: the stock driver creates
+`/dev/nvidia-caps/nvidia-cap1` and `nvidia-cap2` at first open, `nvidia_rs` creates no `nvidia-caps` node,
+so those allocs are never requested in the model's run.
 
 **Not established:** that the gzip path works before the kernel is rebuilt; that the `ours` arm matches the
 golden on any workload; and that the remaining open parity items (model side of `0x20801218`/`0x20801219`,

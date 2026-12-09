@@ -1,0 +1,68 @@
+# vfio-pair-ab
+
+**Source:** `tools/vm/run_vfio_pair.py` (committed). Offline checks: `python3 tools/vm/run_vfio_pair.py --self-check`.
+
+**Verifies:** that the same workloads run against the stock driver and `nvidia_rs` in two disposable
+QEMU/KVM guests with the A6000 passed through, and that each workload's capture is diffed against the
+golden with the per-golden baseline, so a known gap is not counted as new. Each step prints
+`NV_RS_VFIO_STEP <name> rc=<rc> records=<n>`, so a failing workload is attributed to that workload.
+The capture file is removed before each workload because the shim opens its output with `fopen(..., "a")`:
+a capture left by an earlier run would be appended to and `records=` would no longer describe this run.
+
+**Run:** `python3 tools/vm/run_vfio_pair.py --arms stock,ours` (guest runs; needs the guest archive to be
+unpackable by the running kernel — see `docs/VFIO_GUEST_PARITY.md`).
+
+**Expected:** `--self-check` prints `PASS` (its `checks` counts the five numbered groups, 14 assertions); a real run reports per-workload diffs.
+
+**Measured (2026-12-09, oldbox, kernel 7.3.7-gentoo build #4, guest with `0000:0e:00.0` passed through):**
+
+`--self-check` → `{"self_check":"PASS","checks":6}`.
+
+Stock arm (same driver as the golden, so any difference is the guest's environment):
+
+```
+nvidia-smi-L: stock 41 steps, ours 41, divergences 0 (new 0, fixed 0)
+nvidia-smi: stock 106 steps, ours 106, divergences 0 (new 0, fixed 0)
+cuda-basic: stock 562 steps, ours 562, divergences 0 (new 0, fixed 0)
+probe-smi-q: stock 180 steps, ours 180, divergences 2 (new 1, fixed 0)
+  NEW probe-smi-q: missing in ours: control cmd=0x20801802 status=0
+```
+
+`ours` arm (`nvidia_rs` with `ga10x_gsp_rm=620`):
+
+```
+nvidia-smi-L: stock 41 steps, ours 39, divergences 2 (new 2, fixed 0)
+  NEW nvidia-smi-L: missing in ours: alloc class=0xc639 status=0
+  NEW nvidia-smi-L: missing in ours: alloc class=0xc640 status=0
+nvidia-smi: stock 106 steps, ours 104, divergences 2 (new 2, fixed 0)
+  NEW nvidia-smi: missing in ours: alloc class=0xc639 status=0
+  NEW nvidia-smi: missing in ours: alloc class=0xc640 status=0
+cuda-basic: stock 562 steps, ours 562, divergences 2 (new 2, fixed 0)
+  NEW cuda-basic: extra in ours: control cmd=0x2080200a status=0
+  NEW cuda-basic: missing in ours: control cmd=0x2080200a status=0
+probe-smi-q: stock 180 steps, ours 178, divergences 4 (new 3, fixed 0)
+  NEW probe-smi-q: missing in ours: alloc class=0xc639 status=0
+  NEW probe-smi-q: missing in ours: alloc class=0xc640 status=0
+  NEW probe-smi-q: missing in ours: control cmd=0x20801802 status=0
+```
+
+**Reading the two new classes of divergence:**
+
+- `BUS_GET_INFO` (`0x20801802`): the golden has 4 calls, both guest arms have 3, so this is the guest's
+  PCIe topology, not the driver — the same stock driver in the same guest answers 3. The entry indices are
+  not visible to the shim (the params block holds only `count`, `pad` and a pointer), so the missing call
+  cannot be attributed to an index.
+- `alloc class=0xc639`/`0xc640` (`AMPERE_SMC_CONFIG_SESSION`, `AMPERE_SMC_MONITOR_SESSION`): userspace asks
+  for these only when it can open the capability descriptor. Measured in the guest after the first open of
+  `/dev/nvidiactl`: the stock driver creates `/dev/nvidia-caps/nvidia-cap1` (mode 0400) and
+  `/dev/nvidia-caps/nvidia-cap2` (0444); `nvidia_rs` creates no `nvidia-caps` node at all, so userspace's
+  `openat` fails and it never requests the sessions. The capability check itself is implemented
+  (`src/nvidia/src/rmapi/gpu.rs:8880`, `CAP_SYS_SMC_CONFIG`/`CAP_SYS_SMC_MONITOR`) and answers NV_OK for an
+  administrator when the framework is absent (`src/nvidia/src/rmapi/gpu_tests.rs:17255`), so this is the
+  missing Linux-facing device node, not the permission logic.
+- `PERF_BOOST` (`0x2080200a`) in `cuda-basic`: the same control at the same count, at a different position
+  (golden 434, ours 423) — an ordering difference, not a missing or extra call.
+
+**Not established:** that the guest is a faithful environment for the capability framework (the stock arm
+gets its nodes from the driver, the model has none), and that the `PERF_BOOST` ordering difference is the
+model's intended order — no stock capture of the ordering decision was read for this run.

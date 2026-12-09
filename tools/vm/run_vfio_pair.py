@@ -84,6 +84,9 @@ def build_guest_capture_cmd(arm, workloads, timeout_s) -> str:
     cap = f"/repo/captures/guest/{arm}"
     lines = [f"mkdir -p {cap}", "export LD_PRELOAD=/repo/captures/.build/nv_ioctl_capture.so"]
     for name, cmd in workloads:
+        # The shim opens its output with fopen(..., "a"), so a capture left by an earlier run would be
+        # appended to and the record count would no longer describe this run.
+        lines.append(f"rm -f {cap}/{name}.jsonl")
         lines.append(f"NV_CAPTURE_OUT={cap}/{name}.jsonl timeout -k 5 {timeout_s} {cmd}")
         lines.append(f'echo "NV_RS_VFIO_STEP {name} rc=$?" records=$(wc -l < {cap}/{name}.jsonl)')
     return "\n".join(lines)
@@ -145,6 +148,7 @@ def run_self_check() -> int:
            "capture output and bounded run")
     _check('echo "NV_RS_VFIO_STEP cuda-basic rc=$?" records=$(wc -l < /repo/captures/guest/ours/cuda-basic.jsonl)' in cmd,
            "per-step line")
+    _check("rm -f /repo/captures/guest/ours/cuda-basic.jsonl" in cmd, "stale capture removed before the run")
 
     # 2. Workload selection keeps golden order and refuses unknown names.
     _check([w[0] for w in select_workloads(["probe-smi-q", "nvidia-smi-L"])] == ["nvidia-smi-L", "probe-smi-q"],
