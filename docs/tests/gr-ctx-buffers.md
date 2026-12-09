@@ -31,9 +31,11 @@ FIFO mapped in the VA space, so the test lets libcuda make the channel and reads
 - `NVOS54_PARAMETERS` needs the `pad` word between `cmd` and `pParams`:
   `Os54(hClient, hObject, cmd, 0, pParams, paramsSize, status)`. Without that pad every raw-ioctl
   control returns `0x1f`.
-- Entry offsets in `NV2080_CTRL_GR_CTX_BUFFER_INFO` (80 bytes): alignment 0, size 8, physAddr 32,
-  bufferId 40, bufferExternalId 44, aperture 48, pteKind 52, pageSize 56, contig 57, isGlobal 58,
-  isDevDesc 59.
+- Entry offsets in `NV2080_CTRL_GR_CTX_BUFFER_INFO` (80 bytes, `ctrl2080/ctrl2080gr.h:1090`): alignment 0, size 8,
+  bufferHandle 16, pageCount 24, physAddr 32, bufferType 40, aperture 44, kind 48, pageSize 52,
+  bIsContigous 56, bGlobalBuffer 57, bLocalBuffer 58, bDeviceDescendant 59, uuid 60. An earlier version of
+  this line put `bufferExternalId` at 44 and shifted aperture/kind/pageSize by 4; the struct has no such
+  field, and the measurement reads the offsets above.
 
 ## Measured
 

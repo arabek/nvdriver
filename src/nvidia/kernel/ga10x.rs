@@ -175,6 +175,8 @@ pub(crate) struct Ga10xGpu {
     /// FBMEM (`mem_mgr.c:1840`): 2 MB when the size reaches it, else the big page when the size reaches
     /// `kgmmuGetMinBigPageSize` (0x8000), else 4 KB. MAIN, PATCH and PM are forced to 4 KB by their allocators.
     pub gr_global_page: [u64; 12],
+    /// The size each global buffer was requested with (the static GR info table entry), before its alignment. `kgrctxFillCtxBufferInfo` reports `pageCount` from this rounded up to a page, not from the aligned size: entry 0 was requested as `0x851200` (2130 pages) and reported as `0xa00000` after the 2 MB alignment.
+    pub gr_global_static: [u64; 12],
     pub gr_global_init: bool,
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
@@ -1164,6 +1166,7 @@ impl Ga10xGpu {
             self.gr_global_page[IDS[i]] = page;
             self.gr_global_size[IDS[i]] = sz;
             self.gr_global_align[IDS[i]] = al;
+            self.gr_global_static[IDS[i]] = u64::from(self.gr_size[ENG[i]]);
             if sz != 0 {
                 self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, al).ok_or(ENOMEM)?;
             }
@@ -1173,6 +1176,7 @@ impl Ga10xGpu {
         // allocation is a client allocation, so an RM-internal one keeps the OS page size.
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
         self.gr_global_page[9] = 0x1000;
+        self.gr_global_static[9] = u64::from(self.gr_size[0x17]);
         self.gr_global_size[9] = fecs;
         self.gr_global_align[9] = u64::from(self.gr_align[0x17]).max(0x1000);
         ga10x_gsp::note(

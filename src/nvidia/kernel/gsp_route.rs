@@ -309,6 +309,11 @@ fn wr(b: &mut [u8], off: usize, v: u32) {
     let _ = fw::wr32(b, off, v);
 }
 
+fn wr64(b: &mut [u8], off: usize, v: u64) {
+    wr(b, off, v as u32);
+    wr(b, off + 4, (v >> 32) as u32);
+}
+
 /// Host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance state, matching 580.196.07
 /// `memmapperConstruct_IMPL` (`0x250830`), `memmapperCtrlCmdSubmitOperations_IMPL` (`0x250f60`),
 /// `memmapperCtrlCmdResizeQueue_IMPL` (`0x251360`), and `memoryMapperWorker` (`0x24fdf0`).
@@ -1037,8 +1042,11 @@ pub(crate) fn pre(
         }
     }
     let m = find(client, object)?;
-    // the caller must own the client (nvdriver's server answers otherwise)
-    if find_root(m.gpu, client).is_none_or(|r| r.owner != owner) {
+    // the caller must own the client (nvdriver's server answers otherwise), except a kernel RM client:
+    // stock resolves the client the call names with no ownership check at all (`serverGetClientUnderLock` ->
+    // `_serverFindClient`, `control.c:143`) and gates on privilege only (`control.c:678`), so a kernel caller
+    // acting on a user process's client is not refused.
+    if owner != KERNEL_MODESET_OWNER && find_root(m.gpu, client).is_none_or(|r| r.owner != owner) {
         trace(
             b"control on another file's client: nvdriver's (object, command)\0",
             object,
@@ -1291,6 +1299,45 @@ pub(crate) fn pre(
                 0,
             );
             return Some(0);
+        }
+        // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO: the per-entry table. Params: hUserClient +0, hChannel +4,
+        // bufferCount +8 (the caller's capacity), entries from +16, 80 B each, in the sorted order.
+        0x2080_1219 if m.class == 0x2080 && params.len() >= 16 => {
+            let (mut ids, mut pa, mut size, mut align) = ([0u32; 12], [0u64; 12], [0u64; 12], [0u64; 12]);
+            if let Some((_, _, n)) =
+                objs::channel_info(g, client, rd(params, 4), &mut ids, &mut pa, &mut size, &mut align)
+            {
+                let capacity = rd(params, 8) as usize;
+                let n = n.min(capacity).min((params.len() - 16) / 80);
+                for (i, &k) in objs::ctx_buffer_order(&align, n)[..n].iter().enumerate() {
+                    let id = ids[k] as usize;
+                    let (aperture, kind) = objs::ctx_buffer_aperture_kind(id);
+                    let base = 16 + 80 * i;
+                    wr64(params, base, align[k]);
+                    wr64(params, base + 8, size[k]);
+                    wr64(params, base + 16, 0); // bufferHandle: stock writes the memdesc pointer; the model has none
+                    wr64(params, base + 24, objs::ctx_buffer_pagecount(g, id, size[k]));
+                    wr64(params, base + 32, pa[k]);
+                    wr(params, base + 40, ids[k]);
+                    wr(params, base + 44, aperture);
+                    wr(params, base + 48, kind);
+                    wr(params, base + 52, objs::ctx_buffer_page(g, id) as u32);
+                    params[base + 56] = 1; // bIsContigous
+                    params[base + 57] = u8::from(id >= 3); // bGlobalBuffer
+                    params[base + 58] = u8::from(id < 3); // bLocalBuffer
+                    params[base + 59] = u8::from(id >= 3); // bDeviceDescendant
+                }
+                wr(params, 8, n as u32);
+                wr(top, 28, 0);
+                trace(
+                    b"kernel-side: context buffer table (channel, entries)\0",
+                    rd(params, 4),
+                    n as u32,
+                    0,
+                    0,
+                );
+                return Some(0);
+            }
         }
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
         0x2080_1218 if params.len() >= 16 => {

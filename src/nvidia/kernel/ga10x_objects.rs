@@ -2338,7 +2338,9 @@ pub(crate) fn channel_info(
 /// (kernel_graphics_context.c:976) first sorts the entries by alignment descending - a bubble sort, so equal
 /// alignments keep the kgrctxGetCtxBuffers order - and the control then walks the sorted entries, adding each
 /// alignment once when it differs from the previous entry's and adding each size rounded up to its own alignment.
-pub(crate) fn ctx_buffer_total(align: &[u64; 12], size: &[u64; 12], n: usize) -> u64 {
+/// The order `kgrctxFillCtxBufferInfo` reports the buffers in: alignment descending, stable, the bubble
+/// sort of `kgrctxGetCtxBuffers`'s order (MAIN, PATCH, PM, then the global buffers by id).
+pub(crate) fn ctx_buffer_order(align: &[u64; 12], n: usize) -> [usize; 12] {
     let mut order: [usize; 12] = [0; 12];
     for i in 0..n {
         order[i] = i;
@@ -2350,6 +2352,50 @@ pub(crate) fn ctx_buffer_total(align: &[u64; 12], size: &[u64; 12], n: usize) ->
             }
         }
     }
+    order
+}
+
+/// The page size the control reports for one buffer: the global buffers use the page their allocator
+/// resolved, MAIN/PATCH/PM are forced to 4 KB by their allocators.
+pub(crate) fn ctx_buffer_page(g: &Ga10xGpu, id: usize) -> u64 {
+    if id < 3 {
+        0x1000
+    } else {
+        g.gr_global_page[id]
+    }
+}
+
+/// `pageCount` (memdesc field 3): the count in OS pages of the size the buffer was *requested* with,
+/// rounded up to a page, not the aligned size it is reported at. Measured on the A6000: entry 0 was
+/// requested as `0x851200`, which is 2130 pages rounded up (`0x852000`), and reported as `0xa00000` after
+/// the 2 MB alignment; the first run's floor division gave 2129, so the rounding is what the control shows.
+/// The other entries are already page multiples, so rounding does not change them.
+pub(crate) fn ctx_buffer_pagecount(g: &Ga10xGpu, id: usize, size: u64) -> u64 {
+    let requested = if id < 3 {
+        size
+    } else {
+        g.gr_global_static[id]
+    };
+    fw::align_up(requested, 0x1000) / 0x1000
+}
+
+/// `memdescGetAddressSpace` and `memdescGetPteKindForGpu` as measured on the A6000: a global GR context
+/// buffer reports aperture `2` and kind `6`; the per-channel local buffers (MAIN, PATCH, PM) report `2` and
+/// `0`, and the system-memory FECS buffer reports `1` and `0`. So the kind follows the buffer, not the
+/// aperture: only the global buffers carry the kind the static table gives them. The enum values are not in
+/// the open tree and the kind rule was not traced, so these are measured constants, not derived rules.
+pub(crate) fn ctx_buffer_aperture_kind(id: usize) -> (u32, u32) {
+    if id < 3 {
+        return (2, 0);
+    }
+    if id == 9 {
+        return (1, 0);
+    }
+    (2, 6)
+}
+
+pub(crate) fn ctx_buffer_total(align: &[u64; 12], size: &[u64; 12], n: usize) -> u64 {
+    let order = ctx_buffer_order(align, n);
     let mut total = 0u64;
     let mut prev = 0u64;
     for &k in &order[..n] {

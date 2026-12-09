@@ -33,10 +33,18 @@ gcc -shared -fPIC -O1 -pthread -o captures/.build/nv_ioctl_capture.so \
 params=""
 [ "$driver" = rust ] && params="ga10x_gsp_rm=620"
 
+# Boot mode: `NV_RS_GRCTX_EFI=1` boots the guest through OVMF instead of QEMU's direct loader, so the
+# table can be compared across the two paths. The EFI guest needs a 64-bit PCI window big enough for the
+# card's BAR1, which run_vfio_guest.py sizes from the BARs.
+boot=""
+[ "${NV_RS_GRCTX_EFI:-0}" = 1 ] && boot="--efi"
+
 python3 tools/vm/run_vfio_guest.py --bdf "$BDF" --driver "$driver" --no-unload \
-    ${params:+--modparams "$params"} \
+    ${params:+--modparams "$params"} ${boot:+$boot} \
     --cmd "GR_CTX_SIDE=$SIDE sh /repo/tools/vm/gr_ctx_guest_leg.sh" || exit 1
 
-log="reports/vfio-guest-$(echo "$BDF" | tr : _)-${driver}.log"
+suffix=""
+[ -n "$boot" ] && suffix="-efi"
+log="reports/vfio-guest-$(echo "$BDF" | tr : _)-${driver}${suffix}.log"
 echo "NV_RS_GRCTX_LOG $log"
 grep -E 'NV_RS_GRCTX|kernel client|ENTRY ' "$log" | head -100

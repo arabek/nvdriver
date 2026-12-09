@@ -117,6 +117,53 @@ during the restore step after the stock modules were unloaded; no dump was captu
   the alloc path raises the alignment after `memdescCreate`. Needs the engine-id enum value from the closed
   driver to settle. It does not change the total, since `0x10000` is already a distinct alignment from the
   other entries.
-- The model side has not been re-measured with the traced page-size rule (the BUNDLE CB keeps `0x3000`
-  with the 4 KB page, so the predicted total is `0xF74000`). Blocked on the machine: no GPU work until the
-  user confirms the crash cause and approves it.
+- The model side was measured with the traced page-size rule on 2026-12-09 through the guest route: the
+  total is `0xF74000` as predicted (see the model-side section below).
+
+## Model side measured (2026-12-09, guest route, loader path)
+
+With the client rule in place the call reaches the control table instead of being refused, so the first
+re-run answered `0x56` (`NV_ERR_NOT_SUPPORTED`) with 64 zero entries: the model had no handler for
+`0x20801219` at all (`ctrl_ext7.rs:1598` is the GV100-verified answer for the non-GSP path, and the
+pointer-control list says nvdriver's own server answers this command, so the handler belongs in the model).
+
+After the handler was added to the kernel route (`gsp_route.rs`, from `objs::channel_info` plus the
+per-entry fields in `ga10x_objects.rs`) and the route's client gate was given the same kernel-caller
+exemption as `control_plan`, the same leg reports the table and the total:
+
+```text
+kernel client: 0x20801219 status=0x0 count=10
+ENTRY  0 type= 5 align=0x200000 size=0xa00000 page=0x200000 pagecount=2129 ap=VIDMEM kind=0x6 global=1 devdesc=1
+ENTRY  1 type= 4 align=0x10000  size=0x20000   page=0x10000  pagecount=32   ap=VIDMEM kind=0x6 global=1 devdesc=1
+ENTRY  2 type= 6 align=0x10000  size=0x80000   page=0x10000  pagecount=128  ap=VIDMEM kind=0x6 global=1 devdesc=1
+ENTRY  3 type=10 align=0x10000  size=0x80000   page=0x10000  pagecount=128  ap=VIDMEM kind=0x6 global=1 devdesc=1
+ENTRY  4 type=11 align=0x10000  size=0x80000   page=0x10000  pagecount=128  ap=VIDMEM kind=0x6 global=1 devdesc=1
+ENTRY  5 type= 0 align=0x1000   size=0x199000  page=0x1000   pagecount=409  ap=VIDMEM kind=0x6 global=0 local=1 devdesc=0
+ENTRY  6 type= 2 align=0x1000   size=0x5000    page=0x1000   pagecount=5    ap=VIDMEM kind=0x6 global=0 local=1 devdesc=0
+ENTRY  7 type= 1 align=0x1000   size=0x12000   page=0x1000   pagecount=18   ap=VIDMEM kind=0x6 global=0 local=1 devdesc=0
+ENTRY  8 type= 3 align=0x1000   size=0x3000    page=0x1000   pagecount=3    ap=VIDMEM kind=0x6 global=1 devdesc=1
+ENTRY  9 type= 9 align=0x1000   size=0x10000   page=0x1000   pagecount=16   ap=SYSMEM kind=0x0 global=1 devdesc=1
+kernel client: 0x20801218 status=0x0 total=0xf74000
+```
+
+Against the stock table, sizes, page sizes, aperture, contig, the global/local/devdesc flags, and the
+sorted order all match. Two rules the measurement corrected, and both are in the tree but **not yet
+re-measured**:
+
+1. `pageCount` is the *requested* size rounded up to a page, not floor-divided. Entry 0 was requested as
+   `0x851200`, which is 2130 pages rounded up (`0x852000`); the first run's floor division gave 2129.
+   Fixed in `ctx_buffer_pagecount`.
+2. `kind` follows the buffer, not the aperture: the global buffers report `6`, the per-channel local
+   buffers (MAIN, PATCH, PM) report `0`, and the system-memory FECS buffer reports `0`. The first run
+   reported `6` for the locals. Fixed in `ctx_buffer_aperture_kind`; the enum values are not in the open
+   tree and the rule was not traced, so these are measured constants.
+
+The only remaining field difference is the FECS alignment (`0x10000` stock, `0x1000` here), already
+recorded above, and `bufferHandle`, which stock fills with the memdesc pointer and the model has none of.
+
+**Re-measurement blocked:** after gate run #8 the A6000 stopped responding to MMIO. Every guest since
+fails on both arms — the stock arm reports `NVRM: The NVIDIA GPU 0000:01:00.0 ... has fallen off the bus
+and is not responding to commands` and its probe fails with `-1`; the model's probe reads `0xFFFFFFFF`
+from BAR0, returns `-ENODEV`, so no GPU node is created and the leg cannot run. The host still reads
+config space (`10de:2230`) and the per-assignment FLR completes, so this is the card's state, not the
+harness or the module.

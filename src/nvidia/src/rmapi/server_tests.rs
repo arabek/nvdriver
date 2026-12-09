@@ -767,3 +767,49 @@ fn gss_legacy_controls_are_not_sized_by_an_exported_row_under_615() {
     assert_eq!(gss, ControlPlan::Copy(7));
     assert_eq!(ordinary, ControlPlan::Done(status::INVALID_ARGUMENT));
 }
+
+#[test]
+fn control_plan_resolves_a_named_client_for_a_kernel_caller_without_ownership() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    // The client belongs to a user process (owner 7); the kernel RM client names it.
+    let root = client(&mut server, &mut objects);
+    let control = Control {
+        client: root,
+        object: root,
+        cmd: 0xd01,
+        flags: 0,
+        params_size: 12,
+        pointer_nonnull: true,
+    };
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        pid: 0,
+        admin: false,
+        gpu_access: 0,
+        pinned: false,
+    };
+    assert_eq!(
+        server.control_plan(&kernel, &control),
+        ControlPlan::Copy(12),
+        "control.c:143 resolves any existing client and control.c:678 checks privilege only, so a kernel\n        caller acting on a user process's client is not refused"
+    );
+    assert_eq!(
+        server.control_plan(&CALLER, &control),
+        ControlPlan::Copy(12)
+    );
+    let other = Caller {
+        owner: 8,
+        pid: 0,
+        admin: false,
+        gpu_access: 0,
+        pinned: false,
+    };
+    assert_eq!(
+        server.control_plan(&other, &control),
+        ControlPlan::Done(status::INVALID_CLIENT),
+        "a user caller still has to be the file that allocated the client"
+    );
+}

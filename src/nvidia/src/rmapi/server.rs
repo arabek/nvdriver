@@ -1790,7 +1790,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.client_slot(request.client) else {
             return ControlPlan::Done(status::INVALID_CLIENT);
         };
-        if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
+        // Stock resolves the client the call names with no ownership check at all
+        // (`serverGetClientUnderLock` -> `_serverFindClient`, `control.c:143`); the only gate is
+        // `rmControlValidateClientPrivilegeAccess` (`control.c:678`), which lets a kernel caller through
+        // whatever its privilege. Measured on the A6000: a kernel RM client reading
+        // `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO` (`0x20801219`) on a user process's client answers NV_OK
+        // on stock and `0x23` here, so the ownership rule applies to user callers only.
+        if !caller.is_kernel()
+            && self.clients[slot].is_some_and(|client| client.owner != caller.owner)
+        {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
         // a GSS-legacy command of the 615 interface goes to GSP-RM before any table lookup
