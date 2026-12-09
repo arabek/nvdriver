@@ -70,9 +70,8 @@ fi
 if [ "$SIDE" = stock ]; then
     # Stock nodes in this namespace only.
     umount /dev/nvidia-uvm 2>/dev/null || true
-    major=$(grep ' nvidia-uvm$' /proc/devices | cut -d' ' -f1)
+    major=$(grep ' nvidia-uvm$' /proc/devices | awk '{print $1}')
     [ -n "$major" ] || { echo "nvidia-uvm is not in /proc/devices"; exit 1; }
-   n /proc/devices"; exit 1; }
     rm -f /dev/nvidia-uvm
     mknod /dev/nvidia-uvm c "$major" 0 && chmod 666 /dev/nvidia-uvm || { echo "mknod failed"; exit 1; }
     nvidia-modprobe -c=0 -u >/dev/null 2>&1 || true
