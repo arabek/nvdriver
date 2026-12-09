@@ -11,6 +11,11 @@ device `0x2230`. The guest boots the same kernel build the modules are keyed to 
 plus MODVERSIONS CRCs), so there is no separate guest kernel; the image comes from the build tree's
 `arch/x86/boot/bzImage` because there is no readable `/boot/vmlinuz`.
 
+`vermagic` carries only the release, not the build number, so a `.ko` built before a kernel rebuild still
+looks compatible and fails at insmod on the MODVERSIONS CRCs. Both the stock arm's modules and
+`nvidia_rs.ko` must be rebuilt against the running kernel before a guest run, and `target/vm/vmlinuz` must
+be the refreshed `bzImage` from that build.
+
 ## Guest boot order — invariants
 
 - The 9p shares ride on virtio, and busybox `insmod` resolves no dependencies, so `virtio_ring`, `virtio`,
