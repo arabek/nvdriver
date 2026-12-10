@@ -12,6 +12,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 - `docs/KERNEL_MODULE_GATE.md` — what `check_kernel_module.py` reads (object for the calls, linked module for the GOT relocations) and the LLVM inline-copy threshold that turns a big struct copy or fill into a `memcpy`/`memset` call (read before a struct grows past it, or before running the check on its own).
 - `docs/FB_STATS.md` — the `0x2080132f` layout, its write order and which block tags the model can establish (read before changing `rmapi/fb_stats.rs` or the `ga10x_mem` block log).
 - `docs/VFIO_GUEST_PARITY.md` — the guest-parity harness facts (read before running a QEMU/vfio guest, before changing the guest `/init` insmod order, or before changing QEMU's display/ROM options).
+- `docs/GA102_620_PARITY_STATUS.md` — closing status of the GA102 620.85.02 leg: what matches, what stays unattributed and why (read before answering a GA102 parity question or before re-attempting a firmware-side item).
 
 ---
 

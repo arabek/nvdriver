@@ -1,0 +1,85 @@
+# GA102 (RTX A6000) against stock 620.85.02 — closing status of the parity leg
+
+Scope: `nvidia_rs` modelled against stock 620.85.02 on GA102, both arms only inside QEMU/KVM guests with the
+card passed through vfio-pci (`oldbox`, kernel 7.3.7-gentoo build #8, `0000:0e:00.0`, IOMMU group 34). No host
+module is loaded or swapped. The model arm needs `--modparams 'ga10x_gsp_rm=620 compat_chardev_major=1'`.
+
+## What matches, measured in the guests on both arms
+
+- **FB stats control `0x2080132f`**: `total` 47,173,632 KiB, `miscReserved` 185,344 KiB, the reserved window
+  192 KiB, and every term of the reserved-heap term list matches stock. The PTE term differs by 84 KiB because
+  the model computes it on its own usable row (`usable_total`, the row less the window); the unit tests pin that
+  shape, not the row size. Record: [tests/fb-stats.md](tests/fb-stats.md).
+- **Device alloc, control-file-only caller**: both arms answer `0x1B` (`NV_ERR_INSUFFICIENT_PERMISSIONS`,
+  `device.c:141-148` + `os.c:6465` + `nv.c:6118`), and both answer 0 once the process holds `/dev/nvidia0`.
+  The model applies the rule against the probed device-instance table before its attach lookup, because it
+  attaches on the node open. Record: [tests/fb-region-info.md](tests/fb-region-info.md).
+- **Client alloc**: the parent rule is stock's `rs_client.c:666` (a failing parent lookup is tolerated when
+  `hParent` is 0 or the client's own handle).
+- **Pair workloads** (`nvidia-smi-L`, `nvidia-smi`, `cuda-basic`, `probe-smi-q`): `41 / 106 / 562 / 180` steps
+  in both arms, no divergence except the guest-topology `BUS_GET_INFO` (`0x20801802`) one, which the stock arm
+  also shows against the golden. Record: [tests/vfio-pair-ab.md](tests/vfio-pair-ab.md).
+- **Capability nodes**: the model reports the `modify_device_files` flag per entry, so userspace creates the
+  nodes and the SMC sessions appear. Record: [tests/caps-node-and-device-file-modify.md](tests/caps-node-and-device-file-modify.md).
+
+## Kept as permanent unattributed divergences
+
+Both are numbers only the GSP-RM firmware produces, and this machine has no RISC-V analysis lane — verified
+2026-12-10: `llvm-objdump` and `llvm-mc` have no RISC-V target registered, the installed `capstone` has no
+RISC-V architecture, and the extracted ga10x ELF (`tmp/rea/gsp_ga10x_elf04.elf`) is stripped, with no symbol
+table, no section names and no `region`/`carveout`/`memmgr` text.
+
+1. **The carveout row, 40,960 KiB** (reported heap difference 40,896 KiB). Stock's tag-1 region is 197,632 KiB,
+   the model's row is 156,672 KiB. The open tree's GA102 body (`memmgrInitBaseFbRegions_FWCLIENT`) copies the
+   firmware's rows verbatim, so the model's parsed table is the table stock uses; the builder
+   (`memmgrInitBaseFbRegionsWithGspCarveout`) has no body in the open tree and is absent from the built module's
+   symbol table. Stock's reserved and internal rows cannot be read through `0x20801320` either, which exposes
+   only rows that are neither reserved nor internal.
+2. **FECS reported alignment `0x10000`** against the model's `0x1000`. The GA102 body of
+   `kgraphicsAllocGlobalCtxBuffers` is the GP100 body, which passes the netlist alignment for engine `0x17`
+   unchanged to `memdescCreate`, and that alignment is measured `0x1000` on both sides. The open tree therefore
+   gives `0x1000`. `CTRL_GR_GET_CTX_BUFFER_INFO` is in the RPC command list (`rpc_global_enums.h:154`, id 144),
+   so the reported table can be the firmware's own. Does not change the total. Records:
+   [tests/gr-ctx-kernel-measure.md](tests/gr-ctx-kernel-measure.md), [FB_STATS.md](FB_STATS.md).
+
+## Design departures that stay
+
+- The model attaches a GPU to the RM API GPU table on the device-node open, not at probe; stock attaches at
+  probe, so its permission rule is always reached after the GPU is already resolved. The permission rule is
+  ordered before the attach lookup by the user's decision (2026-12-10), which is what makes the two arms agree
+  for a control-file-only caller.
+- Block tags are recorded only where the open tree establishes them; everything else reports at entry 200, while
+  stock reports it under `UNNAMED_TAG_*` values that cannot be attributed.
+- `bufferHandle` in the context-buffer table: stock writes the memdesc pointer, the model has no memdesc object.
+  Unresolved by design choice, not by measurement.
+
+## Not closable with the current capture
+
+The BAR1 query count: the capture shim records the control id and status only, so a payload capture would be
+needed, and NVML's guard for that section is a global state (`FUN_0177dc80 == 1`) that no ioctl capture shows.
+Record: [tests/fb-info-entries.md](tests/fb-info-entries.md).
+
+## Re-measuring
+
+```sh
+sudo -n python3 tools/vm/run_vfio_pair.py --arms stock,ours --modparams 'ga10x_gsp_rm=620 compat_chardev_major=1'
+sudo -n python3 tools/vm/run_vfio_guest.py --driver rust --modparams 'ga10x_gsp_rm=620 compat_chardev_major=1' \
+  --cmd '/repo/tmp/fb-region-info'
+sh tools/validate_all.sh --offline
+```
+
+The pair runner needs `sudo -n` on this machine because the staged guest root is root-owned from earlier runs.
+
+## Change history
+
+- `1c0e3342` — device-alloc permission rule attributed.
+- `9cd5405f` — both-arms guest re-run for the device-alloc and pair legs.
+- `55e7f336` — FECS alignment attempt, second negative result.
+- gate report commit — offline gate on a quiet tree (39 pass, 5 skip, 1965 passed, 0 failed).
+- reorder commit — `GpuTable::probed_instance` + the permission check before the attach lookup, with
+  `device_permission_rule_runs_before_the_attach_lookup`.
+- assertion-move commit — `tests/vm/rmapi_user_test.c:236-240` and `641-643` moved to `0x1B`; gate green
+  (39 pass, 5 skip, 1966 passed, 0 failed, no `memcpy`/`memset`/`memmove`, largest stack 984, no GOT
+  relocations, IBT enforced).
+- 2026-12-10 pair re-run on a quiet tree after the reorder: `41 / 106 / 562 / 180` in both arms, the same single
+  `BUS_GET_INFO` divergence — no regression.

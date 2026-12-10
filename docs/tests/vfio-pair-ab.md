@@ -165,3 +165,14 @@ first three workloads, and the same single `NEW probe-smi-q: missing in ours: co
 both arms — the guest-topology item, unchanged. The FB entries are not compared by the gate (statuses
 only), so the heap change shows up in the dumper, not in the pair: see
 [fb-info-entries.md](fb-info-entries.md).
+
+## Re-run 2026-12-10 on a quiet tree, after the device-alloc reorder
+
+```
+stock arm: nvidia-smi-L 41 (0), nvidia-smi 106 (0), cuda-basic 562 (0), probe-smi-q 180 (2, new 1)
+ours arm:  nvidia-smi-L 41 (0), nvidia-smi 106 (0), cuda-basic 562 (0), probe-smi-q 180 (2, new 1)
+  NEW probe-smi-q: missing in ours: control cmd=0x20801802 status=0
+```
+
+Same as the earlier build #8 run: no change from the reorder, and the only divergence is still the
+guest-topology `BUS_GET_INFO` one. Both arms report `rmmod_ok` and `clean_unload` true.
