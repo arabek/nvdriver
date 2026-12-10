@@ -205,3 +205,24 @@ permission check (`device.c:120-150`), so in stock the permission check is alway
 already resolved from the probe-time table. The model cannot follow that order literally because it has no
 attach until the node is opened, so the rule runs against the probed table instead. The departure at attach
 time is unchanged, and the guest confirms both arms still answer 0 for the same call once the node is open.
+
+## Guest userspace test assertions moved with the reorder (2026-12-10)
+
+`tests/vm/rmapi_user_test.c` asserts the device alloc of a caller that holds no device node open, so two
+assertions carried the model's old `0x40` and now carry `0x1b`:
+
+- `tests/vm/rmapi_user_test.c:236-240` — the first device alloc, before any device node is opened;
+- `tests/vm/rmapi_user_test.c:641-643` — the same alloc after the last device-node close, where the GPU is
+  detached and the process holds no node.
+
+The values follow the rule chosen for the model (the permission check before the attach lookup), not a reading
+of what the model happened to answer.
+
+**How to run:** `sh tools/validate_all.sh --offline` — the `guest`, `guest_iommu`, `guest_efi` and
+`guest_iommu_efi` steps run the EDU guest and the `result_gate` step checks the recorded results.
+
+**Measured 2026-12-10:** the first run after the code change failed in both guest modes at
+`NV_RS_VM_RMAPI_FAIL line 239 errno 22` (`reports/vm-adapter-serial.log`), which is the assertion above. After
+the assertions were moved, the gate is green: 39 pass, 5 skip (`native_compute`, `parity_ledger_strict`,
+`gsp_620_headers`, `gp106_oracles`, `live`), 1966 tests passed, 0 failed, no `memcpy`/`memset`/`memmove`,
+largest stack 984, no GOT relocations, IBT enforced.

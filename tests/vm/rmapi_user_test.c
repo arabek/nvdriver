@@ -233,10 +233,10 @@ int main(void)
     x.cmd = 0x2a; x.size = sizeof c; x.pointer = (uintptr_t)&c;
     CHECK(ioctl(fd, ESC(0xd3, sizeof x), &x) == 0 && c.status == 0 && words[0] == gpu);
 
-    /* Objects. The GPU's device node is not open, so the GPU is not attached and a device
-     * cannot be made on it; the handle is assigned first. */
+    /* Objects. The GPU's device node is not open, so the permission rule (device.c:141-148) refuses
+     * the device before the attach lookup runs; the handle is assigned first. */
     memset(&a, 0, sizeof a); a.root = a.parent = client; a.klass = 0x80; memset(block, 0, 56); a.params = (uintptr_t)block;
-    CHECK(ioctl(fd, ESC(0x2b, sizeof a), &a) == 0 && a.status == 0x40 && a.object == 0xcaf00000);
+    CHECK(ioctl(fd, ESC(0x2b, sizeof a), &a) == 0 && a.status == 0x1b && a.object == 0xcaf00000);
     a.object = 0; a.parent = 0xdead;
     CHECK(ioctl(fd, ESC(0x2b, sizeof a), &a) == 0 && a.status == 0x57 && a.object == 0);
     a.parent = client; a.klass = 0x2080; a.params = 0;
@@ -638,7 +638,9 @@ int main(void)
     CHECK(control(fd, client, hcc, 0xcb330101, block, 6, &status) == 0 && status == 0);
     memset(words, 0xa5, sizeof words);
     CHECK(control(fd, client, client, 0x201, words, 128, &status) == 0 && status == 0 && words[0] == 0xffffffff);
-    CHECK(make(fd, client, client, hdev, 0x80, &dev) == 0x40);
+    /* No device node is open, so the permission rule answers before the detached GPU is looked
+     * for; the device itself is gone with the last close. */
+    CHECK(make(fd, client, client, hdev, 0x80, &dev) == 0x1b);
 
     /* A second file: clients belong to the file that allocated them. */
     fd2 = open(NODE, O_RDWR | O_CLOEXEC);
