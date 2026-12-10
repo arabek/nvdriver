@@ -33,6 +33,15 @@ Measured 2026-12-10: that test passes (`1 passed; 0 failed`), and `static_info_f
 now also pins `reserved` for the fixture region table (`0x2bd_0000`, not carved because its only usable row is
 protected), which the 580 parser leaves 0.
 
+**Re-run 2026-12-10 in ours' guest after the rule change** (`run_vfio_guest.py --driver rust --modparams
+'ga10x_gsp_rm=620 compat_chardev_major=1' --cmd '/repo/tmp/fb-region-info'`): the client alloc now answers 0,
+so the parent rule matches stock, and the dumper reaches the device alloc, which answers `0x40`
+(`NV_ERR_INVALID_STATE`) from the GSP mirror route (`gsp_route.rs:4407`, `ensure_client`) where stock answers
+`0x1B` for the same call. The control still answers `0x57` on both sides because the device object was never
+made, so the region table is still only readable from the model's decode below. The dumper's shape is not
+NVML's, and NVML's device allocs succeed in the same guest, so this remains the dumper's call, not a control
+answer: unattributed.
+
 The device alloc failure itself is still unattributed: NVML's own device allocs succeed in the same guest,
 so the permission answer belongs to the dumper's call, not to the driver.
 

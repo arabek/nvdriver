@@ -126,7 +126,21 @@ during the restore step after the stock modules were unloaded; no dump was captu
   size to 4 KB (`memmgrSetMemDescPageSize_HAL(..., RM_ATTR_PAGE_SIZE_4KB)`), which is why the entry reports
   `page 0x1000` with `align 0x10000`. The model has no ctxbuf pool, so it reports the table alignment
   `0x1000`; the pool chunk size for GA102 is not measured. It does not change the total, since `0x10000` is a
-  distinct alignment group either way.
+  distinct alignment group either way. Two open-tree facts fix the shape of the rule:
+  `kgrctxFillCtxBufferInfo` reports `align_up(pMemDesc->Alignment, pageSize)`
+  (`kernel_graphics_context.c:442`), and `pMemDesc->Alignment` is the alignment the allocator used
+  (`mem_desc.c:997`). The page-size rules cannot raise FECS to `0x10000`: `pCtxAttr` (`GR_BUFFER_ATTR`) carries
+  only `pAllocList` and `cpuAttr`, so the memdesc is created with no page-size or compression attr, and
+  `memmgrAllocDetermineAlignment_GM107` then gives `max(hwAlignment, pageSize - 1)` = `0x1000` for a 4 KB attr
+  (`mem_mgr_ga100.c:92` only raises it to `comprPageSize` when compression is requested, which it is not here);
+  and for an RM-internal sysmem buffer `memmgrDeterminePageSize` keeps the OS page size
+  (`_memmgrPickDefaultSysmemPageSize`, `hClient == 0`). So the term that raises it is the pool chunk:
+  `pool_alloc.c:117` gives `POOL_CONFIG_CTXBUF_4K` a chunk of `PMA_CHUNK_SIZE_64K`, and `ctx_buf_pool.c:621-625`
+  takes a whole chunk for a contiguous buffer, so the alignment becomes the chunk size. The measured entry
+  confirms it: `size 0x10000` is `ActualSize` (the requested size), while `pageCount 16` on `page 0x1000` is a
+  64 KiB alloc — exactly one chunk. The caller's `RM_ATTR_PAGE_SIZE_4KB` override (`kgraphics_gp100.c:295`)
+  applies to the page only, which is why the entry keeps `align 0x10000` with `page 0x1000`. The model has no
+  pool, so it reports the table's `0x1000`; matching stock means modelling the pool chunk.
 - The model side was measured with the traced page-size rule on 2026-12-09 through the guest route: the
   total is `0xF74000` as predicted (see the model-side section below).
 
