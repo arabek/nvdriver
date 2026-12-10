@@ -97,6 +97,23 @@ capture of the ordering decision was read for this run. The capability-framework
 nodes are made by userspace from what the driver reports per entry, and the model reports the same flag
 (see `docs/tests/caps-node-and-device-file-modify.md`).
 
+## Measured again (2026-12-10 17:05, build #8, loader mode, both arms)
+
+```
+stock arm: nvidia-smi-L 41 (0), nvidia-smi 106 (0), cuda-basic 562 (0), probe-smi-q 180 (2, new 1)
+ours arm:  nvidia-smi-L 41 (0), nvidia-smi 106 (0), cuda-basic 562 (0), probe-smi-q 180 (2, new 1)
+  NEW probe-smi-q: missing in ours: control cmd=0x20801802 status=0
+```
+
+Same as the 2026-12-10 01:31 run: the four workloads record the golden's counts in both arms, and the only
+divergence is the guest-topology `BUS_GET_INFO` one, which the stock arm also shows against the golden.
+
+On this machine the pair runner has to be run with `sudo -n`: it calls `run_vfio_guest.py` as the user, and
+the staged guest root (`target/vm-vfio/0000_0e_00_0-<arm>/root`) is root-owned from the earlier sudo runs,
+so `build_initramfs` fails at `shutil.rmtree` with `PermissionError` and the runner reports
+`guest runner returned no JSON` for both arms. The vfio path itself needs sudo for `/dev/vfio/34` anyway
+(see `docs/VFIO_GUEST_PARITY.md`).
+
 ## Boot modes (2026-12-09, kernel build #8, `--modparams ga10x_gsp_rm=620`)
 
 The same four workloads through QEMU's direct loader and through OVMF gave the same counts, so the boot

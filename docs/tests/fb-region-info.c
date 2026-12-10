@@ -106,9 +106,23 @@ int main(void) {
         alloc_obj(4, 5, CLASS_SUBDEVICE, 0, 0, "subdevice size 0");
     }
 
+    /* Same client, same params, with the GPU's device node open: device.c:141-148 asks
+     * osIsGpuAccessible, which is nv_is_gpu_accessible (nv.c:6118) walking the process's
+     * descriptors for the GPU's device file. Without it the device alloc is refused.
+     * NVML holds /dev/nvidia0, so its device allocs succeed in the same guest. */
+    int gpu_fd = open("/dev/nvidia0", O_RDWR);
+    printf("open /dev/nvidia0 -> fd %d\n", gpu_fd);
+    uint32_t sub = 0;
+    if (gpu_fd >= 0 && alloc_obj(1, 6, CLASS_DEVICE, &d, (uint32_t)sizeof d,
+                               "device with device node open") == 0) {
+        alloc_obj(6, 7, CLASS_SUBDEVICE, &s, (uint32_t)sizeof s,
+                  "subdevice with device node open");
+        sub = 7;
+    }
+
     memset(&p, 0, sizeof p);
     memset(&c, 0, sizeof c);
-    c.client = 1; c.object = 3; c.cmd = CMD_FB_REGION_INFO;
+    c.client = 1; c.object = sub ? sub : 3; c.cmd = CMD_FB_REGION_INFO;
     c.params = &p; c.params_size = (uint32_t)sizeof p;
     if (call(ESC_CONTROL, sizeof c, &c) < 0) { perror("control 0x20801320"); return 1; }
     printf("control 0x20801320 status %u params_size %zu\n", c.status, sizeof p);

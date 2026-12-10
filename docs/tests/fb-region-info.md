@@ -42,6 +42,30 @@ made, so the region table is still only readable from the model's decode below. 
 NVML's, and NVML's device allocs succeed in the same guest, so this remains the dumper's call, not a control
 answer: unattributed.
 
+## Re-run 2026-12-10 with the device node open (both arms)
+
+The dumper now opens `/dev/nvidia0` after the two failing shapes and allocs the device again on the same
+client. Both arms answer 0 for that call, so the rule itself is not what diverges:
+
+```text
+stock guest: client 0 (120), device params 27 (0x1B), device size 0 31 (0x1F),
+             open /dev/nvidia0 -> fd 4, device with node open 0, subdevice 0,
+             control 0x20801320 status 0, region 0 0xb500000..0xb2784ffff (46,599,488 KiB)
+ours guest:  client 0 (120), device params 64 (0x40), device size 0 31 (0x1F),
+             open /dev/nvidia0 -> fd 4, device with node open 0, subdevice 0,
+             control 0x20801320 status 0, region 0 0xb500000..0xb32b2ffff (46,782,656 KiB)
+```
+
+The `0x40` is then not the accessibility branch: the model attaches a GPU to the RM API GPU table only when a
+file of that GPU's device node is opened (`GpuTable::open`, `src/nvidia/src/rmapi/system.rs:165`, which is a
+documented departure from the original, whose device-node open runs the whole adapter initialization), so for
+a caller that holds only the control file `attached_device(0)` and `attached_instance(0)` are both empty and
+`device()` returns `INVALID_STATE` before its accessibility check. Stock attaches at probe, so its prologue
+passes and the permission check is what answers. With the node open the model attaches, its check passes, and
+the same call answers 0 on both sides.
+
+Which status the model should answer for a control-file-only caller - `0x1B` like the original, or its own
+`0x40` from the attach order - is a design choice, not a measurement, so no code was changed.
 The device alloc failure is attributed (2026-12-10, from the open 620.85.02 tree): `deviceConstruct_IMPL`
 (`device.c:141-148`) returns `NV_ERR_INSUFFICIENT_PERMISSIONS` when the caller's `privLevel` is below
 `RS_PRIV_LEVEL_KERNEL` and `osIsGpuAccessible(pGpu)` is false, and `osIsGpuAccessible` (`os.c:6465`) is
