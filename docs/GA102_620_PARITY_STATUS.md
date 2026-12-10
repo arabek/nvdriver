@@ -24,10 +24,12 @@ module is loaded or swapped. The model arm needs `--modparams 'ga10x_gsp_rm=620 
 
 ## Kept as permanent unattributed divergences
 
-Both are numbers only the GSP-RM firmware produces, and this machine has no RISC-V analysis lane — verified
-2026-12-10: `llvm-objdump` and `llvm-mc` have no RISC-V target registered, the installed `capstone` has no
-RISC-V architecture, and the extracted ga10x ELF (`tmp/rea/gsp_ga10x_elf04.elf`) is stripped, with no symbol
-table, no section names and no `region`/`carveout`/`memmgr` text.
+Both are numbers only the GSP-RM firmware produces. The RISC-V lane is open now (2026-12-11): patching
+`e_flags = 4` (`EF_RISCV_FLOAT_ABI_DOUBLE`) on the extracted inner images opens Ghidra's RISC-V lane, and
+`capstone` disassembles them with `CS_ARCH_RISCV` + `CS_MODE_RISCV64 | CS_MODE_RISCVC` — the earlier
+"no RISC-V target" line was wrong. The lane still cannot find the builder: the images have no symbol table,
+no section names and no `region`/`carveout`/`memmgr` text, and Ghidra's function detection reports
+`not_in_procedure` over most of the code, so a struct-offset scan returns only data coincidences.
 
 1. **The carveout row, 40,960 KiB** (reported heap difference 40,896 KiB). Stock's tag-1 region is 197,632 KiB,
    the model's row is 156,672 KiB. The open tree's GA102 body (`memmgrInitBaseFbRegions_FWCLIENT`) copies the
@@ -59,6 +61,14 @@ The BAR1 query count: the capture shim records the control id and status only, s
 needed, and NVML's guard for that section is a global state (`FUN_0177dc80 == 1`) that no ioctl capture shows.
 Record: [tests/fb-info-entries.md](tests/fb-info-entries.md).
 
+## Open DRM-side item (not a firmware number)
+
+`nvidia-rs-drm` warns at load with `pixel format with alpha exposed but blend mode not setup`: it exposes alpha
+formats on planes that have no blend mode property, and it creates no plane property at all. Stock's creation
+rule is conditional and its per-plane format list is the runtime nvkms layer caps, not a fixed table. This
+cannot move the FB region rows, because the DRM module issues no RM control call. Details, and the part that
+is not measured (whether stock prints the same warning on this kernel): [DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md).
+
 ## Re-measuring
 
 ```sh
@@ -83,3 +93,5 @@ The pair runner needs `sudo -n` on this machine because the staged guest root is
   relocations, IBT enforced).
 - 2026-12-10 pair re-run on a quiet tree after the reorder: `41 / 106 / 562 / 180` in both arms, the same single
   `BUS_GET_INFO` divergence — no regression.
+- 2026-12-11 — DRM-side item recorded (`docs/DRM_PLANE_PROPERTIES.md`); the "no RISC-V lane" line above was
+  corrected, the lane is open and still cannot locate the region builder.

@@ -1,0 +1,61 @@
+# DRM plane properties — the alpha/blend-mode divergence
+
+Read before answering a DRM-side parity question, before changing the format lists in
+`kernel-open/nvidia-drm/nvidia_rs_drm.c`, or before adding a plane property.
+
+## What the dmesg line is
+
+`pixel format with alpha exposed but blend mode not setup. Please fix` is printed by the DRM core in
+`validate_blend_mode_for_alpha_formats` (`/usr/src/linux/drivers/gpu/drm/drm_mode_config.c:873`), called for
+every plane from `drm_mode_config_validate` (line 880, plane loop at line 939) during `drm_dev_register`. The
+check returns early when `plane->blend_mode_property` is already set, and `drm_mode_config_validate` returns
+early when `DRIVER_MODESET` is not set. The check comes from kernel commit `860e748bddcc` ("drm: ensure blend
+mode supported if pixel format with alpha exposed") — other drivers (virtio, stm, meson) got property-adding
+patches because of it.
+
+It is a true report about `nvidia-rs-drm`, not kernel noise:
+
+- `nv_rs_primary_formats` (`nvidia_rs_drm.c:506`) and `nv_rs_cursor_formats` (`:522`) expose alpha formats:
+  `ARGB8888`, `ABGR8888`, `ABGR2101010`, `ABGR16161616F`.
+- The module creates **no plane property at all** — the only property call in the whole module is the EDID blob
+  on connectors (`:2774`). No alpha, no blend mode, no rotation, no zpos, no color properties.
+- `nv_rs_plane_atomic_update` (`:2497`) does nothing, so a blend mode set by userspace could not be applied
+  even if the property existed. Stock maps `DRM_MODE_BLEND_PREMULTI` / `COVERAGE` / `PIXEL_NONE` to
+  `NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA` / `NON_PREMULT_ALPHA` / `OPAQUE` and `plane->alpha` to
+  `surfaceAlpha` (`nvidia-drm-crtc.c:325-380`).
+
+So the warning names a real gap: our planes advertise alpha formats while userspace has no way to choose how
+the alpha is blended.
+
+## Stock's rule is conditional
+
+`__nv_drm_plane_create_alpha_blending_properties` (`nvidia-drm-crtc.c:3065`, called at `:3257`) creates the
+blend mode property only when the layer's `validCompositionModes` holds **both** premult and non-premult
+variants:
+
+- Cursor plane: evo3's cursor caps hold both (`NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES`, `nvkms-evo3.h:39`),
+  so stock's cursor plane gets the property and stays silent. Our cursor plane exposes `ARGB8888` with no
+  property, so it warns.
+- Primary plane: the KAPI hard-codes `validCompositionModes = NVBIT(OPAQUE)` for the primary layer
+  (`nvkms-kapi.c:1221`), so stock's primary plane gets **no** blend mode property either. Stock stays silent
+  only if its primary format list contains no alpha format.
+
+That is the actual structural difference: stock's per-plane format list is the runtime nvkms layer-caps mask
+(`pResInfo->supportedSurfaceMemoryFormats[layer]` mapped through `nvkms_to_drm_format[]`), while ours is a
+hardcoded table. The evo3 caps loop ORs every hardware-supported format into every layer
+(`nvkms-evo3.c:5789`), so per the open tree stock's primary plane does hold alpha formats — which would make
+stock warn too. Stock's `modeset` param defaults to true (`nvidia-drm-os-interface.c:45`), so a silent stock
+load on this kernel most likely had `modeset=0` (no planes, no `DRIVER_MODESET`, no validate). **Not
+measured**: the guest harness stages only `nvidia.ko` and `nvidia-uvm.ko` for the stock arm, so stock
+`nvidia-drm.ko` is never loaded in a guest run.
+
+Fixing the warning by dropping alpha formats from our lists would be wrong: it would silence the check while
+moving the format list further from stock's. The parity fix is stock's own rule — formats per layer from the
+nvkms caps, property creation under stock's conditions, and the blend-mode to composition-mode mapping in the
+atomic path.
+
+## It cannot move the FB region numbers
+
+`nvidia-rs-drm` issues no RM control call at all (`nvidia_rs_drm.c` contains no control call), and the FB
+region rows are built at memory-manager init from the WPR layout before any DRM client exists. The DRM
+warning is a separate parity item; it does not explain the 40,960 KiB carveout split or the FECS alignment.

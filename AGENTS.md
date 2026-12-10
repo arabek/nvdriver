@@ -13,6 +13,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 - `docs/FB_STATS.md` — the `0x2080132f` layout, its write order and which block tags the model can establish (read before changing `rmapi/fb_stats.rs` or the `ga10x_mem` block log).
 - `docs/VFIO_GUEST_PARITY.md` — the guest-parity harness facts (read before running a QEMU/vfio guest, before changing the guest `/init` insmod order, or before changing QEMU's display/ROM options).
 - `docs/GA102_620_PARITY_STATUS.md` — closing status of the GA102 620.85.02 leg: what matches, what stays unattributed and why (read before answering a GA102 parity question or before re-attempting a firmware-side item).
+- `docs/DRM_PLANE_PROPERTIES.md` — the `blend mode not setup` check, which plane formats our DRM module exposes and which properties it never creates (read before answering a DRM-side parity question or before changing the format lists in `kernel-open/nvidia-drm/nvidia_rs_drm.c`).
 
 ---
 
