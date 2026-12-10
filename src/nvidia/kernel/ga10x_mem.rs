@@ -86,19 +86,10 @@ const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
 const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
 
-/// Kernel-side video memory at the top of the client heap: a 32nd of the heap, 128 to 512 MiB (an 8 GiB Turing card
-/// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
-pub(crate) const fn internal_bytes(heap: u64) -> u64 {
-    let b = heap / 32;
-    let b = if b < (128 << 20) {
-        128 << 20
-    } else if b > (512 << 20) {
-        512 << 20
-    } else {
-        b
-    };
-    b & !0x1f_ffff
-}
+/// Kernel-side video memory: the CPU-RM internal heap `memmgrCalcReservedFbSpace` computes for the region table
+/// (`fb_heap_gmc::reserved_heap`), carved off the top of the region by `memmgrRegionSetupCommon`. Stock keeps that
+/// block out of the PMA regions, so it is not part of the client heap and its allocations never show as used.
+/// `reserved` is already rounded up to 64 KiB, which is what stock rounds the reservation to.
 
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
 pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
@@ -166,12 +157,14 @@ impl Ga10xMem {
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;
         let heap = info.heap_limit - info.heap_base + 1;
-        let internal = internal_bytes(heap);
-        if heap < 2 * internal {
+        let internal = info.reserved;
+        if internal == 0 || internal & 0xfff != 0 || heap < 2 * internal {
             return Err(ENOSPC);
         }
         self.int_pages = (internal >> 12) as usize;
-        self.int_top = (info.heap_limit + 1) & !0x1f_ffff;
+        // `memmgrRegionSetupCommon` splits the reservation off the top of the region as an internal-heap region;
+        // stock does not register that region with PMA, so it is not part of the client heap.
+        self.int_top = info.heap_limit + 1;
         self.int_floor = self.int_top - internal;
         let natural_client_last = self.int_floor - 1;
         let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);

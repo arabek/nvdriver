@@ -60,19 +60,31 @@ pub const fn reserved_heap(usable: u64) -> u64 {
     round_up(fast + slow, PAGE_64K)
 }
 
-fn size(r: &FbRegion) -> u64 {
+const fn size(r: &FbRegion) -> u64 {
     r.limit.saturating_sub(r.base).saturating_add(1)
+}
+
+/// `fbUsableMemSize` (`memmgrInitBaseFbRegions_FWCLIENT`): the whole size of every region whose `reserved`
+/// is 0. A region with `reserved != 0` is a reserved region as a whole (`bRsvdRegion`) and is out of the
+/// usable FB entirely, so only the `reserved == 0` rows add up here.
+pub const fn usable_total(regions: &[FbRegion]) -> u64 {
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    while i < regions.len() {
+        let r = &regions[i];
+        if r.reserved == 0 && r.limit > r.base {
+            sum = sum.saturating_add(size(r));
+        }
+        i += 1;
+    }
+    sum
 }
 
 /// `pmaGetTotalMemory` after the CPU-RM's region setup: the sum of the non-reserved regions minus the reserved heap
 /// carved from one of them. `None` without a usable region.
 pub fn pma_total(regions: &[FbRegion]) -> Option<u64> {
     // GSP-RM's region table: a sum past u64 is a table the RM never builds, not a panic in the kernel
-    let usable: u64 = regions
-        .iter()
-        .filter(|r| r.reserved == 0 && r.limit > r.base)
-        .map(size)
-        .try_fold(0u64, |acc, n| acc.checked_add(n))?;
+    let usable = usable_total(regions);
     if usable == 0 {
         return None;
     }

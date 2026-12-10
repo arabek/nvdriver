@@ -61,3 +61,45 @@ vtable calls when a per-device flag (`*(state + 0x108) + 0x78`) is nonzero. Whic
 not established, and `libcuda.so.620.85.02` cannot be analyzed here (Ghidra exceeds
 `REA_GHIDRA_STARTUP_TIMEOUT_MS`). Settling it needs the same binary run against the stock 620.85.02
 modules, i.e. a driver swap.
+## Re-measured 2026-12-10: the two heap entries follow stock's rule
+
+The model answers `HEAP_SIZE` (`0x9`) as `pmaGetTotalMemory` and `HEAP_FREE` (`0x16`) as
+`memmgrGetHeapFreeBytes` = that total minus the PMA allocations (`kern_mem_sys_ctrl.c`, `mem_mgr.c`).
+The kernel-side video block is stock's CPU-RM internal heap, which is not a PMA region, so it never counts
+as an allocation: with nothing allocated by a client, `Used` (= `HEAP_SIZE - HEAP_FREE`, what `nvidia-smi -q`
+prints) reads 0 on both sides, and `Reserved` = `Total - HEAP_SIZE`.
+
+Measured in the guests, KiB:
+
+| entry | ours | stock |
+|---|---|---|
+| `0x16` HEAP_FREE | 0x2c7bac0 | 0x2c70d40 |
+| `0x8` RAM_SIZE | 0x2cfd000 | 0x2cfd000 |
+| `0x9` HEAP_SIZE | 0x2c7bac0 | 0x2c70d40 |
+
+`nvidia-smi -q` for ours now prints Total 46068, Reserved 518, Used 0, Free 45551 MiB. `Used` is 0 on both
+arms, so the only remaining FB difference is the reservation itself: 44,416 KiB (43.375 MiB).
+
+The term list, checked against the closed driver for GA102:
+
+- attribute buffer `memmgrGetGrHeapReservationSize_b2b553` returns 0, and the term is skipped for a GSP
+  client that is not a vGPU plugin anyway;
+- USERD `memmgrGetUserdReservedFbSpace_GM107` = 0x200000, runlist entries
+  `memmgrGetRunlistEntriesReservedFbSpace_GM107` = 0x70000, UVM `memmgrCalcReservedFbSpaceForUVM_GM107`
+  = +1 MiB;
+- max context `memmgrGetMaxContextSize_GA100` -> `_TU102` = 32 MiB (PMA) + 7 MiB (CeUtils) = 39 MiB;
+- small page PTE = `round_up(usable/4096*8, 4096)` = 91,372 KiB, big page PTE with
+  `kgmmuGetMaxBigPageSize_GM107` = 128 KiB = 2,856 KiB;
+- MMU fault buffers 0 (both address spaces resolve to sysmem without confidential compute), fault method
+  buffers 0 (`kfifoCalcTotalSizeOfFaultMethodBuffers_GV100` zeroes the term unless the buffer's instance
+  location is VID), access map 0 (`pGpu->userRegisterAccessMapSize` is set by a control after the heap is
+  built).
+
+Those give 138,752 KiB = `0x8780000`, which is what the model reports. Stock's reservation for the same
+region table is 183,168 KiB, so the 44,416 KiB stays **unattributed**: the per-term values cannot be read
+from userspace — the reserved-block log (`NV_FB_RSVD_BLOCK_LOG_ENTRY_ADD`, `g_mem_mgr_nvoc.h`) is capped at
+10 entries and has no control — and the closed driver gives no GA102 value for the terms above.
+
+The region table the rule consumes is in [fb-region-info.md](fb-region-info.md).
+`cargo test fb_heap` pins it: `a6000_region_table_reserves_only_the_row_with_reserved_zero` checks the
+region sum, the term sum, and the gap.

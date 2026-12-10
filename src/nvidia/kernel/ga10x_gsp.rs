@@ -4932,6 +4932,30 @@ impl Ga10xGsp {
             s.bar2_pde_base,
             u64::from(s.internal_client) << 32 | u64::from(s.internal_device),
         );
+        // The region table decides the CPU-RM heap: stock sums the regions with `reserved == 0` into
+        // `fbUsableMemSize` and reserves its heap from that sum, so a region with `reserved != 0` is out
+        // of the heap entirely. Print each region so a heap divergence can be attributed to a row.
+        for (i, r) in s
+            .fb_regions
+            .iter()
+            .take((s.num_fb_regions as usize).min(gsp_gmc::FB_REGION_MAX))
+            .enumerate()
+        {
+            self.note(
+                b"gmc: FB region (index, base, limit, reserved)\0",
+                i as u64,
+                r.base,
+                r.limit,
+                r.reserved,
+            );
+            self.note(
+                b"gmc: FB region (index, performance, tag, ISO, protected)\0",
+                i as u64,
+                u64::from(r.performance) << 32 | u64::from(r.tag),
+                u64::from(r.support_iso),
+                u64::from(r.protected),
+            );
+        }
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };

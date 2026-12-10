@@ -2744,6 +2744,12 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
 /// `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
 /// (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
 /// `[heap_base, client_last]`, effective `vram_limit_bytes`, and `Node`'s live video-memory accounting.
+///
+/// Stock's rule for these two entries (`kern_mem_sys_ctrl.c` `NV2080_CTRL_CMD_FB_GET_INFO_V2`):
+/// `HEAP_SIZE` is `pmaGetTotalMemory` (the region table minus the CPU-RM internal heap) and `HEAP_FREE` is
+/// `memmgrGetHeapFreeBytes` = that total minus the PMA allocations. The internal heap is not a PMA region, so
+/// the model's own kernel-side block never counts as an allocation: with no client allocating, `Used`
+/// (`HEAP_SIZE - HEAP_FREE`, what `nvidia-smi -q` prints) reads 0, as stock's does.
 #[inline(never)]
 fn patch_fb_info_v2_heap(
     g: &Ga10xGpu,
@@ -2775,33 +2781,29 @@ fn patch_fb_info_v2_heap(
         base: g.mem.info.heap_base,
         last: g.mem.client_last,
     };
-    let total = if region.base <= region.last {
-        region.last.saturating_sub(region.base).saturating_add(1)
-    } else {
-        0
+    // `pmaGetTotalMemory` for the region table (`fb_heap_gmc::pma_total`), which is what stock reports as
+    // `HEAP_SIZE`. A `vram_limit_mb` caps it as it caps `RAM_SIZE` and the client region.
+    let pma_total = match g.mem.vram_limit_bytes {
+        0 => g.mem.info.pma_total,
+        limit => g.mem.info.pma_total.min(limit),
     };
+    // `memmgrGetHeapFreeBytes`: the PMA total minus the PMA allocations. Only the client heap is a PMA region,
+    // so the kernel-side block stock keeps out of PMA is not counted here. `region` is the model's client heap,
+    // which for a single usable region is the same block as `pma_total`.
     let (free, largest_free) = if needs_free || needs_largest_free {
         let (used, largest_free) = node
             .classes
             .memory
             .video_heap_stats(gpu_id, region)
             .map_err(|st| st.0)?;
-        (total.saturating_sub(used), largest_free)
+        (pma_total.saturating_sub(used), largest_free)
     } else {
         (0, 0)
-    };
-    // HEAP_SIZE: the stock CPU-RM's PMA total for GSP-RM's region table (CUDA's total memory) where the boot decoded
-    // one (615: `fb_heap_gmc::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the stock RM's own
-    // PMA allocations do: HEAP_FREE stays what the client allocator can still hand out. A VRAM limit (`vram_limit_mb`)
-    // caps it as it caps RAM_SIZE and the client region.
-    let pma_total = match g.mem.vram_limit_bytes {
-        0 => g.mem.info.pma_total,
-        limit => g.mem.info.pma_total.min(limit),
     };
     nv_rs_core::rmapi::gpu::patch_fb_info_v2_gsp_reply(
         params,
         g.mem.vram_limit_bytes,
-        total.max(pma_total),
+        pma_total,
         free,
         largest_free,
     );
