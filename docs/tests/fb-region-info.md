@@ -42,8 +42,19 @@ made, so the region table is still only readable from the model's decode below. 
 NVML's, and NVML's device allocs succeed in the same guest, so this remains the dumper's call, not a control
 answer: unattributed.
 
-The device alloc failure itself is still unattributed: NVML's own device allocs succeed in the same guest,
-so the permission answer belongs to the dumper's call, not to the driver.
+The device alloc failure is attributed (2026-12-10, from the open 620.85.02 tree): `deviceConstruct_IMPL`
+(`device.c:141-148`) returns `NV_ERR_INSUFFICIENT_PERMISSIONS` when the caller's `privLevel` is below
+`RS_PRIV_LEVEL_KERNEL` and `osIsGpuAccessible(pGpu)` is false, and `osIsGpuAccessible` (`os.c:6465`) is
+`nv_is_gpu_accessible` (`nv.c:6118`), which walks the calling process's descriptors for a file on `nvidia_fops`
+whose `private_data` is that GPU's `nv_linux_state_t` — an open device node, not `/dev/nvidiactl`. The dumper
+opens only `/dev/nvidiactl`, so `0x1B` is exactly this rule; NVML's device allocs succeed in the same guest
+because NVML holds `/dev/nvidia0` open. The model has the same rule (`rmapi/system.rs:275` `accessible`, the
+device alloc in `rmapi/gpu.rs`, and the C side `nv_rs_rmapi_match_gpu`/`nv_rs_rmapi_gpu_access` at
+`kernel-open/nvidia/rmapi_node.c:5161-5183`, consulted only for `NV_ESC_RM_ALLOC` of class `0x80`
+(`rmapi_node.c:5726`)), so the guest's `0x40` is not a missing rule: the model's own device alloc passed the
+accessibility check in that run and the mirror route failed afterwards. What is not measured is the
+`gpu_access` mask the dumper's fd produced in that run; a dumper that also opens `/dev/nvidia0`, or a run that
+records the mask, would tell whether the mask was wrong or only the mirror path was.
 
 The region table is therefore only readable from ours' own decode of the GSP static info, which the guest
 prints at boot (`ga10x_gsp.rs`). Measured 2026-12-10 in ours' guest:
