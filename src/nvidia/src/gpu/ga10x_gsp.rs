@@ -134,6 +134,42 @@ pub fn zero(dst: &mut [u8]) {
     }
 }
 
+/// Field-wise copies of the region row and of `StaticInfo`: a whole-struct copy of either lowers to a
+/// `memcpy` call, which the kernel-module gate refuses, so each field is stored separately for the same reason
+/// `copy` and `zero` exist.
+pub fn copy_region(dst: &mut crate::gpu::gsp_gmc::FbRegion, src: &crate::gpu::gsp_gmc::FbRegion) {
+    dst.base = core::hint::black_box(src.base);
+    dst.limit = core::hint::black_box(src.limit);
+    dst.reserved = core::hint::black_box(src.reserved);
+    dst.performance = core::hint::black_box(src.performance);
+    dst.tag = core::hint::black_box(src.tag);
+    dst.support_compressed = core::hint::black_box(src.support_compressed);
+    dst.support_iso = core::hint::black_box(src.support_iso);
+    dst.protected = core::hint::black_box(src.protected);
+}
+
+/// `StaticInfo` is 744 B with its 16 rows, so `*dst = *src` would be a `memcpy` call.
+pub fn copy_static(dst: &mut StaticInfo, src: &StaticInfo) {
+    dst.fb_length = core::hint::black_box(src.fb_length);
+    dst.bar1_pde = core::hint::black_box(src.bar1_pde);
+    dst.bar2_pde = core::hint::black_box(src.bar2_pde);
+    dst.split_vas = core::hint::black_box(src.split_vas);
+    dst.client = core::hint::black_box(src.client);
+    dst.device = core::hint::black_box(src.device);
+    dst.subdevice = core::hint::black_box(src.subdevice);
+    dst.engine_caps = core::hint::black_box(src.engine_caps);
+    dst.uuid = core::hint::black_box(src.uuid);
+    dst.heap_base = core::hint::black_box(src.heap_base);
+    dst.heap_limit = core::hint::black_box(src.heap_limit);
+    dst.pma_total = core::hint::black_box(src.pma_total);
+    dst.reserved = core::hint::black_box(src.reserved);
+    dst.is_tesla = core::hint::black_box(src.is_tesla);
+    dst.num_regions = core::hint::black_box(src.num_regions);
+    for (d, s) in dst.regions.iter_mut().zip(src.regions.iter()) {
+        copy_region(d, s);
+    }
+}
+
 pub const fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
 }
@@ -1870,6 +1906,13 @@ pub struct StaticInfo {
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
     pub is_tesla: bool,
+    /// The rows of the region table. For GA102 the CPU-RM body copies them verbatim
+    /// (`memmgrInitBaseFbRegions_FWCLIENT`, the body the 620 HAL table picks at `g_mem_mgr_nvoc.c:1216`), so these
+    /// are the firmware's reply. `parse_static_info` reads base, limit, reserved and `protected` from the 580
+    /// layout, so its rows carry no tag or performance; `decode_static_info` (the NVKV answer) fills those, and
+    /// `rmapi::fb_stats` needs the tag.
+    pub regions: [crate::gpu::gsp_gmc::FbRegion; crate::gpu::gsp_gmc::FB_REGION_MAX],
+    pub num_regions: u32,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -1925,49 +1968,52 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
-pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
+/// Fills the caller's zeroed out. Building a StaticInfo here and returning it makes LLVM copy the 656-byte
+/// struct with a memcpy call, which the kernel-module gate refuses, so the fields are written one at a time.
+pub fn parse_static_info(b: &[u8], out: &mut StaticInfo) -> Result<()> {
     use static_info::*;
     span(b, 0, BYTES)?;
-    let mut s = StaticInfo {
-        fb_length: rd64(b, FB_LENGTH)?,
-        bar1_pde: rd64(b, BAR1_PDE)?,
-        bar2_pde: rd64(b, BAR2_PDE)?,
-        split_vas: rd8(b, SPLIT_VAS)? != 0,
-        client: rd32(b, INTERNAL_CLIENT)?,
-        device: rd32(b, INTERNAL_DEVICE)?,
-        subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
-        engine_caps: [
-            rd32(b, ENGINE_CAPS)?,
-            rd32(b, ENGINE_CAPS + 4)?,
-            rd32(b, ENGINE_CAPS + 8)?,
-        ],
-        ..StaticInfo::default()
-    };
+    out.fb_length = rd64(b, FB_LENGTH)?;
+    out.bar1_pde = rd64(b, BAR1_PDE)?;
+    out.bar2_pde = rd64(b, BAR2_PDE)?;
+    out.split_vas = rd8(b, SPLIT_VAS)? != 0;
+    out.client = rd32(b, INTERNAL_CLIENT)?;
+    out.device = rd32(b, INTERNAL_DEVICE)?;
+    out.subdevice = rd32(b, INTERNAL_SUBDEVICE)?;
+    for (i, v) in out.engine_caps.iter_mut().enumerate() {
+        *v = rd32(b, ENGINE_CAPS + 4 * i)?;
+    }
     // gidInfo (NV2080_CTRL_GPU_GET_GID_INFO_PARAMS): index, flags, length, data[256]; binary (16 bytes) or ASCII
     // "GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
     let glen = rd32(b, GID + 8)? as usize;
     let data = span(b, GID + 12, 256)?;
-    s.uuid = decode_gid_uuid(glen, data);
+    out.uuid = decode_gid_uuid(glen, data);
     let regions = (rd32(b, FB_REGIONS)? as usize).min(16);
+    out.num_regions = regions as u32;
     let mut best = 0u64;
     for i in 0..regions {
         let e = FB_REGIONS + 8 + i * FB_REGION_BYTES;
         let (base, limit, reserved) = (rd64(b, e)?, rd64(b, e + 8)?, rd64(b, e + 16)?);
         let protected = rd8(b, e + 0x1e)? != 0;
+        let row = &mut out.regions[i];
+        row.base = base;
+        row.limit = limit;
+        row.reserved = reserved;
+        row.protected = protected;
         if protected || limit <= base {
             continue;
         }
         let len = limit - base + 1;
         if len > reserved && len - reserved > best {
             best = len - reserved;
-            s.heap_base = base;
-            s.heap_limit = limit - reserved;
+            out.heap_base = base;
+            out.heap_limit = limit - reserved;
         }
     }
     if best == 0 {
         return Err(Error::NotFound);
     }
-    Ok(s)
+    Ok(())
 }
 
 /// `NV2080_CTRL_CMD_PERF_BOOST` (8 B CPU-RM control: `u32 flags @ 0`, `u32 duration @ 4`).

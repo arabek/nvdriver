@@ -39,19 +39,19 @@
       376
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      360
-    ],
-    [
       "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
     [
-      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
+      "nv_rs_codegen_audit::native_program::qmd",
       328
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      328
+    ],
+    [
+      "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
       328
     ],
     [
@@ -79,19 +79,19 @@
       232
     ],
     [
-      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
+      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       232
     ],
     [
-      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
-      216
+      "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::edit",
+      232
     ],
     [
       "nv_rs_codegen_audit::native_program::populate",
       216
     ]
   ],
-  "object_sha256": "db3e77142b16436cbeeb9a7c9c38e41d84be1aa52cb7ea12b194d25a98dafec6",
+  "object_sha256": "897881444400bebd5ebf714c305c6a049c374d5649b66bf749cf6ebd3e42bae6",
   "undefined_symbols": [
     "                 U nv_rs_ada_tensor_unlock_log",
     "                 U nv_rs_bringup_bar1",

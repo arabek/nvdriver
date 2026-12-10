@@ -1355,8 +1355,10 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Ok(());
     }
     let ctx = g.ctx_sizes();
-    let main = g.mem.alloc(ctx[0], 0x1000);
-    let patch = g.mem.alloc(ctx[2], 0x1000);
+    // `kernel_graphics_context.c:1186` tags every context-buffer allocation with CONTEXT_BUFFER, so `0x2080132f`
+    // reports these two blocks under it.
+    let main = g.mem.alloc_tagged(ctx[0], 0x1000, 12);
+    let patch = g.mem.alloc_tagged(ctx[2], 0x1000, 12);
     let inst = g.mem.alloc(0x1000, 0x1000);
     let userd = g.mem.alloc(0x1000, 0x1000);
     let chid = g.objs.free_chid(1).filter(|&c| c < CHID_MIN);

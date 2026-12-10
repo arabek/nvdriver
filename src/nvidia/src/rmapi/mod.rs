@@ -31,6 +31,7 @@ pub mod ctrl_ext8;
 pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
+pub mod fb_stats;
 pub mod gpu;
 pub mod memory;
 pub mod node;

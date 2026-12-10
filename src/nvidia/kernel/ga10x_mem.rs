@@ -21,6 +21,7 @@ use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::fb_heap_gmc::BlockLog;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -126,6 +127,10 @@ pub(crate) struct Ga10xMem {
     pub int_used: u64,
     pub int_peak: u64,
     int_pages: usize,
+    /// The blocks granted from the internal heap, as `mem_mgr_ctrl.c:761` walks `pHeap->pBlockList`: the tag the
+    /// allocating path gave the block (`0` when it gave none) and its size. `rmapi::fb_stats` reads it for
+    /// `0x2080132f`; `nv_rs_core::gpu::fb_heap_gmc::MAX_BLOCKS` is the model's limit, which stock does not have.
+    pub blocks: BlockLog,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
@@ -145,31 +150,27 @@ pub(crate) struct Ga10xMem {
 
 impl Ga10xMem {
     #[inline(never)]
-    pub fn init(
-        &mut self,
-        pci: *mut c_void,
-        info: fw::StaticInfo,
-        bar1_phys: u64,
-        bar1_size: u64,
-    ) -> Result<(), i32> {
+    /// `self.info` is already filled by `Ga10xGpu::static_info`, so nothing is copied here: a whole-struct
+    /// copy of `StaticInfo` (744 B with the region rows) lowers to `memcpy`, which the kernel-module gate refuses.
+    pub fn init(&mut self, pci: *mut c_void, bar1_phys: u64, bar1_size: u64) -> Result<(), i32> {
         self.regs = Regs(pci);
-        self.info = info;
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;
-        let heap = info.heap_limit - info.heap_base + 1;
-        let internal = info.reserved;
+        let heap = self.info.heap_limit - self.info.heap_base + 1;
+        let internal = self.info.reserved;
         if internal == 0 || internal & 0xfff != 0 || heap < 2 * internal {
             return Err(ENOSPC);
         }
         self.int_pages = (internal >> 12) as usize;
+        self.blocks.clear();
         // `memmgrRegionSetupCommon` splits the reservation off the top of the region as an internal-heap region;
         // stock does not register that region with PMA, so it is not part of the client heap.
-        self.int_top = info.heap_limit + 1;
+        self.int_top = self.info.heap_limit + 1;
         self.int_floor = self.int_top - internal;
         let natural_client_last = self.int_floor - 1;
         let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);
         let Some(client_last) = nv_rs_core::mmu::vram::clamp_client_heap_last(
-            info.heap_base,
+            self.info.heap_base,
             natural_client_last,
             limit_mb,
         ) else {
@@ -177,7 +178,7 @@ impl Ga10xMem {
         };
         self.client_last = client_last;
         self.vram_limit_bytes =
-            nv_rs_core::mmu::vram::effective_vram_limit_bytes(info.fb_length, limit_mb);
+            nv_rs_core::mmu::vram::effective_vram_limit_bytes(self.info.fb_length, limit_mb);
         let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
         if p.is_null() {
             return Err(ENOMEM);
@@ -464,8 +465,16 @@ impl Ga10xMem {
     }
 
     /// `size` bytes at an address aligned to `align` (a power of two), zeroed; `None` when the area is full.
-    #[inline(never)]
+    /// Recorded in `blocks` untagged.
+    #[inline]
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        self.alloc_tagged(size, align, 0)
+    }
+
+    /// The same, recorded with `tag`: the `NV_FB_ALLOC_RM_INTERNAL_OWNER` value stock's own allocating path puts
+    /// on the `MemDesc` (`memdescTagAlloc`), so `0x2080132f` reports the block under that owner.
+    #[inline(never)]
+    pub fn alloc_tagged(&mut self, size: u64, align: u64, tag: u32) -> Option<u64> {
         if self.map.is_null() || size == 0 {
             return None;
         }
@@ -489,6 +498,7 @@ impl Ga10xMem {
                     self.int_used += (n as u64) << 12;
                     self.int_peak = self.int_peak.max(self.int_used);
                     let pa = self.int_floor + ((i as u64) << 12);
+                    self.blocks.record(tag, pa, (n as u64) << 12);
                     if self.fill(pa, 0, (n as u64) << 12).is_err() {
                         self.free(pa, size);
                         return None;
@@ -546,6 +556,17 @@ impl Ga10xMem {
         }
         self.set_bits(start, n, false);
         self.int_used -= size;
+        if self.blocks.release(pa, size).is_none() {
+            // the block was dropped after the list filled, so `0x2080132f` still counts it
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"block list full, block not tracked (pa, size)\0",
+                pa,
+                size,
+                0,
+                0,
+            );
+        }
     }
 
     // ---- TLB ----

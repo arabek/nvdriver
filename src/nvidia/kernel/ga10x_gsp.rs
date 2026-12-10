@@ -4896,18 +4896,17 @@ impl Ga10xGsp {
             return Err(EIO);
         }
         let s = si.get();
-        match gsp_gmc::static_info_for_ga10x(s) {
-            Some(v) => self.static_gmc = v,
-            None => {
-                self.error(
-                    b"gmc: static info has no usable FB region (regions)\0",
-                    u64::from(s.num_fb_regions),
-                    0,
-                    0,
-                    0,
-                );
-                return Err(EIO);
-            }
+        // `static_gmc` is the zeroed state this function fills, since a returned `StaticInfo` (656 B) would be
+        // copied with a memcpy call.
+        if !gsp_gmc::static_info_for_ga10x(s, &mut self.static_gmc) {
+            self.error(
+                b"gmc: static info has no usable FB region (regions)\0",
+                u64::from(s.num_fb_regions),
+                0,
+                0,
+                0,
+            );
+            return Err(EIO);
         }
         let name_len = s
             .gpu_name

@@ -67,21 +67,80 @@ pub const PRIV_ACCESS_MAP: u64 = 0x80_000;
 /// an input. 0 where the window is not measured.
 pub const RESERVED_WINDOW: u64 = 0x3_0000;
 
+/// `NV_FB_ALLOC_RM_INTERNAL_OWNER__MIN` and `__MAX` (`g_mem_desc_nvoc.h`), and the owner table size of
+/// `NV2080_CTRL_CMD_FB_STATS_GET` (`NV2080_CTRL_CMD_FB_STATS_MAX_OWNER` = `__MAX - __MIN`). An owner index is
+/// `tag - OWNER_MIN - 1`; a tag outside the range, which includes an untagged block, is reported at the last
+/// entry (`MAX_OWNER - 1`), as `mem_mgr_ctrl.c:778` does.
+pub const OWNER_MIN: u32 = 10;
+pub const OWNER_MAX: u32 = 211;
+pub const MAX_OWNER: usize = 201;
+
+/// `_dumpFbBlockInfo`'s owner index for one block: `tag - __MIN - 1` inside the range, else the last entry.
+pub const fn owner_index(tag: u32) -> usize {
+    if tag > OWNER_MIN && tag < OWNER_MAX {
+        (tag - OWNER_MIN - 1) as usize
+    } else {
+        MAX_OWNER - 1
+    }
+}
+
+/// The owners `memmgrCalcReservedFbSpaceHal_GM107` logs, by enum value (`g_mem_desc_nvoc.h`).
+pub const OWNER_CONTEXT_BUFFER: u32 = 12;
+pub const OWNER_ATTR: u32 = 13;
+pub const OWNER_PMU_SURFACE: u32 = 14;
+pub const OWNER_CIRCULAR_BUFFER: u32 = 15;
+pub const OWNER_PAGE_POOL: u32 = 16;
+pub const OWNER_ACCESS_MAP: u32 = 17;
+pub const OWNER_USERD_BUFFER: u32 = 27;
+pub const OWNER_RUNLIST_ENTRIES: u32 = 28;
+pub const OWNER_PAGE_PTE: u32 = 29;
+pub const OWNER_MMU_FAULT_BUFFER: u32 = 30;
+
+/// The owners `memmgrCalcReservedFbSpaceHal_GM107` logs with `NV_FB_RSVD_BLOCK_LOG_ENTRY_ADD`. The term values
+/// are the ones written into the log, which are the terms before the fast/slow cap: the cap changes only the two
+/// totals, never a logged entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Terms {
+    /// `memmgrGetGrHeapReservationSize_b2b553`, logged only when `!RMCFG_FEATURE_PLATFORM_GSP` or a vGPU plugin
+    /// offload is enabled: 0 on this card, measured.
+    pub attr: u64,
+    /// Fast: circular buffer & fudge, 1 MiB.
+    pub circular: u64,
+    /// Small-page plus big-page PTEs for the whole usable FB, logged as one entry.
+    pub page_pte: u64,
+    pub userd: u64,
+    pub runlist: u64,
+    pub context: u64,
+    /// 0 without confidential compute: both fault buffers are in system memory (`kgmmuFaultBufferGetAddressSpace`).
+    pub mmu_fault: u64,
+    pub access_map: u64,
+    /// `memmgrCalcReservedFbSpaceForUVM_GM107`, which has no log entry, so `0x2080132f` never reports it.
+    pub uvm: u64,
+}
+
+/// The term list for `usable` bytes of usable FB. `access_map` is `pGpu->userRegisterAccessMapSize`.
+pub const fn reserved_terms(usable: u64, access_map: u64) -> Terms {
+    Terms {
+        attr: 0,
+        circular: MIB,
+        page_pte: round_up(usable / 0x1000 * 8, 0x1000) + round_up(usable / PAGE_64K * 8, 0x1000),
+        userd: 2 * MIB,
+        runlist: 4096 * 8 * 7 * 2,
+        context: 32 * MIB + 7 * MIB,
+        mmu_fault: 0,
+        access_map,
+        uvm: MIB,
+    }
+}
+
 /// `memmgrCalcReservedFbSpaceHal_GM107` for an AD10x GSP client on Linux: the CPU-RM reserved heap (fast + slow)
 /// for `usable` bytes of non-reserved video memory, before any capping (which needs a reservation above half of
 /// `usable`). `access_map` is `pGpu->userRegisterAccessMapSize` (0 when the ucode does not support the privileged
 /// access map).
 pub const fn reserved_heap(usable: u64, access_map: u64) -> u64 {
-    let fast = MIB; // circular buffer & fudge
-    let small_pte = round_up(usable / 0x1000 * 8, 0x1000);
-    let big_pte = round_up(usable / PAGE_64K * 8, 0x1000); // kgmmuGetMaxBigPageSize_GM107 = defaultBigPageSize
-    let userd = 2 * MIB;
-    let runlist = 4096 * 8 * 7 * 2;
-    let max_context = 32 * MIB + 7 * MIB;
-    let uvm = MIB;
-    let fault_buffers = 0;
-    let slow =
-        userd + runlist + small_pte + big_pte + max_context + uvm + fault_buffers + access_map;
+    let t = reserved_terms(usable, access_map);
+    let fast = t.attr + t.circular;
+    let slow = t.userd + t.runlist + t.page_pte + t.context + t.uvm + t.mmu_fault + t.access_map;
     let (fast, slow) = if fast + slow > usable / 2 {
         // `*rsvdFastSize * fbUsableMemSize / 2 / (*rsvdFastSize + *rsvdSlowSize)`, left to right
         let f = fast.saturating_mul(usable) / 2 / (fast + slow);
@@ -93,7 +152,92 @@ pub const fn reserved_heap(usable: u64, access_map: u64) -> u64 {
     round_up(fast + slow, PAGE_64K)
 }
 
-const fn size(r: &FbRegion) -> u64 {
+/// One internal-heap block as `mem_mgr_ctrl.c:761` sees it: `pMemDesc->allocTag` and the block size
+/// (`pBlock->end - pBlock->begin + 1`). `tag` is 0 for a block the allocating path never tagged, which
+/// `memdescTagAlloc` leaves out of the owner range and reports at the last entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Block {
+    pub tag: u32,
+    pub address: u64,
+    pub bytes: u64,
+}
+
+/// Stock's `pHeap->pBlockList` has no size limit. The model keeps the blocks it has room for; a block it cannot
+/// record is not reported, which is a divergence of its own (see `docs/FB_STATS.md`).
+pub const MAX_BLOCKS: usize = 128;
+
+/// The internal-heap block list, walked by `rmapi::fb_stats` exactly as `_dumpFbBlockInfo` walks the original's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockLog {
+    count: usize,
+    blocks: [Block; MAX_BLOCKS],
+}
+
+impl Default for BlockLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BlockLog {
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            blocks: [Block {
+                tag: 0,
+                address: 0,
+                bytes: 0,
+            }; MAX_BLOCKS],
+        }
+    }
+    /// Empties the list. Each field is stored separately with `black_box`: filling the whole 3,072-byte array in
+    /// one go lowers to `memset`, which the kernel-module gate refuses.
+    pub fn clear(&mut self) {
+        self.count = 0;
+        for b in self.blocks.iter_mut() {
+            b.tag = core::hint::black_box(0);
+            b.address = core::hint::black_box(0);
+            b.bytes = core::hint::black_box(0);
+        }
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks[..self.count]
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    /// Records a granted block; `false` when the list is full.
+    pub fn record(&mut self, tag: u32, address: u64, bytes: u64) -> bool {
+        if self.count == MAX_BLOCKS {
+            return false;
+        }
+        self.blocks[self.count] = Block {
+            tag,
+            address,
+            bytes,
+        };
+        self.count += 1;
+        true
+    }
+    /// Removes a block by its grant, returning the tag it was recorded with (`None` when the list never held it,
+    /// which is what happens to a block dropped after the list filled).
+    pub fn release(&mut self, address: u64, bytes: u64) -> Option<u32> {
+        let i = self.blocks[..self.count]
+            .iter()
+            .position(|b| b.address == address && b.bytes == bytes)?;
+        let tag = self.blocks[i].tag;
+        // shifted by hand: a `memmove` call is not allowed in the kernel build
+        for k in i..self.count - 1 {
+            self.blocks[k] = self.blocks[k + 1];
+        }
+        self.count -= 1;
+        Some(tag)
+    }
+}
+
+/// One row's size (`limit - base + 1`).
+pub const fn region_size(r: &FbRegion) -> u64 {
     r.limit.saturating_sub(r.base).saturating_add(1)
 }
 
@@ -106,7 +250,7 @@ pub const fn usable_total(regions: &[FbRegion], reserved_window: u64) -> u64 {
     while i < regions.len() {
         let r = &regions[i];
         if r.reserved == 0 && r.limit > r.base {
-            sum = sum.saturating_add(size(r));
+            sum = sum.saturating_add(region_size(r));
         }
         i += 1;
     }
@@ -127,7 +271,7 @@ pub fn pma_total(regions: &[FbRegion], access_map: u64, reserved_window: u64) ->
     // first of equal performance)
     let mut fast: Option<&FbRegion> = None;
     for r in regions {
-        if r.reserved != 0 || r.protected || r.limit <= r.base || size(r) < reserve {
+        if r.reserved != 0 || r.protected || r.limit <= r.base || region_size(r) < reserve {
             continue;
         }
         if fast.is_none_or(|f| r.performance > f.performance) {

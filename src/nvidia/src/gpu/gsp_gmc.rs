@@ -2150,19 +2150,18 @@ pub mod rm_layout {
 /// `GSP_INIT` answer: the same fields, the UUID from `gidInfo.data` (16 bytes, `RM_SHA1_GID_SIZE`; all zero = none,
 /// as `gpu_gspclient.c` treats it), split VAS from `MISC_FEATURES` bit 7, and the client heap chosen as the 580 path
 /// chooses it (the largest unprotected region less its reserved part). `None`: no usable region.
-pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::StaticInfo> {
-    let mut out = crate::gpu::ga10x_gsp::StaticInfo {
-        fb_length: s.fb_length,
-        bar1_pde: s.bar1_pde_base,
-        bar2_pde: s.bar2_pde_base,
-        split_vas: s.misc[7],
-        client: s.internal_client,
-        device: s.internal_device,
-        subdevice: s.internal_subdevice,
-        engine_caps: s.engine_caps,
-        is_tesla: s.branding[4],
-        ..crate::gpu::ga10x_gsp::StaticInfo::default()
-    };
+/// Fills the caller's zeroed `out`; false when it has no usable region. Building a `StaticInfo` here and returning
+/// it makes LLVM copy the 656-byte struct with a `memcpy` call, which the kernel-module gate refuses.
+pub fn static_info_for_ga10x(s: &StaticInfo, out: &mut crate::gpu::ga10x_gsp::StaticInfo) -> bool {
+    out.fb_length = s.fb_length;
+    out.bar1_pde = s.bar1_pde_base;
+    out.bar2_pde = s.bar2_pde_base;
+    out.split_vas = s.misc[7];
+    out.client = s.internal_client;
+    out.device = s.internal_device;
+    out.subdevice = s.internal_subdevice;
+    out.engine_caps = s.engine_caps;
+    out.is_tesla = s.branding[4];
     let gid = &s.gid[..16];
     if gid.iter().any(|&b| b != 0) {
         let mut u = [0u8; 16];
@@ -2189,9 +2188,13 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         }
     }
     if best == 0 {
-        return None;
+        return false;
     }
     let regions = &s.fb_regions[..(s.num_fb_regions as usize).min(FB_REGION_MAX)];
+    out.num_regions = regions.len() as u32;
+    for (i, r) in regions.iter().enumerate() {
+        crate::gpu::ga10x_gsp::copy_region(&mut out.regions[i], r);
+    }
     out.pma_total = crate::gpu::fb_heap_gmc::pma_total(
         regions,
         crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP,
@@ -2202,5 +2205,5 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         crate::gpu::fb_heap_gmc::usable_total(regions, crate::gpu::fb_heap_gmc::RESERVED_WINDOW),
         crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP,
     );
-    Some(out)
+    true
 }

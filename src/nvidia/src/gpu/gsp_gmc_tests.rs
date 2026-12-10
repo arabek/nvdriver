@@ -590,7 +590,8 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     }
     wr32(&mut b, GID + 8, 16).unwrap();
     b[GID + 12..GID + 28].copy_from_slice(&s.gid[..16]);
-    let mut want = parse_static_info(&b).unwrap();
+    let mut want = crate::gpu::ga10x_gsp::StaticInfo::default();
+    parse_static_info(&b, &mut want).unwrap();
     // the 615 path adds the stock CPU-RM heap size of the region table, which the 580 parser does not
     // know, and the CPU-RM reserved heap (memmgrCalcReservedFbSpaceHal_GM107) carved from it. Here the
     // only usable row is protected, so no region can hold the reservation and pma_total is the usable
@@ -612,19 +613,25 @@ fn static_info_for_ga10x_matches_the_580_parser() {
         want.pma_total,
         crate::gpu::fb_heap_gmc::usable_total(heap, crate::gpu::fb_heap_gmc::RESERVED_WINDOW)
     );
-    assert_eq!(static_info_for_ga10x(&s), Some(want));
-    assert_eq!(want.heap_base, 0x2_0000_0000);
+    // `static_info_for_ga10x` fills a zeroed struct the caller provides, so `got` is re-zeroed before each call
+    let mut got = crate::gpu::ga10x_gsp::StaticInfo::default();
+    assert!(static_info_for_ga10x(&s, &mut got));
+    assert_eq!(got, want);
+    assert_eq!(got.heap_base, 0x2_0000_0000);
     // the Tesla branding (BRANDING bit 4) sets the RUSD default poll interval
     s.branding[4] = true;
-    assert!(static_info_for_ga10x(&s).unwrap().is_tesla);
+    got = crate::gpu::ga10x_gsp::StaticInfo::default();
+    assert!(static_info_for_ga10x(&s, &mut got) && got.is_tesla);
     s.branding = [true; 9];
     s.branding[4] = false;
-    assert!(!static_info_for_ga10x(&s).unwrap().is_tesla);
+    got = crate::gpu::ga10x_gsp::StaticInfo::default();
+    assert!(static_info_for_ga10x(&s, &mut got) && !got.is_tesla);
     // all-zero GID: no UUID; no usable region: refused, as the 580 parser does
     s.gid.fill(0);
-    assert_eq!(static_info_for_ga10x(&s).unwrap().uuid, None);
+    got = crate::gpu::ga10x_gsp::StaticInfo::default();
+    assert!(static_info_for_ga10x(&s, &mut got) && got.uuid.is_none());
     s.num_fb_regions = 0;
-    assert!(static_info_for_ga10x(&s).is_none());
+    assert!(!static_info_for_ga10x(&s, &mut got));
 }
 
 #[test]

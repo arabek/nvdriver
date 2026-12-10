@@ -1054,10 +1054,13 @@ impl Ga10xGpu {
 
     // ---- facts from GSP-RM at boot ----
     #[inline(never)]
-    fn static_info(&mut self) -> Result<fw::StaticInfo, i32> {
+    fn static_info(&mut self, out: *mut fw::StaticInfo) -> Result<(), i32> {
+        // `copy_static` rather than a struct assignment: `StaticInfo` is 744 B with the region rows, so `=` lowers
+        // to a `memcpy` call, which the kernel-module gate refuses. `out` is a raw pointer so the copy can still
+        // be made after `note` has borrowed `self`.
         if self.gmc() {
             // 615: decoded from the GSP_INIT answer at boot (GET_GSP_STATIC_INFO is gone)
-            let s = unsafe { (*self.gsp).static_gmc };
+            let s = unsafe { &(*self.gsp).static_gmc };
             ga10x_gsp::note(
                 self.pci,
                 b"static info: FB length, heap base, limit, BAR1 root\0",
@@ -1074,7 +1077,8 @@ impl Ga10xGpu {
                 u64::from(s.subdevice),
                 u64::from(s.engine_caps[0]),
             );
-            return Ok(s);
+            unsafe { fw::copy_static(&mut *out, s) };
+            return Ok(());
         }
         let b = self.scratch(fw::static_info::BYTES)?;
         let _ = b;
@@ -1091,7 +1095,8 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        unsafe { fw::parse_static_info(&b[..fw::static_info::BYTES], &mut *out) }.map_err(|_| EIO)?;
+        let s = unsafe { &*out };
         ga10x_gsp::note(
             self.pci,
             b"static info: FB length, heap base, limit, BAR1 root\0",
@@ -1108,7 +1113,8 @@ impl Ga10xGpu {
             u64::from(s.subdevice),
             u64::from(s.engine_caps[0]),
         );
-        Ok(s)
+        unsafe { fw::copy_static(&mut *out, &s) };
+        Ok(())
     }
 
     /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (0x20800a32): `engineContextBuffersInfo[8][0x1a]`
@@ -1159,6 +1165,23 @@ impl Ga10xGpu {
         );
         const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
         const ENG: [usize; 6] = [0x11, 0x12, 0x13, 0x14, 0x18, 0x18];
+        // The `NV_FB_ALLOC_RM_INTERNAL_OWNER` tag `memdescTagAllocList` puts on each global context buffer
+        // (`kgraphics_gm200.c:175/203/231/269`), by `gr_global_pa` index. RTV_CB (6) is not tagged in the open
+        // tree, so its block is reported at the untagged entry.
+        const GR_TAG: [u32; 12] = [
+            0,
+            0,
+            0,
+            15, // CIRCULAR_BUFFER: bundle CB
+            16, // PAGE_POOL
+            13, // ATTR_BUFFER
+            0,  // RTV_CB
+            0,
+            0,
+            0,
+            17, // ACCESS_MAP: priv access map
+            17, // ACCESS_MAP: unrestricted priv access map
+        ];
         for i in 0..6 {
             let page = self.ctx_buffer_page_size(u64::from(self.gr_size[ENG[i]]));
             let al = u64::from(self.gr_align[ENG[i]]).max(page);
@@ -1168,7 +1191,10 @@ impl Ga10xGpu {
             self.gr_global_align[IDS[i]] = al;
             self.gr_global_static[IDS[i]] = u64::from(self.gr_size[ENG[i]]);
             if sz != 0 {
-                self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, al).ok_or(ENOMEM)?;
+                self.gr_global_pa[IDS[i]] = self
+                    .mem
+                    .alloc_tagged(sz, al, GR_TAG[IDS[i]])
+                    .ok_or(ENOMEM)?;
             }
         }
         // FECS is allocated in system memory (ADDRLIST_SYSMEM_ONLY): `_memmgrPickDefaultSysmemPageSize`
@@ -1332,13 +1358,14 @@ impl Ga10xGpu {
     }
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
-        let info = self.static_info()?;
+        let out: *mut fw::StaticInfo = &mut self.mem.info;
+        self.static_info(out)?;
         let mut pci = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
         self.pci_id = u32::from(pci.device) << 16 | u32::from(pci.vendor);
-        self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
+        self.mem.init(self.pci, pci.bar[1], pci.bar_len[1])?;
         self.mem.v3 = self.boot_id().arch_family().map(|f| f.mmu_format())
             == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
         self.mem.ce_class_db = matches!(

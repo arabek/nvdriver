@@ -607,6 +607,7 @@ mod codec {
         use crate::gpu::{crashcat, ga10x_gsp, gsp_gmc, nvkv};
         let mut rng = Rng(2024);
         let mut static_info = std::boxed::Box::new(gsp_gmc::StaticInfo::ZERO);
+        let mut parsed = ga10x_gsp::StaticInfo::default();
         for _ in 0..rounds() {
             let mut junk = vec![0u8; (rng.next() % 600) as usize];
             rng.fill(&mut junk);
@@ -616,8 +617,8 @@ mod codec {
             let _ = gsp_gmc::decode_static_info(&junk, words, &mut static_info);
             let mut info = vec![0u8; ga10x_gsp::static_info::BYTES];
             rng.fill(&mut info);
-            let _ = ga10x_gsp::parse_static_info(&info);
-            let _ = ga10x_gsp::parse_static_info(&junk);
+            let _ = ga10x_gsp::parse_static_info(&info, &mut parsed);
+            let _ = ga10x_gsp::parse_static_info(&junk, &mut parsed);
         }
     }
 }

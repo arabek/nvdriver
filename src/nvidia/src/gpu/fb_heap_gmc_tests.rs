@@ -14,6 +14,65 @@ fn region(base: u64, limit: u64, reserved: u64, performance: u32) -> FbRegion {
 }
 
 #[test]
+fn reserved_terms_match_the_measured_block_log() {
+    // stock's `0x2080132f` answer on the A6000 (docs/tests/fb-stats.md), computed on stock's usable row
+    const KIB: u64 = 1024;
+    let t = reserved_terms(46_741_504 * KIB, PRIV_ACCESS_MAP);
+    assert_eq!(t.attr, 0);
+    assert_eq!(t.circular, 1024 * KIB);
+    assert_eq!(t.page_pte, 97_000 * KIB);
+    assert_eq!(t.userd, 2048 * KIB);
+    assert_eq!(t.runlist, 448 * KIB);
+    assert_eq!(t.context, 39_936 * KIB);
+    assert_eq!(t.mmu_fault, 0);
+    assert_eq!(t.access_map, 512 * KIB);
+    assert_eq!(t.uvm, 1024 * KIB);
+    // the logged entries sum to 140,968 KiB; with the unlogged UVM term 141,992 KiB, which rounds to the
+    // measured heap row
+    let logged = t.attr
+        + t.circular
+        + t.page_pte
+        + t.userd
+        + t.runlist
+        + t.context
+        + t.mmu_fault
+        + t.access_map;
+    assert_eq!(logged, 140_968 * KIB);
+    assert_eq!(round_up(logged + t.uvm, PAGE_64K), 142_016 * KIB);
+    // the model's own usable row is 40,960 KiB larger: the row it decodes (46,782,656 KiB) less the window.
+    // This is `usable_total`, which is what the kernel path passes, and it reproduces the model arm's measured
+    // answer in the guest (PTE 97,084 KiB, heap 142,080 KiB).
+    let own = reserved_terms(46_782_464 * KIB, PRIV_ACCESS_MAP);
+    assert_eq!(own.page_pte, 97_084 * KIB);
+    assert_eq!(
+        reserved_heap(46_782_464 * KIB, PRIV_ACCESS_MAP),
+        142_080 * KIB
+    );
+}
+
+#[test]
+fn block_log_groups_by_tag_as_dump_fb_block_info() {
+    let mut log = BlockLog::new();
+    assert!(log.record(OWNER_CONTEXT_BUFFER, 0xb5e0000, 0x5000));
+    assert!(log.record(OWNER_ACCESS_MAP, 0xb2ff10000, 0x80000));
+    assert!(log.record(0, 0xb301e2000, 0x3000)); // an untagged block
+    let mut alloc = [0u64; MAX_OWNER];
+    let mut blocks = [0u32; MAX_OWNER];
+    for b in log.blocks() {
+        alloc[owner_index(b.tag)] += b.bytes;
+        blocks[owner_index(b.tag)] += 1;
+    }
+    assert_eq!(alloc[owner_index(OWNER_CONTEXT_BUFFER)], 0x5000);
+    assert_eq!(alloc[owner_index(OWNER_ACCESS_MAP)], 0x80000);
+    // out of the range goes to the last entry, as `mem_mgr_ctrl.c:778`
+    assert_eq!(alloc[MAX_OWNER - 1], 0x3000);
+    assert_eq!(blocks[MAX_OWNER - 1], 1);
+    assert_eq!(log.release(0xb2ff10000, 0x80000), Some(OWNER_ACCESS_MAP));
+    assert_eq!(log.count(), 2);
+    assert_eq!(log.release(0, 0), None);
+}
+
+#[test]
 fn rtx4090_reserved_heap_parts() {
     // the RTX 4090's heap region as GSP-RM 615 reported it in trial 615-8
     let usable = 0x5_f243_0000 - 0x61e_0000;

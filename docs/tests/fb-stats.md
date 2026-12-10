@@ -11,6 +11,7 @@ client, so the fd is recorded with each alloc record.
 ```sh
 gcc -O1 -o tmp/fb-stats docs/tests/fb-stats.c -ldl
 sudo -n python3 tools/vm/run_vfio_guest.py --driver stock --cmd '/repo/tmp/fb-stats'
+sudo -n python3 tools/vm/run_vfio_guest.py --driver rust --modparams 'ga10x_gsp_rm=620' --cmd '/repo/tmp/fb-stats'
 ```
 
 **Verifies:** the per-term values of the CPU-RM reserved heap (`NV_FB_RSVD_BLOCK_LOG_ENTRY_ADD`,
@@ -65,10 +66,49 @@ the tag-2 region, and the other 40,960 KiB is the carveout row, which stays unat
 term list: the terms match as shown above.
 
 In ours' guest the same dumper answers `0x20801320` status 0 with the model's own row
-(`0xb500000..0xb32b2ffff`, 46,782,656 KiB) and `0x2080132f` status `0xffff` (`NV_ERR_NOT_SUPPORTED`): the
-reserved-block log is not implemented in the model, so this control's answer is a divergence of its own, not a
-value difference.
+(`0xb500000..0xb32b2ffff`, 46,782,656 KiB) and `0x2080132f` status `0xffff`. That `0xffff` is
+`NV_ERR_GENERIC` (`status::UNKNOWN_ESCAPE`), not `NV_ERR_NOT_SUPPORTED` (`0x56`): before the control existed the
+model answered every unimplemented subdevice control with `0xffff`, which happens to be the same code the original
+returns when a tagged region row is missing (`mem_mgr_ctrl.c:838`).
+
+The control is implemented now (`rmapi/fb_stats.rs`, `docs/FB_STATS.md`): the CPU part from the model's rows, its
+term list and its internal-heap block list, plus the nested `0x2080132a` RPC for the GSP entry.
+
+## Measured (2026-12-10, oldbox, model arm in the same guest)
+
+Status 0, the model's own rows. The arm needs `--modparams 'ga10x_gsp_rm=620'`: without a profile the module
+requests the 580 firmware, which is not installed here, so the boot fails with
+`gsp firmware: request_firmware fffffffffffffffe` and the dumper reports `no client/subdevice handle from NVML`
+(measured: run rc 1).
+
+```text
+FB_STATS_GET: total 47173632 KiB, os 46640384 KiB, gspCarveout 156672 KiB, miscReserved 185344 KiB
+  cpu entry: reservedHeap 142080 KiB, reservedHeapFree 129732 KiB, reserved 192 KiB
+    idx 1 CONTEXT_BUFFER     rsvd 39936  alloc     0 KiB blocks 0
+    idx 2 ATTR_BUFFER        rsvd     0  alloc 10240 KiB blocks 1
+    idx 4 CIRCULAR_BUFFER    rsvd  1024  alloc    12 KiB blocks 1
+    idx 5 PAGE_POOL          rsvd     0  alloc   128 KiB blocks 1
+    idx 6 ACCESS_MAP         rsvd   512  alloc  1024 KiB blocks 2
+    idx 16 USERD_BUFFER      rsvd  2048  alloc     0 KiB blocks 0
+    idx 17 RUNLIST_ENTRIES   rsvd   448  alloc     0 KiB blocks 0
+    idx 18 PAGE_PTE          rsvd 97084  alloc     0 KiB blocks 0
+    idx 200 untagged         rsvd     0  alloc   944 KiB blocks 4
+  gsp entry: reservedHeap 48512 KiB, reservedHeapFree 18696 KiB, reserved 448 KiB
+```
+
+Every field the model can establish matches its own rule, and the difference from stock is only the two known
+ones: the carveout row (40,960 KiB, unattributed) and the 64 KiB rounding of the heap region, which together give
+the 40,896 KiB `os` difference. `total`, `miscReserved`, the window, and every other tagged term match stock
+exactly. `PAGE_PTE` is 97,084 KiB against stock's 97,000 because the model computes it on its own usable row
+(`usable_total`: the row less the 192 KiB window), where stock's row is already 40,960 KiB smaller.
+`allocSize`/`numBlocks` are the model's own internal-heap allocations (its bringup allocated blocks; stock's run
+had none), and the GSP entry is GSP-RM's answer for the model's allocations, so its `reservedHeapFree` differs
+from stock's by that alone.
 
 `nvidia-smi -q` on the same arms: stock Total 46068 / Free 45507 / Used 560 MiB, ours Total 46068 / Free 45550 /
 Used 517 MiB. `Used` is 0 for a client with nothing allocated on both sides, so the difference is the reservation
-alone.These seven sizes are the firmware's reply, because the CPU-side body for GA102 copies the rows verbatim: 185,344 / 46,741,504 / 142,016 / 192 / 48,512 / 448 / 197,632 KiB tile the FB and sum to `total`. The row builder lives only in the GSP-RM firmware and no RISC-V REA lane is available, so it cannot be attributed here (REA attempt, 2026-12-10, in [fb-region-info.md](fb-region-info.md)). 
+alone.The seven sizes are the firmware's rows (185,344 / 46,741,504 / 48,512 / 448 / 197,632 KiB) plus the two the
+CPU-RM books itself (window 192, heap 142,016), and the last two are carved out of the usable row, so the table
+tiles the FB with the post-carve row 46,599,488 KiB: `os` + every reserved or internal row = `total`. The row
+builder lives only in the GSP-RM firmware and no RISC-V REA lane is available, so it cannot be attributed here
+(REA attempt, 2026-12-10, in [fb-region-info.md](fb-region-info.md)). 

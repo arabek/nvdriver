@@ -14,7 +14,9 @@ use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
+use nv_rs_core::gpu::fb_heap_gmc as fb_heap;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::fb_stats;
 use nv_rs_core::rmapi::pid_info as pi;
 
 unsafe extern "C" {
@@ -51,6 +53,7 @@ const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 const ST_INVALID_PARAM_STRUCT: u32 = 0x3a;
+const ST_GENERIC: u32 = 0xffff;
 const ST_NO_MEMORY: u32 = 0x51;
 const ST_TIMEOUT: u32 = 0x65;
 
@@ -1510,6 +1513,43 @@ pub(crate) fn pre(
                 wr(top, 28, st);
                 return Some(0);
             }
+        }
+        // NV2080_CTRL_CMD_FB_STATS_GET (`0x2080132f`): CPU-RM's own control (flags 0x8, no
+        // ROUTE_TO_PHYSICAL), so the original answers the CPU part here from its region table, its reserved-block
+        // log and its heap block list (`mem_mgr_ctrl.c:820`), and gets the GSP entry from the nested
+        // `0x2080132a` RPC on the internal client and subdevice (`mem_mgr_ctrl.c:875`). The model's rows are the
+        // parsed firmware reply; the two rows the CPU-RM adds to that table itself (the reserved window and the
+        // reserved heap) are what `fb_heap_gmc` computes, and the block list is its own internal-heap allocations.
+        0x2080_132f if m.class == 0x2080 && params.len() >= fb_stats::PARAMS_BYTES => {
+            let n = (g.mem.info.num_regions as usize).min(nv_rs_core::gpu::gsp_gmc::FB_REGION_MAX);
+            let window = fb_heap::RESERVED_WINDOW;
+            let heap = g.mem.info.reserved;
+            let rows = &g.mem.info.regions[..n];
+            let terms = fb_heap::reserved_terms(fb_heap::usable_total(rows, window), fb_heap::PRIV_ACCESS_MAP);
+            let st = fb_stats::cpu_part(params, rows, window, heap, &terms, &g.mem.blocks).0;
+            if st != 0 {
+                wr(top, 28, st);
+                return Some(0);
+            }
+            if fb_stats::gsp_carveout(params, rows).is_none() {
+                wr(top, 28, ST_GENERIC);
+                return Some(0);
+            }
+            let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+            let r = g.rm_control(
+                ic,
+                is,
+                0x2080_132a,
+                &mut params[fb_stats::GSP_ENTRY..fb_stats::PARAMS_BYTES],
+            );
+            let st = status(r);
+            if st != 0 {
+                wr(top, 28, st);
+                return Some(0);
+            }
+            fb_stats::os_and_misc(params, &g.mem.info.regions[..n], window, heap);
+            wr(top, 28, 0);
+            return Some(0);
         }
         // NV2080_CTRL_CMD_TIMER_GET_TIME (16 B: u64 time_nsec @ +0): host-side BAR0 PTIMER read
         // (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime_IMPL`), avoiding GSP-RM RPCs.

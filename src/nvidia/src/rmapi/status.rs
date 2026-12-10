@@ -36,6 +36,9 @@ pub const RESOURCE_LOST: NvStatus = NvStatus(0x6e);
 pub const LIB_RM_VERSION_MISMATCH: NvStatus = NvStatus(0x6a);
 /// Return value of `_nv000800rm` for an escape number it does not know.
 pub const UNKNOWN_ESCAPE: NvStatus = NvStatus(0xffff);
+/// `NV_ERR_GENERIC`, the same code: `subdeviceCtrlCmdFbStatsGet_IMPL` returns it when a tagged region row is not
+/// in the table (`mem_mgr_ctrl.c:838`), which is also what an unimplemented control answers here.
+pub const GENERIC: NvStatus = NvStatus(0xffff);
 pub const INVALID_BASE: NvStatus = NvStatus(0x20);
 pub const INVALID_FLAGS: NvStatus = NvStatus(0x29);
 pub const INVALID_LIMIT: NvStatus = NvStatus(0x2e);

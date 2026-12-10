@@ -98,8 +98,8 @@
   "boot_mode": "loader",
   "inputs": {
     "target/vm/vmlinuz": "58c9f3773a50b17da23e3f86a62a116664b2b80a7987c4bb997da67e76bacd23",
-    "target/vm/initramfs.cpio.gz": "7f3894a80937d17a66e77521805821800cbf1e4a86ce95fbc63cb7a00954fc39",
-    "target/vm-module/nv_rs_edu_test.ko": "1fea3c7e516963313cf8c3f897524b7b235e4cfff52cdf1a21a0b49c4f39f10b"
+    "target/vm/initramfs.cpio.gz": "b1d6d119a9e91da473e636485ae0a7ecdf5ffc835e7f210d03990e87f640caa5",
+    "target/vm-module/nv_rs_edu_test.ko": "02bf6840030ad324e5f8154c275224f60548faf8cdf5d38357c98644f78d01b4"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }
