@@ -24,7 +24,7 @@
     ],
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
-      616
+      504
     ],
     [
       "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
@@ -39,6 +39,10 @@
       376
     ],
     [
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      360
+    ],
+    [
       "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
@@ -51,16 +55,16 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      328
-    ],
-    [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::initialize_buffers",
       296
     ],
     [
       "<nv_rs_codegen_audit::device_software::Stored>::construct",
       280
+    ],
+    [
+      "<nv_rs_codegen_audit::fault_owner::FaultOwner<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::prepare_default",
+      264
     ],
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::create_instance",
@@ -79,19 +83,15 @@
       232
     ],
     [
-      "<nv_rs_codegen_audit::fault_owner::FaultOwner<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::prepare_default",
-      232
-    ],
-    [
-      "<nv_rs_core::mmu::table_store::TableStore<nv_rs_codegen_audit::dma::LinuxDma, 5>>::path",
+      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       216
     ],
     [
-      "<nv_rs_codegen_audit::bar2_tables::LinuxArena>::prepare",
+      "nv_rs_codegen_audit::native_program::populate",
       216
     ]
   ],
-  "object_sha256": "e5047910a509f29aac0e9979edbf11c6edfd8fdd5552ee52e755061f395ae9f2",
+  "object_sha256": "a0e8594d782da14954eb8013bb3cfd9be7571e7529c7ea70b9b657f12c33a62b",
   "undefined_symbols": [
     "                 U nv_rs_ada_tensor_unlock_log",
     "                 U nv_rs_bringup_bar1",

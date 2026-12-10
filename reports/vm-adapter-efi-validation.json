@@ -102,8 +102,8 @@
   "boot_mode": "efi",
   "inputs": {
     "target/vm/vmlinuz": "58c9f3773a50b17da23e3f86a62a116664b2b80a7987c4bb997da67e76bacd23",
-    "target/vm/initramfs.cpio.gz": "2ee5e3b87a1524f0ec59727baa0dbd8875dee2e0ddb8b869e555f40faf76da0e",
-    "target/vm-module/nv_rs_edu_test.ko": "53b25d2f38efa8641f06c6b6080e612de556f1f185a772753c93a452e788c0e9",
+    "target/vm/initramfs.cpio.gz": "42270a7212e29413ab49f32bcc141720941ef532bc4334388c22d4b2ecaa8bd5",
+    "target/vm-module/nv_rs_edu_test.ko": "7b9fdc52f9f7065ab2aa179272033366fe9eaced0dd2415efaa126f6479d11bd",
     "tmp/efi/OVMF_CODE.fd": "9e8e38a624cfb680f93c6994bea657581232bfe5b08a88f8dea4dedfb62c9464",
     "tmp/efi/OVMF_VARS-efi.fd": "32e3c78e5d3e2465b11f90e20da0fbe340e1d12065bf75048b074cd6e357bcf0"
   },

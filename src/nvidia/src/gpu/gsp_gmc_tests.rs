@@ -591,10 +591,17 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     wr32(&mut b, GID + 8, 16).unwrap();
     b[GID + 12..GID + 28].copy_from_slice(&s.gid[..16]);
     let mut want = parse_static_info(&b).unwrap();
-    // the 615 path adds the stock CPU-RM heap size of the region table, which the 580 parser does not know
-    want.pma_total =
-        crate::gpu::fb_heap_gmc::pma_total(&s.fb_regions[..s.num_fb_regions as usize]).unwrap();
+    // the 615 path adds the stock CPU-RM heap size of the region table, which the 580 parser does not
+    // know, and the CPU-RM reserved heap (memmgrCalcReservedFbSpaceHal_GM107) carved from it. Here the
+    // only usable row is protected, so no region can hold the reservation and pma_total is the usable
+    // total itself; the reservation is still reported, which the 580 parser leaves 0.
+    let heap: &[crate::gpu::gsp_gmc::FbRegion] = &s.fb_regions[..s.num_fb_regions as usize];
+    want.reserved =
+        crate::gpu::fb_heap_gmc::reserved_heap(crate::gpu::fb_heap_gmc::usable_total(heap));
+    assert_eq!(want.reserved, 0x2bd_0000);
+    want.pma_total = crate::gpu::fb_heap_gmc::pma_total(heap).unwrap();
     assert_ne!(want.pma_total, 0);
+    assert_eq!(want.pma_total, crate::gpu::fb_heap_gmc::usable_total(heap));
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
     // the Tesla branding (BRANDING bit 4) sets the RUSD default poll interval
