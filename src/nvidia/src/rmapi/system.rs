@@ -271,6 +271,19 @@ impl GpuTable {
             .find(|attached| attached.gpu_instance == instance)
             .map(|attached| attached.gpu_id)
     }
+    /// GPU id of the probed GPU at position `instance` in probe order, skipping excluded GPUs.
+    /// The original builds its device-instance table at probe, so `deviceConstruct_IMPL`'s permission
+    /// rule reaches a caller whose device node is not open; this driver attaches on the node open, so
+    /// the rule needs the probed table to run before the attach lookup.
+    pub fn probed_instance(&self, instance: u32) -> Option<u32> {
+        self.order
+            .iter()
+            .take_while(|&&slot| slot != NO_SLOT)
+            .filter_map(|&slot| self.gpus[usize::from(slot)])
+            .filter(|gpu| !gpu.excluded)
+            .nth(instance as usize)
+            .map(|gpu| gpu.card.gpu_id)
+    }
     /// Whether the calling process holds the GPU's device node open.
     pub fn accessible(&self, gpu_id: u32, caller: &Caller) -> bool {
         self.gpus

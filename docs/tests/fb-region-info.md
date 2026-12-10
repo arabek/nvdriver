@@ -36,8 +36,10 @@ protected), which the 580 parser leaves 0.
 **Re-run 2026-12-10 in ours' guest after the rule change** (`run_vfio_guest.py --driver rust --modparams
 'ga10x_gsp_rm=620 compat_chardev_major=1' --cmd '/repo/tmp/fb-region-info'`): the client alloc now answers 0,
 so the parent rule matches stock, and the dumper reaches the device alloc, which answers `0x40`
-(`NV_ERR_INVALID_STATE`) from the GSP mirror route (`gsp_route.rs:4407`, `ensure_client`) where stock answers
-`0x1B` for the same call. The control still answers `0x57` on both sides because the device object was never
+(`NV_ERR_INVALID_STATE`) from the attach lookup in `Bound::device` where stock answers `0x1B` for the same call.
+(Corrected 2026-12-10: the earlier attribution to the GSP mirror route was wrong — `post_alloc`'s class-0x80
+branch resolves the GPU from `node.classes.find(client, object)` (`gsp_route.rs:4444`), so `ensure_client` is
+reached only after the model's own alloc has produced an entry.) The control still answers `0x57` on both sides because the device object was never
 made, so the region table is still only readable from the model's decode below. The dumper's shape is not
 NVML's, and NVML's device allocs succeed in the same guest, so this remains the dumper's call, not a control
 answer: unattributed.
@@ -65,14 +67,16 @@ passes and the permission check is what answers. With the node open the model at
 the same call answers 0 on both sides.
 
 Which status the model should answer for a control-file-only caller - `0x1B` like the original, or its own
-`0x40` from the attach order - is a design choice, not a measurement, so no code was changed.
+`0x40` from the attach order - was a design choice, not a measurement, so nothing was changed at the time. Put
+to the user on 2026-12-10, the answer was to match the original, and the checks are now ordered that way (the
+section below).
 The device alloc failure is attributed (2026-12-10, from the open 620.85.02 tree): `deviceConstruct_IMPL`
 (`device.c:141-148`) returns `NV_ERR_INSUFFICIENT_PERMISSIONS` when the caller's `privLevel` is below
 `RS_PRIV_LEVEL_KERNEL` and `osIsGpuAccessible(pGpu)` is false, and `osIsGpuAccessible` (`os.c:6465`) is
 `nv_is_gpu_accessible` (`nv.c:6118`), which walks the calling process's descriptors for a file on `nvidia_fops`
 whose `private_data` is that GPU's `nv_linux_state_t` — an open device node, not `/dev/nvidiactl`. The dumper
 opens only `/dev/nvidiactl`, so `0x1B` is exactly this rule; NVML's device allocs succeed in the same guest
-because NVML holds `/dev/nvidia0` open. The model has the same rule (`rmapi/system.rs:275` `accessible`, the
+because NVML holds `/dev/nvidia0` open. The model has the same rule (`rmapi/system.rs:288` `accessible`, the
 device alloc in `rmapi/gpu.rs`, and the C side `nv_rs_rmapi_match_gpu`/`nv_rs_rmapi_gpu_access` at
 `kernel-open/nvidia/rmapi_node.c:5161-5183`, consulted only for `NV_ESC_RM_ALLOC` of class `0x80`
 (`rmapi_node.c:5726`)), so the guest's `0x40` is not a missing rule: the model's own device alloc passed the
@@ -167,3 +171,37 @@ What the measurements do pin, since `os` is `total` minus the size of every rese
 46,741,504 (usable) / 142,016 (tag 3 heap) / 192 (tag 2 window) / 48,512 (tag 5) / 448 (tag 4) / 197,632 (tag 1)
 KiB, which tile the FB and sum to `total` 47,173,632 KiB. The model carries five rows, so it is on the wrong side
 of the divergence — a missing rule, not a wrong term.
+
+## Re-measured 2026-12-10 after the reorder (both arms, build #8, loader mode)
+
+The permission check now runs against the probed table before the attach lookup:
+`GpuTable::probed_instance` (`src/nvidia/src/rmapi/system.rs:274-286`) resolves the device instance from the
+table in probe order, which is the table the original's attach built at probe, and `Bound::device`
+(`src/nvidia/src/rmapi/gpu.rs:6934-6946`) refuses a non-kernel caller that holds no device node open before it
+looks for an attach. Measured in both guests with the dumper, which allocs the device before opening
+`/dev/nvidia0` and again after:
+
+```text
+stock guest: client 0 (120), device params 27 (0x1B), device size 0 31 (0x1F),
+             open /dev/nvidia0 -> fd 4, device with node open 0, subdevice 0,
+             control 0x20801320 status 0, region 0 0xb500000..0xb2784ffff (46,599,488 KiB)
+ours guest:  client 0 (120), device params 27 (0x1B), device size 0 31 (0x1F),
+             open /dev/nvidia0 (the fd number is cut by an interleaved kernel line),
+             device with node open 0, subdevice 0,
+             control 0x20801320 status 0, region 0 0xb500000..0xb32b2ffff (46,782,656 KiB)
+```
+
+The device-alloc status divergence is closed: both arms answer `0x1B` for the control-file-only caller and 0
+with the node open. The region-table difference in the last line is the separate carveout-row item, not this one.
+
+Unit test `device_permission_rule_runs_before_the_attach_lookup`
+(`src/nvidia/src/rmapi/gpu_tests.rs:181-204`) pins the order: `INSUFFICIENT_PERMISSIONS` for a caller that
+holds only the control file, `INVALID_STATE` for a caller the rule does not refuse but whose GPU is not yet
+attached, and 0 once `gpu_open(0)` attaches it. Measured 2026-12-10: `1 passed; 0 failed`, and the whole crate
+suite is 1965 passed / 0 failed with `fmt` and `clippy` clean.
+
+What the reorder does not claim: stock's own order is instance-valid → device-enabled → `_deviceInit` → the
+permission check (`device.c:120-150`), so in stock the permission check is always reached after the GPU is
+already resolved from the probe-time table. The model cannot follow that order literally because it has no
+attach until the node is opened, so the rule runs against the probed table instead. The departure at attach
+time is unchanged, and the guest confirms both arms still answer 0 for the same call once the node is open.

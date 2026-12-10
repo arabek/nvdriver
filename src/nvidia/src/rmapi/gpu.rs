@@ -6931,6 +6931,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if instance > MAX_DEVICE_INSTANCE {
             return status::INVALID_ARGUMENT;
         }
+        // deviceConstruct_IMPL (device.c:141-148): a caller below kernel privilege that holds no device
+        // node open is refused. The original resolves the device instance from the table its attach
+        // built at probe, so this rule is reached even by a caller that holds only the control file;
+        // here the attach happens on the node open, so the rule runs against the probed table first and
+        // a permission failure wins over the missing attach.
+        if !scope.caller.is_kernel()
+            && self
+                .gpus
+                .probed_instance(instance)
+                .is_some_and(|gpu_id| !self.gpus.accessible(gpu_id, scope.caller))
+        {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
         // gpumgrGetDeviceGpuMask of an unused instance is empty and the original then
         // looks at GPU instance 0.
         let prologue = self

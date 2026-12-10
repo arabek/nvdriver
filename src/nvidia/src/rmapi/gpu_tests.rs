@@ -179,6 +179,31 @@ fn device_node_open_attaches_and_last_close_frees_devices() {
 }
 
 #[test]
+fn device_permission_rule_runs_before_the_attach_lookup() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    // Nothing is attached yet, so the attach lookup alone would answer INVALID_STATE: the
+    // answer below shows the permission rule (device.c:141-148) is reached first.
+    let control_only = caller(0, false, 0);
+    let client = root(&mut node, &control_only);
+    let block = device_block(client);
+    assert_eq!(
+        alloc(&mut node, &control_only, client, CLASS_DEVICE, &block).0,
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+    // The same process, now holding the device node open, passes the rule and still sees the
+    // missing attach.
+    let held = caller(0, false, 1);
+    assert_eq!(
+        alloc(&mut node, &held, client, CLASS_DEVICE, &block).0,
+        status::INVALID_STATE.0
+    );
+    // Once the node open attaches the GPU, both rules pass.
+    node.gpu_open(0).unwrap();
+    assert_eq!(alloc(&mut node, &held, client, CLASS_DEVICE, &block).0, 0);
+}
+
+#[test]
 fn every_unavailable_command_is_exported_and_has_no_body() {
     for (command, handler, _) in UNAVAILABLE {
         let method = super::server::control_info(command).expect("exported by its class");
