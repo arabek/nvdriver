@@ -596,10 +596,13 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     // only usable row is protected, so no region can hold the reservation and pma_total is the usable
     // total itself; the reservation is still reported, which the 580 parser leaves 0.
     let heap: &[crate::gpu::gsp_gmc::FbRegion] = &s.fb_regions[..s.num_fb_regions as usize];
-    want.reserved =
-        crate::gpu::fb_heap_gmc::reserved_heap(crate::gpu::fb_heap_gmc::usable_total(heap));
-    assert_eq!(want.reserved, 0x2bd_0000);
-    want.pma_total = crate::gpu::fb_heap_gmc::pma_total(heap).unwrap();
+    want.reserved = crate::gpu::fb_heap_gmc::reserved_heap(
+        crate::gpu::fb_heap_gmc::usable_total(heap),
+        crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP,
+    );
+    assert_eq!(want.reserved, 0x2c5_0000);
+    want.pma_total =
+        crate::gpu::fb_heap_gmc::pma_total(heap, crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP).unwrap();
     assert_ne!(want.pma_total, 0);
     assert_eq!(want.pma_total, crate::gpu::fb_heap_gmc::usable_total(heap));
     assert_eq!(static_info_for_ga10x(&s), Some(want));

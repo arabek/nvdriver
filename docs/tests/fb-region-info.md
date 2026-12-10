@@ -58,6 +58,12 @@ prints at boot (`ga10x_gsp.rs`). Measured 2026-12-10 in ours' guest:
 
 Row 1 is the only row with `reserved == 0`, so it is the whole of `fbUsableMemSize` (0xb27630000 = 45,686 MiB)
 and the row the CPU-RM reservation is carved from. Row 2's tag 5 is the GSP-RM reserved heap; the other
-reserved rows are GSP-RM's own regions. Stock's heap size for this table is 44,416 KiB smaller than the
-model's; the entries and the term list are in
-[fb-info-entries.md](fb-info-entries.md).
+reserved rows are GSP-RM's own regions.
+
+Re-measured 2026-12-10 with `fb-stats.c` reading the same control on NVML's handles (status 0 in both arms):
+the control shows only rows that are neither reserved nor internal (`mem_mgr_ctrl.c:660`), so stock shows one row,
+`0xb500000..0xb2784ffff` = 46,599,488 KiB, which is ours' row 1 after the heap carve. Stock's heap for that table
+is 142,016 KiB, so its `fbUsableMemSize` before the carve is 46,741,504 KiB, 41,152 KiB less than the row the
+model decodes. That 41,152 KiB is the whole remaining FB difference (the term list matches; see
+[fb-info-entries.md](fb-info-entries.md) and [fb-stats.md](fb-stats.md)), and it stays unattributed because
+stock's reserved and internal rows are not readable.

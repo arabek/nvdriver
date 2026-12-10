@@ -78,27 +78,35 @@ Measured in the guests, KiB:
 | `0x9` HEAP_SIZE | 0x2c7bac0 | 0x2c70d40 |
 
 `nvidia-smi -q` for ours now prints Total 46068, Reserved 518, Used 0, Free 45551 MiB. `Used` is 0 on both
-arms, so the only remaining FB difference is the reservation itself: 44,416 KiB (43.375 MiB).
+arms, so the only remaining FB difference is the reservation itself.
 
-The term list, checked against the closed driver for GA102:
+The term list, checked against the closed driver for GA102 and measured 2026-12-10 through
+`NV2080_CTRL_CMD_FB_STATS_GET` (`0x2080132f`) — that control does read the reserved-block log, so the earlier
+claim here that no userspace read exists is refuted ([fb-stats.md](fb-stats.md)):
 
 - attribute buffer `memmgrGetGrHeapReservationSize_b2b553` returns 0, and the term is skipped for a GSP
-  client that is not a vGPU plugin anyway;
-- USERD `memmgrGetUserdReservedFbSpace_GM107` = 0x200000, runlist entries
-  `memmgrGetRunlistEntriesReservedFbSpace_GM107` = 0x70000, UVM `memmgrCalcReservedFbSpaceForUVM_GM107`
-  = +1 MiB;
-- max context `memmgrGetMaxContextSize_GA100` -> `_TU102` = 32 MiB (PMA) + 7 MiB (CeUtils) = 39 MiB;
-- small page PTE = `round_up(usable/4096*8, 4096)` = 91,372 KiB, big page PTE with
-  `kgmmuGetMaxBigPageSize_GM107` = 128 KiB = 2,856 KiB;
-- MMU fault buffers 0 (both address spaces resolve to sysmem without confidential compute), fault method
-  buffers 0 (`kfifoCalcTotalSizeOfFaultMethodBuffers_GV100` zeroes the term unless the buffer's instance
-  location is VID), access map 0 (`pGpu->userRegisterAccessMapSize` is set by a control after the heap is
-  built).
+  client that is not a vGPU plugin anyway (measured 0);
+- USERD `memmgrGetUserdReservedFbSpace_GM107` = 0x200000 (measured 2,048 KiB), runlist entries
+  `memmgrGetRunlistEntriesReservedFbSpace_GM107` = 0x70000 (measured 448 KiB), UVM
+  `memmgrCalcReservedFbSpaceForUVM_GM107` = +1 MiB (no log entry: it is the gap between the logged sum
+  140,968 KiB and the 141,992 KiB that rounds to the measured 142,016 KiB heap);
+- max context `memmgrGetMaxContextSize_GA100` -> `_TU102` = 32 MiB (PMA) + 7 MiB (CeUtils) = 39 MiB
+  (measured 39,936 KiB);
+- small page PTE 91,292 KiB + big page PTE 5,708 KiB = 97,000 KiB (measured), with the big page 64 KiB:
+  `kgmmuGetMaxBigPageSize_GM107` returns `defaultBigPageSize`, which the 620 HAL table sets to 64 KiB for GA102
+  and AD102 (`g_kern_gmmu_nvoc.c:214`); the 128 KiB branch needs the per-address-space registry key. These are
+  computed on stock's usable row (46,741,504 KiB), not on the model's;
+- MMU fault buffers 0 (measured; both address spaces resolve to sysmem without confidential compute), fault
+  method buffers 0 (`kfifoCalcTotalSizeOfFaultMethodBuffers_GV100` zeroes the term unless the buffer's instance
+  location is VID, and GSP-RM owns them for a GSP client);
+- access map 512 KiB (measured): `kgraphicsDoesUcodeSupportPrivAccessMap` is true on this card, so the term
+  applies, and `pGpu->userRegisterAccessMapSize` is 512 KiB. The model now carries it as an input
+  (`PRIV_ACCESS_MAP`); the 4090 path passes 0 because AD10x ucode support is not measured.
 
-Those give 138,752 KiB = `0x8780000`, which is what the model reports. Stock's reservation for the same
-region table is 183,168 KiB, so the 44,416 KiB stays **unattributed**: the per-term values cannot be read
-from userspace — the reserved-block log (`NV_FB_RSVD_BLOCK_LOG_ENTRY_ADD`, `g_mem_mgr_nvoc.h`) is capped at
-10 entries and has no control — and the closed driver gives no GA102 value for the terms above.
+Every term matches. What is left is the region table: stock's `fbUsableMemSize` is 46,741,504 KiB, 41,152 KiB
+less than the row the model decodes, and the PTE term for that row is 88 KiB smaller, which rounds to 64 KiB, so
+the reported heap difference is 41,088 KiB (`0x2c6b3c0` for ours against stock's `0x2c70d40`). Stock's full table
+is not readable, so that 41,152 KiB stays **unattributed**.
 
 The region table the rule consumes is in [fb-region-info.md](fb-region-info.md).
 `cargo test fb_heap` pins it: `a6000_region_table_reserves_only_the_row_with_reserved_zero` checks the
