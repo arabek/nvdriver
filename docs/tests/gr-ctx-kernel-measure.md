@@ -115,33 +115,21 @@ during the restore step after the stock modules were unloaded; no dump was captu
 
 ## Still open
 
-- FECS reports alignment `0x10000` while the traced rule gives `0x1000`. Stock's readable form of the
-  static table (`0x801707`, engine `0x17` = `..._ENGINE_ID_GRAPHICS_FECS_EVENT`) says `size 0x10000 /
-  align 0x1000`, and `kgraphicsAllocGlobalCtxBuffers_GP100` passes that alignment straight into
-  `memdescCreate`, so the entry's own alignment is not what raises it. The mechanism is the ctxbuf pool
-  (derived from the open tree, not measured): `memdescCreate` stores the requested alignment, but
-  `memdescAllocList` overwrites `pMemDesc->Alignment` with the alignment the allocator actually used
-  (`mem_desc.c:997`), and for a contiguous buffer the pool takes the smallest chunk ≥ size — for `0x10000`
-  that is the 64 KiB chunk — so the reported alignment becomes `0x10000`. The caller then overrides the page
-  size to 4 KB (`memmgrSetMemDescPageSize_HAL(..., RM_ATTR_PAGE_SIZE_4KB)`), which is why the entry reports
-  `page 0x1000` with `align 0x10000`. The model has no ctxbuf pool, so it reports the table alignment
-  `0x1000`; the pool chunk size for GA102 is not measured. It does not change the total, since `0x10000` is a
-  distinct alignment group either way. Two open-tree facts fix the shape of the rule:
-  `kgrctxFillCtxBufferInfo` reports `align_up(pMemDesc->Alignment, pageSize)`
-  (`kernel_graphics_context.c:442`), and `pMemDesc->Alignment` is the alignment the allocator used
-  (`mem_desc.c:997`). The page-size rules cannot raise FECS to `0x10000`: `pCtxAttr` (`GR_BUFFER_ATTR`) carries
-  only `pAllocList` and `cpuAttr`, so the memdesc is created with no page-size or compression attr, and
-  `memmgrAllocDetermineAlignment_GM107` then gives `max(hwAlignment, pageSize - 1)` = `0x1000` for a 4 KB attr
-  (`mem_mgr_ga100.c:92` only raises it to `comprPageSize` when compression is requested, which it is not here);
-  and for an RM-internal sysmem buffer `memmgrDeterminePageSize` keeps the OS page size
-  (`_memmgrPickDefaultSysmemPageSize`, `hClient == 0`). So the term that raises it is the pool chunk:
-  `pool_alloc.c:117` gives `POOL_CONFIG_CTXBUF_4K` a chunk of `PMA_CHUNK_SIZE_64K`, and `ctx_buf_pool.c:621-625`
-  takes a whole chunk for a contiguous buffer, so the alignment becomes the chunk size. The measured entry
-  confirms it: `size 0x10000` is `ActualSize` (the requested size), while `pageCount 16` on `page 0x1000` is a
-  64 KiB alloc — exactly one chunk. The caller's `RM_ATTR_PAGE_SIZE_4KB` override (`kgraphics_gp100.c:295`)
-  applies to the page only, which is why the entry keeps `align 0x10000` with `page 0x1000`. The model has no
-  pool, so it reports the table's `0x1000`; matching stock means modelling the pool chunk.
-- The model side was measured with the traced page-size rule on 2026-12-09 through the guest route: the
+- FECS reports alignment `0x10000`; the rules readable here give `0x1000`, and the two mechanisms earlier
+  proposed for raising it are both refuted by measurement. The ctxbuf pool is FB-only (`ctxBufPoolAllocate`
+  returns `NV_ERR_INVALID_ARGUMENT` for a non-FB buffer, `ctx_buf_pool.c:381-386`) and the FECS buffer is in
+  system memory, so no pool chunk applies to it. The attr the closed build writes on the FECS memdesc before
+  alloc is `0x8d`, which decodes as `COMPR_COVG_PROVIDED` with `COMPR_NONE` and `PAGE_SIZE_DEFAULT`
+  (`nvos.h:934, 994, 1069`), so `memmgrAllocDetermineAlignment_GA100`'s `comprPageSize` branch
+  (`mem_mgr_ga100.c:89-93`) does not fire. `_memmgrPickDefaultSysmemPageSize` (`mem_mgr.c:1787`) returns
+  `osGetPageSize()` for an RM-internal sysmem alloc (`bClientAllocation` is false), so the alloc-time alignment
+  is `0x1000`, and `kgrctxFillCtxBufferInfo` reports `align_up(pMemDesc->Alignment, pageSize)`
+  (`kernel_graphics_context.c:442`). Stock's `0x10000` for this entry is therefore **unattributed**; the model
+  reports what the traced rules give, `0x1000`. It does not change the total, since `0x10000` is a distinct
+  alignment group either way.
+  Pool-config names (`pool_alloc.c:108-118`) are page sizes, not chunks: PMA's frame is 64 KiB
+  (`PMA_PAGE_SHIFT 16`, `map_defines.h:52`), so the `CTXBUF_4K` pool's chunk is one frame and the larger
+  configs use multiples of it — `rmMemPoolAlloc` builds each pool page from `pageSize / 64K` frames.- The model side was measured with the traced page-size rule on 2026-12-09 through the guest route: the
   total is `0xF74000` as predicted (see the model-side section below).
 
 ## Model side measured (2026-12-09, guest route, loader path)
