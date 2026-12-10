@@ -597,14 +597,21 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     // total itself; the reservation is still reported, which the 580 parser leaves 0.
     let heap: &[crate::gpu::gsp_gmc::FbRegion] = &s.fb_regions[..s.num_fb_regions as usize];
     want.reserved = crate::gpu::fb_heap_gmc::reserved_heap(
-        crate::gpu::fb_heap_gmc::usable_total(heap),
+        crate::gpu::fb_heap_gmc::usable_total(heap, crate::gpu::fb_heap_gmc::RESERVED_WINDOW),
         crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP,
     );
     assert_eq!(want.reserved, 0x2c5_0000);
-    want.pma_total =
-        crate::gpu::fb_heap_gmc::pma_total(heap, crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP).unwrap();
+    want.pma_total = crate::gpu::fb_heap_gmc::pma_total(
+        heap,
+        crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP,
+        crate::gpu::fb_heap_gmc::RESERVED_WINDOW,
+    )
+    .unwrap();
     assert_ne!(want.pma_total, 0);
-    assert_eq!(want.pma_total, crate::gpu::fb_heap_gmc::usable_total(heap));
+    assert_eq!(
+        want.pma_total,
+        crate::gpu::fb_heap_gmc::usable_total(heap, crate::gpu::fb_heap_gmc::RESERVED_WINDOW)
+    );
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
     // the Tesla branding (BRANDING bit 4) sets the RUSD default poll interval

@@ -3,8 +3,13 @@
 //! that sum as the device's total memory.
 //!
 //! How the CPU-RM gets there from GSP-RM's region table (static info `fbRegionInfoParams`):
-//! * `memmgrInitBaseFbRegions_FWCLIENT` (mem_mgr_gsp_client.c) copies the regions; one with `reserved != 0` is a
-//!   reserved region as a whole (`bRsvdRegion`), the others make up `fbUsableMemSize`;
+//! * `memmgrInitBaseFbRegions_FWCLIENT` (mem_mgr_gsp_client.c) copies the regions verbatim, and for GA102 it is the
+//!   body the HAL dispatch picks (`g_mem_mgr_nvoc.c:1216`: the only other body is the VF one), so the model parses
+//!   the table rather than building it; one with `reserved != 0` is a reserved region as a whole (`bRsvdRegion`),
+//!   the others make up `fbUsableMemSize`;
+//! * `memmgrStateInitReservedMemory_GM107` (`mem_mgr_gm107.c:961`) subtracts `RM_PAGE_ALIGN_UP(rsvdMemorySize)`
+//!   ([`RESERVED_WINDOW`]) from `fbUsableMemSize` and inserts that block as a region, so the terms are computed on
+//!   the sum after that subtraction;
 //! * `memmgrCalcReservedFbSpace` (mem_mgr.c) sizes the CPU-RM reserved heap with `memmgrCalcReservedFbSpaceHal_GM107`
 //!   ([`reserved_heap`]) and books it on the fastest non-reserved, non-protected region large enough to hold it
 //!   (`bPreferSlowRegion` is false on Linux, so the slow part joins the fast one);
@@ -28,10 +33,15 @@
 //! Measured 2026-12-10 on the RTX A6000 through `NV2080_CTRL_CMD_FB_STATS_GET` (0x2080132f), the only userspace
 //! read of the reserved-block log (docs/tests/fb-stats.md): 1,024 / 97,000 / 2,048 / 448 / 39,936 / 512 KiB, and
 //! the 1 MiB UVM term that log does not carry; the sum is 141,992 KiB, which rounds to the measured 142,016 KiB
-//! heap region. Every term matches the formula with a 64 KiB big page, but only for stock's usable row:
-//! stock's `fbUsableMemSize` is 46,741,504 KiB (its PMA total 46,599,488 KiB plus its heap), 41,152 KiB less than
-//! the region table the model decodes, and that difference is the whole remaining gap. Stock's full table is not
-//! readable (`FB_GET_FB_REGION_INFO` hides reserved and internal rows), so the 41,152 KiB stays unattributed.
+//! heap region. Every term matches the formula with a 64 KiB big page, but only for stock's usable row: stock's
+//! `fbUsableMemSize` is 46,741,504 KiB, 41,152 KiB less than the row the model decodes. 192 KiB of that is the
+//! reserved window above (the measured tag-2 region). The other 40,960 KiB sits on the carveout row: stock's
+//! `NV2080_FB_REGION_TAG_GSP_CARVEOUT` region is 197,632 KiB where the model's row 4 is 156,672 KiB, and nothing in
+//! the readable tree produces it — `memmgrReserveVbiosVgaRegions` is a no-op for GA102, `memmgrBlockMemLockedMemory`
+//! has only a GA100 body, and `_memmgrEnsureTopRsvdCoversActualTop` returns early for a GSP build and would insert
+//! an untagged region, which the measured `miscReserved` (185,344 KiB, exactly the model's row 0) rules out. So the
+//! 40,960 KiB stays unattributed; `FB_GET_FB_REGION_INFO` hides reserved and internal rows, so stock's table cannot
+//! be read back.
 //! On the RTX 4090 (ECC off, region 0x61e0000..0x5f242ffff) stock reports 0x5e6010000 [O], a reserved heap of
 //! 0x6240000; the parts above give 0x5dd0000, 0x470000 less.
 
@@ -48,6 +58,14 @@ const fn round_up(x: u64, a: u64) -> u64 {
 /// through `NV2080_CTRL_CMD_FB_STATS_GET` (docs/tests/fb-stats.md). The term applies when the GR ucode supports the
 /// privileged access map (`kgraphicsDoesUcodeSupportPrivAccessMap`), which it does on this card.
 pub const PRIV_ACCESS_MAP: u64 = 0x80_000;
+
+/// `pMemoryManager->rsvdMemorySize` for GA102, which `memmgrStateInitReservedMemory_GM107` (`mem_mgr_gm107.c:961`)
+/// subtracts from `fbUsableMemSize` and books as a region tagged `NV2080_FB_REGION_TAG_CPU_RM_RESERVED`: the display
+/// instance block for a GSP client (0x10000) plus the BAR1 and BAR2 instance blocks (`GF100_BUS_INSTANCEBLOCK_SIZE`
+/// = 4096 each) plus the BAR2 page dirs and page tables. Measured 2026-12-10 in the stock guest as 192 KiB
+/// (`docs/tests/fb-stats.md`, the tag-2 region); the BAR2 page sizes are not derivable offline, so the value stays
+/// an input. 0 where the window is not measured.
+pub const RESERVED_WINDOW: u64 = 0x3_0000;
 
 /// `memmgrCalcReservedFbSpaceHal_GM107` for an AD10x GSP client on Linux: the CPU-RM reserved heap (fast + slow)
 /// for `usable` bytes of non-reserved video memory, before any capping (which needs a reservation above half of
@@ -79,10 +97,10 @@ const fn size(r: &FbRegion) -> u64 {
     r.limit.saturating_sub(r.base).saturating_add(1)
 }
 
-/// `fbUsableMemSize` (`memmgrInitBaseFbRegions_FWCLIENT`): the whole size of every region whose `reserved`
-/// is 0. A region with `reserved != 0` is a reserved region as a whole (`bRsvdRegion`) and is out of the
-/// usable FB entirely, so only the `reserved == 0` rows add up here.
-pub const fn usable_total(regions: &[FbRegion]) -> u64 {
+/// `fbUsableMemSize`: the whole size of every region whose `reserved` is 0 (`memmgrInitBaseFbRegions_FWCLIENT`;
+/// a region with `reserved != 0` is a reserved region as a whole (`bRsvdRegion`) and is out of the usable FB
+/// entirely), minus the reserved window `memmgrStateInitReservedMemory_GM107` subtracts.
+pub const fn usable_total(regions: &[FbRegion], reserved_window: u64) -> u64 {
     let mut sum = 0u64;
     let mut i = 0usize;
     while i < regions.len() {
@@ -92,14 +110,15 @@ pub const fn usable_total(regions: &[FbRegion]) -> u64 {
         }
         i += 1;
     }
-    sum
+    sum.saturating_sub(reserved_window)
 }
 
-/// `pmaGetTotalMemory` after the CPU-RM's region setup: the sum of the non-reserved regions minus the reserved heap
-/// carved from one of them. `None` without a usable region. `access_map` is the same term as in [`reserved_heap`].
-pub fn pma_total(regions: &[FbRegion], access_map: u64) -> Option<u64> {
+/// `pmaGetTotalMemory` after the CPU-RM's region setup: the sum of the non-reserved regions minus the reserved window
+/// and the reserved heap carved from one of them. `None` without a usable region. `access_map` and `reserved_window`
+/// are the same terms as in [`reserved_heap`] and [`usable_total`].
+pub fn pma_total(regions: &[FbRegion], access_map: u64, reserved_window: u64) -> Option<u64> {
     // GSP-RM's region table: a sum past u64 is a table the RM never builds, not a panic in the kernel
-    let usable = usable_total(regions);
+    let usable = usable_total(regions, reserved_window);
     if usable == 0 {
         return None;
     }

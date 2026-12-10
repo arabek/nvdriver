@@ -2192,11 +2192,14 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         return None;
     }
     let regions = &s.fb_regions[..(s.num_fb_regions as usize).min(FB_REGION_MAX)];
-    out.pma_total =
-        crate::gpu::fb_heap_gmc::pma_total(regions, crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP)
-            .unwrap_or(0);
+    out.pma_total = crate::gpu::fb_heap_gmc::pma_total(
+        regions,
+        crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP,
+        crate::gpu::fb_heap_gmc::RESERVED_WINDOW,
+    )
+    .unwrap_or(0);
     out.reserved = crate::gpu::fb_heap_gmc::reserved_heap(
-        crate::gpu::fb_heap_gmc::usable_total(regions),
+        crate::gpu::fb_heap_gmc::usable_total(regions, crate::gpu::fb_heap_gmc::RESERVED_WINDOW),
         crate::gpu::fb_heap_gmc::PRIV_ACCESS_MAP,
     );
     Some(out)

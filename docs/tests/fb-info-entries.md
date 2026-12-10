@@ -104,9 +104,12 @@ claim here that no userspace read exists is refuted ([fb-stats.md](fb-stats.md))
   (`PRIV_ACCESS_MAP`); the 4090 path passes 0 because AD10x ucode support is not measured.
 
 Every term matches. What is left is the region table: stock's `fbUsableMemSize` is 46,741,504 KiB, 41,152 KiB
-less than the row the model decodes, and the PTE term for that row is 88 KiB smaller, which rounds to 64 KiB, so
-the reported heap difference is 41,088 KiB (`0x2c6b3c0` for ours against stock's `0x2c70d40`). Stock's full table
-is not readable, so that 41,152 KiB stays **unattributed**.
+less than the row the model decodes, and the PTE term for that row is 88 KiB smaller, which rounds to 64 KiB.
+Of the 41,152 KiB, 192 KiB is the reserved window `memmgrStateInitReservedMemory_GM107` (`mem_mgr_gm107.c:961`)
+subtracts from `fbUsableMemSize` and books as a region — the measured tag-2 region, now `RESERVED_WINDOW` in the
+model. The other 40,960 KiB is the carveout row (stock's tag-1 region is 197,632 KiB, the model's row is 156,672
+KiB) and stays **unattributed**; see [fb-region-info.md](fb-region-info.md) for the code read. With the window the
+reported heap difference is 40,896 KiB.
 
 The region table the rule consumes is in [fb-region-info.md](fb-region-info.md).
 `cargo test fb_heap` pins it: `a6000_region_table_reserves_only_the_row_with_reserved_zero` checks the

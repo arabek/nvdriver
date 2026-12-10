@@ -58,8 +58,11 @@ shows one row:
 | ours | `0xb500000` | `0xb32b2ffff` | 46,782,656 |
 
 Stock's row is the row after the heap carve, ours is the row before it. Stock's heap (142,016 KiB) plus its row
-gives 46,741,504 KiB, 41,152 KiB less than the row the model decodes; stock's full table is not readable, so that
-41,152 KiB stays unattributed. The 41,152 KiB is not the term list: the terms match as shown above.
+gives 46,741,504 KiB, 41,152 KiB less than the row the model decodes; stock's full table is not readable, so the
+gap has to be attributed from the code (see [fb-region-info.md](fb-region-info.md)): 192 KiB is the reserved window
+stock subtracts from `fbUsableMemSize` (`memmgrStateInitReservedMemory_GM107`, `mem_mgr_gm107.c:961`) and books as
+the tag-2 region, and the other 40,960 KiB is the carveout row, which stays unattributed. The 41,152 KiB is not the
+term list: the terms match as shown above.
 
 In ours' guest the same dumper answers `0x20801320` status 0 with the model's own row
 (`0xb500000..0xb32b2ffff`, 46,782,656 KiB) and `0x2080132f` status `0xffff` (`NV_ERR_NOT_SUPPORTED`): the

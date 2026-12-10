@@ -1864,8 +1864,8 @@ pub struct StaticInfo {
     /// not known (580).
     pub pma_total: u64,
     /// `memmgrCalcReservedFbSpace` for this region table: the CPU-RM internal heap (`fb_heap_gmc::reserved_heap`
-    /// over `usable_total`), which stock carves off the top of the region that holds it and keeps out of the
-    /// client heap.
+    /// over `usable_total`, which is the usable rows less the reserved window), which stock carves off the top of
+    /// the region that holds it and keeps out of the client heap.
     pub reserved: u64,
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
