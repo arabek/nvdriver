@@ -44,10 +44,12 @@ That is the actual structural difference: stock's per-plane format list is the r
 (`pResInfo->supportedSurfaceMemoryFormats[layer]` mapped through `nvkms_to_drm_format[]`), while ours is a
 hardcoded table. The evo3 caps loop ORs every hardware-supported format into every layer
 (`nvkms-evo3.c:5789`), so per the open tree stock's primary plane does hold alpha formats — which would make
-stock warn too. Stock's `modeset` param defaults to true (`nvidia-drm-os-interface.c:45`), so a silent stock
-load on this kernel most likely had `modeset=0` (no planes, no `DRIVER_MODESET`, no validate). **Not
-measured**: the guest harness stages only `nvidia.ko` and `nvidia-uvm.ko` for the stock arm, so stock
-`nvidia-drm.ko` is never loaded in a guest run.
+stock warn too. Stock's `modeset` param defaults to true (`nvidia-drm-os-interface.c:45`), so a silent stock load means
+either `modeset=0` or a module that never registered. Measured 2026-12-11 in the guests: on kernel build #8
+stock `nvidia-drm.ko` cannot be loaded at all (`acpi_video_register_backlight`,
+`drm_hdcp_update_content_protection`, `drm_connector_attach_content_protection_property` are absent), so
+stock's plane setup never runs there and the check cannot fire; our module warns on all 8 planes
+(4 heads x primary + cursor). Record: [tests/drm-plane-properties.md](tests/drm-plane-properties.md).
 
 Fixing the warning by dropping alpha formats from our lists would be wrong: it would silence the check while
 moving the format list further from stock's. The parity fix is stock's own rule — formats per layer from the

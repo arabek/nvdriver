@@ -66,8 +66,10 @@ Record: [tests/fb-info-entries.md](tests/fb-info-entries.md).
 `nvidia-rs-drm` warns at load with `pixel format with alpha exposed but blend mode not setup`: it exposes alpha
 formats on planes that have no blend mode property, and it creates no plane property at all. Stock's creation
 rule is conditional and its per-plane format list is the runtime nvkms layer caps, not a fixed table. This
-cannot move the FB region rows, because the DRM module issues no RM control call. Details, and the part that
-is not measured (whether stock prints the same warning on this kernel): [DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md).
+cannot move the FB region rows, because the DRM module issues no RM control call. Measured in the guests
+2026-12-11: our module warns on all 8 planes; stock's DRM module cannot be loaded on build #8 at all, so its
+plane setup never runs there - stock's silence is that, not a property difference. Details:
+[DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md), record [tests/drm-plane-properties.md](tests/drm-plane-properties.md).
 
 ## Re-measuring
 
