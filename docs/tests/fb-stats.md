@@ -71,4 +71,4 @@ value difference.
 
 `nvidia-smi -q` on the same arms: stock Total 46068 / Free 45507 / Used 560 MiB, ours Total 46068 / Free 45550 /
 Used 517 MiB. `Used` is 0 for a client with nothing allocated on both sides, so the difference is the reservation
-alone.
+alone.These seven sizes are the firmware's reply, because the CPU-side body for GA102 copies the rows verbatim: 185,344 / 46,741,504 / 142,016 / 192 / 48,512 / 448 / 197,632 KiB tile the FB and sum to `total`. The row builder lives only in the GSP-RM firmware and no RISC-V REA lane is available, so it cannot be attributed here (REA attempt, 2026-12-10, in [fb-region-info.md](fb-region-info.md)). 

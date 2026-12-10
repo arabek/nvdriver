@@ -108,7 +108,7 @@ less than the row the model decodes, and the PTE term for that row is 88 KiB sma
 Of the 41,152 KiB, 192 KiB is the reserved window `memmgrStateInitReservedMemory_GM107` (`mem_mgr_gm107.c:961`)
 subtracts from `fbUsableMemSize` and books as a region — the measured tag-2 region, now `RESERVED_WINDOW` in the
 model. The other 40,960 KiB is the carveout row (stock's tag-1 region is 197,632 KiB, the model's row is 156,672
-KiB) and stays **unattributed**; see [fb-region-info.md](fb-region-info.md) for the code read. With the window the
+KiB) and stays **unattributed**; see [fb-region-info.md](fb-region-info.md) for the code read and for the REA attempt that shows the row builder is only in the GSP-RM firmware, with no RISC-V lane to read it. With the window the
 reported heap difference is 40,896 KiB.
 
 The region table the rule consumes is in [fb-region-info.md](fb-region-info.md).

@@ -90,3 +90,45 @@ subtracts `RM_PAGE_ALIGN_UP(rsvdMemorySize)` from `fbUsableMemSize` before the t
 tag-2 region gives that as 192 KiB on this card. With it, stock's usable row is 46,782,656 − 192 − 40,960 =
 46,741,504 KiB, which is the row the measured PTE term (97,000 KiB) and the measured heap (142,016 KiB) come from;
 the reported heap gap is now 40,896 KiB.
+
+The 40,960 KiB is one quantity, not two: the model books it on the usable row (46,741,504 + 41,152 = 46,782,656 KiB)
+where stock books it on the carveout row (197,632 KiB against the model's 156,672 KiB).
+
+## REA attempt 2026-12-10 — where the carveout row is built: closed as unattributable
+
+**Stock in the guest is the open module** (`reports/vfio-guest-0000_0e_00_0-stock.log:472`, "NVRM: loading NVIDIA
+UNIX Open Kernel Module for x86_64 620.85.02"), so the open tree *is* stock's CPU-side code and the FWCLIENT body
+read above is the one it runs. Decompiled (`memmgrInitBaseFbRegions_FWCLIENT`, file offset `0x2f2740`, Ghidra
+`0x3f3880`): it reads the row count at `static_info + 0x140`, copies each 7-word record's base, limit, performance
+and tag into `fbRegion[]`, sets `bRsvdRegion` from the record's flag, and sums only the rows with `reserved == 0`
+into `fbUsableMemSize`. Nothing in it can change a row size, so the table the model must match is the firmware's
+reply verbatim.
+
+The function that builds the rows — `memmgrInitBaseFbRegionsWithGspCarveout_f4f420`, named by the dispatch macro
+(`g_mem_mgr_nvoc.h:1367`) — has no body in the open tree, is absent from the built module's symbol table (only the
+FWCLIENT and VF bodies exist there), and is absent from the closed 620 RM object
+`tmp/open-gpu-kernel-modules-620.85.02/kernel-open/nvidia/nv-kernel.o_binary` (22,092 symbol entries). It exists
+only inside the GSP-RM firmware. `kgspGetNonWprHeapSizePortionForGsp` and `memmgrReserveVbiosVgaRegions` have no
+body either, and `_kgspEncodeSystemInfo` (`kernel_gsp.c:6052`) sends no region or WPR key, so the CPU side cannot
+be the source of a row.
+
+The firmware cannot be read with the available targets. `/usr/lib/firmware/nvidia/620.85.02/gsp_ga10x.bin` is an
+ET_REL RISC-V ELF wrapper with no relocations; its `.fwimage` holds one ET_EXEC RISC-V ELF per arch, the ga10x one
+at file offset `0x6a040` (entry `0xffffffff93000000`, code LOAD `0xf000` at `0xffffffff92fff000`, data `0x1f000` at
+`0xffffffffa3000000`). It is stripped — no symbol table, no section names — and `search_strings` finds no
+`region`, `carveout` or `memmgr` text in it, so the builder cannot be located. REA refuses RISC-V on every provider
+lane (Ghidra needs `EF_RISCV_FLOAT_ABI_DOUBLE`, the Hopper launcher is missing, IDA and Kuna have no RISC-V lane);
+`tmp/rea/gsp_ga10x_elf04.elf` is the extracted copy with `e_flags` set to `0x4` so `open_binary` admits it for
+string search. The 40,960 KiB stays **unattributed**.
+
+The rows quoted above are the parsed reply, not a table the model builds: `ga10x_gsp.rs:4888` decodes the
+`GMCAPI_CMD_GSP_INIT` answer with `decode_static_info` and prints it at 4938-4957, and `static_info_for_ga10x`
+(`gsp_gmc.rs:2153`) only consumes the parsed rows for `pma_total` and `reserved_heap`. Both arms read the same
+firmware image and get different values, so the firmware's builder sees different inputs per arm — the system info
+the CPU encodes and the WPR layout the CPU programs — and neither input is readable offline for GA102.
+
+What the measurements do pin, since `os` is `total` minus the size of every reserved or internal row
+(`mem_mgr_ctrl.c:888-897`) and the exposed row is the only non-reserved one: stock's rows are 185,344 (untagged) /
+46,741,504 (usable) / 142,016 (tag 3 heap) / 192 (tag 2 window) / 48,512 (tag 5) / 448 (tag 4) / 197,632 (tag 1)
+KiB, which tile the FB and sum to `total` 47,173,632 KiB. The model carries five rows, so it is on the wrong side
+of the divergence — a missing rule, not a wrong term.
