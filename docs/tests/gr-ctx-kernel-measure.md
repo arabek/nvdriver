@@ -115,15 +115,18 @@ during the restore step after the stock modules were unloaded; no dump was captu
 
 ## Still open
 
-- FECS reports alignment `0x10000` while the traced rule gives `0x1000`, and this is **not attributable to
-  the traced rule**: stock's own readable form of the same static table — `0x801707`, engine `0x17`
-  (`..._ENGINE_ID_GRAPHICS_FECS_EVENT`) — says `size 0x10000 / align 0x1000`, measured on the stock arm in the
-  guest, and `kgraphicsAllocGlobalCtxBuffers_GP100` passes that alignment straight into `memdescCreate` (`MOV
-  ECX, [RAX+0xbc]` at `0x10ccdb1` loads the table entry's alignment, `mem_desc.c:410` stores it as
-  `pMemDesc->Alignment`). So `align_up(0x1000, pageSize)` cannot give `0x10000` and no traced path raises it.
-  Recorded as an unexplained divergence in stock's reported entry, not as a model bug: the model reports what
-  the traced rule gives, `0x1000`. It does not change the total, since `0x10000` is a distinct alignment group
-  either way.
+- FECS reports alignment `0x10000` while the traced rule gives `0x1000`. Stock's readable form of the
+  static table (`0x801707`, engine `0x17` = `..._ENGINE_ID_GRAPHICS_FECS_EVENT`) says `size 0x10000 /
+  align 0x1000`, and `kgraphicsAllocGlobalCtxBuffers_GP100` passes that alignment straight into
+  `memdescCreate`, so the entry's own alignment is not what raises it. The mechanism is the ctxbuf pool
+  (derived from the open tree, not measured): `memdescCreate` stores the requested alignment, but
+  `memdescAllocList` overwrites `pMemDesc->Alignment` with the alignment the allocator actually used
+  (`mem_desc.c:997`), and for a contiguous buffer the pool takes the smallest chunk ≥ size — for `0x10000`
+  that is the 64 KiB chunk — so the reported alignment becomes `0x10000`. The caller then overrides the page
+  size to 4 KB (`memmgrSetMemDescPageSize_HAL(..., RM_ATTR_PAGE_SIZE_4KB)`), which is why the entry reports
+  `page 0x1000` with `align 0x10000`. The model has no ctxbuf pool, so it reports the table alignment
+  `0x1000`; the pool chunk size for GA102 is not measured. It does not change the total, since `0x10000` is a
+  distinct alignment group either way.
 - The model side was measured with the traced page-size rule on 2026-12-09 through the guest route: the
   total is `0xF74000` as predicted (see the model-side section below).
 
