@@ -142,3 +142,9 @@ Before that, the same run failed at NVML init (`Failed to initialize NVML: Gener
 rc=17, no records at all): NVML's device-file management compares each `/dev/nvidia*` node against stock
 major 195, and `unlink` of a bind-mounted path fails with `EBUSY`, so NVML never reached an ioctl. See
 `docs/tests/caps-node-and-device-file-modify.md`.
+
+**Re-run 2026-12-10 after the FB heap rule change (build #8, loader mode):** both arms `41 / 106 / 562 / 180`, 0 divergences on the
+first three workloads, and the same single `NEW probe-smi-q: missing in ours: control cmd=0x20801802` on
+both arms — the guest-topology item, unchanged. The FB entries are not compared by the gate (statuses
+only), so the heap change shows up in the dumper, not in the pair: see
+[fb-info-entries.md](fb-info-entries.md).

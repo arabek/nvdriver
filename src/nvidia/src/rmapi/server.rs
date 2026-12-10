@@ -1111,7 +1111,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // serverAllocClient stores the handle as hResource before the client object exists;
         // it stays in the reply when construction then fails.
         request.new = handle;
-        if request.parent != 0 {
+        // `rs_client.c:666`: the parent lookup is tolerated when `hParent` is 0 or the client's own
+        // handle, because the client is its own parent. Measured on the stock 620.85.02 arm in the guest
+        // (docs/tests/fb-region-info.md): a root client alloc with `hRoot = hParent = hNew` succeeds there.
+        if request.parent != 0 && request.parent != handle {
             return status::OBJECT_NOT_FOUND;
         }
         self.clients[slot] = Some(Client {

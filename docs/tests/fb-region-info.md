@@ -24,10 +24,17 @@ ours guest:
   client status 87                             -> NV_ERR_OBJECT_NOT_FOUND
 ```
 
-The dumper's call shape is not NVML's: it passes `hRoot = hParent = hNew = 1` for the client, and stock
-accepts that while ours requires `hParent == 0` for a client allocation. NVML's own allocs succeed in both
-guests, so the failure is the dumper's shape, not a control answer. Closing it needs stock's rule for a
-client alloc read from the closed driver.
+The dumper's call shape is not NVML's: it passes `hRoot = hParent = hNew = 1` for the client. Stock
+accepts that, and its rule is `rs_client.c:666`: a failing parent lookup is tolerated when `hParent` is 0 or
+the client's own handle, because the client is its own parent. Ours refused any nonzero parent, which was a
+divergence; `Server::alloc_client` now takes the same rule, and `cargo test a_root_client_accepts_its_own_handle_as_the_parent`
+pins both sides (OK for `parent == handle`, `OBJECT_NOT_FOUND` for a parent that is neither 0 nor the client).
+Measured 2026-12-10: that test passes (`1 passed; 0 failed`), and `static_info_for_ga10x_matches_the_580_parser`
+now also pins `reserved` for the fixture region table (`0x2bd_0000`, not carved because its only usable row is
+protected), which the 580 parser leaves 0.
+
+The device alloc failure itself is still unattributed: NVML's own device allocs succeed in the same guest,
+so the permission answer belongs to the dumper's call, not to the driver.
 
 The region table is therefore only readable from ours' own decode of the GSP static info, which the guest
 prints at boot (`ga10x_gsp.rs`). Measured 2026-12-10 in ours' guest:

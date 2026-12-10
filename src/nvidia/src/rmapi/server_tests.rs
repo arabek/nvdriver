@@ -251,6 +251,39 @@ fn closing_a_file_frees_only_its_clients() {
 }
 
 #[test]
+fn a_root_client_accepts_its_own_handle_as_the_parent() {
+    let mut server = std::boxed::Box::new(Server::<2, 4>::new());
+    let mut objects = NoObjects;
+    // `rs_client.c:666` tolerates a failing parent lookup when `hParent` is 0 or the client's own
+    // handle. Measured on the stock arm in the guest: `hRoot = hParent = hNew = 1` for a root client
+    // answers 0 there (docs/tests/fb-region-info.md).
+    let mut request = Alloc {
+        root: 1,
+        parent: 1,
+        new: 1,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert_eq!(request.new, 1);
+    // A parent that is neither 0 nor the client's own handle is still refused.
+    let mut other = Alloc {
+        root: 2,
+        parent: 3,
+        new: 2,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut other, false, &mut [], &mut objects),
+        status::OBJECT_NOT_FOUND
+    );
+}
+
+#[test]
 fn object_table_without_classes_has_only_the_client() {
     let mut server = std::boxed::Box::new(Server::<2, 4>::new());
     let mut request = Alloc {
