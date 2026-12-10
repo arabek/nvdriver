@@ -197,3 +197,32 @@ kernel client: 0x20801218 status=0x0 total=0xf74000
 `pagecount=2130` for entry 0 and `kind=0` for the three local buffers: both corrected rules are measured, not
 just implemented. Entry order differs from stock only because the FECS entry sits in a different alignment
 group; every other field matches.
+## FECS alignment: the GA102 body is identified, and the value is still unattributed (2026-12-10)
+
+The hal dispatch is now settled. `kgraphicsAllocGlobalCtxBuffers` (the body that allocates the FECS event
+buffer) is halified and the 620 table binds the GP100 body for every chip except T234D/T238D/T264D
+(`g_kernel_graphics_nvoc.c:445-452`); the GP100 body takes the buffer's size and alignment straight from the
+netlist entry for engine 0x17 and passes the alignment to `memdescCreate` unchanged (`kgraphics_gp100.c:259-290`).
+`kgraphicsAllocGrGlobalCtxBuffers` is the other hal and resolves to the TU102 body on GA102
+(`g_kernel_graphics_nvoc.c:370-377`); it allocates only the RTV CB and does not touch the FECS buffer. So there
+is no GA102-specific body, and the reported alignment is `align_up(netlist align, pageSize)`.
+
+Three facts measured or read since the first attempt, all pointing the same way:
+
+1. The netlist alignment for engine 0x17 is at most `0x1000`. Stock's own answer for the non-privileged
+   `0x801707` is `NV_MAX(engine[0x17].alignment, 4096)` (`kernel_fifo_ctrl.c:1031`) and measures
+   `size 10000, align 1000`; the model's table, which answers `0x20800a32` with the same entries, reads the same
+   pair (guest run 2026-12-10 with `gsp_route_trace=1`: `engine 17 size 10000 align 1000`).
+2. `memdescCreate` stores the alignment as given (`mem_desc.c:410`), and the only other write to
+   `pMemDesc->Alignment` is in the FB branch of `_memdescAllocInternal` (`mem_desc.c:997`); the sysmem branch is
+   `osAllocPages` and changes nothing, so a system-memory context buffer keeps whatever the caller passed.
+3. The ctxbuf pool cannot be the source: `ctxBufPoolAllocate` refuses a non-FB memdesc
+   (`ctx_buf_pool.c:384-389`).
+
+So the open tree - which is what the stock arm runs in the guest - gives `align_up(0x1000, 0x1000) = 0x1000`
+for the FECS entry, and stock measures `0x10000`. The only place left for that value is the GSP-RM firmware:
+`CTRL_GR_GET_CTX_BUFFER_INFO` is in the RPC command list (`rpc_global_enums.h:154`, id 144) and the FECS event
+buffer is a uCode-owned buffer, so the table the control reports can be the firmware's own. There is no RISC-V
+REA lane, so this stays **unattributed** - a second negative result on the same field. The model keeps reporting
+what the traced rules give (`0x1000`); the total is unaffected either way, since `0x10000` is a distinct
+alignment group.
