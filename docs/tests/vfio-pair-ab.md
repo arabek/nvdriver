@@ -84,14 +84,18 @@ workload records 15 records instead of 39/104/562/178.
   (`src/nvidia/src/rmapi/gpu.rs:8880`, `CAP_SYS_SMC_CONFIG`/`CAP_SYS_SMC_MONITOR`) and answers NV_OK for an
   administrator when the framework is absent (`src/nvidia/src/rmapi/gpu_tests.rs:17255`), so this is the
   missing Linux-facing device node, not the permission logic.
+  Corrected by the 2026-12-10 run: userspace skipped the node because the model's entry reported
+  `DeviceFileModify: 0`; with the flag reported from the param, userspace makes the nodes itself and the
+  two sessions appear.
 - `PERF_BOOST` (`0x2080200a`) in `cuda-basic`: the same control at the same count, at a different position
   (golden 434, ours 423) — an ordering difference, not a missing or extra call. It did not reproduce on the
   build #6 run, so it is not attributed to the model's ordering decision; no stock capture of the ordering
   decision was read.
 
-**Not established:** that the guest is a faithful environment for the capability framework (the stock arm
-gets its nodes from the driver, the model has none), and that the `PERF_BOOST` ordering difference is the
-model's intended order — no stock capture of the ordering decision was read for this run.
+**Not established:** that the `PERF_BOOST` ordering difference is the model's intended order — no stock
+capture of the ordering decision was read for this run. The capability-framework question is closed: the
+nodes are made by userspace from what the driver reports per entry, and the model reports the same flag
+(see `docs/tests/caps-node-and-device-file-modify.md`).
 
 ## Boot modes (2026-12-09, kernel build #8, `--modparams ga10x_gsp_rm=620`)
 
@@ -119,3 +123,22 @@ the table above and the same new divergences — `alloc class=0xc639` and `0xc64
 and `probe-smi-q`, `control cmd=0x20801802` in `probe-smi-q`. `cuda-basic` is clean on this run (0 divergences),
 so the `PERF_BOOST` ordering difference still does not reproduce. Both arms report `rmmod_ok` and
 `clean_unload` true; the result is in `reports/vfio-pair.json`.
+
+**Measured again (2026-12-10 01:31, build #8, loader mode, after the model reported `DeviceFileModify` from
+the `modify_device_files` param and the model arm's `/dev/nvidia*` nodes came from the model itself):**
+
+```
+stock arm: nvidia-smi-L 41 (0), nvidia-smi 106 (0), cuda-basic 562 (0), probe-smi-q 180 (2, new 1)
+ours arm:  nvidia-smi-L 41 (0), nvidia-smi 106 (0), cuda-basic 562 (0), probe-smi-q 180 (2, new 1)
+  NEW probe-smi-q: missing in ours: control cmd=0x20801802 status=0
+```
+
+The `alloc class=0xc639`/`0xc640` divergences are gone: every workload now records the same number of steps
+as the golden, in both arms. The only remaining divergence is the guest-topology `BUS_GET_INFO` one, which
+the stock arm also shows against the golden. Both arms report `rmmod_ok` and `clean_unload` true.
+
+The model arm ran with `compat_chardev_major=1` and no bind mount on `/dev/nvidiactl` or `/dev/nvidia<N>`.
+Before that, the same run failed at NVML init (`Failed to initialize NVML: Generic operating system error`,
+rc=17, no records at all): NVML's device-file management compares each `/dev/nvidia*` node against stock
+major 195, and `unlink` of a bind-mounted path fails with `EBUSY`, so NVML never reached an ioctl. See
+`docs/tests/caps-node-and-device-file-modify.md`.

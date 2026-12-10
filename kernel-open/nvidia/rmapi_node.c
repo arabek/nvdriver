@@ -949,6 +949,22 @@ static struct proc_dir_entry *nv_rs_proc_caps;
 static struct proc_dir_entry *nv_rs_proc_caps_mig;
 static struct proc_dir_entry *nv_rs_proc_nvidia_caps;
 
+/*
+ * Stock device-file management option (nv-reg.h "Option: ModifyDeviceFiles"): the driver
+ * verifies the NVIDIA device files in /dev and (re-)creates them when it is enabled, and the
+ * capability driver reports the same value per entry as DeviceFileModify, which is what lets a
+ * helper create the node. Stock's default is 1 (nv-reg.h:108); the value is what the guest
+ * measurement showed: NVML mkdir's /dev/nvidia-caps and mknod's each entry only when the entry
+ * reports DeviceFileModify: 1.
+ *   1 (default) = dynamic device file management enabled
+ *   0 = disabled
+ */
+static int modify_device_files = 1;
+module_param(modify_device_files, int, 0644);
+MODULE_PARM_DESC(modify_device_files,
+                 "Verify and (re-)create /dev NVIDIA device files and report it per capability entry as DeviceFileModify (1=default, 0=disable)");
+module_param_named(NVreg_ModifyDeviceFiles, modify_device_files, int, 0644);
+
 /* Minimal "nvidia-caps" character device matching NVIDIA 580.178.04 nv-caps.c.
  * NVML reads /proc/driver/nvidia/capabilities/mig/{config,monitor} and looks up
  * the "nvidia-caps" major in /proc/devices; exposing the procfs capability files
@@ -1040,7 +1056,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
     seq_printf(m,
                "ResmanDebugLevel: 4294967295\n"
                "RmLogonRC: 1\n"
-               "ModifyDeviceFiles: 0\n"
+               "ModifyDeviceFiles: %d\n"
                "DeviceFileUID: 0\n"
                "DeviceFileGID: 0\n"
                "DeviceFileMode: 438\n"
@@ -1069,6 +1085,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "GpuBlacklist: \"\"\n"
                "TemporaryFilePath: \"\"\n"
                "ExcludedGpus: \"\"\n",
+               modify_device_files,
                enable_msi,
                nv_rs_enable_stream_memops(),
                nv_rs_unpriv_profiling() ? 0u : 1u,
@@ -1118,7 +1135,8 @@ static int nv_rs_proc_cap_show(struct seq_file *m, void *v)
     unsigned int mode = minor == NV_RS_CAP_MINOR_MIG_MONITOR ? NV_RS_CAP_MODE_MONITOR
                                                              : NV_RS_CAP_MODE_DEFAULT;
     (void)v;
-    seq_printf(m, "DeviceFileMinor: %u\nDeviceFileMode: %u\nDeviceFileModify: 0\n", minor, mode);
+    seq_printf(m, "DeviceFileMinor: %u\nDeviceFileMode: %u\nDeviceFileModify: %d\n",
+               minor, mode, modify_device_files);
     return 0;
 }
 
@@ -6425,7 +6443,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         mutex_unlock(&nv_rs_rmapi_lock);
         return result;
     }
-    if (nv_rs_compat_gpu_registered && nv_rs_compat_class) {
+    if (nv_rs_compat_gpu_registered && nv_rs_compat_class && modify_device_files) {
         struct device *cdev_dev = device_create(nv_rs_compat_class, desc->dev,
                                                 MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)minor),
                                                 NULL, "nvidia%d", minor);
@@ -6986,13 +7004,15 @@ int nv_rs_rmapi_node_init(void)
                     cdev_init(&nv_rs_compat_ctl_cdev, &nv_rs_rmapi_operations);
                     nv_rs_compat_ctl_cdev.owner = THIS_MODULE;
                     if (cdev_add(&nv_rs_compat_ctl_cdev, ctl_dev, 1) == 0) {
-                        struct device *d = device_create(nv_rs_compat_class, NULL, ctl_dev,
-                                                         NULL, "nvidiactl");
-                        if (!IS_ERR(d)) {
-                            nv_rs_compat_ctl_registered = true;
-                        } else {
-                            cdev_del(&nv_rs_compat_ctl_cdev);
-                            unregister_chrdev_region(ctl_dev, 1);
+                        nv_rs_compat_ctl_registered = true;
+                        if (modify_device_files) {
+                            struct device *d = device_create(nv_rs_compat_class, NULL, ctl_dev,
+                                                             NULL, "nvidiactl");
+                            if (IS_ERR(d)) {
+                                cdev_del(&nv_rs_compat_ctl_cdev);
+                                unregister_chrdev_region(ctl_dev, 1);
+                                nv_rs_compat_ctl_registered = false;
+                            }
                         }
                     } else {
                         unregister_chrdev_region(ctl_dev, 1);

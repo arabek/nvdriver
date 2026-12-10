@@ -85,15 +85,19 @@ module requests `nvidia/580.178.04/gsp_ga10x.bin`, which is not installed here (
 and the boot fails with `gsp firmware: request_firmware ... fffffffffffffffe`.
 
 Two divergence classes measured there are environment, not model logic. The guest's PCIe topology answers
-one fewer `BUS_GET_INFO` than the host capture did (both arms answer 3). Userspace asks for the Ampere SMC
-session classes only when it can open a capability descriptor. The nodes are not made by the driver:
-`nvidia-modprobe` makes them (`/dev/nvidia-caps/nvidia-cap%d` in its strings) from the minors the driver
-publishes in procfs, and the model has both halves of that — the `nvidia-caps` chrdev (major 243 in the
-guest's `/proc/devices`) and the minors files. Measured in the model's guest: the harness's synthetic
-`/proc/driver` bind mount hides the model's procfs, and with the overlay dropped the minors files are
-visible but no node is created and the allocs stay absent, while the stock arm's run does get its nodes
-(`nvidia-modprobe -c=0 -u` alone creates none in either arm, so the node appears through the workload path).
-What stock does there and the model does not is still open.
+one fewer `BUS_GET_INFO` than the host capture did (both arms answer 3).
+
+The capability nodes are not made by the driver: userspace makes them from what the driver publishes per
+entry — minor, mode, and the `DeviceFileModify` flag, whose stock default is 1 (`nv-caps.c:719`). The model
+now reports that flag from a real `modify_device_files` param, and NVML acts on it: an entry reporting 0
+gets no node, an entry reporting 1 makes NVML `mkdir` `/dev/nvidia-caps` and `mknod` the node with the
+entry's own mode, then open it and request the SMC session. NVML also compares each `/dev/nvidia*` node
+against stock major 195, so the model has to publish its own major-195 node (`compat_chardev_major=1`);
+a bind-mounted misc device (major 10) makes NVML try to recreate the node, and `unlink` of a mount point
+fails with `EBUSY`, which is what stopped NVML from initializing. The harness no longer overlays
+`/proc/driver` for the model arm, since the model publishes its own params, registry, version, gpu-prio,
+`gpus/<bdf>/information` and the capability entries. Measured in
+`docs/tests/caps-node-and-device-file-modify.md`.
 
 **Not established:** that the gzip path works before the kernel is rebuilt; that the `ours` arm matches the
 golden on any workload; and that the remaining open parity items (model side of `0x20801218`/`0x20801219`,

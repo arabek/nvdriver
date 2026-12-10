@@ -143,7 +143,12 @@ case "$MODE" in
                 [ -f "$entry" ] || continue
                 minor=$(awk '/^DeviceFileMinor:/{print $2; exit}' "$entry")
                 mode=$(awk '/^DeviceFileMode:/{print $2; exit}' "$entry")
-                [ -n "$minor" ] && [ -n "$mode" ] || continue
+                modify=$(awk '/^DeviceFileModify:/{print $2; exit}' "$entry")
+                [ -n "$minor" ] && [ -n "$mode" ] && [ -n "$modify" ] || continue
+                # Stock's helper only manages a node when the entry says so: the capability driver
+                # reports DeviceFileModify per entry, which is the per-device override of the
+                # ModifyDeviceFiles option (nv-reg.h "Option: ModifyDeviceFiles").
+                [ "$modify" = "1" ] || continue
                 mode_oct=$(printf '%o' "$mode")
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
                 if [ -L "$cap_node" ] || { [ -e "$cap_node" ] && [ ! -c "$cap_node" ]; }; then

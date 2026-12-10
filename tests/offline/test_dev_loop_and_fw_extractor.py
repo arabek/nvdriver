@@ -110,10 +110,12 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertEqual(calls, "")
 
     def test_cap_nodes_take_the_mode_each_capability_entry_reports(self):
-        """Each /proc/driver/nvidia/capabilities entry names its own minor and mode, so the node
-        is made with that mode: mig/config 256 (0400) stays root-only, mig/monitor 292 (0444) is
-        world-readable. A blanket 444 would let any caller open the config entry, and the SMC
-        session classes grant on the fd alone, so the mode is the whole check."""
+        """Each /proc/driver/nvidia/capabilities entry names its own minor, mode and whether its node
+        may be managed at all, so the node is made with that mode: mig/config 256 (0400) stays
+        root-only, mig/monitor 292 (0444) is world-readable. A blanket 444 would let any caller open
+        the config entry, and the SMC session classes grant on the fd alone, so the mode is the whole
+        check. DeviceFileModify is the per-entry override of the ModifyDeviceFiles option, so an entry
+        reporting 0 gets no node."""
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -134,13 +136,13 @@ class TestBindDevNodesArguments(unittest.TestCase):
             (root / "dev/nvidia-rs-rmapi-ctl").symlink_to("/dev/null")
             caps = root / "proc/driver/nvidia/capabilities"
             (caps / "mig").mkdir(parents=True)
-            for name, minor, mode in (
-                ("mig/config", 1, 256),
-                ("mig/monitor", 2, 292),
-                ("fabric-imex-mgmt", 4323, 256),
+            for name, minor, mode, modify in (
+                ("mig/config", 1, 256, 1),
+                ("mig/monitor", 2, 292, 1),
+                ("fabric-imex-mgmt", 4323, 256, 0),
             ):
                 (caps / name).write_text(
-                    f"DeviceFileMinor: {minor}\nDeviceFileMode: {mode}\nDeviceFileModify: 0\n"
+                    f"DeviceFileMinor: {minor}\nDeviceFileMode: {mode}\nDeviceFileModify: {modify}\n"
                 )
             log = root / "commands.log"
             # awk and stat stay real: the loop reads the entry files with awk and compares the
@@ -163,12 +165,15 @@ class TestBindDevNodesArguments(unittest.TestCase):
             calls = log.read_text()
             # mknod reads its mode as octal, so the decimal mode the driver reports is printed in
             # octal by the script; an existing node with the wrong mode is chmod'd, not recreated.
-            for mode, minor in (("400", 1), ("444", 2), ("400", 4323)):
+            for mode, minor in (("400", 1), ("444", 2)):
                 self.assertIn(
                     f"mknod -m {mode} {root}/dev/nvidia-caps/nvidia-cap{minor} c 241 {minor}",
                     calls,
                     calls,
                 )
+            # fabric-imex-mgmt reports DeviceFileModify: 0, so its entry is not managed: no node,
+            # no chmod, nothing for minor 4323.
+            self.assertNotIn("nvidia-cap4323", calls)
             # The unbind side cannot be observed here: a fake tree has no char device, so the
             # `[ -c ]` test in its loop is false. What is checked is that it walks the glob instead
             # of a fixed list, so a node made for a minor the entries report is removed.

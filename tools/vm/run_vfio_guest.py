@@ -796,7 +796,7 @@ if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if insmod /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if insmod /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 compat_chardev_major=1 {extra_modparams}; then
     echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
@@ -804,33 +804,23 @@ else
     poweroff -f
 fi
 
-# Expose standalone /dev/nvidia* character device nodes + /proc/driver/nvidia/params + /sys/module/nvidia*/initstate
-touch /dev/nvidiactl /dev/nvidia-uvm
-mount --bind /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
+# /dev/nvidia* nodes: with compat_chardev_major=1 the model publishes the stock-major nodes
+# itself (/dev/nvidiactl = 195:255, /dev/nvidia<N> = 195:N). NVML's device-file management compares
+# each node against major 195, so a bind mount on those paths makes it try to recreate the node and
+# unlink of a mount point fails (EBUSY), which is what stopped NVML from initializing. Only the
+# nodes the model does not publish under the stock names - its own UVM and modeset misc devices -
+# are exposed here.
+touch /dev/nvidia-uvm
 mount --bind /dev/nvidia-rs-uvm /dev/nvidia-uvm
-ln -sf ../nvidiactl /dev/char/195:255
 if [ -e /dev/nvidia-rs-modeset ]; then
     touch /dev/nvidia-modeset
     mount --bind /dev/nvidia-rs-modeset /dev/nvidia-modeset
-    ln -sf ../nvidia-modeset /dev/char/195:254
 fi
-i=0
-while [ "$i" -lt "$GPU_COUNT" ]; do
-    if [ -e "/dev/nvidia-rs-rmapi-gpu$i" ]; then
-        touch "/dev/nvidia$i"
-        mount --bind "/dev/nvidia-rs-rmapi-gpu$i" "/dev/nvidia$i"
-        ln -sf "../nvidia$i" "/dev/char/195:$i"
-    fi
-    i=$((i + 1))
-done
 
-mkdir -p /tmp/proc_driver/nvidia/gpus
-for bdf in $GPU_BDF_LIST; do
-    mkdir -p "/tmp/proc_driver/nvidia/gpus/$bdf"
-done
-printf 'ModifyDeviceFiles: 0\\nDeviceFileUID: 0\\nDeviceFileGID: 0\\nDeviceFileMode: 438\\n' > /tmp/proc_driver/nvidia/params
-mount --bind /tmp/proc_driver /proc/driver
-
+# No /proc/driver overlay: the model publishes its own params, registry, version,
+# gpu-prio, gpus/<bdf>/information and the capability entries, and an overlay over /proc/driver
+# hides them, which is what stopped userspace from reading the capability entries (see
+# docs/tests/caps-node-and-device-file-modify.md).
 mkdir -p /tmp/sys_module/nvidia /tmp/sys_module/nvidia_uvm
 echo live > /tmp/sys_module/nvidia/initstate
 echo live > /tmp/sys_module/nvidia_uvm/initstate
