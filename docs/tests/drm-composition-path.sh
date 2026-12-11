@@ -24,6 +24,15 @@ stage "$K/kernel/drivers/media/cec/core/cec.ko.gz"     cec.ko
 stage "$K/kernel/drivers/platform/wmi/wmi.ko.gz"       wmi.ko
 stage "$K/kernel/drivers/acpi/video.ko.gz"             video.ko
 
+# Stock's own modules are not kernel modules: the 620.85.02 build against kernel build #8 lives in
+# target/stock-580-kmods as raw .ko, so they are copied, not gunzip'd. Without these two the stock
+# arm loads nvidia.ko only and the probe has no DRM device to open.
+stage_raw() {
+    [ -f "$1" ] && cp "$1" "tmp/drm-measure/$2"
+}
+stage_raw "target/stock-580-kmods/nvidia-modeset.ko"          nvidia-modeset.ko
+stage_raw "target/stock-580-kmods/nvidia-drm.ko"              nvidia-drm.ko
+
 # The guest command is written verbatim into the guest's busybox init, so it has to be plain insmod
 # calls joined by '; ' - a trailing ';' before the next command is a syntax error there.
 build() {

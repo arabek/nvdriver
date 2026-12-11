@@ -146,10 +146,60 @@ difference, no code changed.
   the probe sets the flag and uses `LINEAR`.
 - The fb format comes from each plane's own format list, not from an assumed fourcc.
 - Every entry the property exposes is committed, instead of assuming values the mask may not include.
+- `SRC_*` are 16.16 fixed point, `CRTC_*` are whole pixels (`drm_atomic_helper_check_plane_state` compares
+  `src_w >> 16` with `crtc_w` when scaling is not allowed). The probe staged whole pixels, so the kernel check
+  rejected the commit before the driver's own check ran.
+- The cursor rectangle has to match the cursor fb: `drm_atomic.c:844-861` rejects a source rectangle larger than
+  the fb (`-ENOSPC`) and the model's cursor check rejects a rectangle over 256 (`nvidia_rs_drm.c:2703`). The probe
+  staged the mode size on the cursor plane, which is not a cursor-sized fb.
+- The run script stages stock's own modules from `target/stock-580-kmods` with `cp`: they are raw `.ko`, not the
+  kernel's `.ko.gz`, so `gunzip` produced empty files and the stock arm loaded only `nvidia.ko` and had no DRM
+  device to open.
+
+## What the run prints now (2026-12-11): which path answered, and the RPC version
+
+`modeset_gsp_register_mem` tries the `ALLOC_MEMORY` record first and only then the `GSP_RM_ALLOC` params
+fallback, so the line the log recorded showed only the last status. It now prints the path and both
+statuses separately, plus the RPC version the layout dispatch reads:
+
+```
+modeset gsp alloc path (path, class, status, record bytes) <0=record|1=params> <class> <status> <record bytes>
+modeset gsp rpc version (version, path, record, params) <version> <path> <record status> <params status>
+```
+
+The params fallback now sends the struct the memory-list classes require (`MemoryListParams`, 152 bytes at
+the `cl84a0.h` offsets; `docs/GSP_RPC_RECORD_LAYOUTS.md`), with `page_number_list` left 0 because a page
+list cannot cross as a pointer for a GSP client. Measured:
+
+#### Measured — 2026-12-11, after the record-layout dispatch
+
+Arm 1, guest log for one scanout allocation:
+
+```
+nvidia_rs: ga10x: modeset gsp register_mem (client, mem, class, status) c1d00000 90003 82 0
+nvidia_rs: ga10x: modeset gsp alloc path (path, class, status, record bytes) 0 82 0 40
+nvidia_rs: ga10x: modeset gsp rpc version (version, path, record, params) 300c0000 0 0 0
+```
+
+- RPC version `0x300c0000` is in the `v30_0A` range, so the record is 0x40 with the desc at `+0x38` — not the
+  `v13_01` record the model had been writing. The record path (path `0`) answered 0; the params fallback was
+  never reached. `0x3b` is gone, and the record layout, not the params struct, is what closed it.
+- Every `CREATE_DUMB` size the probe requests now succeeds (64x64, 256x256, 640x480, 1280x720, 1920x1080,
+  720x400), `SETCRTC` is ok, and arm 1 reaches the commit path for **3 of 3** blend-mode entries — the same
+  count as arm 2. Both arms accept `None`, `Pre-multiplied` and `Coverage` in the property's own order.
+- The probe's `ok` is the ioctl return, not proof the commit ran. `nv_rs_crtc_atomic_flush` is a void hook: it
+  logs a failed commit and cannot propagate it, so the ioctl can return 0 while the driver's commit failed.
+  Arm 1's log shows `head 0 flip commit failed (-5)` on every commit, so the composition methods were **not**
+  pushed on arm 1: `kms_hw_commit_head` returns `-EIO` when DP link training fails, and the push happens only
+  after that gate. Arm 2 logs nothing, so stock's commit ran through to the push.
+  Cause and the parity fix: [../DP_LINK_TRAINING.md](../DP_LINK_TRAINING.md). Re-measurement of arm 1 needs a
+  rebuild of `nvidia_rs.ko`; the fix is recorded as implemented, not yet measured.
 
 ## Blocked
 
-Arm 1 cannot reach the commit: no scanout buffer can be allocated. Arm 2 runs end to end.
+Arm 1 reaches the commit path but the commit is refused at DP link training in a headless guest, so the
+composition encoding is not exercised end to end there. Arm 2 runs end to end. With the commit-path fix
+(link training failure logged, not returned) arm 1 should reach the push; that has not been re-measured.
 
 Re-run with `sh docs/tests/drm-composition-path.sh` (both arms; both pass `--no-unload` because the card is
 already on `vfio-pci` — see [../VFIO_GUEST_PARITY.md](../VFIO_GUEST_PARITY.md)).

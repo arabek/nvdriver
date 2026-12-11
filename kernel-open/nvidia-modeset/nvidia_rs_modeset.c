@@ -2425,13 +2425,22 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return proto;
 }
 
-/* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_FRL_CONFIG (0x0073029a, 16 bytes)
- * to train an HDMI 2.1 FRL link for >600 MHz effective TMDS clocks (4K@120/144Hz, 10bpc, 8K).
- * Returns true if FRL training succeeded. */
+/* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_FRL_CONFIG (0x0073029a, 20 bytes,
+ * NV0073_CTRL_SPECIFIC_SET_HDMI_FRL_LINK_CONFIG_PARAMS, ctrl0073specific.h:2398):
+ * subDeviceInstance +0x00, displayId +0x04, data +0x08, bFakeLt +0x0c, bDoNotSkipLt
+ * +0x0d, bLtSkipped +0x0e, bLinkAssessmentOnly +0x0f. Stock sends the whole struct
+ * (nvhdmipkt_C671.c:175-186), so the flags are part of the call, not padding.
+ * Trains an HDMI 2.1 FRL link for >600 MHz effective TMDS clocks (4K@120/144Hz, 10bpc, 8K).
+ * Stock retries 5 times (nvkms-hdmi.c:2964 MAX_RETRIES) and, because "failing is not an
+ * option" once the modeset is committed, makes one last attempt with bFakeLt so the OR can
+ * be driven with PROTOCOL_HDMI_FRL without a real sink (nvkms-hdmi.c:2985-2998). Returns
+ * true only for a real training; the fake attempt is a log, not a success. */
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u64 eff_pclk_hz)
 {
-	u8 params[16];
+	u8 params[20];
 	u32 frl_rate;
+	u32 st;
+	u32 retries = 0;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return false;
@@ -2445,12 +2454,32 @@ static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u64
 		frl_rate = 4U; /* 4 lanes @ 8 Gbps (32G) */
 	else
 		frl_rate = 3U; /* 4 lanes @ 6 Gbps (24G) */
+	for (;;) {
+		memset(params, 0, sizeof(params));
+		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+		memcpy(params + 0x08, &frl_rate, sizeof(frl_rate));
+		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+				      NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG,
+				      params, sizeof(params));
+		if (st == 0)
+			return true;
+		if (retries >= 5)
+			break;
+		retries++;
+	}
+
+	pr_warn_ratelimited("nvidia_rs_modeset: HDMI FRL link training failed (%d)\n", st);
+
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
 	memcpy(params + 0x08, &frl_rate, sizeof(frl_rate));
-	return kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+	params[0x0c] = 1;			/* bFakeLt: no real sink, only enough hardware to avoid an OR hang */
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			      NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG,
-			      params, sizeof(params)) == 0;
+			      params, sizeof(params));
+	if (st != 0)
+		pr_warn_ratelimited("nvidia_rs_modeset: HDMI FRL fallback link training failed (%d)\n", st);
+	return false;
 }
 
 /* Issues NV5070_CTRL_CMD_SET_SOR_FLUSH_MODE (0x50700457, 20 bytes, ctrl5070or.h)
@@ -2638,8 +2667,11 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DP_CTRL, params, sizeof(params));
 	if (st != 0) {
-		/* Stock ctrl0073dp.h: NV0073_CTRL_DP_CMD_FALLBACK_CONFIG_TRUE is bit 14 (0x4000). */
-		cmd |= 0x00004000U;
+		/* Stock's force retry sets the FAKE_LINK_TRAINING field (bits 12:11) to
+		 * _DONOT_TOGGLE_TRANSMISSION (value 1), so bit 11 = 0x800: nvkms-evo.c:9492-9503
+		 * and dp_evoadapter.cpp:1402. FALLBACK_CONFIG (bit 14, 0x4000) is the flag the
+		 * library sets when it falls back to a lower link config, not the force-retry flag. */
+		cmd |= 0x00000800U;
 		memset(params, 0, sizeof(params));
 		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
 		memcpy(params + 0x08, &cmd, sizeof(cmd));
@@ -3031,9 +3063,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 							pclk_hz, is_10bpc);
 		}
 		if (!link_ok) {
-			/* Keep hw_active = false so the next commit retries full modeset + link training. */
-			hs->hw_active = false;
-			return -EIO;
+			/* Stock does not fail the commit for a link-training failure: training runs
+			 * after the modeset is already committed, so "failing is not an option"
+			 * (nvkms-hdmi.c:2985-2998, nvkms-evo.c:9492-9503). It logs the failure, forces
+			 * the link config GPU-side and programs the head anyway; NVKMS does not honor
+			 * the DP library's NAB failure (nvdp-connector.cpp:782, nvDPPreSetMode ignores
+			 * notifyAttachBegin's return), so the composition methods are still pushed.
+			 * The failure is a log, not an error return. */
+			pr_warn_ratelimited("nvidia_rs_modeset: head %u link training failed, commit continues\n", head);
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 

@@ -369,9 +369,14 @@ int main(int argc, char **argv)
 
 	/* The primary plane takes a buffer covering the crtc; the cursor plane takes a cursor-sized
 	 * one in the format it advertises. */
+	/* The cursor rectangle has to match the cursor fb: the core check rejects a source
+	 * rectangle larger than the fb (drm_atomic.c:844-861, -ENOSPC), and the model's own
+	 * cursor check rejects a rectangle over 256 (nvidia_rs_drm.c:2703). */
+	const unsigned int cw = 64, ch = 64;
+
 	if (create_fb(w, h, primary_fmt, &fb_id))
 		return 1;
-	if (create_fb(64, 64, cursor_fmt, &cursor_fb_id))
+	if (create_fb(cw, ch, cursor_fmt, &cursor_fb_id))
 		return 1;
 
 	printf("crtc=%u connector=%u mode=%ux%u fb=%u primary_plane=%u cursor_plane=%u cursor_fb=%u\n",
@@ -443,14 +448,18 @@ int main(int argc, char **argv)
 	nsettings = 0;
 	stage(cursor_plane, c_crtc, crtc_id);
 	stage(cursor_plane, c_fb, cursor_fb_id);
+	/* SRC_* are 16.16 fixed point (drm_atomic_helper_check_plane_state compares src_w>>16
+	 * against crtc_w when scaling is not allowed); CRTC_* are whole pixels. */
+	/* SRC_* are 16.16 fixed point (drm_atomic_helper_check_plane_state compares src_w>>16
+	 * against crtc_w when scaling is not allowed); CRTC_* are whole pixels. */
 	stage(cursor_plane, cu_srcx, 0);
 	stage(cursor_plane, cu_srcy, 0);
-	stage(cursor_plane, cu_srcw, w);
-	stage(cursor_plane, cu_srch, h);
+	stage(cursor_plane, cu_srcw, (unsigned long long)cw << 16);
+	stage(cursor_plane, cu_srch, (unsigned long long)ch << 16);
 	stage(cursor_plane, cu_crtcx, 0);
 	stage(cursor_plane, cu_crtcy, 0);
-	stage(cursor_plane, cu_crtcw, w);
-	stage(cursor_plane, cu_crtch, h);
+	stage(cursor_plane, cu_crtcw, cw);
+	stage(cursor_plane, cu_crtch, ch);
 	stage(cursor_plane, c_alpha, 0x8000);		/* 16-bit alpha; the model takes alpha >> 8 */
 
 	/* Each value is staged on top of the same base settings, so every commit differs only by
