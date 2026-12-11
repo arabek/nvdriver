@@ -8,6 +8,11 @@
 
 mkdir -p tmp/drm-measure
 rm -f tmp/drm-measure/*.ko
+
+# The guest runs /repo/tmp/drm-measure/drm-plane-probe, so the probe has to be compiled from
+# the source in this run: a stale binary measures the name list it was built with.
+gcc -static -D__user= -I/usr/src/linux/include/uapi -o tmp/drm-measure/drm-plane-probe \
+    docs/tests/drm-plane-probe.c
 K=/usr/lib/modules/7.3.7-gentoo
 
 # Stage a module only when the kernel actually builds it as a module, at the path the kernel

@@ -186,6 +186,21 @@ built as plain `insmod` calls joined by `; `.
 `passed:false` on both arms is the harness's unload check, not the measurement: `rmmod nvidia_rs`
 reports `Resource temporarily unavailable` because the harness still holds the device open. Both arms
 completed their guest run with rc 0 in the measured run.
+## Measured 2026-12-11 — re-run after the color properties
+
+Arm 1 `properties=58`: the 42 measured above plus 16. The core creates one property per call, so that is 8
+`COLOR_ENCODING` and 8 `COLOR_RANGE`, one pair per plane. Arm 2 `properties=633`, unchanged, because stock
+already created them.
+
+The per-plane attachment lines for the two names are not in that run: the guest runs
+`tmp/drm-measure/drm-plane-probe`, and the run script did not compile it, so the binary from an earlier run
+printed only the names it was built with. The script now compiles the probe from the source, so the next run
+shows attachment per plane; that part is not measured yet.
+
+`passed: false` on both arms is the harness's unload check, not the measurement: `run_vfio_guest.py` counts
+`passed` only when `rmmod_ok` holds, and `rmmod` reports `Resource temporarily unavailable` because the harness
+still holds the device open. Both arms ran to completion with rc 0.
+
 ## Still open
 
 - Rotation: stock establishes `validLayerRRTransforms` from the display netlist's HV-flip capability
@@ -203,7 +218,7 @@ completed their guest run with rc 0 in the measured run.
 entries appear is not. Recorded and left as is by the user on 2026-12-11; see `docs/DRM_PLANE_PROPERTIES.md`.
 - Color properties: implemented 2026-12-11 (`nv_rs_create_color_properties`, stock's masks and defaults from
 `nvidia-drm-crtc.c:3233-3243`), and the probe now tests `COLOR_ENCODING` and `COLOR_RANGE` on every plane, so
-the next run should show them attached on all 8 of our planes. Not measured yet. Stock's vendor properties
+the run after it measured `properties=58` on arm 1 (see the section above); attachment per plane is not measured yet. Stock's vendor properties
 (LUT, CTM, input colorspace, color pipelines) stay unimplemented: no color-management path. See
 `docs/DRM_PLANE_PROPERTIES.md`.
 - Composition is implemented and pinned offline by
