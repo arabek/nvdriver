@@ -27,5 +27,10 @@ arm 2: [ 3.859105] fbcon: nvidia-drmdrmfb (fb0) is primary device
 
 Arm 1's registration line reports `fbdev=1` with no parameter passed, which is the new default.
 
+## Regression pass 2026-12-11
+
+Unchanged: both arms create `fb0` (`nvidia-drmdrmfb`) with no WARN. Arm 1 takes 5.3 ms from the fbcon
+takeover (4.264887) to the `fb0` line (4.270202); arm 2 takes 72 ms (3.903611 → 3.975964).
+
 The run's `passed: false` is the harness's unload check (`rmmod_ok`), not the measurement; both arms
 completed with rc 0. `/proc/fb` is not present in the busybox guest, so the framebuffer is read from dmesg.

@@ -46,7 +46,7 @@ commit path reached for 3 of 3 entries
 - Every `CREATE_DUMB` size succeeds on stock (64x64 … 1920x1080), so the model's `ENOMEM` is a
   divergence, not a size limit.
 
-## Arm 1 measured 2026-12-11 — blocked before the commit, at the scanout allocation
+## Arm 1 measured 2026-12-11 — blocked before the commit, at the scanout allocation (superseded below)
 
 The card answers again after the power cycle, so the model binds it and the DRM device registers. The
 probe gets as far as the connector, then stops at the framebuffer:
@@ -138,6 +138,14 @@ returning an error, while the cursor plane goes to a check with no mask test at 
 `-EINVAL` for a mode outside the plane's mask on every plane type (`nvidia_rs_drm.c:2699-2702`). Not
 observable through the property, because the property's value set is inside the mask; recorded as a
 difference, no code changed.
+
+## Re-measured 2026-12-11 (regression pass) — arm 1 is no longer blocked
+
+Arm 1 now runs the whole path: every `CREATE_DUMB` size ok, `SETCRTC` ok, and all three blend-mode entries
+accepted and committed (`commit path reached for 3 of 3 entries`), `plane 35: formats=14 first AR15`,
+`plane 37: formats=1 first AR24`. The `0x3b` block above is superseded by the record-layout dispatch, which
+answers the class-`0x82` registration with 0 on this card ([../GSP_RPC_RECORD_LAYOUTS.md](../GSP_RPC_RECORD_LAYOUTS.md)).
+Arm 2 unchanged: 26-format primary, 1-format cursor, 3 of 3 entries.
 
 ## Probe fixes (2026-12-11)
 

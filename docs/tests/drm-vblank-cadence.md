@@ -47,6 +47,8 @@ output (3 runs produced none and are not counted as measurements). Every valid r
 16–17 ms with the count already at 2, so the source delivered inside the insmod window, which before the
 change it could not do.
 
+Arm 2 in the same pass: 20 calls at 16–17 ms, sequence 4 → 23, no WARN.
+
 The change: `kms_set_drm_crtc` records the crtc per head in the KMS head state, `kms_vblank_work_fn` passes
 it to the callback, and `nv_rs_drm_cb_vblank` delivers through that pointer instead of resolving
 `nv_rs_drm_devices`. Offline gate on the changed tree: 1969 passed, 0 failed.

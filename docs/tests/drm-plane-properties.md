@@ -40,6 +40,12 @@ plane 37: formats=1 alpha=yes possible_crtcs=0x1
 
 Log: `reports/vfio-guest-0000_0e_00_0-rust.log`.
 
+## Regression pass 2026-12-11
+
+Unchanged on both arms: arm 1 `properties=58 planes=8` with the blend-mode check firing on the four
+alpha-exposed primary planes (35, 46, 57, 68); arm 2 `properties=633 planes=12`; both arms
+`crtcs=4 connectors=4`.
+
 **Arm 2 — stock `nvidia-drm`: the check never runs, so it cannot warn.**
 
 Stock loads once `cec`, `wmi`, `video`, `ttm`, `drm_ttm_helper`, `drm_display_helper` are staged

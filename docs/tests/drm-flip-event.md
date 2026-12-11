@@ -50,6 +50,13 @@ it. No vblank wait happened there because the event commit is a cursor-plane-onl
 returns early (`drm_atomic_helper.c:1901-1903`). With a full-modeset commit the same wait ran on arm 1:
 four commits each waited 1 s and WARNed — [drm-fbdev-console.md](drm-fbdev-console.md).
 
+## Regression pass 2026-12-11 (after the vblank lookup change)
+
+Both arms unchanged: arm 1 commit ok in 0 ms and event delivered, twice; arm 2 14 ms then 0 ms, event
+delivered twice. No WARN on either arm. One arm-1 run logged `nvidia_rs_drm: head 0 disable commit failed
+(-16)`, which also appeared in runs before the change — that is the `nv_rs_crtc_atomic_disable` retry path
+giving up after three `-EBUSY` answers, not a vblank effect.
+
 ## Blocked
 
 Nothing here is blocked. Stock's `-EBUSY` for a nonblocking commit needs its per-crtc flip queue, which
