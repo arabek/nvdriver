@@ -98,9 +98,19 @@ What the open tree establishes about that call, and what stays unattributed:
   `memlistConstruct_IMPL` checks no field the two layouts disagree about.
 - No function in the open tree's memory-list alloc path returns `NV_ERR_INVALID_PARAMETER`
   (`memlistConstruct_IMPL` and the `mem_mgr` files were checked line by line); its checks give
-  `NV_ERR_INVALID_ARGUMENT`, `NV_ERR_INVALID_CLASS`, `NV_ERR_BUFFER_TOO_SMALL` or `NV_ERR_INVALID_STATE`.
-  So `0x3b` comes from the closed GSP firmware's own validation and stays unattributed. No code was
+  `NV_ERR_INVALID_ARGUMENT` (0x1f), `NV_ERR_INVALID_CLASS`, `NV_ERR_BUFFER_TOO_SMALL` or `NV_ERR_INVALID_STATE`
+  (0x40). So `0x3b` comes from the closed GSP firmware's own validation and stays unattributed. No code was
   changed to fit it.
+- Stock's scanout allocation is `nvRmApiAlloc(..., NV01_MEMORY_LOCAL_USER, &memAllocParams)`
+  (`nvkms-kapi.c:891`), called from `nvKmsKapiAllocateVideoMemory` (`:761`), and its `attr2` carries only
+  `GPU_CACHEABLE_NO` and `ISO_YES` — not `REGISTER_MEMDESC_TO_PHYS_RM` — so the memory is created inside
+  GSP-RM from the firmware's FB heap and no memory-list registration happens at all. The model allocates the
+  buffer from its own kernel-side heap, so a memory-list registration is the only route it has to tell the
+  firmware about it: that is the structural difference, and the vidmem half of it is what the firmware refuses.
+- The flags the model sends are the OS02 conversion bit for bit (`nvos.h:192-287`): `0x40000200` =
+  `MAPPING_NO_MAP` (field 31:30 = 1) with `LOCATION_VIDMEM` (11:8 = 2) and `PHYSICALITY_CONTIGUOUS` (7:4 = 0);
+  `0x40001000` = the same mapping with `LOCATION_PCI` and `COHERENCY_CACHED` (15:12 = 1). Nothing in the
+  record is a guess except the record size.
 
 ## Cursor size — where each arm applies the limit
 
