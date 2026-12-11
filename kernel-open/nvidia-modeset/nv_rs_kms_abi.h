@@ -166,6 +166,16 @@ struct nv_rs_kms_memory {
 	u32 refcount;
 };
 
+/* Composition params for one plane in the shape KAPI passes them (NvKmsCompositionParams,
+ * nvkms-api-types.h:446). nvidia-drm fills them from the plane's property values
+ * (nvidia-drm-crtc.c:325-388); the modeset module encodes them into the composition methods.
+ * mode is an enum NvKmsCompositionBlendingMode index (0..5), not an NV_RS_BLEND_* bit. */
+struct nv_rs_kms_comp_params {
+	u8  mode;               /* enum NvKmsCompositionBlendingMode index */
+	u8  surface_alpha;      /* 0..255; applies only to the surface-alpha modes */
+	u8  color_key_select;   /* NVKMS_COMPOSITION_COLOR_KEY_SELECT_DISABLE = 0 */
+	u8  depth;              /* 0 => NVKMS default NVKMS_MAX_LAYERS_PER_HEAD - layer */
+};
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -188,6 +198,8 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	struct nv_rs_kms_comp_params primary_comp;
+	struct nv_rs_kms_comp_params cursor_comp;
 };
 
 struct nv_rs_kms_device;

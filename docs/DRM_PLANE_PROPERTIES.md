@@ -29,8 +29,9 @@ on the 4 primary planes:
   planes get alpha + blend mode; the model cannot establish `layer_rr_transforms`, so no plane gets rotation.
 - `nv_rs_plane_comp_mode` carries stock's blend-mode mapping (property pair → surface-alpha pair, else the
   per-pixel-alpha pair, else the plane's default composition mode). It is validated in
-  `nv_rs_plane_atomic_check` and **cannot be applied**: `nv_rs_plane_atomic_update` is a stub and the model's
-  flip FFI has no composition parameters, so there is nowhere to send `compMode` or `surfaceAlpha`.
+  `nv_rs_plane_atomic_check`, and `nv_rs_plane_comp_params` adds the plane-wide alpha (only in the
+  surface-alpha branch, as stock does) and is read by `nv_rs_crtc_atomic_flush`, which carries the params
+  in `struct nv_rs_kms_comp_params` on the commit. See the application section below.
 
 The primary planes still warn because they expose alpha formats with no blend mode property, which is exactly
 stock's primary-layer rule; the check runs for us because the module has no `.load` hook (see below).
@@ -75,6 +76,49 @@ that rule; the constants in `nv_rs_kms_abi.h` and the `NVKMS_BLEND_*` constants 
 
 Fixing the warning by dropping alpha formats from our lists would be wrong: it would silence the check while
 moving the format list further from stock's.
+
+## Applying the blend mode
+
+Composition is programmed on two paths, and the encoding is only valid for the KAPI shape.
+
+- Window (primary plane): three methods on the window channel — `NVC37E_SET_COMPOSITION_CONTROL`
+  `0x2ec`, `..._CONSTANT_ALPHA` `0x2f0`, `..._FACTOR_SELECT` `0x2f4` (`clc37e.h`, the same offsets on
+  every window channel class) — pushed before `WIN_UPDATE`, because `nvFlipEvoHwStateC5` runs
+  `UpdateCompositionC5` before `EvoFlipC5Common`.
+- Cursor plane: one head-bank method, `NVC37D_HEAD_SET_CONTROL_CURSOR_COMPOSITION`
+  (`0x20a0 + head * 0x400`, i.e. `0xa0` inside the bank), `nvkms-evo3.c:6189-6236`. The cursor caps have
+  no TRANSPARENT mode, so OPAQUE plus the four alpha modes cover the set.
+
+Two invariants come from the KAPI shape, not from the switch: KAPI copies only `blendingMode[1]` into a
+zeroed `compParams` (`nvkms-kapi.c:2870-2872`), so the no-match half is always OPAQUE and contributes
+`src_no_match = ONE` for every mode; and `colorKeySelect` is always DISABLE for a KAPI plane, so the four
+`NVC37E_SET_KEY_*` methods are not pushed. Depth is passed as 0 and NVKMS turns it into
+`NVKMS_MAX_LAYERS_PER_HEAD - layer` (`nvkms-hw-flip.c:1007`), which is 8 for the primary layer. The
+alpha-channel factor fields of `SET_COMPOSITION_FACTOR_SELECT` (19:16, 23:20, 27:24, 31:28) are not
+written by stock, so they stay 0.
+
+Not implemented: the `xEmulatedSurfaceMemoryFormats` override (`nvkms-evo3.c:4800-4825`), which rewrites
+the factors to `K1`/`NEG_K1` for formats in that set — the set is netlist data the model has no source for.
+
+Not a divergence, checked 2026-12-11: `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` returns `-EOPNOTSUPP` on both
+arms, because the core requires `DRIVER_CURSOR_HOTSPOT` (`drm_ioctl.c:367`, `include/drm/drm_drv.h:119`)
+which neither stock's `driver_features` (`nvidia-drm-drv.c:2054-2061`) nor ours (`nvidia_rs_drm.c:3271`)
+set; `DRIVER_PRIME` no longer exists in this kernel, so stock's guarded line contributes nothing.
+The values are pinned by `nvdisp_pushbuf.rs::tests::composition_encoding_matches_update_composition_c3`
+and cross-checked against the headers in [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md).
+The pushed method values are not readable from user space or from the guest, so the guest run cannot show
+them; the guest measurement stays the property attachment.
+
+## Overlay planes are not implementable here
+
+Stock creates one plane per layer per head except the primary layer (`nvidia-drm-crtc.c:3501-3517`), so the
+count comes from `pResInfo->numLayers[head]`, which is netlist data (`SetHDRLayerCaps` builds it from the
+window caps, `nvkms-evo3.c:5615-5630`). The model has one window per head (`win = head`) and no
+layer → window mapping, so an overlay plane would have no window to program; it would also need window
+scaling, which the model does not do (it writes `SET_SIZE`, `CROPPED_SIZE_IN` and `SIZE_OUT` from the
+framebuffer size). The plane count stays 12 vs 8, and the overlay branch of `nv_rs_plane_comp_modes` has
+no plane to apply to.
+
 
 ## It cannot move the FB region numbers
 

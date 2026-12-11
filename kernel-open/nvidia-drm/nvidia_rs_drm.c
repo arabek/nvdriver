@@ -2651,6 +2651,35 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 #endif
 
+/* Blend-mode bit -> enum NvKmsCompositionBlendingMode index: the NV_RS_BLEND_* bits in
+ * nv_rs_kms_abi.h are 1 << index. */
+static u32 nv_rs_blend_mode_index(u32 bit)
+{
+	u32 idx = 0;
+
+	while (idx < 32 && ((bit >> idx) & 1U) == 0)
+		idx++;
+	return idx;
+}
+
+/* Stock's plane/cursor req_config mapping (nvidia-drm-crtc.c:325-388, :1325-1361). The target
+ * modes depend on which property pair the plane has, and plane-wide alpha is carried only in the
+ * surface-alpha branch: the per-pixel-alpha branch and the no-property case leave surfaceAlpha
+ * 0 because KAPI memsets compParams. colorKeySelect is always DISABLE for a KAPI plane, and
+ * depth is left 0 so NVKMS uses the per-layer default. */
+static void nv_rs_plane_comp_params(struct drm_plane *plane,
+				    const struct drm_plane_state *state,
+				    struct nv_rs_kms_comp_params *out)
+{
+	out->mode = nv_rs_blend_mode_index(nv_rs_plane_comp_mode(plane, state));
+	out->surface_alpha = 0;
+	out->color_key_select = 0;
+	out->depth = 0;
+
+	if (plane->blend_mode_property && plane->alpha_property)
+		out->surface_alpha = (u8)(state->alpha >> 8);
+}
+
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -2662,10 +2691,10 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 
 	/* Stock maps the plane's property values to NVKMS composition params in its atomic
-	 * check (nvidia-drm-crtc.c:325-388). The model has no flip path that carries
-	 * composition params, so the mode is mapped and validated here only; the value set is
-	 * fixed by nv_rs_create_alpha_blending_properties, so the mapped mode is always inside
-	 * the plane's mask. */
+	 * check (nvidia-drm-crtc.c:325-388) and the model does the same in the commit
+	 * (nv_rs_plane_comp_params, carried by nv_rs_kms_head_commit). The value set is fixed by
+	 * nv_rs_create_alpha_blending_properties, so the mapped mode is always inside the
+	 * plane's mask. */
 	comp_mode = nv_rs_plane_comp_mode(plane, new_state);
 	if ((nv_rs_plane_comp_modes(&to_nv_drm_dev(plane->dev)->caps, plane->type) & comp_mode) == 0) {
 		drm_WARN_ON(plane->dev, true);
@@ -2858,6 +2887,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				else if (nv_fb->nv_gem->kms_mem)
 					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 			}
+			nv_rs_plane_comp_params(crtc->primary, ps, &commit.primary_comp);
 		}
 		if (cs && cs->fb && cs->visible) {
 			struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
@@ -2868,6 +2898,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.cursor_h = cs->crtc_h;
 			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
+			nv_rs_plane_comp_params(crtc->cursor, cs, &commit.cursor_comp);
 		}
 		{
 			int rc = 0, tries;

@@ -147,9 +147,18 @@ unattributed — the model has no source for the netlist table.
 
 Log: `reports/vfio-guest-0000_0e_00_0-rust.log`.
 
-**Arm 2 — stock `nvidia-drm`: unchanged by the change** — 12 planes, 633 properties, the same
-per-plane attachment map as the run above (primary rotation only, cursor alpha + blend mode, overlay
-alpha + blend mode + rotation), 26 formats per primary/overlay plane.
+**Arm 2 — stock `nvidia-drm`: re-measured 2026-12-11 with the fixed run script, identical to the run
+above** — 12 planes, 633 properties, the same per-plane attachment map (primary rotation only, cursor
+alpha + blend mode, overlay alpha + blend mode + rotation), 26 formats per primary/overlay plane.
+Stock loaded cleanly in the guest once the run script staged its modules at the paths the kernel
+installs them to, so stock's plane setup did run this time.
+
+Both arms print `cap cursor hotspot: Operation not supported`, so the cursor-hotspot client cap is not
+a divergence: the core refuses it unless the driver sets `DRIVER_CURSOR_HOTSPOT`
+(`/usr/src/linux/drivers/gpu/drm/drm_ioctl.c:367`, `include/drm/drm_drv.h:119`), and neither driver sets
+it. Stock's `driver_features` are `SYNCOBJ | SYNCOBJ_TIMELINE | GEM | RENDER` plus `MODESET | ATOMIC`
+(`nvidia-drm-drv.c:2054-2061`, `:2161`); ours are the same set (`nvidia_rs_drm.c:3271`, `:3566`).
+`DRIVER_PRIME` is gone from this kernel, so stock's guarded `DRIVER_PRIME` line contributes nothing.
 
 Log: `reports/vfio-guest-0000_0e_00_0-stock.log`.
 
@@ -157,13 +166,40 @@ The blend-mode mapping itself is not observable through this probe: it changes w
 send to NVKMS as `compMode`, and the model has no flip path carrying composition params, so the probe
 can only show that a property value the mapping can produce is accepted by the atomic check.
 
+## Run-script fixes measured 2026-12-11
+
+The run script staged `cec`, `wmi` and `drm_display_helper` at `drivers/acpi/`, which is not where this
+kernel installs them: `wmi` is `drivers/platform/wmi/wmi.ko.gz`, `cec` is
+`drivers/media/cec/core/cec.ko.gz`, the display helper is `drivers/gpu/drm/display/`. On build #8 the
+failed `gunzip` left empty `.ko` files in `tmp/drm-measure`, so the next run's busybox `insmod` reported
+`short read` and stock's insmod chain broke at `video` (`Unknown symbol wmi_evaluate_method`) and then at
+`nvidia_modeset` (`acpi_video_register_backlight`, `__acpi_video_get_backlight_type`). The script now
+clears `tmp/drm-measure/*.ko` first, stages only modules the kernel actually builds as modules, and
+skips a module in the guest command when it was not staged. `DRM_FBDEV_EMULATION` is `y`, so
+`drm_fbdev_ttm_driver_fbdev_probe` comes from the guest kernel image and needs no staging.
+
+The guest command is written verbatim into the guest's busybox init, so a shell function defined in the
+run script is not available there (`/init: line 90: load: not found`) and a trailing `;` before the next
+command is a syntax error (`/init: line 76: syntax error`, which panicked the guest). The command is now
+built as plain `insmod` calls joined by `; `.
+
+`passed:false` on both arms is the harness's unload check, not the measurement: `rmmod nvidia_rs`
+reports `Resource temporarily unavailable` because the harness still holds the device open. Both arms
+completed their guest run with rc 0 in the measured run.
 ## Still open
 
 - Rotation: stock establishes `validLayerRRTransforms` from the display netlist's HV-flip capability
   (`nvkms-evo3.c:5796-5831`); the model has no source for it, so `layer_rr_transforms` stays 0 and no
   plane gets a rotation property. Unattributed.
-- Plane count: stock has 4 overlay planes, our module has none, so 12 vs 8.
+- Plane count: stock has 4 overlay planes, our module has none, so 12 vs 8. Not implementable here —
+  the count comes from `pResInfo->numLayers[head]` (netlist), the model has one window per head and no
+  layer to window mapping, so an overlay plane would have no window to program. See
+  `docs/DRM_PLANE_PROPERTIES.md`.
 - Format list: stock's mask is the netlist format table (26 formats); ours is the set the model's surface
   layer can back, single-plane only (14). Unattributed.
 - The warning persists for the primary planes because the module has no `.load` hook, which is the
   deliberate choice: keeping the core validation running keeps the gap visible.
+- Composition is implemented and pinned offline by
+  [drm-composition-encoding.md](drm-composition-encoding.md); the pushed method values cannot be read
+  from user space or from the guest, so this probe cannot show them. The `xEmulatedSurfaceMemoryFormats
+  factor override is not implemented (netlist set).

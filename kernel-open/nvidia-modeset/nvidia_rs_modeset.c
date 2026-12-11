@@ -373,6 +373,7 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_HEAD_SET_OFF_CURSOR0    0x0090U
 #define NVDISP_HEAD_SET_STORAGE_CURSOR 0x0098U
 #define NVDISP_HEAD_SET_CTRL_CURSOR    0x009cU
+#define NVDISP_HEAD_SET_CTRL_CURSOR_COMP 0x00a0U
 #define NVDISP_HEAD_SET_PCLK_FREQ_HI   0x00c0U
 #define NVDISP_HEAD_SET_PCLK_MAX_HI    0x00c4U
 #define NVDISP_HEAD_SET_CUR_ADDR_HI    0x0170U
@@ -397,6 +398,9 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_WIN_SET_CONTROL         0x0308U
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
+#define NVDISP_WIN_SET_COMP_CONTROL    0x02ecU
+#define NVDISP_WIN_SET_COMP_CONST_ALPHA 0x02f0U
+#define NVDISP_WIN_SET_COMP_FACTOR_SEL  0x02f4U
 
 /* Standard DRM fourcc codes (inline so nvidia_rs_modeset.ko has zero DRM dependency). */
 #define NV_FOURCC(a, b, c, d) \
@@ -653,6 +657,7 @@ struct nv_rs_kms_head_state {
 	u32  hw_sor_proto;
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
+	u32  hw_cursor_comp;
 	u32  hw_fb_format;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head NVDisplay CRC32 DMA notifier (clc37dcrcnotif.h / nvkms-dma.c). */
@@ -2715,6 +2720,136 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 	}
 }
 
+/* enum NvKmsCompositionBlendingMode indices (nvkms-api-types.h:388-415); the NV_RS_BLEND_* bits
+ * in nv_rs_kms_abi.h are 1 << index, so a mask bit maps to the index by its bit position. */
+#define NV_RS_COMP_OPAQUE                    0U
+#define NV_RS_COMP_TRANSPARENT               1U
+#define NV_RS_COMP_PREMULT_ALPHA             2U
+#define NV_RS_COMP_NON_PREMULT_ALPHA         3U
+#define NV_RS_COMP_PREMULT_SURFACE_ALPHA     4U
+#define NV_RS_COMP_NON_PREMULT_SURFACE_ALPHA 5U
+
+/* NVC37E_SET_COMPOSITION_FACTOR_SELECT values (clc37e.h:239-262). The method offset and the
+ * field layout (src match 3:0, src no-match 7:4, dst match 11:8, dst no-match 15:12) are the
+ * same on every window channel class. */
+#define COMP_FACTOR_ZERO                     0U
+#define COMP_FACTOR_ONE                      1U
+#define COMP_FACTOR_K1                       2U
+#define COMP_FACTOR_K1_TIMES_SRC             5U
+#define COMP_FACTOR_NEG_K1_TIMES_SRC         7U
+
+/* NVKMS_MAX_LAYERS_PER_HEAD (nvkms-api-types.h:40). A caller that passes depth 0 gets the
+ * default NVKMS_MAX_LAYERS_PER_HEAD - layer (nvkms-hw-flip.c:1007-1009), so the KAPI primary
+ * layer (NVKMS_KAPI_LAYER_PRIMARY_IDX = 0, nvkms-kapi.h:127) gets depth 8. */
+#define NVKMS_MAX_LAYERS_PER_HEAD            8U
+#define NVKMS_KAPI_LAYER_PRIMARY_IDX         0U
+
+/* NVC37E_SET_COMPOSITION_CONTROL payload (UpdateComposition, nvkms-evo3.c:4602-4606):
+ * color_key_select bits [1:0] | depth bits [11:4]. A depth of 0 means the NVKMS default. */
+static u32 comp_control_value(u32 depth, u32 color_key_select)
+{
+	u32 d = depth ? depth : (NVKMS_MAX_LAYERS_PER_HEAD - NVKMS_KAPI_LAYER_PRIMARY_IDX);
+
+	return ((d & 0xffU) << 4) | (color_key_select & 0x3U);
+}
+
+/* Source/destination factor pair for one blend mode, from the UpdateCompositionC3 switch
+ * (nvkms-evo3.c:4711-4790). */
+static void comp_factor_pair(u32 mode, u32 *src, u32 *dst)
+{
+	switch (mode) {
+	case NV_RS_COMP_OPAQUE:
+		*src = COMP_FACTOR_ONE;
+		*dst = COMP_FACTOR_ZERO;
+		break;
+	case NV_RS_COMP_TRANSPARENT:
+		*src = COMP_FACTOR_ZERO;
+		*dst = COMP_FACTOR_ONE;
+		break;
+	case NV_RS_COMP_PREMULT_ALPHA:
+	case NV_RS_COMP_PREMULT_SURFACE_ALPHA:
+		*src = COMP_FACTOR_K1;
+		*dst = COMP_FACTOR_NEG_K1_TIMES_SRC;
+		break;
+	case NV_RS_COMP_NON_PREMULT_ALPHA:
+	case NV_RS_COMP_NON_PREMULT_SURFACE_ALPHA:
+		*src = COMP_FACTOR_K1_TIMES_SRC;
+		*dst = COMP_FACTOR_NEG_K1_TIMES_SRC;
+		break;
+	default:
+		*src = COMP_FACTOR_ZERO;
+		*dst = COMP_FACTOR_ZERO;
+		break;
+	}
+}
+
+/* NVC37E_SET_COMPOSITION_FACTOR_SELECT payload (UpdateCompositionC3, nvkms-evo3.c:4664-4829).
+ * KAPI copies only blendingMode[1] into a zeroed compParams (nvkms-kapi.c:2870-2872), so the
+ * no-match half is OPAQUE and the match half is the plane's mode. The alpha-channel factor
+ * fields (19:16, 23:20, 27:24, 31:28) are not written by stock, so they stay 0. */
+static u32 comp_factor_select(u32 nomatch_mode, u32 match_mode)
+{
+	u32 src, dst;
+	u32 val = 0;
+
+	comp_factor_pair(nomatch_mode, &src, &dst);
+	val |= (src << 4) | (dst << 12);
+	comp_factor_pair(match_mode, &src, &dst);
+	val |= src | (dst << 8);
+	return val;
+}
+
+/* NVC37E_SET_COMPOSITION_CONSTANT_ALPHA payload (UpdateCompositionC3): 255 for the per-pixel
+ * alpha modes, surface_alpha for the surface-alpha modes, 0 for OPAQUE and TRANSPARENT. */
+static u32 comp_constant_alpha(u32 mode, u32 surface_alpha)
+{
+	switch (mode) {
+	case NV_RS_COMP_PREMULT_ALPHA:
+	case NV_RS_COMP_NON_PREMULT_ALPHA:
+		return 255U;
+	case NV_RS_COMP_PREMULT_SURFACE_ALPHA:
+	case NV_RS_COMP_NON_PREMULT_SURFACE_ALPHA:
+		return surface_alpha & 0xffU;
+	default:
+		return 0U;
+	}
+}
+
+/* NVC37D_HEAD_SET_CONTROL_CURSOR_COMPOSITION payload (nvkms-evo3.c:6189-6236): K1 7:0,
+ * cursor factor 11:8, viewport factor 15:12, MODE blend 16:16. The cursor caps have no
+ * TRANSPARENT mode (NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES), so OPAQUE plus the four alpha
+ * modes cover the set. */
+static u32 cursor_comp_value(u32 mode, u32 surface_alpha)
+{
+	u32 k1 = (mode == NV_RS_COMP_PREMULT_SURFACE_ALPHA ||
+		  mode == NV_RS_COMP_NON_PREMULT_SURFACE_ALPHA) ?
+		 (surface_alpha & 0xffU) : 255U;
+	u32 cf, vf;
+
+	switch (mode) {
+	case NV_RS_COMP_OPAQUE:
+		cf = COMP_FACTOR_K1;
+		vf = COMP_FACTOR_ZERO;
+		break;
+	case NV_RS_COMP_NON_PREMULT_ALPHA:
+	case NV_RS_COMP_NON_PREMULT_SURFACE_ALPHA:
+		cf = COMP_FACTOR_K1_TIMES_SRC;
+		vf = COMP_FACTOR_NEG_K1_TIMES_SRC;
+		break;
+	case NV_RS_COMP_PREMULT_ALPHA:
+	case NV_RS_COMP_PREMULT_SURFACE_ALPHA:
+		cf = COMP_FACTOR_K1;
+		vf = COMP_FACTOR_NEG_K1_TIMES_SRC;
+		break;
+	default:
+		cf = COMP_FACTOR_ZERO;
+		vf = COMP_FACTOR_ZERO;
+		break;
+	}
+
+	return k1 | (cf << 8) | (vf << 12);
+}
+
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 				    const struct nv_rs_kms_head_commit *commit)
 {
@@ -2758,6 +2893,12 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, 0U);
 	}
+	/* Cursor composition (nvkms-evo3.c:6189-6236) is pushed on every cursor update,
+	 * whether or not a surface is attached. */
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_CTRL_CURSOR_COMP,
+			cursor_comp_value(commit->cursor_comp.mode,
+					  commit->cursor_comp.surface_alpha));
 }
 
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
@@ -2771,6 +2912,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
+	u32 cur_comp;
 	bool needs_modeset, cursor_changed, will_flip;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
@@ -2813,19 +2955,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_dpy_id = 0;
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
+		hs->hw_cursor_comp = 0;
 		hs->hw_fb_format = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 		return idle_ok ? 0 : -EBUSY;
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
+	cur_comp = cursor_comp_value(commit->cursor_comp.mode,
+					commit->cursor_comp.surface_alpha);
 	needs_modeset = !hs->hw_active ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
 			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
-			 (hs->hw_cursor_w != commit->cursor_w);
+			 (hs->hw_cursor_w != commit->cursor_w) ||
+			 (hs->hw_cursor_comp != cur_comp);
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
 		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
 		    commit->fb_width > 0 && commit->fb_height > 0;
@@ -2977,6 +3123,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
+		hs->hw_cursor_comp = cur_comp;
 	} else if (cursor_changed) {
 		/* Fast Core update for cursor image/enable change without modeset or link retrain. */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
@@ -2987,6 +3134,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
+		hs->hw_cursor_comp = cur_comp;
 	}
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
@@ -3017,6 +3165,22 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			/* Pitch storage: 0x10 on C3/C5 (Volta/Turing), 0x00 on C6+ (Ampere/Ada+). */
 			storage = (dev->caps.window_channel_class >= 0xc67eU) ? 0x00U : 0x10U;
 		}
+
+		/* Composition is pushed before the flip methods, as in nvFlipEvoHwStateC5
+		 * (UpdateCompositionC5 then EvoFlipC5Common). colorKeySelect is DISABLE, so the
+		 * four NVC37E_SET_KEY_* methods are not pushed (UpdateComposition,
+		 * nvkms-evo3.c:4627). */
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_COMP_CONTROL,
+				comp_control_value(commit->primary_comp.depth,
+						   commit->primary_comp.color_key_select));
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_COMP_CONST_ALPHA,
+				comp_constant_alpha(commit->primary_comp.mode,
+						commit->primary_comp.surface_alpha));
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_COMP_FACTOR_SEL,
+				comp_factor_select(NV_RS_COMP_OPAQUE, commit->primary_comp.mode));
 
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE, wh);

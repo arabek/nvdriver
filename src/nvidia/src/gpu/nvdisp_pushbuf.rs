@@ -69,6 +69,8 @@ pub const fn is_c6_plus(family: ArchFamily) -> bool {
 pub const RING_BYTES: u32 = 0x1000;
 
 /// Maximum encoded byte length of a single [`encode_window_flip`] packet (10 `push_one` = 20 dwords).
+/// The composition methods ([`WindowEncoder::set_composition`], 3 `push_one` = 6 dwords) are a
+/// separate packet, so the flip packet itself stays at 20 dwords.
 pub const MAX_WINDOW_FLIP_BYTES: u32 = 20 * 4;
 
 /// Safe `PUT` byte-offset high-water mark before emitting a ring-wrap `JUMP(0)`:
@@ -817,6 +819,121 @@ pub const WIN_SET_SURFACE_ADDR_LO_ISO_0: u32 = 0x0670;
 /// Bit 18 (`0x4_0000`) of `WIN_SET_PARAMS`: `CLAMP_BEFORE_BLEND_ENABLE` (bit 19 is `SWAP_UV`).
 pub const WIN_PARAMS_CLAMP_LIMITED_RANGE: u32 = 0x0004_0000;
 
+/// Window composition control (`NVC37E_SET_COMPOSITION_CONTROL`).
+pub const WIN_SET_COMPOSITION_CONTROL: u32 = 0x02ec;
+/// Window composition constant alpha (`NVC37E_SET_COMPOSITION_CONSTANT_ALPHA`).
+pub const WIN_SET_COMPOSITION_CONSTANT_ALPHA: u32 = 0x02f0;
+/// Window composition factor select (`NVC37E_SET_COMPOSITION_FACTOR_SELECT`).
+pub const WIN_SET_COMPOSITION_FACTOR_SELECT: u32 = 0x02f4;
+
+/// `NVC37E_SET_COMPOSITION_FACTOR_SELECT` field shifts (`clc37e.h:237-262`): src match 3:0,
+/// src no-match 7:4, dst match 11:8, dst no-match 15:12. The method byte offset and the field
+/// layout are identical on every window channel class (`clc37e.h`/`clc67e.h`/`clc97e.h`/
+/// `clca7e.h`/`clcb7e.h`), so one set covers all of them.
+pub const COMP_FACTOR_SRC_MATCH_SHIFT: u32 = 0;
+pub const COMP_FACTOR_SRC_NOMATCH_SHIFT: u32 = 4;
+pub const COMP_FACTOR_DST_MATCH_SHIFT: u32 = 8;
+pub const COMP_FACTOR_DST_NOMATCH_SHIFT: u32 = 12;
+
+/// Factor select values, shared by the match and no-match fields (`clc37e.h:239-262`).
+pub const COMP_FACTOR_ZERO: u32 = 0;
+pub const COMP_FACTOR_ONE: u32 = 1;
+pub const COMP_FACTOR_K1: u32 = 2;
+pub const COMP_FACTOR_K2: u32 = 3;
+pub const COMP_FACTOR_NEG_K1: u32 = 4;
+pub const COMP_FACTOR_K1_TIMES_SRC: u32 = 5;
+pub const COMP_FACTOR_K1_TIMES_DST: u32 = 6;
+pub const COMP_FACTOR_NEG_K1_TIMES_SRC: u32 = 7;
+pub const COMP_FACTOR_NEG_K1_TIMES_DST: u32 = 8;
+
+/// `enum NvKmsCompositionBlendingMode` indices (`nvkms-api-types.h:388-415`).
+pub const BLEND_OPAQUE: u32 = 0;
+pub const BLEND_TRANSPARENT: u32 = 1;
+pub const BLEND_PREMULT_ALPHA: u32 = 2;
+pub const BLEND_NON_PREMULT_ALPHA: u32 = 3;
+pub const BLEND_PREMULT_SURFACE_ALPHA: u32 = 4;
+pub const BLEND_NON_PREMULT_SURFACE_ALPHA: u32 = 5;
+
+/// `enum NvKmsCompositionColorKeySelect` (`nvkms-api-types.h`): DISABLE 0, SRC 1, DST 2.
+pub const COMP_COLOR_KEY_SELECT_DISABLE: u32 = 0;
+
+/// `NVKMS_MAX_LAYERS_PER_HEAD` (`nvkms-api-types.h:40`). A caller passing depth 0 gets the
+/// default `NVKMS_MAX_LAYERS_PER_HEAD - layer` (`nvkms-hw-flip.c:1007-1009`), so the KAPI
+/// primary layer (`NVKMS_KAPI_LAYER_PRIMARY_IDX` = 0, `nvkms-kapi.h:127`) gets depth 8.
+pub const MAX_LAYERS_PER_HEAD: u32 = 8;
+pub const KAPI_LAYER_PRIMARY_IDX: u32 = 0;
+
+/// `NVC37D_HEAD_SET_CONTROL_CURSOR_COMPOSITION` offset inside the head method bank
+/// (`0x20a0 + head * stride`, `clc37d.h:853`). Fields: `K1` 7:0, `CURSOR_COLOR_FACTOR_SELECT`
+/// 11:8, `VIEWPORT_COLOR_FACTOR_SELECT` 15:12, `MODE` 16:16 (`clc37d.h:854-864`).
+pub const HEAD_SET_CONTROL_CURSOR_COMPOSITION: u32 = 0x00a0;
+pub const CURSOR_COMP_MODE_BLEND: u32 = 0;
+
+/// Composition depth used for a layer when the caller passes 0 (`nvkms-hw-flip.c:1007`).
+pub const fn default_layer_depth(layer: u32) -> u32 {
+    MAX_LAYERS_PER_HEAD - layer
+}
+
+/// `NVC37E_SET_COMPOSITION_CONTROL` payload from `UpdateComposition` (`nvkms-evo3.c:4602-4606`):
+/// `color_key_select` bits [1:0] | `depth` bits [11:4].
+pub const fn composition_control(depth: u32, color_key_select: u32) -> u32 {
+    ((depth & 0xff) << 4) | (color_key_select & 0x3)
+}
+
+/// Source/destination factor pair for one blend mode (`UpdateCompositionC3` switch,
+/// `nvkms-evo3.c:4711-4790`).
+const fn comp_factor_pair(mode: u32) -> (u32, u32) {
+    match mode {
+        BLEND_OPAQUE => (COMP_FACTOR_ONE, COMP_FACTOR_ZERO),
+        BLEND_TRANSPARENT => (COMP_FACTOR_ZERO, COMP_FACTOR_ONE),
+        BLEND_PREMULT_ALPHA => (COMP_FACTOR_K1, COMP_FACTOR_NEG_K1_TIMES_SRC),
+        BLEND_NON_PREMULT_ALPHA => (COMP_FACTOR_K1_TIMES_SRC, COMP_FACTOR_NEG_K1_TIMES_SRC),
+        BLEND_PREMULT_SURFACE_ALPHA => (COMP_FACTOR_K1, COMP_FACTOR_NEG_K1_TIMES_SRC),
+        BLEND_NON_PREMULT_SURFACE_ALPHA => (COMP_FACTOR_K1_TIMES_SRC, COMP_FACTOR_NEG_K1_TIMES_SRC),
+        _ => (COMP_FACTOR_ZERO, COMP_FACTOR_ZERO),
+    }
+}
+
+/// `NVC37E_SET_COMPOSITION_FACTOR_SELECT` payload for the KAPI shape, where `blendingMode[0]`
+/// (no-match pixels) is `OPAQUE` and `blendingMode[1]` (match pixels) is the plane's mode:
+/// KAPI copies only `blendingMode[1]` into a zeroed `compParams` (`nvkms-kapi.c:2870-2872`).
+pub const fn composition_factor_select(nomatch_mode: u32, match_mode: u32) -> u32 {
+    let (src, dst) = comp_factor_pair(nomatch_mode);
+    let mut val = (src << COMP_FACTOR_SRC_NOMATCH_SHIFT) | (dst << COMP_FACTOR_DST_NOMATCH_SHIFT);
+    let (src, dst) = comp_factor_pair(match_mode);
+    val | (src << COMP_FACTOR_SRC_MATCH_SHIFT) | (dst << COMP_FACTOR_DST_MATCH_SHIFT)
+}
+
+/// `NVC37E_SET_COMPOSITION_CONSTANT_ALPHA` payload (`UpdateCompositionC3`): 255 for the
+/// per-pixel-alpha modes, `surface_alpha` for the surface-alpha modes, 0 for OPAQUE/TRANSPARENT.
+pub const fn composition_constant_alpha(mode: u32, surface_alpha: u32) -> u32 {
+    match mode {
+        BLEND_PREMULT_ALPHA | BLEND_NON_PREMULT_ALPHA => 255,
+        BLEND_PREMULT_SURFACE_ALPHA | BLEND_NON_PREMULT_SURFACE_ALPHA => surface_alpha & 0xff,
+        _ => 0,
+    }
+}
+
+/// `NVC37D_HEAD_SET_CONTROL_CURSOR_COMPOSITION` payload (`nvkms-evo3.c:6189-6236`). The cursor
+/// caps have no TRANSPARENT mode (`NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES`), so OPAQUE plus
+/// the four alpha modes cover the whole set. `MODE` is BLEND (0) for every one of them.
+pub const fn cursor_composition_value(mode: u32, surface_alpha: u32) -> u32 {
+    let k1 = match mode {
+        BLEND_PREMULT_SURFACE_ALPHA | BLEND_NON_PREMULT_SURFACE_ALPHA => surface_alpha & 0xff,
+        _ => 255,
+    };
+    let cf = match mode {
+        BLEND_OPAQUE => COMP_FACTOR_K1,
+        BLEND_NON_PREMULT_ALPHA | BLEND_NON_PREMULT_SURFACE_ALPHA => COMP_FACTOR_K1_TIMES_SRC,
+        BLEND_PREMULT_ALPHA | BLEND_PREMULT_SURFACE_ALPHA => COMP_FACTOR_K1,
+        _ => COMP_FACTOR_ZERO,
+    };
+    let vf = match mode {
+        BLEND_OPAQUE => COMP_FACTOR_ZERO,
+        _ => COMP_FACTOR_NEG_K1_TIMES_SRC,
+    };
+    k1 | (cf << 8) | (vf << 12)
+}
 /// Helper to construct a little-endian DRM fourcc code (`fourcc_code(a, b, c, d)`).
 pub const fn drm_fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
@@ -1004,6 +1121,19 @@ impl WindowEncoder {
             pb.push_one(WIN_SET_CTX_DMA_ISO_0, ctx_dma)?;
             pb.push_one(WIN_SET_OFFSET_ISO_0, (addr >> 8) as u32)
         }
+    }
+
+    /// Encodes the three composition methods in the order `UpdateComposition` pushes them
+    /// (`nvkms-evo3.c:4602-4612`): control, constant alpha, factor select.
+    pub fn set_composition(
+        pb: &mut PushBuf<'_>,
+        control: u32,
+        constant_alpha: u32,
+        factor_select: u32,
+    ) -> Result<(), PushBufError> {
+        pb.push_one(WIN_SET_COMPOSITION_CONTROL, control)?;
+        pb.push_one(WIN_SET_COMPOSITION_CONSTANT_ALPHA, constant_alpha)?;
+        pb.push_one(WIN_SET_COMPOSITION_FACTOR_SELECT, factor_select)
     }
 
     /// Encodes `WIN_UPDATE` (`0x0200`).
@@ -1727,5 +1857,74 @@ mod tests {
         let max_hi_hdr = inc_method_hdr(0x28c4, 1);
         let max_hi_pos = w.iter().position(|&v| v == max_hi_hdr).unwrap();
         assert_eq!(w[max_hi_pos + 1], 1);
+    }
+
+    #[test]
+    fn composition_encoding_matches_update_composition_c3() {
+        // UpdateComposition (nvkms-evo3.c:4602-4606): control = color_key_select bits [1:0]
+        // | depth bits [11:4]. KAPI passes depth 0, so nvkms-hw-flip.c:1007 uses
+        // NVKMS_MAX_LAYERS_PER_HEAD - layer = 8 for the primary layer.
+        assert_eq!(
+            composition_control(default_layer_depth(KAPI_LAYER_PRIMARY_IDX),
+                                COMP_COLOR_KEY_SELECT_DISABLE),
+            0x80
+        );
+
+        // KAPI copies only blendingMode[1] into a zeroed compParams (nvkms-kapi.c:2870-2872),
+        // so the no-match half stays OPAQUE: src_no_match = ONE (1 << 4), dst_no_match = ZERO.
+        // Every mode therefore carries 0x10 from the no-match half; the match half adds
+        // src (bits 3:0) and dst (bits 11:8) for the plane's mode.
+        let expected = [
+            (BLEND_OPAQUE, 0x0011u32),
+            (BLEND_TRANSPARENT, 0x0110),
+            (BLEND_PREMULT_ALPHA, 0x0712),
+            (BLEND_NON_PREMULT_ALPHA, 0x0715),
+            (BLEND_PREMULT_SURFACE_ALPHA, 0x0712),
+            (BLEND_NON_PREMULT_SURFACE_ALPHA, 0x0715),
+        ];
+        for (mode, want) in expected {
+            assert_eq!(composition_factor_select(BLEND_OPAQUE, mode), want, "mode {mode}");
+        }
+
+        assert_eq!(composition_constant_alpha(BLEND_OPAQUE, 0x80), 0);
+        assert_eq!(composition_constant_alpha(BLEND_TRANSPARENT, 0x80), 0);
+        assert_eq!(composition_constant_alpha(BLEND_PREMULT_ALPHA, 0x80), 255);
+        assert_eq!(composition_constant_alpha(BLEND_NON_PREMULT_ALPHA, 0x80), 255);
+        assert_eq!(composition_constant_alpha(BLEND_PREMULT_SURFACE_ALPHA, 0x80), 0x80);
+        assert_eq!(composition_constant_alpha(BLEND_NON_PREMULT_SURFACE_ALPHA, 0x80), 0x80);
+
+        // Cursor composition from nvkms-evo3.c:6189-6236 (K1 7:0, cursor factor 11:8,
+        // viewport factor 15:12, MODE blend 16:16).
+        assert_eq!(cursor_composition_value(BLEND_OPAQUE, 0x80), 0x2ff);
+        assert_eq!(cursor_composition_value(BLEND_PREMULT_ALPHA, 0x80), 0x72ff);
+        assert_eq!(cursor_composition_value(BLEND_NON_PREMULT_ALPHA, 0x80), 0x75ff);
+        assert_eq!(cursor_composition_value(BLEND_PREMULT_SURFACE_ALPHA, 0x80), 0x7280);
+        assert_eq!(cursor_composition_value(BLEND_NON_PREMULT_SURFACE_ALPHA, 0x80), 0x7580);
+
+        // Method offsets from clc37e.h / clc37d.h, identical on every window channel class.
+        assert_eq!(WIN_SET_COMPOSITION_CONTROL, 0x02ec);
+        assert_eq!(WIN_SET_COMPOSITION_CONSTANT_ALPHA, 0x02f0);
+        assert_eq!(WIN_SET_COMPOSITION_FACTOR_SELECT, 0x02f4);
+        assert_eq!(HEAD_SET_CONTROL_CURSOR_COMPOSITION, 0x00a0);
+
+        // Composition is pushed before WIN_UPDATE, as in nvFlipEvoHwStateC5 (before
+        // EvoFlipC5Common).
+        let mut words = [0u32; 16];
+        let mut pb = PushBuf::new(&mut words);
+        WindowEncoder::set_composition(&mut pb, 0x80, 255, 0x712).unwrap();
+        WindowEncoder::update(&mut pb, 0).unwrap();
+        assert_eq!(
+            pb.written(),
+            &[
+                inc_method_hdr(0x02ec, 1),
+                0x80,
+                inc_method_hdr(0x02f0, 1),
+                255,
+                inc_method_hdr(0x02f4, 1),
+                0x712,
+                inc_method_hdr(0x0200, 1),
+                0,
+            ]
+        );
     }
 }
