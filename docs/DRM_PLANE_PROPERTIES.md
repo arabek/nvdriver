@@ -37,19 +37,27 @@ variants:
   so stock's cursor plane gets the property and stays silent. Our cursor plane exposes `ARGB8888` with no
   property, so it warns.
 - Primary plane: the KAPI hard-codes `validCompositionModes = NVBIT(OPAQUE)` for the primary layer
-  (`nvkms-kapi.c:1221`), so stock's primary plane gets **no** blend mode property either. Stock stays silent
-  only if its primary format list contains no alpha format.
+  (`nvkms-kapi.c:1221`), so stock's primary plane gets **no** alpha and **no** blend mode property — only
+  rotation. `drm_plane_create_alpha_property` needs both surface-alpha variants, which the primary layer
+  does not have.
+- Rotation is created for primary and overlay planes but not for cursor planes, because
+  `nv_drm_plane_create` passes `validLayerRRTransforms = 0x0` for cursor planes (`nvidia-drm-crtc.c:3147`).
 
-That is the actual structural difference: stock's per-plane format list is the runtime nvkms layer-caps mask
-(`pResInfo->supportedSurfaceMemoryFormats[layer]` mapped through `nvkms_to_drm_format[]`), while ours is a
-hardcoded table. The evo3 caps loop ORs every hardware-supported format into every layer
-(`nvkms-evo3.c:5789`), so per the open tree stock's primary plane does hold alpha formats — which would make
-stock warn too. Stock's `modeset` param defaults to true (`nvidia-drm-os-interface.c:45`), so a silent stock load means
-either `modeset=0` or a module that never registered. Measured 2026-12-11 in the guests: on kernel build #8
-stock `nvidia-drm.ko` cannot be loaded at all (`acpi_video_register_backlight`,
-`drm_hdcp_update_content_protection`, `drm_connector_attach_content_protection_property` are absent), so
-stock's plane setup never runs there and the check cannot fire; our module warns on all 8 planes
-(4 heads x primary + cursor). Record: [tests/drm-plane-properties.md](tests/drm-plane-properties.md).
+Measured 2026-12-11 in the guests (record:
+[tests/drm-plane-properties.md](tests/drm-plane-properties.md)): stock attaches alpha + blend mode + rotation
+to overlay planes, alpha + blend mode to cursor planes, and rotation only to primary planes. Our module
+creates no plane property at all, so the check fires on all 8 planes.
+
+Stock's primary planes still expose alpha formats with no blend mode property, so the check's condition
+holds for them too; it never runs for stock because `drm_mode_config_validate` is called only
+`if (!driver->load)` (`/usr/src/linux/drivers/gpu/drm/drm_drv.c:1076`) and stock's `nv_drm_driver` has
+`.load = nv_drm_load_noop` (`nvidia-drm-drv.c:2123`). Our module has no `.load` (`nvidia_rs_drm.c:3037`),
+so the core validates it. The arms differ in the driver struct, not in the primary-plane format list.
+
+That is the structural difference to close: stock's per-plane format list is the runtime nvkms layer-caps
+mask (`pResInfo->supportedSurfaceMemoryFormats[layer]` mapped through `nvkms_to_drm_format[]`), while ours is
+a hardcoded table. The evo3 caps loop ORs every hardware-supported format into every layer
+(`nvkms-evo3.c:5789`), which is why stock's primary plane holds 26 formats and ours 9.
 
 Fixing the warning by dropping alpha formats from our lists would be wrong: it would silence the check while
 moving the format list further from stock's. The parity fix is stock's own rule — formats per layer from the
