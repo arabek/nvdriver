@@ -566,15 +566,24 @@ impl Ga10xGpu {
         }
     }
 
-    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
-    /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    /// The record layout GSP-RM reads for `ALLOC_MEMORY`: the RPC version it reported in the static
+    /// config (`NVGMC_SC_VGX_VERSION`), and the `v13_01` layout verified from the 580.178.04 binary when the
+    /// static config carried no version or a version the dispatch covers no range for.
+    pub(crate) fn alloc_memory_layout(&self) -> nv_rs_core::gpu::gsp_rpc::AllocMemoryLayout {
+        let v = unsafe { (*self.gsp).rpc_version };
+        nv_rs_core::gpu::gsp_rpc::AllocMemoryLayout::from_rpc_version(v)
+            .unwrap_or(nv_rs_core::gpu::gsp_rpc::AllocMemoryLayout::V13_01)
+    }
+
+    /// `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`): registers a contiguous physical/DMA memory descriptor
+    /// with GSP-RM, returning the RM status. The record is the layout `alloc_memory_layout` selects.
     #[inline(never)]
     pub fn rm_alloc_memory_contiguous(
         &mut self,
         hdr: &nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader,
         phys_addr: u64,
     ) -> Result<u32, i32> {
-        let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
+        let len = hdr.layout.record_bytes() + hdr.page_count as usize * 8;
         let b = self.scratch(len)?;
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;

@@ -7206,6 +7206,7 @@ pub(crate) fn modeset_gsp_register_mem(
         format: pte_kind,
         length: size,
         page_count: 1,
+        layout: g.alloc_memory_layout(),
     };
     let mut r = g.rm_alloc_memory_contiguous(&hdr, phys_addr);
     if r != Ok(0) {

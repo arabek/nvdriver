@@ -915,7 +915,8 @@ fn wr_u64(out: &mut [u8], off: usize, v: u64) {
 
 /// Fixed payload byte size of `ALLOC_ROOT` (`func::ALLOC_ROOT = 0x02`, `_nv054434rm`).
 pub const ALLOC_ROOT_PAYLOAD_BYTES: usize = 0x6c;
-/// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `_nv054409rm`).
+/// Fixed header byte size of `ALLOC_MEMORY` in the `v13_01` layout (`func::ALLOC_MEMORY = 0x04`,
+/// `_nv054409rm`): 0x38, the desc at `+0x30`. The other layouts are `AllocMemoryLayout::record_bytes`.
 pub const ALLOC_MEMORY_HEADER_BYTES: usize = 0x38;
 /// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm`).
 pub const MAP_MEMORY_DMA_PAYLOAD_BYTES: usize = 0x38;
@@ -972,11 +973,86 @@ impl AllocRootPayload {
 
 /// Exact `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`) header matching `_nv054409rm` + `_nv013889rm` `[A]`.
 ///
-/// Wire layout (payload after `0x20` RPC header):
+/// The `ALLOC_MEMORY` record layout the writer and the reader must agree on.
+///
+/// The layout is not fixed: `rpcRmApiSetup` installs one `rpcAllocMemory_v*` per RPC interface version
+/// (`g_rpc_private.h:3085-3090`, `IsIPVersionInRange` on `OBJRPC.ipVersion`), and `ipVersion` is the
+/// version GSP-RM reports in the static config (`NVGMC_SC_VGX_VERSION`, key `0x210`, applied by
+/// `rpcSetIpVersion`, `kernel_gsp.c:9396`), so the record the client writes must be the layout the
+/// firmware reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocMemoryLayout {
+    /// `0x13010000..=0x3001FFFF`: no `pageArrayGranularity`, no `numaNode`. This is the layout verified
+    /// from the 580.178.04 binary (`_nv054409rm`), so it is also the model's baseline.
+    V13_01,
+    /// `0x30020000..=0x3009FFFF`: `pageArrayGranularity` at `+0x2c`, which is the padding `v13_01`
+    /// already had, so the desc stays at `+0x30` and the record is the same size.
+    V30_02,
+    /// `>= 0x300A0000`: `pageArrayGranularity` `+0x2c`, `numaNode` `+0x34`, and the desc moves to
+    /// `+0x38` because `struct pte_desc` is 8-byte aligned, so the record is 0x40.
+    V30_0A,
+}
+
+/// `RM_PAGE_SIZE` (`rm_page_size.h:38`): what `rpcAllocMemory_v30_02` and `_v30_0A` write at `+0x2c`
+/// (`rpc.c:3836`). `rpcAllocMemory_v13_01` has no such field.
+pub const RM_PAGE_SIZE: u32 = 4096;
+/// `NV0000_CTRL_NO_NUMA_NODE` (`ctrl0000gpu.h:79`): what `rpcAllocMemory_v30_0A` writes at `+0x34`
+/// before overwriting it with `memdescGetNumaNode(pMemDesc)` for a GSP client (`rpc.c:3843`). The model's
+/// memory lists carry no NUMA node, so the constant is what that call gives them.
+pub const NO_NUMA_NODE: i32 = -1;
+
+impl AllocMemoryLayout {
+    /// The layout the dispatch installs for an interface version. `None` for a version outside every
+    /// range the dispatch covers, so a caller keeps its baseline instead of guessing.
+    pub const fn from_rpc_version(version: u32) -> Option<Self> {
+        if version >= 0x300A_0000 {
+            Some(Self::V30_0A)
+        } else if version >= 0x3002_0000 && version <= 0x3009_FFFF {
+            Some(Self::V30_02)
+        } else if version >= 0x1301_0000 && version <= 0x3001_FFFF {
+            Some(Self::V13_01)
+        } else {
+            None
+        }
+    }
+    /// `sizeof(rpc_alloc_memory_v...)`: the size the writer passes to `rpcWriteCommonHeader`, which is
+    /// also where the pte array begins (`struct pte_desc` is 8 bytes without its flexible array).
+    pub const fn record_bytes(self) -> usize {
+        match self {
+            Self::V13_01 | Self::V30_02 => 0x38,
+            Self::V30_0A => 0x40,
+        }
+    }
+    /// `NV_OFFSETOF(rpc_alloc_memory_v..., pteDesc)`.
+    pub const fn desc_offset(self) -> usize {
+        match self {
+            Self::V30_0A => 0x38,
+            Self::V13_01 | Self::V30_02 => 0x30,
+        }
+    }
+    /// What is written at `+0x2c`, or `None` for a layout that has no such field.
+    pub const fn page_array_granularity(self) -> Option<u32> {
+        match self {
+            Self::V13_01 => None,
+            Self::V30_02 | Self::V30_0A => Some(RM_PAGE_SIZE),
+        }
+    }
+    /// What is written at `+0x34`, or `None` for a layout that has no such field.
+    pub const fn numa_node(self) -> Option<i32> {
+        match self {
+            Self::V30_0A => Some(NO_NUMA_NODE),
+            Self::V13_01 | Self::V30_02 => None,
+        }
+    }
+}
+
+/// Wire layout (payload after the `0x20` RPC header), for the layout the header carries:
 /// - `+0x00`: `client`, `+0x04`: `device`, `+0x08`: `memory`, `+0x0c`: `class`
 /// - `+0x10`: `flags`, `+0x14`: `pte_adjust`, `+0x18`: `format`, `+0x20`: `length` (u64)
-/// - `+0x28`: `page_count` (u32)
-/// - `+0x30`: `pte_desc` (`+0x30`: `idr_flags & 0xfc`, `+0x32`: `num_ptes: u16`, `+0x38..`: `[u64; page_count]` PFNs `pa >> 12`)
+/// - `+0x28`: `page_count` (u32), `+0x2c`: `page_array_granularity` (`v30_02` and later),
+///   `+0x34`: `numa_node` (`v30_0A` only)
+/// - `desc_offset`: `pte_desc` (`idr_flags & 0xfc`, `num_ptes: u16` at `desc_offset + 2`), and the
+///   `[u64; page_count]` PFNs (`pa >> 12`) start at `record_bytes`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocMemoryHeader {
     pub client: u32,
@@ -988,6 +1064,7 @@ pub struct AllocMemoryHeader {
     pub format: u32,
     pub length: u64,
     pub page_count: u32,
+    pub layout: AllocMemoryLayout,
 }
 
 impl AllocMemoryHeader {
@@ -998,13 +1075,12 @@ impl AllocMemoryHeader {
             return Err(Error::BadLength);
         }
         let pte_bytes = page_addrs.len().checked_mul(8).ok_or(Error::BadLength)?;
-        let total = ALLOC_MEMORY_HEADER_BYTES
-            .checked_add(pte_bytes)
-            .ok_or(Error::BadLength)?;
+        let head = self.layout.record_bytes();
+        let total = head.checked_add(pte_bytes).ok_or(Error::BadLength)?;
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
-        zero_slice(&mut out[..ALLOC_MEMORY_HEADER_BYTES]);
+        zero_slice(&mut out[..head]);
         wr_u32(out, 0x00, self.client);
         wr_u32(out, 0x04, self.device);
         wr_u32(out, 0x08, self.memory);
@@ -1014,18 +1090,28 @@ impl AllocMemoryHeader {
         wr_u32(out, 0x18, self.format);
         wr_u64(out, 0x20, self.length);
         wr_u32(out, 0x28, self.page_count);
-        // PTE descriptor at +0x30 (RPC +0x50): idr=0 (& 0xfc), numPtes at +0x32 (u16).
+        if let Some(g) = self.layout.page_array_granularity() {
+            wr_u32(out, 0x2c, g);
+        }
+        if let Some(n) = self.layout.numa_node() {
+            wr_u32(out, 0x34, n as u32);
+        }
+        // PTE descriptor: idr = 0 (& 0xfc), num_ptes as u16 at desc_offset + 2.
+        let desc = self.layout.desc_offset();
         let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[0x32] = num_ptes[0];
-        out[0x33] = num_ptes[1];
+        out[desc + 2] = num_ptes[0];
+        out[desc + 3] = num_ptes[1];
         for (i, &pa) in page_addrs.iter().enumerate() {
-            wr_u64(out, ALLOC_MEMORY_HEADER_BYTES + i * 8, pa >> 12);
+            wr_u64(out, head + i * 8, pa >> 12);
         }
         Ok(total)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
-        if bytes.len() < ALLOC_MEMORY_HEADER_BYTES {
+    /// The record does not carry its layout: the reader knows it from the interface version, so the
+    /// caller passes the layout it dispatches to.
+    pub fn decode(bytes: &[u8], layout: AllocMemoryLayout) -> Result<(Self, usize), Error> {
+        let head = layout.record_bytes();
+        if bytes.len() < head {
             return Err(Error::BufferTooSmall);
         }
         let hdr = Self {
@@ -1038,9 +1124,11 @@ impl AllocMemoryHeader {
             format: rd_u32(bytes, 0x18),
             length: rd_u64(bytes, 0x20),
             page_count: rd_u32(bytes, 0x28),
+            layout,
         };
-        let num_ptes = u16::from_le_bytes([bytes[0x32], bytes[0x33]]) as usize;
-        let total = ALLOC_MEMORY_HEADER_BYTES
+        let desc = layout.desc_offset();
+        let num_ptes = u16::from_le_bytes([bytes[desc + 2], bytes[desc + 3]]) as usize;
+        let total = head
             .checked_add(num_ptes.checked_mul(8).ok_or(Error::BadLength)?)
             .ok_or(Error::BadLength)?;
         if total > bytes.len() {
@@ -1762,10 +1850,12 @@ mod tests {
             format: 0,
             length: 0x2000,
             page_count: 2,
+            layout: AllocMemoryLayout::V13_01,
         };
         let n = amem.encode(&pages, &mut buf).unwrap();
         assert_eq!(n, ALLOC_MEMORY_HEADER_BYTES + 16);
-        let (dec_amem, num_ptes) = AllocMemoryHeader::decode(&buf[..n]).unwrap();
+        let (dec_amem, num_ptes) =
+            AllocMemoryHeader::decode(&buf[..n], AllocMemoryLayout::V13_01).unwrap();
         assert_eq!(dec_amem, amem);
         assert_eq!(num_ptes, 2);
         assert_eq!(rd_u64(&buf, 0x38), 0x0012_3456);
@@ -1863,6 +1953,70 @@ mod tests {
         assert_eq!(dec.error_code, 0x65);
         assert_eq!(dec.pstate, 8);
         assert_eq!(dec.bugcheck, 0x77);
+    }
+
+    #[test]
+    fn alloc_memory_record_layout_follows_the_rpc_version() {
+        // The dispatch ranges of g_rpc_private.h:3085-3090.
+        assert_eq!(
+            AllocMemoryLayout::from_rpc_version(0x1301_0000),
+            Some(AllocMemoryLayout::V13_01)
+        );
+        assert_eq!(
+            AllocMemoryLayout::from_rpc_version(0x3001_FFFF),
+            Some(AllocMemoryLayout::V13_01)
+        );
+        assert_eq!(
+            AllocMemoryLayout::from_rpc_version(0x3002_0000),
+            Some(AllocMemoryLayout::V30_02)
+        );
+        assert_eq!(
+            AllocMemoryLayout::from_rpc_version(0x3009_FFFF),
+            Some(AllocMemoryLayout::V30_02)
+        );
+        assert_eq!(
+            AllocMemoryLayout::from_rpc_version(0x300A_0000),
+            Some(AllocMemoryLayout::V30_0A)
+        );
+        // 620.85.02's own version (vgpu_version.h:33-34) lands in the v30_0A range.
+        assert_eq!(
+            AllocMemoryLayout::from_rpc_version(0x300C_0000),
+            Some(AllocMemoryLayout::V30_0A)
+        );
+        assert_eq!(AllocMemoryLayout::from_rpc_version(0x1201_0000), None);
+
+        let hdr = AllocMemoryHeader {
+            client: 0xc1d0_0001,
+            device: 0x0001_0001,
+            memory: 0x0002_0001,
+            class: 0x0082,
+            flags: 0x4000_0200,
+            pte_adjust: 0,
+            format: 0,
+            length: 0x1000,
+            page_count: 1,
+            layout: AllocMemoryLayout::V30_0A,
+        };
+        let mut buf = [0u8; 128];
+        let n = hdr.encode(&[0x0000_0001_2345_6000], &mut buf).unwrap();
+        assert_eq!(n, 0x40 + 8);
+        assert_eq!(rd_u32(&buf, 0x2c), RM_PAGE_SIZE);
+        assert_eq!(rd_u32(&buf, 0x34) as i32, NO_NUMA_NODE);
+        // pte_desc: idr = 0 and the u16 length (num_ptes) at desc + 2, so the word is 1 << 16.
+        assert_eq!(rd_u32(&buf, 0x38), 0x0001_0000);
+        assert_eq!(rd_u64(&buf, 0x40), 0x0012_3456);
+        let (dec, ptes) = AllocMemoryHeader::decode(&buf[..n], AllocMemoryLayout::V30_0A).unwrap();
+        assert_eq!(dec, hdr);
+        assert_eq!(ptes, 1);
+
+        // v30_02 fills the padding v13_01 left at +0x2c and keeps the desc at +0x30.
+        let mut v30_02 = hdr;
+        v30_02.layout = AllocMemoryLayout::V30_02;
+        let n2 = v30_02.encode(&[0x0000_0001_2345_6000], &mut buf).unwrap();
+        assert_eq!(n2, 0x38 + 8);
+        assert_eq!(rd_u32(&buf, 0x2c), RM_PAGE_SIZE);
+        assert_eq!(rd_u32(&buf, 0x30), 0x0001_0000);
+        assert_eq!(rd_u64(&buf, 0x38), 0x0012_3456);
     }
 
     #[test]

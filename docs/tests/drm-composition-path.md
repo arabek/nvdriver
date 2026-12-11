@@ -89,13 +89,18 @@ What the open tree establishes about that call, and what stays unattributed:
   The model's record matches on flags (`0x40000200` for vidmem), pteAdjust, length, pageCount and the
   desc; its kind for a pitch-layout scanout buffer is 0 (`NV_MMU_PTE_KIND_PITCH`), which is the kind a
   pitch-layout allocation carries, so nothing there is a guess.
-- The record size is the open question: `sizeof(rpc_alloc_memory_v30_0A)` is `0x48` with the desc at
-  `+0x38`, while the model writes `0x38` with the desc at `+0x30` — the `v13_01` layout, which the open
-  tree selects only for ip versions below `0x300A0000` (`g_rpc_private.h:3085-3090`), and which was
-  verified from the 580 binary. For the 620 profile the driver's version (`VGX 0x30.0C`,
-  `vgpu_version.h:33-34`) lands in the `v30_0A` range. Which layout the firmware on this card reads is
-  not established: the sysmem registrations succeed under either reading, because the sysmem branch of
-  `memlistConstruct_IMPL` checks no field the two layouts disagree about.
+- The record layout is dispatched by the RPC interface version (`g_rpc_private.h:3085-3090`), and the
+  model had no version concept at all: it wrote the `v13_01` record for every profile. Sizes and offsets
+  checked by compiling the three structs: `v13_01` 0x38 with the desc at `+0x30`, `v30_02` 0x38 with the
+  desc still at `+0x30` (`pageArrayGranularity` fills the padding `v13_01` already had), `v30_0A` 0x40 with
+  the desc at `+0x38` and `numaNode` at `+0x34`. The model now implements the dispatch
+  (`gsp_rpc::AllocMemoryLayout`, `docs/GSP_RPC_RECORD_LAYOUTS.md`) and takes the version from the static
+  config the firmware answers (`NVGMC_SC_VGX_VERSION`, `kernel_gsp.c:9396`).
+  For this card that changes nothing: the guest log shows the model runs the 580.178.04 GSP-RM on the
+  A6000, whose version is in the `v13_01` range, so the record the model already sent is the one this
+  firmware reads. The sysmem registrations succeed under either reading, because the sysmem branch of
+  `memlistConstruct_IMPL` checks no field the layouts disagree about, so the dispatch is not a candidate
+  for `0x3b` here.
 - No function in the open tree's memory-list alloc path returns `NV_ERR_INVALID_PARAMETER`
   (`memlistConstruct_IMPL` and the `mem_mgr` files were checked line by line); its checks give
   `NV_ERR_INVALID_ARGUMENT` (0x1f), `NV_ERR_INVALID_CLASS`, `NV_ERR_BUFFER_TOO_SMALL` or `NV_ERR_INVALID_STATE`

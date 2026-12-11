@@ -665,6 +665,9 @@ pub(crate) struct Ga10xGsp {
     gmc_rx_stalls: u8,
     /// 615: the static info from the `GSP_INIT` answer, in the form the kernel side uses.
     pub static_gmc: fw::StaticInfo,
+    /// The RPC interface version GSP-RM reported (`NVGMC_SC_VGX_VERSION`, key `0x210`), 0 when the static
+    /// config did not carry it. `gsp_rpc::AllocMemoryLayout::from_rpc_version` picks the record layout from it.
+    pub rpc_version: u32,
 }
 
 impl Ga10xGsp {
@@ -4898,6 +4901,7 @@ impl Ga10xGsp {
         let s = si.get();
         // `static_gmc` is the zeroed state this function fills, since a returned `StaticInfo` (656 B) would be
         // copied with a memcpy call.
+        self.rpc_version = s.vgx_version.unwrap_or(0);
         if !gsp_gmc::static_info_for_ga10x(s, &mut self.static_gmc) {
             self.error(
                 b"gmc: static info has no usable FB region (regions)\0",
