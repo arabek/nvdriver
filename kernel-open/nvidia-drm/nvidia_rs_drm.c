@@ -3254,6 +3254,9 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
+
+		if (nv_dev->kms_dev && nv_kms.set_drm_crtc)
+			nv_kms.set_drm_crtc(nv_dev->kms_dev, i, &nv_dev->crtcs[i].base);
 	}
 
 	/* Stock initializes the core vblank arrays only when the vblank parameter is on for
@@ -3373,10 +3376,19 @@ static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_pr
 static void nv_rs_drm_release(struct drm_device *dev)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	u32 i;
 
 	if (!nv_dev)
 		return;
 	dev->dev_private = NULL;
+
+	/* Clear the KMS-side crtc pointers before the crtcs are cleaned up, so a work pass
+	 * cannot deliver to a crtc that is being torn down. */
+	if (nv_dev->kms_dev && nv_kms.set_drm_crtc) {
+		for (i = 0; i < nv_dev->num_heads; i++)
+			nv_kms.set_drm_crtc(nv_dev->kms_dev, i, NULL);
+	}
+
 	if (nv_dev->mode_config_inited) {
 		drm_kms_helper_poll_fini(dev);
 		drm_mode_config_cleanup(dev);
@@ -3639,16 +3651,19 @@ static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 	mutex_unlock(&nv_rs_drm_list_lock);
 }
 
-static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head)
+static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head, void *crtc)
 {
-	struct nv_rs_drm_device *nv_dev;
+	/* Stock's shape (nvidia-drm-crtc.c:3282): the crtc comes from the KMS head state, so
+	 * delivery does not depend on nv_rs_drm_devices, which is only populated after the fbdev
+	 * setup in nv_rs_drm_register_gpu. Resolving through that list made delivery impossible
+	 * during the fbdev window, so a console-output vblank wait there could only time out. */
+	(void)gpu_id;
+	(void)head;
 
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && head < nv_dev->num_heads)
-			drm_crtc_handle_vblank(&nv_dev->crtcs[head].base);
-	}
-	mutex_unlock(&nv_rs_drm_list_lock);
+	if (!crtc)
+		return;
+
+	drm_crtc_handle_vblank((struct drm_crtc *)crtc);
 }
 
 static const struct nv_rs_kms_drm_callbacks nv_rs_drm_kms_callbacks = {

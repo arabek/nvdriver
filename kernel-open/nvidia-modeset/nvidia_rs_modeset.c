@@ -643,6 +643,8 @@ struct nv_rs_kms_head_state {
 	s32 layer_x;
 	s32 layer_y;
 	int vblank_irq_slot;
+	/* DRM crtc for this head, read by kms_vblank_work_fn under nv_rs_kms_lock. */
+	void *drm_crtc;
 	struct delayed_work vblank_work;
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
@@ -831,6 +833,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	u64 cur_hw_seq;
 	bool keep_running;
 	bool need_virtual_rearm = false;
+	void *crtc;
 
 	if (!dev)
 		return;
@@ -840,6 +843,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	mutex_lock(&hs->vblank_deliver_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	cur_hw_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
+	crtc = hs->drm_crtc;
 	list_for_each_entry_safe(w, tmp, &hs->vblank_waiters, link) {
 		/* On physical heads, deliver only waiters armed BEFORE the IRQ that
 		 * incremented hw_vblank_seq; newer waiters stay queued for the next IRQ. */
@@ -872,7 +876,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	if (keep_running) {
 		down_read(&nv_rs_drm_cbs_rwsem);
 		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
-			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head);
+			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head, crtc);
 		up_read(&nv_rs_drm_cbs_rwsem);
 	}
 
@@ -3360,6 +3364,20 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
+static int kms_set_drm_crtc(struct nv_rs_kms_device *dev, u32 head, void *crtc)
+{
+	struct nv_rs_kms_head_state *hs;
+
+	if (!dev || head >= dev->num_heads)
+		return -EINVAL;
+
+	hs = &dev->heads[head];
+	mutex_lock(&nv_rs_kms_lock);
+	hs->drm_crtc = crtc;
+	mutex_unlock(&nv_rs_kms_lock);
+	return 0;
+}
+
 static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 			 u32 *comp_crc, u32 *rg_crc, u32 *out_crc)
 {
@@ -3682,6 +3700,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
+	out_ops->set_drm_crtc            = kms_set_drm_crtc;
 	out_ops->get_crc32               = kms_get_crc32;
 	out_ops->semsurf_create          = kms_semsurf_create;
 	out_ops->semsurf_import          = kms_semsurf_import;

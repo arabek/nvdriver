@@ -83,8 +83,13 @@ stock's arm delivered during its window and logged no WARN. Arm 1 reproduction: 
 3 of 8, all inside the insmod window; arm 2: 0. Control run (console output only after registration, so the
 device is already on the list): no WARN from those outputs.
 
-No code change was made to fit the measurement. The fix is a choice not yet taken: match stock's shape by
-resolving the crtc without the device list, or move the list add before the fbdev setup.
+No code change was made to fit the measurement; the choice was put to the user and the parity shape was picked.
+
+Fix implemented 2026-12-11: the KMS head state holds the crtc pointer for each head (`set_drm_crtc`, recorded
+at crtc creation in `nv_rs_setup_kms_objects` and cleared in `nv_rs_drm_release` before the crtcs are
+cleaned up), and `kms_vblank_work_fn` passes it to the callback, so delivery no longer resolves
+`nv_rs_drm_devices`. Measured after the change with the same command: 25 valid runs, no WARN (of 28 runs,
+3 produced no probe output and are not counted). Before the change the same command WARNed in 6 of 28 runs.
 
 ## Blocked
 

@@ -214,7 +214,12 @@ struct nv_rs_kms_drm_callbacks {
 	void (*gpu_suspend)(u32 gpu_id);
 	void (*gpu_resume)(u32 gpu_id);
 	void (*hotplug)(u32 gpu_id, u32 dpy_mask);
-	void (*vblank)(u32 gpu_id, u32 head);
+	/* The KMS side holds the DRM crtc for each head (set by the DRM module at crtc creation) and
+	 * passes it here, as the original driver does (nv_drm_crtc_vblank_callback takes the crtc
+	 * from the callback argument, nvidia-drm-crtc.c:3282), so vblank delivery does not depend
+	 * on the DRM module's own device list, which is only populated after the fbdev setup.
+	 * `crtc` is NULL for a head whose crtc has not been created or has been released. */
+	void (*vblank)(u32 gpu_id, u32 head, void *crtc);
 };
 
 struct nv_rs_kms_ops {
@@ -260,6 +265,9 @@ struct nv_rs_kms_ops {
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*enable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	void (*disable_vblank)(struct nv_rs_kms_device *dev, u32 head);
+	/* Record the DRM crtc for a head (opaque here) so the vblank callback can deliver without
+	 * resolving the DRM module's device list. Pass NULL to clear it before the crtc is freed. */
+	int (*set_drm_crtc)(struct nv_rs_kms_device *dev, u32 head, void *crtc);
 	int (*get_crc32)(struct nv_rs_kms_device *dev, u32 head,
 			 u32 *comp_crc, u32 *rg_crc, u32 *out_crc);
 
