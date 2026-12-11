@@ -899,7 +899,7 @@ const fn comp_factor_pair(mode: u32) -> (u32, u32) {
 /// KAPI copies only `blendingMode[1]` into a zeroed `compParams` (`nvkms-kapi.c:2870-2872`).
 pub const fn composition_factor_select(nomatch_mode: u32, match_mode: u32) -> u32 {
     let (src, dst) = comp_factor_pair(nomatch_mode);
-    let mut val = (src << COMP_FACTOR_SRC_NOMATCH_SHIFT) | (dst << COMP_FACTOR_DST_NOMATCH_SHIFT);
+    let val = (src << COMP_FACTOR_SRC_NOMATCH_SHIFT) | (dst << COMP_FACTOR_DST_NOMATCH_SHIFT);
     let (src, dst) = comp_factor_pair(match_mode);
     val | (src << COMP_FACTOR_SRC_MATCH_SHIFT) | (dst << COMP_FACTOR_DST_MATCH_SHIFT)
 }
@@ -1865,8 +1865,10 @@ mod tests {
         // | depth bits [11:4]. KAPI passes depth 0, so nvkms-hw-flip.c:1007 uses
         // NVKMS_MAX_LAYERS_PER_HEAD - layer = 8 for the primary layer.
         assert_eq!(
-            composition_control(default_layer_depth(KAPI_LAYER_PRIMARY_IDX),
-                                COMP_COLOR_KEY_SELECT_DISABLE),
+            composition_control(
+                default_layer_depth(KAPI_LAYER_PRIMARY_IDX),
+                COMP_COLOR_KEY_SELECT_DISABLE
+            ),
             0x80
         );
 
@@ -1883,23 +1885,45 @@ mod tests {
             (BLEND_NON_PREMULT_SURFACE_ALPHA, 0x0715),
         ];
         for (mode, want) in expected {
-            assert_eq!(composition_factor_select(BLEND_OPAQUE, mode), want, "mode {mode}");
+            assert_eq!(
+                composition_factor_select(BLEND_OPAQUE, mode),
+                want,
+                "mode {mode}"
+            );
         }
 
         assert_eq!(composition_constant_alpha(BLEND_OPAQUE, 0x80), 0);
         assert_eq!(composition_constant_alpha(BLEND_TRANSPARENT, 0x80), 0);
         assert_eq!(composition_constant_alpha(BLEND_PREMULT_ALPHA, 0x80), 255);
-        assert_eq!(composition_constant_alpha(BLEND_NON_PREMULT_ALPHA, 0x80), 255);
-        assert_eq!(composition_constant_alpha(BLEND_PREMULT_SURFACE_ALPHA, 0x80), 0x80);
-        assert_eq!(composition_constant_alpha(BLEND_NON_PREMULT_SURFACE_ALPHA, 0x80), 0x80);
+        assert_eq!(
+            composition_constant_alpha(BLEND_NON_PREMULT_ALPHA, 0x80),
+            255
+        );
+        assert_eq!(
+            composition_constant_alpha(BLEND_PREMULT_SURFACE_ALPHA, 0x80),
+            0x80
+        );
+        assert_eq!(
+            composition_constant_alpha(BLEND_NON_PREMULT_SURFACE_ALPHA, 0x80),
+            0x80
+        );
 
         // Cursor composition from nvkms-evo3.c:6189-6236 (K1 7:0, cursor factor 11:8,
         // viewport factor 15:12, MODE blend 16:16).
         assert_eq!(cursor_composition_value(BLEND_OPAQUE, 0x80), 0x2ff);
         assert_eq!(cursor_composition_value(BLEND_PREMULT_ALPHA, 0x80), 0x72ff);
-        assert_eq!(cursor_composition_value(BLEND_NON_PREMULT_ALPHA, 0x80), 0x75ff);
-        assert_eq!(cursor_composition_value(BLEND_PREMULT_SURFACE_ALPHA, 0x80), 0x7280);
-        assert_eq!(cursor_composition_value(BLEND_NON_PREMULT_SURFACE_ALPHA, 0x80), 0x7580);
+        assert_eq!(
+            cursor_composition_value(BLEND_NON_PREMULT_ALPHA, 0x80),
+            0x75ff
+        );
+        assert_eq!(
+            cursor_composition_value(BLEND_PREMULT_SURFACE_ALPHA, 0x80),
+            0x7280
+        );
+        assert_eq!(
+            cursor_composition_value(BLEND_NON_PREMULT_SURFACE_ALPHA, 0x80),
+            0x7580
+        );
 
         // Method offsets from clc37e.h / clc37d.h, identical on every window channel class.
         assert_eq!(WIN_SET_COMPOSITION_CONTROL, 0x02ec);
