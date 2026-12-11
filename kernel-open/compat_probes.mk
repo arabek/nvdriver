@@ -99,6 +99,19 @@ ifeq ($(shell grep -Eq '^struct[[:space:]]+drm_atomic_commit[[:space:]]*\{' $(NV
 ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
 endif
 
+# Plane property creators (stock conftest NV_DRM_ALPHA_BLENDING_AVAILABLE): the DRM module
+# creates alpha / blend-mode / rotation properties only when these exist.
+NV_RS_DRM_BLEND_H := $(srctree)/include/drm/drm_blend.h
+ifeq ($(shell grep -qs 'int drm_plane_create_alpha_property' $(NV_RS_DRM_BLEND_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_PLANE_CREATE_ALPHA_PROPERTY
+endif
+ifeq ($(shell grep -qs 'int drm_plane_create_blend_mode_property' $(NV_RS_DRM_BLEND_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_PLANE_CREATE_BLEND_MODE_PROPERTY
+endif
+ifeq ($(shell grep -qs 'int drm_plane_create_rotation_property' $(NV_RS_DRM_BLEND_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_PLANE_CREATE_ROTATION_PROPERTY
+endif
+
 NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
 ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_IOSYS_MAP

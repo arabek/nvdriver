@@ -47,6 +47,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -54,6 +55,7 @@
 #include <drm/drm_encoder.h>
 #include <drm/drm_file.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_print.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -503,25 +505,201 @@ static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb)
  * Pixel Formats & NVIDIA BlockLinear 2D Modifiers
  * ========================================================================= */
 
-static const u32 nv_rs_primary_formats[] = {
-	DRM_FORMAT_XRGB8888,
-	DRM_FORMAT_ARGB8888,
-	DRM_FORMAT_XBGR8888,
-	DRM_FORMAT_ABGR8888,
-	DRM_FORMAT_ABGR2101010,
-	DRM_FORMAT_XBGR2101010,
+/* Largest format list the core accepts: __drm_universal_plane_init WARNs above 64 formats. */
+#define NV_RS_MAX_PLANE_FORMATS 64
+
+/* Stock's NvKmsSurfaceMemoryFormat -> DRM fourcc table (nvidia-drm-format.c:31-70). It is
+ * sparse: formats the table cannot name (I8, RF32GF32BF32AF32) are skipped when a plane's
+ * format list is built from the caps mask, so they are never exposed. */
+static const u32 nvkms_to_drm_format[] = {
+	[1]  = DRM_FORMAT_ARGB1555,
+	[2]  = DRM_FORMAT_XRGB1555,
+	[3]  = DRM_FORMAT_RGB565,
+	[4]  = DRM_FORMAT_ARGB8888,
+	[5]  = DRM_FORMAT_XRGB8888,
+	[6]  = DRM_FORMAT_ABGR2101010,
+	[7]  = DRM_FORMAT_XBGR2101010,
+	[8]  = DRM_FORMAT_ABGR8888,
+	[9]  = DRM_FORMAT_XBGR8888,
+#ifdef DRM_FORMAT_ABGR16161616 /* fourcc_code('A','B','4','8'), added by ff92ecf575a9 (v5.14) */
+	[11] = DRM_FORMAT_ABGR16161616,
+#endif
 #ifdef DRM_FORMAT_ABGR16161616F
-	DRM_FORMAT_ABGR16161616F,
+	[10] = DRM_FORMAT_ABGR16161616F,
 #endif
 #ifdef DRM_FORMAT_XBGR16161616F
-	DRM_FORMAT_XBGR16161616F,
+	[35] = DRM_FORMAT_XBGR16161616F,
 #endif
-	DRM_FORMAT_RGB565,
+	[13] = DRM_FORMAT_YUYV,
+	[14] = DRM_FORMAT_UYVY,
+	[15] = DRM_FORMAT_NV42,
+	[16] = DRM_FORMAT_NV24,
+	[17] = DRM_FORMAT_NV61,
+	[18] = DRM_FORMAT_NV16,
+	[19] = DRM_FORMAT_NV21,
+	[20] = DRM_FORMAT_NV12,
+#ifdef DRM_FORMAT_P410
+	[22] = DRM_FORMAT_P410,
+#endif
+#ifdef DRM_FORMAT_P412
+	[28] = DRM_FORMAT_P412,
+#endif
+	[24] = DRM_FORMAT_P210,
+#ifdef DRM_FORMAT_P212
+	[30] = DRM_FORMAT_P212,
+#endif
+	[26] = DRM_FORMAT_P010,
+	[32] = DRM_FORMAT_P012,
 };
 
-static const u32 nv_rs_cursor_formats[] = {
-	DRM_FORMAT_ARGB8888,
-};
+/* Stock's nv_drm_format_array_alloc (nvidia-drm-format.c:78): the plane's format list is the
+ * caps mask mapped through the table, in format-id order. */
+static u32 nv_rs_format_list_from_mask(u64 mask, u32 *out, u32 max)
+{
+	u32 count = 0;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(nvkms_to_drm_format); i++) {
+		if ((mask & (1ULL << i)) == 0 || nvkms_to_drm_format[i] == 0)
+			continue;
+		if (count >= max)
+			break;
+		out[count++] = nvkms_to_drm_format[i];
+	}
+	return count;
+}
+
+/* Stock's per-plane-type masks (nvidia-drm-crtc.c:3160-3164): cursor planes use the
+ * cursor composition caps, primary and overlay planes use the layer caps. The model
+ * carries one mask per plane type in the caps. */
+static u32 nv_rs_plane_comp_modes(const struct nv_rs_kms_gpu_caps *caps, enum drm_plane_type type)
+{
+	if (type == DRM_PLANE_TYPE_CURSOR)
+		return caps->cursor_blend_modes;
+	if (type == DRM_PLANE_TYPE_PRIMARY)
+		return caps->primary_blend_modes;
+	return caps->overlay_blend_modes;
+}
+
+/* Stock passes validLayerRRTransforms = 0x0 for cursor planes (nvidia-drm-crtc.c:3166).
+ * The model's layer_rr_transforms stays 0, so no plane gets a rotation property. */
+static u32 nv_rs_plane_rr_transforms(const struct nv_rs_kms_gpu_caps *caps, enum drm_plane_type type)
+{
+	if (type == DRM_PLANE_TYPE_CURSOR)
+		return 0;
+	return caps->layer_rr_transforms;
+}
+
+/* Stock's __nv_drm_plane_create_alpha_blending_properties (nvidia-drm-crtc.c:3065):
+ * the alpha property is created only when the surface-alpha pair is supported, and a
+ * blend-mode property alone only when the per-pixel-alpha pair is supported. A plane
+ * whose mask has neither pair gets no property at all, which is why stock's primary
+ * planes have no blend mode. */
+static void nv_rs_create_alpha_blending_properties(struct drm_plane *plane, u32 valid_comp_modes)
+{
+#if defined(NV_RS_HAVE_DRM_PLANE_CREATE_ALPHA_PROPERTY) && defined(NV_RS_HAVE_DRM_PLANE_CREATE_BLEND_MODE_PROPERTY)
+	if ((valid_comp_modes & NV_RS_BLEND_PREMULT_SURFACE_ALPHA) != 0 &&
+	    (valid_comp_modes & NV_RS_BLEND_NON_PREMULT_SURFACE_ALPHA) != 0) {
+		drm_plane_create_alpha_property(plane);
+		drm_plane_create_blend_mode_property(plane,
+					     (1U << DRM_MODE_BLEND_PREMULTI) |
+					     (1U << DRM_MODE_BLEND_COVERAGE) |
+					     (1U << DRM_MODE_BLEND_PIXEL_NONE));
+	} else if ((valid_comp_modes & NV_RS_BLEND_PREMULT_ALPHA) != 0 &&
+	           (valid_comp_modes & NV_RS_BLEND_NON_PREMULT_ALPHA) != 0) {
+		drm_plane_create_blend_mode_property(plane,
+					     (1U << DRM_MODE_BLEND_PREMULTI) |
+					     (1U << DRM_MODE_BLEND_COVERAGE) |
+					     (1U << DRM_MODE_BLEND_PIXEL_NONE));
+	}
+#else
+	(void)valid_comp_modes;
+#endif
+}
+
+/* NvKmsRRParamsToCapBit (nvkms-api-types.h:594): rotation | reflect-x bit 2 | reflect-y
+ * bit 3, so a u16 mask covers all 16 RR parameters. */
+static u32 nv_rs_rr_cap_bit(u32 rotation, bool reflection_x, bool reflection_y)
+{
+	u32 bit = rotation;
+
+	if (reflection_x)
+		bit |= (1U << 2);
+	if (reflection_y)
+		bit |= (1U << 3);
+	return bit;
+}
+
+/* Stock's __nv_drm_plane_create_rotation_property (nvidia-drm-crtc.c:3093): the property
+ * is created only when the RR-transform mask is non-empty, and its value set is the mask
+ * mapped to DRM rotation bits. */
+static void nv_rs_create_rotation_property(struct drm_plane *plane, u32 valid_layer_rr_transforms)
+{
+#ifdef NV_RS_HAVE_DRM_PLANE_CREATE_ROTATION_PROPERTY
+	u32 supported_rotations = 0;
+	u32 rotation;
+
+	if ((nv_rs_rr_cap_bit(0, true, true) & valid_layer_rr_transforms) != 0)
+		supported_rotations |= DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
+
+	for (rotation = 0; rotation <= 3; rotation++) {
+		if ((nv_rs_rr_cap_bit(rotation, false, false) & valid_layer_rr_transforms) == 0)
+			continue;
+		/* Rotation index n is DRM_MODE_ROTATE_(n*90) == (1 << n). */
+		supported_rotations |= (1U << rotation);
+	}
+
+	if (supported_rotations != 0)
+		drm_plane_create_rotation_property(plane, DRM_MODE_ROTATE_0, supported_rotations);
+#else
+	(void)valid_layer_rr_transforms;
+#endif
+}
+
+static void nv_rs_setup_plane_properties(struct drm_plane *plane, const struct nv_rs_kms_gpu_caps *caps)
+{
+	nv_rs_create_alpha_blending_properties(plane, nv_rs_plane_comp_modes(caps, plane->type));
+	nv_rs_create_rotation_property(plane, nv_rs_plane_rr_transforms(caps, plane->type));
+}
+
+/* Stock's DRM blend mode -> NVKMS composition mode mapping (nvidia-drm-crtc.c:325-388).
+ * The pair of target modes depends on which property pair the plane has: with both alpha
+ * and blend mode, DRM's values map to the surface-alpha pair; with blend mode alone, to
+ * the per-pixel-alpha pair. A plane with no property pair keeps the composition mode stock
+ * chose at plane creation (nvidia-drm-crtc.c:3171-3180): OPAQUE for primary planes, else
+ * PREMULT_ALPHA. */
+static u32 nv_rs_plane_comp_mode(struct drm_plane *plane, const struct drm_plane_state *state)
+{
+	u32 mask = nv_rs_plane_comp_modes(&to_nv_drm_dev(plane->dev)->caps, plane->type);
+
+	if (plane->blend_mode_property && plane->alpha_property) {
+		switch (state->pixel_blend_mode) {
+		case DRM_MODE_BLEND_PREMULTI:
+			return NV_RS_BLEND_PREMULT_SURFACE_ALPHA;
+		case DRM_MODE_BLEND_COVERAGE:
+			return NV_RS_BLEND_NON_PREMULT_SURFACE_ALPHA;
+		case DRM_MODE_BLEND_PIXEL_NONE:
+			return NV_RS_BLEND_OPAQUE;
+		default:
+			break;
+		}
+	} else if (plane->blend_mode_property) {
+		switch (state->pixel_blend_mode) {
+		case DRM_MODE_BLEND_PREMULTI:
+			return NV_RS_BLEND_PREMULT_ALPHA;
+		case DRM_MODE_BLEND_COVERAGE:
+			return NV_RS_BLEND_NON_PREMULT_ALPHA;
+		case DRM_MODE_BLEND_PIXEL_NONE:
+			return NV_RS_BLEND_OPAQUE;
+		default:
+			break;
+		}
+	}
+
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY && (mask & NV_RS_BLEND_OPAQUE) != 0)
+		return NV_RS_BLEND_OPAQUE;
+	return NV_RS_BLEND_PREMULT_ALPHA;
+}
 
 static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
 {
@@ -2478,9 +2656,21 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
+	u32 comp_mode;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
+
+	/* Stock maps the plane's property values to NVKMS composition params in its atomic
+	 * check (nvidia-drm-crtc.c:325-388). The model has no flip path that carries
+	 * composition params, so the mode is mapped and validated here only; the value set is
+	 * fixed by nv_rs_create_alpha_blending_properties, so the mapped mode is always inside
+	 * the plane's mask. */
+	comp_mode = nv_rs_plane_comp_mode(plane, new_state);
+	if ((nv_rs_plane_comp_modes(&to_nv_drm_dev(plane->dev)->caps, plane->type) & comp_mode) == 0) {
+		drm_WARN_ON(plane->dev, true);
+		return -EINVAL;
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
@@ -2874,27 +3064,37 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 
 	for (i = 0; i < nv_dev->num_heads; i++) {
 		u32 crtc_mask = 1U << i;
+		u32 primary_formats[NV_RS_MAX_PLANE_FORMATS];
+		u32 cursor_formats[NV_RS_MAX_PLANE_FORMATS];
+		u32 primary_count, cursor_count;
+		struct drm_plane *plane;
 
-		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_primary_formats,
-					       ARRAY_SIZE(nv_rs_primary_formats),
-					       nv_dev->modifiers,
-					       DRM_PLANE_TYPE_PRIMARY, NULL);
+		primary_count = nv_rs_format_list_from_mask(nv_dev->caps.layer_formats,
+						    primary_formats, NV_RS_MAX_PLANE_FORMATS);
+		cursor_count = nv_rs_format_list_from_mask(nv_dev->caps.cursor_formats,
+						   cursor_formats, NV_RS_MAX_PLANE_FORMATS);
+		if (primary_count == 0 || cursor_count == 0) {
+			ret = -EINVAL;
+			goto err_cleanup;
+		}
+
+		plane = &nv_dev->primary_planes[i];
+		ret = drm_universal_plane_init(dev, plane, crtc_mask, &nv_rs_plane_funcs,
+						   primary_formats, primary_count,
+						   nv_dev->modifiers, DRM_PLANE_TYPE_PRIMARY, NULL);
 		if (ret)
 			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->primary_planes[i],
-				     &nv_rs_plane_helper_funcs);
+		drm_plane_helper_add(plane, &nv_rs_plane_helper_funcs);
+		nv_rs_setup_plane_properties(plane, &nv_dev->caps);
 
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+		plane = &nv_dev->cursor_planes[i];
+		ret = drm_universal_plane_init(dev, plane, crtc_mask, &nv_rs_plane_funcs,
+						   cursor_formats, cursor_count,
+						   NULL, DRM_PLANE_TYPE_CURSOR, NULL);
 		if (ret)
 			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_plane_helper_funcs);
+		drm_plane_helper_add(plane, &nv_rs_plane_helper_funcs);
+		nv_rs_setup_plane_properties(plane, &nv_dev->caps);
 
 		nv_dev->crtcs[i].head = i;
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,

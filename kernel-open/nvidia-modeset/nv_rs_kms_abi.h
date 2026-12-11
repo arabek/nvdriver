@@ -50,12 +50,28 @@ struct nv_rs_kms_gpu_caps {
 	u32 window_imm_channel_class;
 	u32 cursor_channel_class;
 	u32 reserved;
+	u64 layer_formats;
+	u64 cursor_formats;
+	u32 primary_blend_modes;
+	u32 overlay_blend_modes;
+	u32 cursor_blend_modes;
+	u32 layer_rr_transforms;
 	u64 bar0_phys;
 	u64 bar0_size;
 	u64 bar1_phys;
 	u64 bar1_size;
 	void *os_device_ptr;
 };
+
+/* Blend-mode bits of enum NvKmsCompositionBlendingMode (nvkms-api-types.h:388-415).
+ * Must match the NVKMS_BLEND_* constants in src/nvidia/kernel/modeset_ffi.rs, which fill
+ * the caps masks above. */
+#define NV_RS_BLEND_OPAQUE                      (1U << 0)
+#define NV_RS_BLEND_TRANSPARENT                 (1U << 1)
+#define NV_RS_BLEND_PREMULT_ALPHA               (1U << 2)
+#define NV_RS_BLEND_NON_PREMULT_ALPHA           (1U << 3)
+#define NV_RS_BLEND_PREMULT_SURFACE_ALPHA       (1U << 4)
+#define NV_RS_BLEND_NON_PREMULT_SURFACE_ALPHA   (1U << 5)
 
 /* Must match nv_gpu_info_t / NvGpuInfo in src/nvidia/src/gpu/display.rs. */
 struct nv_rs_modeset_gpu_info {

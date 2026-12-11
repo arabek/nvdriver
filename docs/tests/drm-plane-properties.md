@@ -26,7 +26,8 @@ primary format mask holds alpha formats.
 
 ## Measured 2026-12-11 (oldbox, kernel 7.3.7-gentoo build #8, `0000:0e:00.0`)
 
-**Arm 1 — `nvidia_rs_drm`: the check fires on all 8 planes, and no plane property exists.**
+**Arm 1 — `nvidia_rs_drm` before the property rule was implemented: the check fired on all 8 planes,
+and no plane property existed.** Re-run after the implementation: see the section below.
 
 ```
 [    3.886826][  T180] nvidia_rs 0000:01:00.0: [drm] [PLANE:35:plane-0] pixel format with alpha exposed but blend mode not setup. Please fix.
@@ -119,8 +120,50 @@ and completed on all 12 planes.
 The host was not touched: the panic is inside the disposable guest, no host module is loaded, and the
 health check after the run showed `tainted` 4160 with no driver task in state `D`.
 
+## Measured 2026-12-11 after the property rule was implemented
+
+Both arms re-run with the same probe. Arm 1 is the module after `nv_rs_setup_plane_properties`, the
+caps-derived format lists, and the blend-mode mapping were added; arm 2 is stock, unchanged.
+
+**Arm 1 — `nvidia_rs_drm`: the check now fires only on the 4 primary planes.**
+
+```
+properties=42          # 4 alpha + 4 pixel blend mode, one pair per cursor plane
+planes=8               # 4 primary + 4 cursor, no overlay plane
+plane 35 (primary): formats=14 alpha=yes  alpha/pixel blend mode: not attached
+plane 37 (cursor):  formats=1  alpha=yes  alpha:39=attached  pixel blend mode:40=attached
+plane 42/49/56 (primary): formats=14, no property attached
+plane 44/51/58 (cursor):  formats=1, each attached to its own pair (46/47, 53/54, 60/61)
+```
+
+The warning lines are `PLANE:35, 42, 49, 56` only — the cursor planes are silent now, because stock's
+condition (both surface-alpha variants in the cursor mask) creates their properties. The primary planes
+still warn: the model cannot establish `validLayerRRTransforms`, so they get no rotation property either,
+and the core validation runs because the module has no `.load` hook.
+
+Arm 1's primary format list is 14 entries, the single-plane formats of the model's caps mask mapped
+through stock's table; arm 2's is 26, the display netlist format table. That difference stays
+unattributed — the model has no source for the netlist table.
+
+Log: `reports/vfio-guest-0000_0e_00_0-rust.log`.
+
+**Arm 2 — stock `nvidia-drm`: unchanged by the change** — 12 planes, 633 properties, the same
+per-plane attachment map as the run above (primary rotation only, cursor alpha + blend mode, overlay
+alpha + blend mode + rotation), 26 formats per primary/overlay plane.
+
+Log: `reports/vfio-guest-0000_0e_00_0-stock.log`.
+
+The blend-mode mapping itself is not observable through this probe: it changes what the driver would
+send to NVKMS as `compMode`, and the model has no flip path carrying composition params, so the probe
+can only show that a property value the mapping can produce is accepted by the atomic check.
+
 ## Still open
 
-Under stock's rule our primary planes would still expose alpha formats with no blend mode property, so
-the warning would persist for them unless the driver struct also matches stock's `.load` hook. That is
-the item to decide before the property rule is implemented.
+- Rotation: stock establishes `validLayerRRTransforms` from the display netlist's HV-flip capability
+  (`nvkms-evo3.c:5796-5831`); the model has no source for it, so `layer_rr_transforms` stays 0 and no
+  plane gets a rotation property. Unattributed.
+- Plane count: stock has 4 overlay planes, our module has none, so 12 vs 8.
+- Format list: stock's mask is the netlist format table (26 formats); ours is the set the model's surface
+  layer can back, single-plane only (14). Unattributed.
+- The warning persists for the primary planes because the module has no `.load` hook, which is the
+  deliberate choice: keeping the core validation running keeps the gap visible.

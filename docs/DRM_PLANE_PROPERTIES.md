@@ -13,19 +13,27 @@ early when `DRIVER_MODESET` is not set. The check comes from kernel commit `860e
 mode supported if pixel format with alpha exposed") — other drivers (virtio, stm, meson) got property-adding
 patches because of it.
 
-It is a true report about `nvidia-rs-drm`, not kernel noise:
+It is a true report about `nvidia-rs-drm`, not kernel noise.
 
-- `nv_rs_primary_formats` (`nvidia_rs_drm.c:506`) and `nv_rs_cursor_formats` (`:522`) expose alpha formats:
-  `ARGB8888`, `ABGR8888`, `ABGR2101010`, `ABGR16161616F`.
-- The module creates **no plane property at all** — the only property call in the whole module is the EDID blob
-  on connectors (`:2774`). No alpha, no blend mode, no rotation, no zpos, no color properties.
-- `nv_rs_plane_atomic_update` (`:2497`) does nothing, so a blend mode set by userspace could not be applied
-  even if the property existed. Stock maps `DRM_MODE_BLEND_PREMULTI` / `COVERAGE` / `PIXEL_NONE` to
-  `NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA` / `NON_PREMULT_ALPHA` / `OPAQUE` and `plane->alpha` to
-  `surfaceAlpha` (`nvidia-drm-crtc.c:325-380`).
+After the rule was implemented (2026-12-11) the module does what stock does, and the warning now fires only
+on the 4 primary planes:
 
-So the warning names a real gap: our planes advertise alpha formats while userspace has no way to choose how
-the alpha is blended.
+- Plane format lists come from the caps mask mapped through stock's `nvkms_to_drm_format[]`
+  (`nv_rs_format_list_from_mask`), not from a hardcoded table. The model's mask is the set its surface layer
+  can back, single-plane only, because `register_surface` rejects multi-plane formats — so the YUV entries in
+  the table never appear, and the list is 14 formats against stock's 26. Stock's mask is the display netlist
+  format table, which the model has no source for: unattributed.
+- Properties are created under stock's conditions: `nv_rs_create_alpha_blending_properties` (alpha needs the
+  surface-alpha pair, blend mode alone needs the per-pixel-alpha pair) and `nv_rs_create_rotation_property`
+  (only when the RR-transform mask is non-empty), applied per plane by `nv_rs_setup_plane_properties`. Cursor
+  planes get alpha + blend mode; the model cannot establish `layer_rr_transforms`, so no plane gets rotation.
+- `nv_rs_plane_comp_mode` carries stock's blend-mode mapping (property pair → surface-alpha pair, else the
+  per-pixel-alpha pair, else the plane's default composition mode). It is validated in
+  `nv_rs_plane_atomic_check` and **cannot be applied**: `nv_rs_plane_atomic_update` is a stub and the model's
+  flip FFI has no composition parameters, so there is nowhere to send `compMode` or `surfaceAlpha`.
+
+The primary planes still warn because they expose alpha formats with no blend mode property, which is exactly
+stock's primary-layer rule; the check runs for us because the module has no `.load` hook (see below).
 
 ## Stock's rule is conditional
 
@@ -45,8 +53,11 @@ variants:
 
 Measured 2026-12-11 in the guests (record:
 [tests/drm-plane-properties.md](tests/drm-plane-properties.md)): stock attaches alpha + blend mode + rotation
-to overlay planes, alpha + blend mode to cursor planes, and rotation only to primary planes. Our module
-creates no plane property at all, so the check fires on all 8 planes.
+to overlay planes, alpha + blend mode to cursor planes, and rotation only to primary planes. Before the rule
+was implemented our module created no plane property at all and the check fired on all 8 planes; after it, the
+cursor planes match stock's rule (alpha + blend mode attached) and the check fires only on the 4 primary
+planes, which stay without rotation because the model has no RR-transform source. Stock's overlay planes have
+no counterpart in our module, so the plane count stays 12 vs 8.
 
 Stock's primary planes still expose alpha formats with no blend mode property, so the check's condition
 holds for them too; it never runs for stock because `drm_mode_config_validate` is called only
@@ -54,15 +65,16 @@ holds for them too; it never runs for stock because `drm_mode_config_validate` i
 `.load = nv_drm_load_noop` (`nvidia-drm-drv.c:2123`). Our module has no `.load` (`nvidia_rs_drm.c:3037`),
 so the core validates it. The arms differ in the driver struct, not in the primary-plane format list.
 
-That is the structural difference to close: stock's per-plane format list is the runtime nvkms layer-caps
-mask (`pResInfo->supportedSurfaceMemoryFormats[layer]` mapped through `nvkms_to_drm_format[]`), while ours is
-a hardcoded table. The evo3 caps loop ORs every hardware-supported format into every layer
-(`nvkms-evo3.c:5789`), which is why stock's primary plane holds 26 formats and ours 9.
+The structural difference is now the format-list *source*, not the code path: stock's per-plane list is the
+runtime nvkms layer-caps mask (`pResInfo->supportedSurfaceMemoryFormats[layer]` mapped through
+`nvkms_to_drm_format[]`), the evo3 caps loop ORs every hardware-supported format into every layer
+(`nvkms-evo3.c:5789`), and the masks live in `NvRsKmsGpuCaps` / `struct nv_rs_kms_gpu_caps`. The caps fields
+for the format mask, the per-plane-type blend-mode masks and `layer_rr_transforms` are the model's side of
+that rule; the constants in `nv_rs_kms_abi.h` and the `NVKMS_BLEND_*` constants in
+`src/nvidia/kernel/modeset_ffi.rs` must stay in step.
 
 Fixing the warning by dropping alpha formats from our lists would be wrong: it would silence the check while
-moving the format list further from stock's. The parity fix is stock's own rule — formats per layer from the
-nvkms caps, property creation under stock's conditions, and the blend-mode to composition-mode mapping in the
-atomic path.
+moving the format list further from stock's.
 
 ## It cannot move the FB region numbers
 

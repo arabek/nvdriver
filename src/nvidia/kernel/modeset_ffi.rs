@@ -716,6 +716,53 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
     }
 }
 
+/// Blend-mode bits of `enum NvKmsCompositionBlendingMode` (`nvkms-api-types.h:388-415`):
+/// OPAQUE 0, TRANSPARENT 1, PREMULT_ALPHA 2, NON_PREMULT_ALPHA 3,
+/// PREMULT_SURFACE_ALPHA 4, NON_PREMULT_SURFACE_ALPHA 5.
+const NVKMS_BLEND_OPAQUE: u32 = 1 << 0;
+const NVKMS_BLEND_TRANSPARENT: u32 = 1 << 1;
+const NVKMS_BLEND_PREMULT_ALPHA: u32 = 1 << 2;
+const NVKMS_BLEND_NON_PREMULT_ALPHA: u32 = 1 << 3;
+const NVKMS_BLEND_PREMULT_SURFACE_ALPHA: u32 = 1 << 4;
+const NVKMS_BLEND_NON_PREMULT_SURFACE_ALPHA: u32 = 1 << 5;
+
+/// `NvKmsSurfaceMemoryFormatA8R8G8B8` (`nvkms-format.h:53-92`), the only format stock's
+/// KAPI exposes for cursor planes (`nvkms-kapi.c:1248`).
+const NVKMS_FORMAT_A8R8G8B8: u32 = 4;
+
+/// `NV_EVO3_SUPPORTED_WINDOW_COMP_BLEND_MODES` (`nvkms-evo3.c:286`).
+const NV_EVO3_SUPPORTED_WINDOW_COMP_BLEND_MODES: u32 = NVKMS_BLEND_OPAQUE
+    | NVKMS_BLEND_TRANSPARENT
+    | NVKMS_BLEND_NON_PREMULT_ALPHA
+    | NVKMS_BLEND_PREMULT_ALPHA
+    | NVKMS_BLEND_NON_PREMULT_SURFACE_ALPHA
+    | NVKMS_BLEND_PREMULT_SURFACE_ALPHA;
+
+/// `NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES` (`nvkms-evo3.h:38`): no TRANSPARENT mode.
+const NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES: u32 = NVKMS_BLEND_OPAQUE
+    | NVKMS_BLEND_NON_PREMULT_ALPHA
+    | NVKMS_BLEND_PREMULT_ALPHA
+    | NVKMS_BLEND_NON_PREMULT_SURFACE_ALPHA
+    | NVKMS_BLEND_PREMULT_SURFACE_ALPHA;
+
+/// Format mask for a layer: the `NvKmsSurfaceMemoryFormat` bits the model's surface layer
+/// can back. `register_surface` rejects multi-plane formats, so only single-plane formats
+/// are exposed here; stock's mask is the display netlist format table, which the model has
+/// no source for. Stock ORs the same mask into every layer (`nvkms-evo3.c:5789`), so one
+/// mask covers all layers.
+pub const fn model_layer_format_mask() -> u64 {
+    let mut mask: u64 = 0;
+    let mut format: u32 = 0;
+    while format <= nv_rs_core::nvkms::MAX_SURFACE_FORMAT {
+        match nv_rs_core::nvkms::format_plane_count_and_bpp(format) {
+            Some((planes, _)) if planes == 1 => mask |= 1u64 << format,
+            _ => {}
+        }
+        format += 1;
+    }
+    mask
+}
+
 /// Per-GPU display & memory-layout capabilities exposed to standalone
 /// `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` (matching 580.178.04 DRM/KAPI).
 #[repr(C)]
@@ -739,6 +786,22 @@ pub struct NvRsKmsGpuCaps {
     pub window_imm_channel_class: u32,
     pub cursor_channel_class: u32,
     pub reserved: u32,
+    /// Surface memory formats per layer as an NVBIT64 mask. Stock ORs the same
+    /// hardware-supported set into every layer (`nvkms-evo3.c:5789`); here it is the
+    /// set the model's surface layer can back, so it is not the netlist table.
+    pub layer_formats: u64,
+    /// Cursor-plane formats. Stock hard-codes A8R8G8B8 only (`nvkms-kapi.c:1248`).
+    pub cursor_formats: u64,
+    /// Composition blend-mode bits per plane type. The primary layer is exposed as
+    /// OPAQUE only by the KAPI rule (`nvkms-kapi.c:1221`); the other layers use the
+    /// evo3 caps.
+    pub primary_blend_modes: u32,
+    pub overlay_blend_modes: u32,
+    pub cursor_blend_modes: u32,
+    /// `validLayerRRTransforms`. Left 0: the model has no source for the display
+    /// netlist HV-flip capability stock's RR-transform loop needs
+    /// (`nvkms-evo3.c:5796-5831`), so rotation properties stay unestablished.
+    pub layer_rr_transforms: u32,
     pub bar0_phys: u64,
     pub bar0_size: u64,
     pub bar1_phys: u64,
@@ -823,6 +886,12 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             window_imm_channel_class: prof.window_imm_channel_class,
             cursor_channel_class: prof.cursor_channel_class,
             reserved: 0,
+            layer_formats: model_layer_format_mask(),
+            cursor_formats: 1u64 << NVKMS_FORMAT_A8R8G8B8,
+            primary_blend_modes: NVKMS_BLEND_OPAQUE,
+            overlay_blend_modes: NV_EVO3_SUPPORTED_WINDOW_COMP_BLEND_MODES,
+            cursor_blend_modes: NV_EVO3_SUPPORTED_CURSOR_COMP_BLEND_MODES,
+            layer_rr_transforms: 0,
             bar0_phys: bar0,
             bar0_size,
             bar1_phys: bar1,
