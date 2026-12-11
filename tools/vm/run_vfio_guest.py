@@ -452,8 +452,14 @@ HOST_DRIVER_MODULES = ["nvidia_uvm", "nvidia_peermem", "nvidia_drm", "nvidia_rs"
 
 
 def module_present(name: str, sys_root: Path = Path("/sys")) -> bool:
-    """Whether a driver module is loaded on the host."""
-    return (sys_root / "module" / name).exists()
+    """Whether a driver module is loaded on the host.
+
+    A driver can create a sysfs alias for a name it does not own: nvidia_rs links
+    `/sys/module/nvidia_uvm` to its own kobject so CUDA's `initstate` check passes
+    (`kernel-open/nvidia/uvm_node.c:718-724`). A symlink there is an alias, not a loaded module, so it is
+    not present here, and its `refcnt` is the aliasing driver's, not a module that could be unloaded."""
+    entry = sys_root / "module" / name
+    return entry.is_dir() and not entry.is_symlink()
 
 
 def module_refcount(name: str, sys_root: Path = Path("/sys")) -> Optional[int]:
@@ -503,11 +509,15 @@ def stuck_nvidia_processes(proc_root: Path = Path("/proc")) -> List[Tuple[int, s
 def plan_host_unload(sys_root: Path = Path("/sys")) -> List[Tuple[str, str]]:
     """(module, action) plan for the host's driver modules, in executable order.
 
-    `action` is "rmmod" or "refuse: <reason>". A module with a non-zero refcount is refused rather
-    than forced: forcing one is what leaves a driver holding locks inside an unkillable task. A
-    module whose refcnt cannot be read is refused too, so the plan never guesses."""
+    `action` is "rmmod", "alias" or "refuse: <reason>". A module with a non-zero refcount is refused
+    rather than forced: forcing one is what leaves a driver holding locks inside an unkillable task. A
+    module whose refcnt cannot be read is refused too, so the plan never guesses. A sysfs alias is
+    recorded as "alias": nothing is loaded under that name, so there is nothing to unload."""
     plan = []
     for name in HOST_DRIVER_MODULES:
+        if (sys_root / "module" / name).is_symlink():
+            plan.append((name, "alias"))
+            continue
         if not module_present(name, sys_root):
             continue
         rc = module_refcount(name, sys_root)
@@ -537,6 +547,8 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False, unload_modules: b
     if unload_modules:
         for name, action in plan_host_unload(sys_root):
             actions.append((name, action))
+            if action == "alias":
+                continue
             if action != "rmmod":
                 if not force_unbind:
                     raise RuntimeError(f"refusing to pass {bdf}: module {name} {action}")
@@ -1216,6 +1228,17 @@ def run_self_check() -> int:
         (sysr / "module/nvidia/refcnt").write_text("unreadable\n")
         _check(plan_host_unload(sysr) == [("nvidia_uvm", "rmmod"), ("nvidia", "refuse: refcnt unreadable")],
                "unreadable refcount fails closed")
+
+    # 6b. A sysfs alias a driver makes for a name it does not own is not a loaded module, so the plan
+    # records it instead of refusing on the aliasing driver's refcount.
+    with tempfile.TemporaryDirectory() as td:
+        sysr = Path(td)
+        (sysr / "module/nvidia_rs").mkdir(parents=True)
+        (sysr / "module/nvidia_rs/refcnt").write_text("1\n")
+        (sysr / "module/nvidia_uvm").symlink_to("nvidia_rs")
+        _check(plan_host_unload(sysr) == [("nvidia_uvm", "alias"), ("nvidia_rs", "refuse: refcnt=1")],
+               "sysfs alias recorded, not unloaded")
+        _check(module_present("nvidia_uvm", sysr) is False, "alias is not a loaded module")
 
     # 7. State-D driver task scan, default BDF, guest kernel image.
     with tempfile.TemporaryDirectory() as td:

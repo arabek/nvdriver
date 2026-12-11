@@ -108,8 +108,8 @@ The values are pinned by `nvdisp_pushbuf.rs::tests::composition_encoding_matches
 and cross-checked against the headers in [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md).
 The pushed method values are not readable from user space or from the guest, so the guest run cannot show
 them; the guest measurement stays the property attachment, plus the end-to-end run in
-[tests/drm-composition-path.md](tests/drm-composition-path.md), which is blocked before the commit because the
-scanout allocation fails.
+[tests/drm-composition-path.md](tests/drm-composition-path.md): stock's arm reaches the commit for all three
+blend-mode entries, ours is blocked before it because no scanout buffer can be allocated.
 
 ## Overlay planes are not implementable here
 

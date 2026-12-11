@@ -4,7 +4,7 @@
 // What user space can observe is the ioctl result. The composition method values are written into
 // the pushbuffer and consumed by the GPU, so they are not readable from user space or from inside the
 // guest; the encoding is pinned offline by docs/tests/drm-composition-encoding.py. This probe measures
-// that the path runs: a value the mapping can produce is accepted, and a commit reaches
+// that the path runs: each value the property itself exposes is accepted, and a commit reaches
 // nv_rs_crtc_atomic_flush without error.
 //
 // The crtc is enabled through the legacy SETCRTC ioctl, not through an atomic commit: kernel 7.3's uapi
@@ -78,7 +78,7 @@ static void stage(unsigned int obj, unsigned int prop, unsigned long long value)
 }
 
 /* Allocation-size behavior: which scanout buffer sizes the model's KMS allocation path accepts.
- * The composition path needs one fb, so the probe reports where the allocation fails before using one.
+ * The composition path needs an fb, so the probe reports where the allocation fails before building one.
  * Each success is destroyed again so the sweep does not hold on to memory. */
 static void size_sweep(unsigned int w, unsigned int h)
 {
@@ -107,7 +107,42 @@ static void size_sweep(unsigned int w, unsigned int h)
 	}
 }
 
-static int commit(unsigned int flags)
+/* A framebuffer in the format the plane itself advertises: the core check
+ * drm_plane_has_format rejects a format the plane does not list, so the probe reads each plane's
+ * own format list instead of assuming one. The modifier is only validated when the flag is set
+ * (stock nvidia-drm-fb.c:279, nvidia_rs_drm.c:2499), and MOD_INVALID is the advertised list's
+ * terminator, not an accepted value, so LINEAR is the value both arms accept. */
+static int create_fb(unsigned int w, unsigned int h, unsigned int fourcc, unsigned int *fb_id)
+{
+	struct drm_mode_create_dumb dumb = {0};
+	struct drm_mode_fb_cmd2 fb = {0};
+
+	printf("dumb request %ux%u bpp 32 fourcc %c%c%c%c\n", w, h,
+	       fourcc & 0xff, (fourcc >> 8) & 0xff, (fourcc >> 16) & 0xff, (fourcc >> 24) & 0xff);
+	dumb.width = w;
+	dumb.height = h;
+	dumb.bpp = 32;
+	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) < 0) {
+		printf("CREATE_DUMB: %s\n", strerror(errno));
+		return -1;
+	}
+	fb.width = w;
+	fb.height = h;
+	fb.pitches[0] = dumb.pitch;
+	fb.offsets[0] = 0;
+	fb.pixel_format = fourcc;
+	fb.handles[0] = dumb.handle;
+	fb.flags = DRM_MODE_FB_MODIFIERS;
+	fb.modifier[0] = DRM_FORMAT_MOD_LINEAR;
+	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb) < 0) {
+		printf("ADDFB2: %s\n", strerror(errno));
+		return -1;
+	}
+	*fb_id = fb.fb_id;
+	return 0;
+}
+
+static int commit(unsigned int flags) 
 {
 	unsigned int objs[MAX_SETTINGS], counts[MAX_SETTINGS];
 	unsigned int prop_ids[MAX_SETTINGS];
@@ -179,20 +214,13 @@ static int prop_enums(unsigned int prop_id, char names[][16], long long vals[], 
 	return (int)prop.count_enum_blobs;
 }
 
-static int enum_index(long long vals[], int n, long long want)
-{
-	for (int i = 0; i < n; i++)
-		if (vals[i] == want)
-			return i;
-	return -1;
-}
-
 int main(int argc, char **argv)
 {
 	struct drm_mode_card_res res = {0};
 	unsigned int crtc_ids[64], conn_ids[64], plane_ids[64];
-	unsigned int crtc_id, conn_id = 0, fb_id = 0;
+	unsigned int crtc_id, conn_id = 0, fb_id = 0, cursor_fb_id = 0;
 	unsigned int primary_plane = 0, cursor_plane = 0;
+	unsigned int primary_fmt = 0, cursor_fmt = 0;
 	unsigned int w = 64, h = 64;
 	struct drm_mode_modeinfo mode;
 	unsigned int c_crtc, c_fb, c_blend, c_alpha;
@@ -300,32 +328,6 @@ int main(int argc, char **argv)
 	size_sweep(w, h);
 
 	{
-		struct drm_mode_create_dumb dumb = {0};
-		struct drm_mode_fb_cmd2 fb = {0};
-
-		printf("dumb request %ux%u bpp 32\n", w, h);
-		dumb.width = w;
-		dumb.height = h;
-		dumb.bpp = 32;
-		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) < 0) {
-			perror("CREATE_DUMB");
-			return 1;
-		}
-		fb.width = w;
-		fb.height = h;
-		fb.pitches[0] = dumb.pitch;
-		fb.offsets[0] = 0;
-		fb.pixel_format = FOURCC('A', 'R', '2', '4');
-		fb.handles[0] = dumb.handle;
-		fb.modifier[0] = DRM_FORMAT_MOD_INVALID;
-		if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb) < 0) {
-			perror("ADDFB2");
-			return 1;
-		}
-		fb_id = fb.fb_id;
-	}
-
-	{
 		struct drm_mode_get_plane_res pres = {0};
 
 		pres.plane_id_ptr = (unsigned long long)plane_ids;
@@ -336,16 +338,28 @@ int main(int argc, char **argv)
 		}
 		for (unsigned int i = 0; i < pres.count_planes; i++) {
 			struct drm_mode_get_plane plane = {0};
+			unsigned int fmts[32];
 
 			plane.plane_id = plane_ids[i];
+			/* count_format_types = 0 is the count-only call; the second call copies the list. */
+			plane.count_format_types = 0;
+			if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0)
+				continue;
+			plane.format_type_ptr = (unsigned long long)fmts;
+			plane.count_format_types = 32;
 			if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) < 0)
 				continue;
 			if (plane.possible_crtcs != 1)		/* crtc index 0 */
 				continue;
-			if (plane.count_format_types == 1)
+			if (plane.count_format_types == 1) {
 				cursor_plane = plane.plane_id;
-			else
+				cursor_fmt = fmts[0];
+			} else {
 				primary_plane = plane.plane_id;
+				primary_fmt = fmts[0];
+			}
+			printf("plane %u: formats=%u first %c%c%c%c\n", plane.plane_id, plane.count_format_types,
+			       fmts[0] & 0xff, (fmts[0] >> 8) & 0xff, (fmts[0] >> 16) & 0xff, (fmts[0] >> 24) & 0xff);
 		}
 	}
 	if (!primary_plane || !cursor_plane) {
@@ -353,8 +367,15 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	printf("crtc=%u connector=%u mode=%ux%u fb=%u primary_plane=%u cursor_plane=%u\n",
-	       crtc_id, conn_id, w, h, fb_id, primary_plane, cursor_plane);
+	/* The primary plane takes a buffer covering the crtc; the cursor plane takes a cursor-sized
+	 * one in the format it advertises. */
+	if (create_fb(w, h, primary_fmt, &fb_id))
+		return 1;
+	if (create_fb(64, 64, cursor_fmt, &cursor_fb_id))
+		return 1;
+
+	printf("crtc=%u connector=%u mode=%ux%u fb=%u primary_plane=%u cursor_plane=%u cursor_fb=%u\n",
+	       crtc_id, conn_id, w, h, fb_id, primary_plane, cursor_plane, cursor_fb_id);
 
 	/* Enable the crtc with the mode and the primary plane's fb. For an atomic driver this commits
 	 * through the atomic helpers, so nv_rs_crtc_atomic_flush runs and the window composition methods
@@ -392,17 +413,19 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	/* Walk every entry the property exposes rather than naming values by hand:
+	 * the value set is the mask passed to drm_plane_create_blend_mode_property,
+	 * which stock builds from the plane's composition caps, so an entry the mask
+	 * does not include is not a value either arm can commit. */
 	char blend_names[16][16];
 	long long blend_vals[16];
 	int nblend = prop_enums(c_blend, blend_names, blend_vals, 16);
-	int i_premult = enum_index(blend_vals, nblend, 2);	/* DRM_MODE_BLEND_PREMULTIPLY */
-	int i_additive = enum_index(blend_vals, nblend, 3);	/* DRM_MODE_BLEND_ADDITIVE */
 
 	printf("cursor blend-mode entries: %d\n", nblend);
 	for (int i = 0; i < nblend; i++)
 		printf("  %d %s\n", i, blend_names[i]);
-	if (i_premult < 0 || i_additive < 0) {
-		printf("the property does not expose both alpha entries; path not exercised\n");
+	if (nblend == 0) {
+		printf("the property exposes no entries; path not exercised\n");
 		return 1;
 	}
 
@@ -419,7 +442,7 @@ int main(int argc, char **argv)
 
 	nsettings = 0;
 	stage(cursor_plane, c_crtc, crtc_id);
-	stage(cursor_plane, c_fb, fb_id);
+	stage(cursor_plane, c_fb, cursor_fb_id);
 	stage(cursor_plane, cu_srcx, 0);
 	stage(cursor_plane, cu_srcy, 0);
 	stage(cursor_plane, cu_srcw, w);
@@ -429,26 +452,29 @@ int main(int argc, char **argv)
 	stage(cursor_plane, cu_crtcw, w);
 	stage(cursor_plane, cu_crtch, h);
 	stage(cursor_plane, c_alpha, 0x8000);		/* 16-bit alpha; the model takes alpha >> 8 */
-	stage(cursor_plane, c_blend, blend_vals[i_premult]);
 
-	int ret = commit(DRM_MODE_ATOMIC_TEST_ONLY);
+	/* Each value is staged on top of the same base settings, so every commit differs only by
+	 * the composition value the driver maps from it. */
+	int base = nsettings;
+	int ret = 0, ok = 0;
 
-	printf("cursor TEST_ONLY commit (%s = %lld): %s\n", blend_names[i_premult],
-	       blend_vals[i_premult], ret == 0 ? "accepted" : strerror(-ret));
+	/* A value outside the plane's composition mask is a result, not a stop: report every
+	 * entry instead of returning at the first failure. */
+	for (int i = 0; i < nblend; i++) {
+		nsettings = base;
+		stage(cursor_plane, c_blend, blend_vals[i]);
 
-	ret = commit(0);
-	printf("cursor commit (%s = %lld): %s\n", blend_names[i_premult], blend_vals[i_premult],
-	       ret == 0 ? "ok" : strerror(-ret));
-	if (ret != 0)
-		return 1;
+		int test = commit(DRM_MODE_ATOMIC_TEST_ONLY);
+		printf("cursor TEST_ONLY commit (%s = %lld): %s\n", blend_names[i], blend_vals[i],
+		       test == 0 ? "accepted" : strerror(-test));
 
-	/* Same objects, another value the property accepts, so the flush path runs again with a
-	 * different composition value. */
-	nsettings = 0;
-	stage(cursor_plane, c_blend, blend_vals[i_additive]);
-	ret = commit(0);
-	printf("cursor commit (%s = %lld): %s\n", blend_names[i_additive], blend_vals[i_additive],
-	       ret == 0 ? "ok" : strerror(-ret));
+		ret = commit(0);
+		printf("cursor commit (%s = %lld): %s\n", blend_names[i], blend_vals[i],
+		       ret == 0 ? "ok" : strerror(-ret));
+		if (ret == 0)
+			ok++;
+	}
 
-	return ret == 0 ? 0 : 1;
+	printf("commit path reached for %d of %d entries\n", ok, nblend);
+	return ok ? 0 : 1;
 }

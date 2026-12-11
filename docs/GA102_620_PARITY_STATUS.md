@@ -75,6 +75,14 @@ window path (`NVC37E_SET_COMPOSITION_CONTROL`/`CONSTANT_ALPHA`/`FACTOR_SELECT`) 
 Measured in the guests after the change: our module warns only on the 4 primary planes, cursor planes have
 alpha + pixel blend mode attached, 8 planes, 42 properties; stock's arm re-measured with the fixed run script
 and is unchanged (12 planes, 633 properties, primary rotation only, cursor and overlay alpha + blend mode).
+The cursor plane's single format is parity (stock's AR24 = `A8R8G8B8`, the model's cursor mask the same).
+
+The end-to-end commit run measures stock reaching the flush path for all three blend-mode entries; ours is
+blocked before the commit, at the scanout allocation. Two differences are recorded without a code change:
+the cursor-size limit (stock applies a netlist `maxCursorSize` at commit, the model tests the encodable
+maximum 256 in its check), and the composition-mask error return (stock `WARN_ON`s only and its cursor check
+has no mask test at all). Details in [DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md) and
+[tests/drm-composition-path.md](tests/drm-composition-path.md).
 
 What stays open is not implementable from the model's sources: the overlay-plane count (netlist
 `numLayers`, no layer-to-window mapping, no window scaling), stock's 26-format netlist table vs the model's
