@@ -13,14 +13,14 @@ Ranges (`g_rpc_private.h:3085-3090`):
 | --- | --- | --- | --- | --- | --- |
 | `0x13010000`–`0x3001FFFF` | `v13_01` | 0x38 | `+0x30` | — | — |
 | `0x30020000`–`0x3009FFFF` | `v30_02` | 0x38 | `+0x30` | `+0x2c` | — |
-| `>= 0x300A0000` | `v30_0A` | 0x40 | `+0x38` | `+0x2c` | `+0x34` |
+| `>= 0x300A0000` | `v30_0A` | 0x40 | `+0x38` | `+0x2c` | `+0x30` |
 
 Invariants and edge cases:
 - `struct pte_desc` is 8 bytes without its flexible array and is 8-byte aligned (`sdk-structures.h:215`), so
   `v30_02` is the same size as `v13_01`: `pageArrayGranularity` lands in the padding `v13_01` already had,
-  and the desc does not move. `v30_0A` pushes the desc to `+0x38` because `numaNode` fills that padding, so
-  its record is 0x40. Sizes and offsets checked by compiling the three structs (`gcc`, offsets of
-  `NV_OFFSETOF`): 0x38/0x38/0x40, desc at 48/48/56.
+  and the desc does not move. `v30_0A` takes `+0x30` for `numaNode`, which was the desc's slot, so the
+  desc moves to `+0x38` and the record is 0x40. Sizes and offsets checked by compiling the three structs
+  (`gcc`, offsets of `NV_OFFSETOF`): 0x38/0x38/0x40, desc at 48/48/56, `numaNode` at 48.
 - The pte array starts at the record size, not at the desc: the desc header is 8 bytes, `num_ptes` is the
   `length` bitfield at `desc_offset + 2`, so the word at the desc reads `num_ptes << 16` (`idr` stays 0).
 - The version comes from the wire, not from the model's release: `rpcSetIpVersion` is called with the

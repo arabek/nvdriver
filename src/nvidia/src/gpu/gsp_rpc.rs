@@ -1037,11 +1037,19 @@ impl AllocMemoryLayout {
             Self::V30_02 | Self::V30_0A => Some(RM_PAGE_SIZE),
         }
     }
-    /// What is written at `+0x34`, or `None` for a layout that has no such field.
+    /// What is written at `numa_offset`, or `None` for a layout that has no such field.
     pub const fn numa_node(self) -> Option<i32> {
         match self {
             Self::V30_0A => Some(NO_NUMA_NODE),
             Self::V13_01 | Self::V30_02 => None,
+        }
+    }
+    /// `NV_OFFSETOF(rpc_alloc_memory_v30_0A, numaNode)`: `+0x30`, right after
+    /// `pageArrayGranularity`, so `pte_desc` moves to `+0x38` to stay 8-byte aligned.
+    pub const fn numa_offset(self) -> usize {
+        match self {
+            Self::V30_0A => 0x30,
+            Self::V13_01 | Self::V30_02 => 0,
         }
     }
 }
@@ -1050,7 +1058,7 @@ impl AllocMemoryLayout {
 /// - `+0x00`: `client`, `+0x04`: `device`, `+0x08`: `memory`, `+0x0c`: `class`
 /// - `+0x10`: `flags`, `+0x14`: `pte_adjust`, `+0x18`: `format`, `+0x20`: `length` (u64)
 /// - `+0x28`: `page_count` (u32), `+0x2c`: `page_array_granularity` (`v30_02` and later),
-///   `+0x34`: `numa_node` (`v30_0A` only)
+///   `+0x30`: `numa_node` (`v30_0A` only)
 /// - `desc_offset`: `pte_desc` (`idr_flags & 0xfc`, `num_ptes: u16` at `desc_offset + 2`), and the
 ///   `[u64; page_count]` PFNs (`pa >> 12`) start at `record_bytes`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1094,7 +1102,7 @@ impl AllocMemoryHeader {
             wr_u32(out, 0x2c, g);
         }
         if let Some(n) = self.layout.numa_node() {
-            wr_u32(out, 0x34, n as u32);
+            wr_u32(out, self.layout.numa_offset(), n as u32);
         }
         // PTE descriptor: idr = 0 (& 0xfc), num_ptes as u16 at desc_offset + 2.
         let desc = self.layout.desc_offset();
@@ -2001,7 +2009,7 @@ mod tests {
         let n = hdr.encode(&[0x0000_0001_2345_6000], &mut buf).unwrap();
         assert_eq!(n, 0x40 + 8);
         assert_eq!(rd_u32(&buf, 0x2c), RM_PAGE_SIZE);
-        assert_eq!(rd_u32(&buf, 0x34) as i32, NO_NUMA_NODE);
+        assert_eq!(rd_u32(&buf, 0x30) as i32, NO_NUMA_NODE);
         // pte_desc: idr = 0 and the u16 length (num_ptes) at desc + 2, so the word is 1 << 16.
         assert_eq!(rd_u32(&buf, 0x38), 0x0001_0000);
         assert_eq!(rd_u64(&buf, 0x40), 0x0012_3456);

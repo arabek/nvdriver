@@ -74,6 +74,11 @@ modeset gsp register_mem (client, mem, class, status) c1d00000 90003 82 3b    ..
 `0x3b` = `NV_ERR_INVALID_PARAMETER` (`nvstatuscodes.h`). No fb exists, so no commit is staged and the
 flush path is never entered. The block is in the memory route, not in the DRM code.
 
+Re-measured 2026-12-11 after the record-layout dispatch landed: unchanged. The same seven class-`0x82`
+registrations answer `0x3b` (`90003`–`9000f`) and the nine class-`0x81` registrations answer 0, so the
+dispatch did not change what the firmware receives — the guest log still shows `GSP-RM 580` for this card,
+whose version is in the `v13_01` range, which is the layout the model already sent.
+
 What the open tree establishes about that call, and what stays unattributed:
 
 - `memRegisterWithGsp` is reached only when `attr2` carries `REGISTER_MEMDESC_TO_PHYS_RM_TRUE`
@@ -93,7 +98,7 @@ What the open tree establishes about that call, and what stays unattributed:
   model had no version concept at all: it wrote the `v13_01` record for every profile. Sizes and offsets
   checked by compiling the three structs: `v13_01` 0x38 with the desc at `+0x30`, `v30_02` 0x38 with the
   desc still at `+0x30` (`pageArrayGranularity` fills the padding `v13_01` already had), `v30_0A` 0x40 with
-  the desc at `+0x38` and `numaNode` at `+0x34`. The model now implements the dispatch
+  the desc at `+0x38` and `numaNode` at `+0x30`. The model now implements the dispatch
   (`gsp_rpc::AllocMemoryLayout`, `docs/GSP_RPC_RECORD_LAYOUTS.md`) and takes the version from the static
   config the firmware answers (`NVGMC_SC_VGX_VERSION`, `kernel_gsp.c:9396`).
   For this card that changes nothing: the guest log shows the model runs the 580.178.04 GSP-RM on the
