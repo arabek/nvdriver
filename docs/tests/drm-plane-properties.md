@@ -199,6 +199,8 @@ completed their guest run with rc 0 in the measured run.
   layer can back, single-plane only (14). Unattributed.
 - The warning persists for the primary planes because the module has no `.load` hook, which is the
   deliberate choice: keeping the core validation running keeps the gap visible.
+- VESA fallback modes when no EDID is present: the 36-entry table is open-tree data, the gate that decides which
+entries appear is not. Recorded and left as is by the user on 2026-12-11; see `docs/DRM_PLANE_PROPERTIES.md`.
 - Color properties: implemented 2026-12-11 (`nv_rs_create_color_properties`, stock's masks and defaults from
 `nvidia-drm-crtc.c:3233-3243`), and the probe now tests `COLOR_ENCODING` and `COLOR_RANGE` on every plane, so
 the next run should show them attached on all 8 of our planes. Not measured yet. Stock's vendor properties

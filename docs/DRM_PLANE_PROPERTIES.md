@@ -131,6 +131,14 @@ them; the guest measurement stays the property attachment, plus the end-to-end r
 blend-mode entries; what is not yet measured on our arm is the push itself, because before the commit-path fix
 the commit was refused at DP link training.
 
+## VESA fallback modes: recorded, left as is by the user (2026-12-11)
+
+When no EDID is present stock builds the mode list from `VesaModesTable[]` (`nvkms-modepool.c:574`, 36
+entries), which is open-tree data, so the table itself is implementable in principle. What is not is the gate:
+`ValidateModeIndexVesa` passes each entry through `ValidateMode`, which uses the EDID range tables and the
+netlist usage bounds the model has no source for. The model uses the core's `drm_add_modes_noedid` fallback
+instead. Left as recorded by the user's decision on 2026-12-11.
+
 ## Overlay planes are not implementable here
 
 Stock creates one plane per layer per head except the primary layer (`nvidia-drm-crtc.c:3501-3517`), so the
