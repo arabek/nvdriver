@@ -1596,14 +1596,6 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		if (!(supported_mask & dpy_id))
 			continue;
 
-		c = &out_conns[count];
-		memset(c, 0, sizeof(*c));
-		c->dpy_id = dpy_id;
-		c->physical_index = count;
-		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
-		c->possible_heads = head_mask;
-		c->connected = (connected_mask & dpy_id) ? 1 : 0;
-
 		memset(&tp, 0, sizeof(tp));
 		tp.display_id = dpy_id;
 		(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
@@ -1615,9 +1607,44 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				   NV0073_CMD_SPECIFIC_GET_CONNECTOR,
 				   &cd, sizeof(cd)) == 0 && cd.count > 0) {
+			/* The connector index is the physical connector: two displayIds that share an
+			 * index share the same connector and the same DDC line
+			 * (NV0073_CTRL_SPECIFIC_GET_CONNECTOR_DATA_PARAMS, ctrl0073specific.h:376-380).
+			 * Stock reports one connector per physical connector (pResInfo->numConnectors,
+			 * from the netlist), so displayIds sharing an index must not each become a DRM
+			 * connector: the group is joined, and the group keeps the first displayId for
+			 * the DDC reads. Nothing here assumes how many connectors a card has - the count
+			 * is whatever the data says. */
+			u32 idx = cd.data[0].index;
+			struct nv_rs_kms_connector_info *g = NULL;
+
+			for (u32 k = 0; k < count; k++) {
+				if (out_conns[k].physical_index == idx) {
+					g = &out_conns[k];
+					break;
+				}
+			}
+			if (g) {
+				if (connected_mask & dpy_id)
+					g->connected = 1;
+				continue;
+			}
 			nv_conn_type = cd.data[0].type;
-			c->physical_index = cd.data[0].index;
+			c = &out_conns[count];
+			memset(c, 0, sizeof(*c));
+			c->dpy_id = dpy_id;
+			c->physical_index = idx;
+		} else {
+			/* No connector data for this displayId, so there is no index to group by and the
+			 * display stands as its own connector. */
+			c = &out_conns[count];
+			memset(c, 0, sizeof(*c));
+			c->dpy_id = dpy_id;
+			c->physical_index = count;
 		}
+		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
+		c->possible_heads = head_mask;
+		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 		c->type = kms_map_nv0073_connector_type(nv_conn_type,
 							tp.display_type,
 							&c->internal);

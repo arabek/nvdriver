@@ -189,17 +189,43 @@ nvidia_rs: ga10x: modeset gsp rpc version (version, path, record, params) 300c00
   count as arm 2. Both arms accept `None`, `Pre-multiplied` and `Coverage` in the property's own order.
 - The probe's `ok` is the ioctl return, not proof the commit ran. `nv_rs_crtc_atomic_flush` is a void hook: it
   logs a failed commit and cannot propagate it, so the ioctl can return 0 while the driver's commit failed.
-  Arm 1's log shows `head 0 flip commit failed (-5)` on every commit, so the composition methods were **not**
-  pushed on arm 1: `kms_hw_commit_head` returns `-EIO` when DP link training fails, and the push happens only
-  after that gate. Arm 2 logs nothing, so stock's commit ran through to the push.
-  Cause and the parity fix: [../DP_LINK_TRAINING.md](../DP_LINK_TRAINING.md). Re-measurement of arm 1 needs a
-  rebuild of `nvidia_rs.ko`; the fix is recorded as implemented, not yet measured.
+  Before the fix arm 1 logged `head 0 flip commit failed (-5)` on every commit, so the composition methods were
+  not pushed there.
+
+  Re-measured 2026-12-11 with the fix, arm 1 logs the training failure and the commit continues, and no
+  `flip commit failed` line appears in the run:
+
+  ```
+  [    4.795386][  T189] nvidia_rs_modeset: head 0 link training failed, commit continues
+  cursor 39: CRTC_ID=21 FB_ID=18 blend=44 alpha=43
+  cursor blend-mode entries: 3
+  cursor TEST_ONLY commit (None = 2): accepted
+  cursor commit (None = 2): ok
+  cursor TEST_ONLY commit (Pre-multiplied = 0): accepted
+  cursor commit (Pre-multiplied = 0): ok
+  cursor TEST_ONLY commit (Coverage = 1): accepted
+  cursor commit (Coverage = 1): ok
+  commit path reached for 3 of 3 entries
+  ```
+
+  The composition methods are pushed after that gate, so the commit reached the push for all three entries on
+  arm 1 as well. The pushed values themselves are still not readable from user space or from inside the guest;
+  the encoding stays pinned offline by [drm-composition-encoding.py](drm-composition-encoding.py). Arm 2 logs
+  nothing and commits 3/3, as before. Cause and the parity fix: [../DP_LINK_TRAINING.md](../DP_LINK_TRAINING.md).
+
+## Connector count measured 2026-12-11
+
+Arm 1 lists 4 connectors, exactly one connected — the only one physically connected on this card — and arm 2
+lists 4 with one connected. Arm 1 had listed 8, because `kms_query_connectors` made one entry per displayId;
+displayIds that share a connector index share a connector, so the group is now one entry. In this run the
+connected connector is arm 1's 86 (23 modes) and arm 2's 787 (18 modes); the mode counts still differ, which is
+the validation gate, not the count. Rule and measurement: [../DRM_CONNECTORS.md](../DRM_CONNECTORS.md).
 
 ## Blocked
 
-Arm 1 reaches the commit path but the commit is refused at DP link training in a headless guest, so the
-composition encoding is not exercised end to end there. Arm 2 runs end to end. With the commit-path fix
-(link training failure logged, not returned) arm 1 should reach the push; that has not been re-measured.
+Nothing on the DRM side is blocked: both arms run the commit path end to end for all three entries, arm 1
+through a training failure that is logged rather than returned. What cannot be shown from inside the guest is
+the pushed method value itself, so the encoding is pinned offline instead.
 
 Re-run with `sh docs/tests/drm-composition-path.sh` (both arms; both pass `--no-unload` because the card is
 already on `vfio-pci` — see [../VFIO_GUEST_PARITY.md](../VFIO_GUEST_PARITY.md)).

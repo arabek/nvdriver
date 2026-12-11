@@ -192,10 +192,20 @@ Arm 1 `properties=58`: the 42 measured above plus 16. The core creates one prope
 `COLOR_ENCODING` and 8 `COLOR_RANGE`, one pair per plane. Arm 2 `properties=633`, unchanged, because stock
 already created them.
 
-The per-plane attachment lines for the two names are not in that run: the guest runs
-`tmp/drm-measure/drm-plane-probe`, and the run script did not compile it, so the binary from an earlier run
-printed only the names it was built with. The script now compiles the probe from the source, so the next run
-shows attachment per plane; that part is not measured yet.
+The first run did not show attachment per plane: the guest runs `tmp/drm-measure/drm-plane-probe`, and the
+run script did not compile it, so the binary from an earlier run printed only the names it was built with. The
+script now compiles the probe from the source.
+
+Re-run 2026-12-11 with the probe compiled in the run — attachment per plane, both arms:
+
+- Arm 1: every one of the 8 planes has its own `COLOR_ENCODING` and `COLOR_RANGE` instance attached (property
+  ids 37/38, 41/42, 48/49, 52/53, 59/60, 63/64, 70/71, 74/75). The core creates one property per call, so each
+  plane gets its own instance. The primary planes still have no alpha, blend mode or rotation, as stock's rule
+  requires; the cursor planes keep alpha + blend mode.
+- Arm 2: all 12 planes have their own pair attached (66/67, 196/197, 203/204, 243/244, 373/374, 380/381,
+  420/421, 550/551, 597/598, 727/728, 734/735), so the color properties are parity on every plane type.
+- Connector count in the same run: arm 1 `crtcs=4 connectors=4`, arm 2 `crtcs=4 connectors=4`. Arm 1 had
+  reported 8 before the displayId grouping in `kms_query_connectors` — see `docs/DRM_CONNECTORS.md`.
 
 `passed: false` on both arms is the harness's unload check, not the measurement: `run_vfio_guest.py` counts
 `passed` only when `rmmod_ok` holds, and `rmmod` reports `Resource temporarily unavailable` because the harness
@@ -217,10 +227,9 @@ still holds the device open. Both arms ran to completion with rc 0.
 - VESA fallback modes when no EDID is present: the 36-entry table is open-tree data, the gate that decides which
 entries appear is not. Recorded and left as is by the user on 2026-12-11; see `docs/DRM_PLANE_PROPERTIES.md`.
 - Color properties: implemented 2026-12-11 (`nv_rs_create_color_properties`, stock's masks and defaults from
-`nvidia-drm-crtc.c:3233-3243`), and the probe now tests `COLOR_ENCODING` and `COLOR_RANGE` on every plane, so
-the run after it measured `properties=58` on arm 1 (see the section above); attachment per plane is not measured yet. Stock's vendor properties
-(LUT, CTM, input colorspace, color pipelines) stay unimplemented: no color-management path. See
-`docs/DRM_PLANE_PROPERTIES.md`.
+`nvidia-drm-crtc.c:3233-3243`) and measured on both arms — attached on all 8 of our planes and all 12 of
+stock's. Stock's vendor properties (LUT, CTM, input colorspace, color pipelines) stay unimplemented: no
+color-management path. See `docs/DRM_PLANE_PROPERTIES.md`.
 - Composition is implemented and pinned offline by
   [drm-composition-encoding.md](drm-composition-encoding.md); the pushed method values cannot be read
   from user space or from the guest, so this probe cannot show them. The `xEmulatedSurfaceMemoryFormats
