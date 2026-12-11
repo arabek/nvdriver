@@ -30,6 +30,12 @@ Both are numbers only the GSP-RM firmware produces. The RISC-V lane is open now 
 "no RISC-V target" line was wrong. The lane still cannot find the builder: the images have no symbol table,
 no section names and no `region`/`carveout`/`memmgr` text, and Ghidra's function detection reports
 `not_in_procedure` over most of the code, so a struct-offset scan returns only data coincidences.
+The table at `0xac6930` that looked like an NVKV key-descriptor table on 2026-12-11 is `chipsetInfo[]`
+from `nvcst.h` — its `0x1011/0x1012/0x1013` are chipset enum ids that happen to match the key ids
+(record: [tests/fb-region-info.md](tests/fb-region-info.md)). Sweeping the image for the key ids finds none of
+them as a code constant, and the `0x2800000` (40,960 KiB) quantity appears at four sites, none inside a
+Ghidra-detected procedure, so none can be attributed to the row builder.
+Record: [tests/fb-region-constant-scan.md](tests/fb-region-constant-scan.md).
 
 1. **The carveout row, 40,960 KiB** (reported heap difference 40,896 KiB). Stock's tag-1 region is 197,632 KiB,
    the model's row is 156,672 KiB. The open tree's GA102 body (`memmgrInitBaseFbRegions_FWCLIENT`) copies the

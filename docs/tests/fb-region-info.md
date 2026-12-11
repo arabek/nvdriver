@@ -172,6 +172,32 @@ What the measurements do pin, since `os` is `total` minus the size of every rese
 KiB, which tile the FB and sum to `total` 47,173,632 KiB. The model carries five rows, so it is on the wrong side
 of the divergence — a missing rule, not a wrong term.
 
+## Correction 2026-12-11 — the table at `0xac6930` is `chipsetInfo[]`, not an NVKV key table
+
+The table read as a key-descriptor table mapping `fb_region_base` (`0x1011`),
+`fb_region_limit` (`0x1012`) and `fb_region_reserved` (`0x1013`) to per-entry
+functions and struct slots is the chipset table `CSINFO chipsetInfo[]`
+(`nvcst.h:106`). Measured in `tmp/rea/fw09.elf`: each entry is 24 bytes — a u32
+packing the device id in the high half with PCI vendor `0x8086` in the low half, a
+u32 chipset id, a u64 pointer to that entry's name string, and a u64 code address.
+Reading `0xac6930` and its neighbours gives `0x277C/0x100f` → `Glenwood`,
+`0x2A40/0x1010` → `Montevina`, `0x2E00/0x1011` → `Eaglelake`, then `0x2E10`,
+`0x2E20`, `0x2E30` → `Eaglelake`, `0x0044/0x1012` → `Arrandale/Auburndale`,
+`0xD130/0x100c` and `0xD132/0x100c` → `Clarksfield`, `0x3B42/0x100c` →
+`P55/PM55/H57`, `0x1C46/0x1014` → `IntelP67-CougarPoint` — the same rows in the
+same order as `nvcst.h:106` onwards (`0x277C` at line 129, `0x2E00` at line 131,
+`0x0044` at line 135). The numbers that looked like key ids are chipset
+enum values from `nvdevid.h` (`CS_UNKNOWN_PCIE = 0x1000`, then `CS_INTEL_3B42 =
+0x100c` … `CS_INTEL_277C = 0x100f`, `2A40 = 0x1010`, `2E00 = 0x1011`, `0040 =
+0x1012`, `1C10 = 0x1013`, `1C46 = 0x1014`); matching the NVKV key ids is a
+coincidence. The "function addresses" are the chipset setup functions: the code
+paired with `0x2E00` (`0x101d868`) dereferences an out-of-image window (`auipc` +
+`ld` to `0x41843F0`), consistent with the config-space read in `Intel_2E00_setupFunc`
+(`chipset_info.c:210`). So the image has no key table, and the builder cannot be
+reached from key ids — see [fb-region-constant-scan.md](fb-region-constant-scan.md)
+for the measured sweep.
+
+
 ## Re-measured 2026-12-10 after the reorder (both arms, build #8, loader mode)
 
 The permission check now runs against the probed table before the attach lookup:
