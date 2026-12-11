@@ -33,5 +33,11 @@ OURS="$(build 'ttm.ko drm_ttm_helper.ko')"
 OURS="$OURS; insmod /repo/kernel-open/nvidia_rs_modeset.ko; insmod /repo/kernel-open/nvidia_rs_drm.ko"
 OURS="$OURS; echo ARM_OURS_COMPOSITION_PATH:; /repo/tmp/drm-measure/drm-composition-probe /dev/dri/card0"
 OURS="$OURS; echo '--- dmesg after the commits ---'; dmesg | tail -25"
+# gsp_route_trace=1 so the run prints the GSP status for each memory registration: the composition
+# path needs an fb, and the scanout allocation is where it stops (see the record).
 sudo -n python3 tools/vm/run_vfio_guest.py --driver rust --timeout 140 \
-  --modparams 'ga10x_gsp_rm=620 compat_chardev_major=1' --cmd "$OURS"
+  --modparams 'ga10x_gsp_rm=620 compat_chardev_major=1 gsp_route_trace=1' --cmd "$OURS"
+
+# Arm 2 is not run here. It needs a stock nvidia.ko for the guest: the host's dkms module is gone, and
+# the modules built in tmp/open-gpu-kernel-modules-620.85.02/kernel-open are for an earlier kernel
+# build, so the guest refuses them ("disagrees about version of symbol module_layout").

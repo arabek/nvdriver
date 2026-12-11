@@ -83,8 +83,10 @@ persists because the module has no `.load` hook, which is the deliberate choice.
 [DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md), record [tests/drm-plane-properties.md](tests/drm-plane-properties.md),
 cross-check [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md). The end-to-end run of the
 composition path (a commit that carries a blend-mode value reaching check and flush) is written but not
-measured: the card stopped answering BAR0 reads in the guest, so the model never bound it — record
-[tests/drm-composition-path.md](tests/drm-composition-path.md).
+measured: after the power cycle the card answers again and the probe reaches the connector, but no scanout
+buffer can be allocated — the GSP refuses the vidmem memory-list registration with `NV_ERR_INVALID_PARAMETER`
+while the sysmem registrations succeed, so no commit is staged and the flush path is never entered. The cause
+is not attributable from the open tree; record [tests/drm-composition-path.md](tests/drm-composition-path.md).
 
 ## Re-measuring
 

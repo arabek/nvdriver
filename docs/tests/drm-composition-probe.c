@@ -77,6 +77,36 @@ static void stage(unsigned int obj, unsigned int prop, unsigned long long value)
 	settings[nsettings++] = (struct setting){ obj, prop, value };
 }
 
+/* Allocation-size behavior: which scanout buffer sizes the model's KMS allocation path accepts.
+ * The composition path needs one fb, so the probe reports where the allocation fails before using one.
+ * Each success is destroyed again so the sweep does not hold on to memory. */
+static void size_sweep(unsigned int w, unsigned int h)
+{
+	const unsigned int sizes[][2] = {
+		{64, 64}, {256, 256}, {640, 480}, {1280, 720}, {1920, 1080}, {w, h}
+	};
+
+	printf("CREATE_DUMB sizes (bpp 32):\n");
+	for (unsigned int i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		struct drm_mode_create_dumb d = {0};
+
+		d.width = sizes[i][0];
+		d.height = sizes[i][1];
+		d.bpp = 32;
+		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d) < 0) {
+			printf("  %ux%u: %s\n", sizes[i][0], sizes[i][1], strerror(errno));
+			continue;
+		}
+		printf("  %ux%u: pitch=%u size=%llu handle=%u ok\n",
+		       sizes[i][0], sizes[i][1], d.pitch, d.size, d.handle);
+		struct drm_mode_destroy_dumb dd = {0};
+
+		dd.handle = d.handle;
+		if (ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd) < 0)
+			printf("  destroy %u: %s\n", d.handle, strerror(errno));
+	}
+}
+
 static int commit(unsigned int flags)
 {
 	unsigned int objs[MAX_SETTINGS], counts[MAX_SETTINGS];
@@ -251,7 +281,13 @@ int main(int argc, char **argv)
 
 		conn_id = conn.connector_id;
 		mode = modes[0];
-		printf("picked mode %s %ux%u from connector %u\n", mode.name, mode.hdisplay, mode.vdisplay, conn_id);
+		/* Use the smallest mode the connector reports: the fb has to cover the crtc, so a
+		 * small mode keeps the allocation small and the commit path the same. */
+		for (unsigned int m = 1; m < conn.count_modes; m++)
+			if ((unsigned long long)modes[m].hdisplay * modes[m].vdisplay <
+			    (unsigned long long)mode.hdisplay * mode.vdisplay)
+				mode = modes[m];
+		printf("picked smallest mode %s %ux%u from connector %u\n", mode.name, mode.hdisplay, mode.vdisplay, conn_id);
 		w = mode.hdisplay;
 		h = mode.vdisplay;
 		break;
@@ -260,6 +296,8 @@ int main(int argc, char **argv)
 		printf("no connector with a mode: the crtc cannot be made active, path not exercised\n");
 		return 1;
 	}
+
+	size_sweep(w, h);
 
 	{
 		struct drm_mode_create_dumb dumb = {0};

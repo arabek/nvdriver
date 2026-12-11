@@ -107,7 +107,9 @@ set; `DRIVER_PRIME` no longer exists in this kernel, so stock's guarded line con
 The values are pinned by `nvdisp_pushbuf.rs::tests::composition_encoding_matches_update_composition_c3`
 and cross-checked against the headers in [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md).
 The pushed method values are not readable from user space or from the guest, so the guest run cannot show
-them; the guest measurement stays the property attachment.
+them; the guest measurement stays the property attachment, plus the end-to-end run in
+[tests/drm-composition-path.md](tests/drm-composition-path.md), which is blocked before the commit because the
+scanout allocation fails.
 
 ## Overlay planes are not implementable here
 
