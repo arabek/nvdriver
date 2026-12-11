@@ -4,12 +4,12 @@ Source: [drm-flip-event.sh](drm-flip-event.sh), [drm-flip-event.c](drm-flip-even
 
 ## What it verifies
 
-That a commit asking for a page-flip event delivers it on both arms, and whether the commit itself
-waits for a vblank before returning. The event flag is the only way user space can see the difference
-between stock's commit shape and ours: stock's `atomic_commit` is its own (`nv_drm_atomic_commit`,
-`nvidia-drm-drv.c:155`) and never waits for a vblank count, while ours is the core helper
-(`drm_atomic_helper_commit`, `nvidia_rs_drm.c:2657`) whose commit tail calls
-`drm_atomic_helper_wait_for_vblanks` (1 s, WARN on timeout).
+That a commit asking for a page-flip event delivers it on both arms, and that the commit does not wait for
+a vblank before returning. The probe prints the commit duration because the vblank wait showed up there as
+1 s before the commit-path change. The event flag is the only way user space can see the difference between
+stock's commit shape and the core helper's: stock's `atomic_commit` is its own
+(`nv_drm_atomic_commit`, `nvidia-drm-drv.c:155`) and never waits for a vblank count, while the core
+helper's commit tail calls `drm_atomic_helper_wait_for_vblanks` (1 s, WARN on timeout).
 
 The probe enables the crtc with `SETCRTC`, then commits the cursor plane with
 `DRM_MODE_PAGE_FLIP_EVENT` and polls the card fd for 3 s. `GETPLANE` in the uapi has no property list
@@ -18,33 +18,36 @@ The probe enables the crtc with `SETCRTC`, then commits the cursor plane with
 `count_enum_blobs` back into it and a reused struct makes the next call copy enums into a null
 `enum_blob_ptr` and fail with `EFAULT`.
 
-## Measured 2026-12-11 — both arms deliver the event
+## Measured 2026-12-11 — after the commit-path change
 
 ```
-arm 1: event commit (cursor plane on crtc 45, plane 39): commit returned ok, event type=0x2 len=32, delivered
-arm 2: event commit (cursor plane on crtc 200, plane 194): commit returned ok, event type=0x2 len=32, delivered
+arm 1: event commit (cursor plane on crtc 45, plane 39): commit returned ok in 0 ms, event type=0x2 len=32, delivered
+arm 1: second event commit: ok in 0 ms, event delivered
+arm 2: event commit (cursor plane on crtc 200, plane 194): commit returned ok in 14 ms, event type=0x2 len=32, delivered
+arm 2: second event commit: ok in 0 ms, event delivered
 ```
 
 `type=0x2` is `DRM_EVENT_FLIP_COMPLETE` (`uapi/drm/drm.h:1402`), `len=32` is
-`struct drm_event_vblank`. Both arms also delivered the event of the second commit.
+`struct drm_event_vblank`. Neither arm logged a WARN in this run. Arm 1's commit returns without a vblank
+wait now that its own commit hook is registered (`nv_rs_atomic_commit`):
+[../DRM_COMMIT_PATH.md](../DRM_COMMIT_PATH.md).
 
-Where each arm's event comes from:
+Event source on arm 1 with the `vblank` parameter off (the default): `nv_rs_crtc_atomic_flush` sends the
+event at the point the flip completes, which is stock's rule with the parameter off. With `vblank=1` the
+event is armed on the core vblank instead and was still delivered in five runs; the console-output path
+(`drm_fb_helper_fb_dirty`, `drm_fb_helper.c:327`) waits one vblank per output when the parameter is on,
+and that wait timed out once (WARN at `drm_crtc_wait_one_vblank`, `drm_vblank.c:1329`) and succeeded in
+the three runs after it. Cause of that one timeout not attributed. Stock with `vblank=1` logged no WARN.
 
-- Arm 1: `nv_rs_crtc_atomic_flush` arms the event when `drm_crtc_vblank_get` succeeds
-  (`nvidia_rs_drm.c:2949`), so the event is delivered by the core when a vblank reaches it
-  (`drm_handle_vblank_events`). The event arrived within the first 100 ms poll, so the model's vblank
-  work delivered in this run.
-- Arm 2: stock delivers the event in its own commit path, immediately when the vblank module parameter
-  is off, which is its default (`nvidia-drm-os-interface.c:47`; `nvidia-drm-modeset.c:888-895`). Stock
-  arms an event on the core vblank only when the parameter is on.
+## Measured 2026-12-11 — before the change
 
-No vblank wait happened in this run on either arm, because the event commit is a cursor-plane-only
-change on an active crtc: `drm_atomic_helper_check` marks it `legacy_cursor_update` and
-`drm_atomic_helper_wait_for_vblanks` returns early (`drm_atomic_helper.c:1901-1903`). With a full
-modeset commit the same wait runs and times out on arm 1 — measured in
-[drm-fbdev-console.md](drm-fbdev-console.md), where four commits each waited 1 s and WARNed.
+Both arms delivered the event within the first 100 ms poll, arm 1 through the core because a vblank reached
+it. No vblank wait happened there because the event commit is a cursor-plane-only change on an active crtc:
+`drm_atomic_helper_check` marks it `legacy_cursor_update` and `drm_atomic_helper_wait_for_vblanks`
+returns early (`drm_atomic_helper.c:1901-1903`). With a full-modeset commit the same wait ran on arm 1:
+four commits each waited 1 s and WARNed — [drm-fbdev-console.md](drm-fbdev-console.md).
 
 ## Blocked
 
-Nothing here is blocked. What stays open is the commit-path shape, which is the user's decision:
-[../DRM_COMMIT_PATH.md](../DRM_COMMIT_PATH.md).
+Nothing here is blocked. Stock's `-EBUSY` for a nonblocking commit needs its per-crtc flip queue, which
+the model does not have.

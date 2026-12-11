@@ -32,10 +32,10 @@ build() {
 }
 
 # fbdev is stock's default (nv_drm_fbdev_module_param = true, nvidia-drm-os-interface.c:46), so the
-# stock arm needs no parameter. Our module defaults to 0, so it is passed explicitly here: this run
-# measures the path, not the default.
+# stock arm needs no parameter. Our module now defaults to 1 as well, so neither arm passes it: this
+# run measures the default.
 OURS="$(build 'ttm.ko drm_ttm_helper.ko')"
-OURS="$OURS; insmod /repo/kernel-open/nvidia_rs_modeset.ko; insmod /repo/kernel-open/nvidia_rs_drm.ko fbdev=1"
+OURS="$OURS; insmod /repo/kernel-open/nvidia_rs_modeset.ko; insmod /repo/kernel-open/nvidia_rs_drm.ko"
 OURS="$OURS; echo ARM_OURS_FBDEV:; cat /proc/fb; dmesg | grep -iE 'fbcon|frame buffer|fbdev'"
 sudo -n python3 tools/vm/run_vfio_guest.py --driver rust --timeout 140 \
   --modparams 'ga10x_gsp_rm=620 compat_chardev_major=1' --cmd "$OURS"

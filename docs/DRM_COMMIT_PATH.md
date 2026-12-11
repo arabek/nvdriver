@@ -1,59 +1,76 @@
-# DRM commit path — where the arms differ
+# DRM commit path — our commit mirrors stock's shape
 
 Read before changing `mode_config.funcs.atomic_commit`, before answering a vblank question, or before
 changing the fbdev module-parameter default.
 
-## Stock's commit is its own; ours is the core helper
+## Stock's commit shape, and ours
 
 Stock registers `nv_drm_atomic_commit` as `drm_mode_config_funcs.atomic_commit`
-(`nvidia-drm-drv.c:155`). Its shape: `drm_atomic_helper_swap_state`, update the legacy state, apply the
-modeset config (the flip itself, synchronous through nvkms), deliver the flip event, then wait for its
-own flip queue to drain — `wait_event_timeout(nv_dev->flip_event_wq, list_empty(&nv_crtc->flip_list), 3 * HZ)`
-(`nvidia-drm-modeset.c:917-924`). It never waits for a DRM vblank count to change.
+(`nvidia-drm-drv.c:155`). Its shape: `drm_atomic_helper_swap_state` (stall = false), update the legacy
+state, apply the modeset config (the flip itself, synchronous through nvkms), deliver the flip event,
+then wait for its own flip queue to drain — `wait_event_timeout(nv_dev->flip_event_wq,
+list_empty(&nv_crtc->flip_list), 3 * HZ)` (`nvidia-drm-modeset.c:917-924`). It never waits for a DRM
+vblank count to change, and it uses none of the core helper's commit-object bookkeeping.
 
-Ours registers the core helper (`drm_atomic_helper_commit`, `nvidia_rs_drm.c:2657`), whose commit tail
-calls `drm_atomic_helper_wait_for_vblanks` (`drm_atomic_helper.c:1927`): up to 1 s per crtc in the state,
-`WARN` on timeout. That wait is a divergence, not a symptom: stock has no equivalent wait, so stock never
-warns and never delays a commit by a vblank.
+Ours now registers its own hook, `nv_rs_atomic_commit` (`nvidia_rs_drm.c`), implementing the same shape.
+The flip and the event are done by the plane and crtc helper callbacks, which `commit_planes` runs. Kept:
+`prepare_planes` (it is what runs our plane `prepare_fb` hook, which attaches the dma-fence for explicit
+sync; stock has no plane prepare hook), `update_legacy_modeset_state`, `wait_for_fences` (stock has no
+fence wait; the result is not used, as in the core helper, because stock's commit must not fail after the
+swap), and the three commit steps in stock's order: modeset disables, planes (flags 0), modeset enables.
+Dropped: the vblank wait, and the commit-object bookkeeping (`setup_commit`, `commit_hw_done`,
+`commit_cleanup_done`) — stock has no equivalent, its flip queue replaces it. Calling
+`commit_cleanup_done` without `setup_commit` WARNs, because `setup_commit` is what allocates the commit
+object those calls read (`drm_atomic_helper.c:2789`).
 
-Event delivery follows from the same shape. Stock sends the flip event at the point the flip completes
-when the `vblank` module parameter is off, which is its default (`nvidia-drm-os-interface.c:47`,
-`nvidia-drm-modeset.c:888-895`); it arms the event on the core vblank only when the parameter is on.
-Ours always arms it (`nv_rs_crtc_atomic_flush`, `nvidia_rs_drm.c:2949`), so an event reaches user space
-only when a vblank reaches the core.
+The state reference belongs to the caller (the atomic ioctl puts it after we return), so the hook must not
+put it. Stock commits synchronously in both modes, so ours does too; `nonblock` is not used.
 
-## Vblank
+## Event delivery
 
-Stock calls `drm_vblank_init` in both branches (`nvidia-drm-drv.c:1003-1013`): with the parameter on it
-also starts the vblank workthread; otherwise it initializes the core arrays only when
-`NV_DRM_CRTC_STATE_HAS_NO_VBLANK` is not defined. Its `enable_vblank` returns `-ENODEV` when the
-parameter is off (`nvidia-drm-crtc.c:2650`), so with the default there is no vblank source at all.
+Stock sends the flip event at the point the flip completes when the `vblank` module parameter is off,
+which is its default (`nvidia-drm-os-interface.c:47`, `nvidia-drm-modeset.c:888-895`); it arms the event
+on the core vblank only when the parameter is on. Ours follows the same rule in `nv_rs_crtc_atomic_flush`.
 
-Ours has a vblank source of its own: `kms_enable_vblank` queues a per-head delayed work at the mode rate
-(`kms_vblank_delay_jiffies`), and the work calls the DRM callback each pass while enabled
-(`kms_vblank_work_fn`), which runs `drm_crtc_handle_vblank`. For a physical card the work also tracks real
-hardware vblank IRQs (`hw_vblank_seq`, `kms_vblank_irq_trampoline`) and backs off the synthetic cadence
-while they keep arriving.
+## Vblank parameter
 
-Measured 2026-12-11: the delivery path works — a cursor-plane commit with
-`DRM_MODE_PAGE_FLIP_EVENT` delivered `DRM_EVENT_FLIP_COMPLETE` on both arms within 100 ms
-([tests/drm-flip-event.md](tests/drm-flip-event.md)); that commit is a legacy cursor update, so the core's
-vblank wait was skipped there. In the fbdev run, four full-modeset commits on our arm each waited 1 s and
-WARNed, while stock committed with no wait at all
-([tests/drm-fbdev-console.md](tests/drm-fbdev-console.md)). Why no vblank reached the core in that run is
-not attributed.
+`vblank` defaults to false, as stock's does. With it off there is no vblank source: `enable_vblank`
+returns `-ENODEV` (stock's rule, `nvidia-drm-crtc.c:2650`), `disable_vblank` returns at once,
+`drm_crtc_vblank_on`/`off` are not called (stock gates both, `nvidia-drm-modeset.c:455`, `:530`), and
+`drm_vblank_init` is not called for a kernel where `struct drm_crtc_state` has no vblank field
+(`nvidia-drm-drv.c:1003-1013`, `NV_DRM_CRTC_STATE_HAS_NO_VBLANK`), so `dev->num_crtcs` stays 0 and
+nothing may read the vblank arrays; `drm_crtc_send_vblank_event` is safe because it checks
+`drm_dev_has_vblank(dev)`. With the parameter on, the model's own vblank source runs: `kms_enable_vblank`
+queues a per-head delayed work at the mode rate (`kms_vblank_delay_jiffies`), and the work calls the DRM
+callback each pass while enabled (`kms_vblank_work_fn`), which runs `drm_crtc_handle_vblank`. For a
+physical card the work also tracks real hardware vblank IRQs (`hw_vblank_seq`,
+`kms_vblank_irq_trampoline`) and backs off the synthetic cadence while they keep arriving.
 
 ## fbdev default
 
-Stock's `fbdev` parameter defaults to 1 (`nvidia-drm-os-interface.c:46`, the description says "default (1)");
-ours defaults to 0. With the parameter passed explicitly, our arm produces the same `fb0` as stock, so the
-path itself is parity; only the default differs. Measured in the guest:
-[tests/drm-fbdev-console.md](tests/drm-fbdev-console.md).
+Stock's `fbdev` parameter defaults to 1 (`nvidia-drm-os-interface.c:46); its own description says
+"default (1)"); ours now defaults to 1 as well. With the console path the arms produce the same `fb0`
+(`nvidia-drmdrmfb`) — measured in [tests/drm-fbdev-console.md](tests/drm-fbdev-console.md).
 
-## Open decision (put to the user 2026-12-11)
+## Measured 2026-12-11 (after the change)
 
-1. Commit shape: implement our own commit mirroring stock's (no vblank wait, event delivered when the flip
-   completes), or keep the core helper and make the vblank source deliver reliably.
-2. `fbdev` default: match stock's 1, or keep 0.
+Commit duration and event delivery, both arms: [tests/drm-flip-event.md](tests/drm-flip-event.md). Our arm
+returns from an event commit in 0 ms and delivers `DRM_EVENT_FLIP_COMPLETE`; stock in 14 ms / 0 ms. No
+WARN on either arm. With `vblank=1` on our arm the event is armed on the core vblank and still delivered;
+the console-output path (`drm_fb_helper_fb_dirty`, `drm_fb_helper.c:327`) then waits one vblank per
+output, which timed out once with a WARN and succeeded in three later runs of the same command — the cause
+of that one timeout is not attributed. Stock with `vblank=1` logged no WARN.
 
-Neither is implemented; both are recorded as open.
+## Blocked
+
+Stock's `-EBUSY` for a nonblocking commit needs its per-crtc flip queue, which the model does not have.
+Stock's `get_vblank_timestamp` needs a vblank timestamp source the model does not have. The core's
+`stall_checks` (which answers `-EBUSY` for a nonblocking commit that needs modeset) lives inside
+`setup_commit), so it is not reached by our hook.
+
+## Change history
+
+- 2026-12-11: `nv_rs_atomic_commit` registered in place of `drm_atomic_helper_commit` — no vblank wait,
+  event at flip completion. `vblank` parameter added (default 0, as stock) gating `enable_vblank`,
+  `disable_vblank`, `drm_crtc_vblank_on`/`off`, `drm_vblank_init` and the event arm. `fbdev` default
+  changed 0 → 1. Both decisions were the user's.

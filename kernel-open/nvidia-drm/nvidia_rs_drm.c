@@ -95,9 +95,16 @@ static bool modeset = true;
 module_param(modeset, bool, 0444);
 MODULE_PARM_DESC(modeset, "Enable atomic kernel modesetting (default 1)");
 
-static bool fbdev;
+static bool fbdev = true;
 module_param(fbdev, bool, 0444);
-MODULE_PARM_DESC(fbdev, "Enable DRM fbdev console emulation & boot simpledrm/efifb handoff (default 0)");
+MODULE_PARM_DESC(fbdev, "Enable DRM fbdev console emulation & boot simpledrm/efifb handoff (default 1, as stock)");
+
+/* Stock's vblank parameter defaults to false (nvidia-drm-os-interface.c:47). With it off there is no
+ * vblank source: enable_vblank returns -ENODEV and the flip event is delivered when the flip completes.
+ */
+static bool vblank;
+module_param(vblank, bool, 0444);
+MODULE_PARM_DESC(vblank, "Arm page-flip events on the DRM vblank and count vblank (default 0, as stock)");
 
 static bool compat_drm_name = true;
 module_param(compat_drm_name, bool, 0444);
@@ -2651,14 +2658,6 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	return 0;
 }
 
-static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
-	.fb_create     = nv_rs_fb_create,
-	.atomic_check  = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
-};
-
-/* ---- Planes ---- */
-
 /*
  * The helper callbacks below receive the atomic state container, which newer
  * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
@@ -2670,6 +2669,86 @@ typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
 #else
 typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
+
+/*
+ * Commit shape mirrors stock's nv_drm_atomic_commit (nvidia-drm-modeset.c:761):
+ * swap the state without stalling, update the legacy modeset state, apply the
+ * config, deliver the flip event, return. Stock never waits for a DRM vblank
+ * count to change, so neither do we: the core helper's commit tail calls
+ * drm_atomic_helper_wait_for_vblanks (1 s per crtc, WARN on timeout), which has
+ * no equivalent in stock. The flip itself and the event are done by the plane
+ * and crtc helpers, which commit_planes runs here.
+ *
+ * Stock's nonblocking commit returns -EBUSY when a crtc still has a pending flip
+ * in its own flip queue; the model has no per-crtc flip queue, so that check is
+ * not implemented. Stock commits synchronously in both modes, so we do too.
+ *
+ * The core helper's commit-object bookkeeping (setup_commit, commit_hw_done,
+ * commit_cleanup_done) is not used; stock has no equivalent and its flip queue
+ * replaces it. Calling commit_cleanup_done without setup_commit WARNs, because
+ * setup_commit is what allocates the commit object those calls read.
+ *
+ * prepare_planes is kept because it is what runs the plane prepare_fb hook, which
+ * attaches the dma-fence for explicit sync; stock has no plane prepare hook at all.
+ * The core's stall_checks, which answers -EBUSY for a nonblocking commit that needs
+ * modeset, lives inside setup_commit, so it is not reached here. Stock answers -EBUSY
+ * from its own flip queue, which the model does not have.
+ *
+ * The state reference belongs to the caller, which puts it after we return, so
+ * this function must not put it.
+ */
+static int nv_rs_atomic_commit(struct drm_device *dev,
+				     nv_rs_drm_atomic_state_t *state,
+				     bool nonblock)
+{
+	int ret;
+
+	(void)nonblock;
+
+	/* Stock has no equivalent of this call: it has no plane prepare hook and no per-crtc
+	 * commit object. Ours needs it for two things - the plane prepare_fb hook, which is what
+	 * attaches a dma-fence for explicit sync, and the commit object that commit_hw_done and
+	 * commit_cleanup_done use. Without it old_crtc_state->commit is NULL and
+	 * commit_cleanup_done WARNs. The core's stall_checks inside it is what answers -EBUSY
+	 * for a nonblocking commit that needs modeset; stock answers -EBUSY from its own flip
+	 * queue, which the model does not have.
+	 */
+	ret = drm_atomic_helper_prepare_planes(dev, state);
+	if (ret)
+		return ret;
+
+	ret = drm_atomic_helper_swap_state(state, false /* stall */);
+	if (ret) {
+		drm_atomic_helper_unprepare_planes(dev, state);
+		return ret;
+	}
+
+	/* Legacy modeset state pointers for the UAPIs the core does not update,
+	 * e.g. /sys/class/drm/<connector>/enabled. */
+	drm_atomic_helper_update_legacy_modeset_state(dev, state);
+
+	/* Stock has no fence wait here. Like the core helper, the result is not used: stock's
+	 * commit must not fail once the state is swapped. */
+	ret = drm_atomic_helper_wait_for_fences(dev, state, false);
+	if (ret)
+		pr_warn_ratelimited("nvidia_rs_drm: fence wait failed (%d)\n", ret);
+
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, 0);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+
+	drm_atomic_helper_cleanup_planes(dev, state);
+
+	return 0;
+}
+
+static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
+	.fb_create     = nv_rs_fb_create,
+	.atomic_check  = drm_atomic_helper_check,
+	.atomic_commit = nv_rs_atomic_commit,
+};
+
+/* ---- Planes ---- */
 
 /* Linux 6.1 renamed DRM_PLANE_HELPER_NO_SCALING (1 << 16) to DRM_PLANE_NO_SCALING. */
 #ifndef DRM_PLANE_NO_SCALING
@@ -2789,6 +2868,12 @@ static int nv_rs_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 
+	/* Stock's rule (nvidia-drm-crtc.c:2650): with the vblank parameter off there is no
+	 * vblank source, so a vblank reference cannot be taken and the event is delivered
+	 * at the point the flip completes. */
+	if (!vblank)
+		return -ENODEV;
+
 	if (!nv_dev->kms_dev)
 		return 0;
 	return nv_kms.enable_vblank(nv_dev->kms_dev, to_nv_crtc(crtc)->head);
@@ -2797,6 +2882,9 @@ static int nv_rs_crtc_enable_vblank(struct drm_crtc *crtc)
 static void nv_rs_crtc_disable_vblank(struct drm_crtc *crtc)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+
+	if (!vblank)
+		return;
 
 	if (nv_dev->kms_dev)
 		nv_kms.disable_vblank(nv_dev->kms_dev, to_nv_crtc(crtc)->head);
@@ -2825,7 +2913,8 @@ static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 				     nv_rs_drm_atomic_state_t *state)
 {
 	(void)state;
-	drm_crtc_vblank_on(crtc);
+	if (vblank)
+		drm_crtc_vblank_on(crtc);
 }
 
 static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -2853,7 +2942,8 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
-	drm_crtc_vblank_off(crtc);
+	if (vblank)
+		drm_crtc_vblank_off(crtc);
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -2946,7 +3036,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (drm_crtc_vblank_get(crtc) == 0)
+		if (vblank && drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
 		else
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
@@ -3166,9 +3256,16 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
 	}
 
-	ret = drm_vblank_init(dev, nv_dev->num_heads);
-	if (ret)
-		goto err_cleanup;
+	/* Stock initializes the core vblank arrays only when the vblank parameter is on for
+	 * a kernel where struct drm_crtc_state has no vblank field (nvidia-drm-drv.c:1003-1013,
+	 * NV_DRM_CRTC_STATE_HAS_NO_VBLANK). Without them dev->num_crtcs stays 0, so nothing may
+	 * read the vblank arrays; drm_crtc_send_vblank_event is safe because it checks
+	 * drm_dev_has_vblank(dev). */
+	if (vblank) {
+		ret = drm_vblank_init(dev, nv_dev->num_heads);
+		if (ret)
+			goto err_cleanup;
+	}
 
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 	if (!conns) {

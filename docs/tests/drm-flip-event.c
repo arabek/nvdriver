@@ -8,10 +8,13 @@
 // nvidia-drm-os-interface.c:47), and waits only for its flip queue to drain (3 s, line 917-924). It
 // never waits for a DRM vblank count to change.
 //
-// Ours uses the core helper (atomic_commit = drm_atomic_helper_commit, nvidia_rs_drm.c:2657), whose
-// commit tail calls drm_atomic_helper_wait_for_vblanks (1 s, WARN on timeout) and arms the event on
-// the core's vblank (nv_rs_crtc_atomic_flush, nvidia_rs_drm.c:2949). So the event reaches user space
-// only if a vblank is delivered to the core.
+// Ours used the core helper (atomic_commit = drm_atomic_helper_commit), whose commit tail calls
+// drm_atomic_helper_wait_for_vblanks (1 s, WARN on timeout) and armed the event on the core's vblank
+// (nv_rs_crtc_atomic_flush). That is the divergence this probe measured. As of 2026-12-11 our module
+// registers its own commit (nv_rs_atomic_commit) mirroring stock's shape, and the event is armed on
+// the core vblank only when the vblank module parameter is on, so this probe checks that the arms now
+// agree: the commit returns without a vblank wait and the event arrives at the point the flip
+// completes. The commit duration is printed because the wait showed up there as 1 s.
 //
 // Build on the host, run in the guest:
 //   gcc -static -D__user= -I/usr/src/linux/include/uapi -o tmp/drm-measure/drm-flip-event docs/tests/drm-flip-event.c
@@ -23,6 +26,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <poll.h>
+#include <time.h>
 #include <sys/ioctl.h>
 
 #include <drm/drm.h>
@@ -340,9 +344,14 @@ int main(int argc, char **argv)
 	stage(cursor_plane, p_crtch, 64);
 
 	printf("event commit (cursor plane on crtc %u, plane %u):\n", crtc_id, cursor_plane);
-	int ret = commit(DRM_MODE_PAGE_FLIP_EVENT);
+	struct timespec t0, t1;
 
-	printf("  commit returned: %s\n", ret == 0 ? "ok" : strerror(-ret));
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	int ret = commit(DRM_MODE_PAGE_FLIP_EVENT);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+
+	printf("  commit returned: %s in %ld ms\n", ret == 0 ? "ok" : strerror(-ret),
+	       (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000));
 	if (ret == -EINVAL) {
 		printf("  the core needs a crtc in the state for the event flag\n");
 		return 1;
@@ -362,8 +371,11 @@ int main(int argc, char **argv)
 
 	/* Second commit, same state: on our arm this is another chance for the core to wait for a
 	 * vblank; on stock's arm the flip queue is empty so the commit returns at once. */
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	ret = commit(DRM_MODE_PAGE_FLIP_EVENT);
-	printf("second event commit: %s\n", ret == 0 ? "ok" : strerror(-ret));
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	printf("second event commit: %s in %ld ms\n", ret == 0 ? "ok" : strerror(-ret),
+	       (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000));
 	got = 0;
 	for (int i = 0; i < 30 && !got; i++) {
 		struct pollfd pfd = { fd, POLLIN, 0 };
