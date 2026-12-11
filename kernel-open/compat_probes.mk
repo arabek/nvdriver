@@ -112,6 +112,13 @@ ifeq ($(shell grep -qs 'int drm_plane_create_rotation_property' $(NV_RS_DRM_BLEN
 ccflags-y += -DNV_RS_HAVE_DRM_PLANE_CREATE_ROTATION_PROPERTY
 endif
 
+# COLOR_ENCODING / COLOR_RANGE creators (stock conftest NV_DRM_PLANE_CREATE_COLOR_PROPERTIES_PRESENT,
+# kernel commit 80f690e9e3a6 in v4.17): stock creates them on every plane.
+NV_RS_DRM_COLOR_MGMT_H := $(srctree)/include/drm/drm_color_mgmt.h
+ifeq ($(shell grep -qs 'int drm_plane_create_color_properties' $(NV_RS_DRM_COLOR_MGMT_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_PLANE_CREATE_COLOR_PROPERTIES
+endif
+
 NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
 ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_IOSYS_MAP

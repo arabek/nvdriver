@@ -77,12 +77,35 @@ alpha + pixel blend mode attached, 8 planes, 42 properties; stock's arm re-measu
 and is unchanged (12 planes, 633 properties, primary rotation only, cursor and overlay alpha + blend mode).
 The cursor plane's single format is parity (stock's AR24 = `A8R8G8B8`, the model's cursor mask the same).
 
-The end-to-end commit run measures stock reaching the flush path for all three blend-mode entries; ours is
-blocked before the commit, at the scanout allocation. Two differences are recorded without a code change:
-the cursor-size limit (stock applies a netlist `maxCursorSize` at commit, the model tests the encodable
-maximum 256 in its check), and the composition-mask error return (stock `WARN_ON`s only and its cursor check
-has no mask test at all). Details in [DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md) and
-[tests/drm-composition-path.md](tests/drm-composition-path.md).
+The end-to-end commit run measures stock reaching the flush path for all three blend-mode entries. Ours now
+allocates every scanout buffer the probe asks for and reaches the commit path for the same 3 entries:
+`0x3b` was the record layout, not the params struct — the firmware answers the static-config key `0x210` with
+`0x300C0000` (`v30_0A`), and the record the version dispatch writes for it (0x40, desc at `+0x38`) is accepted.
+What still separated the arms was the commit itself: ours returned `-EIO` when DP link training failed, which
+stopped the commit before the composition methods were pushed, while stock logs a training failure and programs
+the head anyway ("failing is not an option", `nvkms-hdmi.c:2985-2998`). Fixed to stock's rule — log and
+continue — plus the force-retry flag (`FAKE_LINK_TRAINING`, `0x800`, not `FALLBACK_CONFIG`) and the 20-byte FRL
+params struct. Arm 1 has not been re-measured with the fix; it needs a rebuild. Stock's decision *whether* to
+train at all (`ConnectorImpl::isLinkTrainingNeededForModeset`) needs the DP link state machine the model does
+not have, so that stays unimplemented. Details in [DP_LINK_TRAINING.md](DP_LINK_TRAINING.md).
+Implemented 2026-12-11: the COLOR_ENCODING and COLOR_RANGE properties stock creates on every plane
+(`nvidia-drm-crtc.c:3233-3243`), with the kernel's names confirmed in this tree (`drm_color_mgmt.c:563`, `:582`;
+the enum values 0,1,2 and 0,1 from `include/drm/drm_color_mgmt.h:103-113`). The values are inert for the model
+because stock maps them only for a YUV format (`nvidia-drm-crtc.c:1386-1397`) and the model's format lists are
+single-plane. Stock's vendor properties (input colorspace, CTM, the LUT set, color pipelines) have no path in
+the model, so they stay unimplemented. The probe tests both names on every plane; that run is not measured yet.
+Two differences are recorded without a code change: the cursor-size limit (stock applies a netlist
+`maxCursorSize` at commit, the model tests the encodable maximum 256 in its check), and the composition-mask
+error return (stock `WARN_ON`s only and its cursor check has no mask test at all). Details in
+[DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md) and [tests/drm-composition-path.md](tests/drm-composition-path.md).
+
+Connector side, checked 2026-12-11: stock's `mode_valid` (`nvidia-drm-connector.c:617-643`) calls NVKMS's mode
+validation (`ValidateDisplayMode`, `kapi/src/nvkms-kapi.c:2639`), which is the EDID range tables plus the DP
+bandwidth and DSC check (`nvDPValidateModeEvo`, `nvkms-evo.c:7075`) and the netlist usage bounds — not
+implementable from the model's sources; the model has only the core's own EDID filtering. `best_encoder` is not
+a divergence: the core falls back to `drm_connector_get_single_encoder` (`drm_atomic_helper.c:136`), and the
+model attaches one encoder per connector, so it resolves to the same encoder stock's `nv_detected_encoder`
+returns.
 
 What stays open is not implementable from the model's sources: the overlay-plane count (netlist
 `numLayers`, no layer-to-window mapping, no window scaling), stock's 26-format netlist table vs the model's
@@ -90,11 +113,10 @@ What stays open is not implementable from the model's sources: the overlay-plane
 persists because the module has no `.load` hook, which is the deliberate choice. Details:
 [DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md), record [tests/drm-plane-properties.md](tests/drm-plane-properties.md),
 cross-check [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md). The end-to-end run of the
-composition path (a commit that carries a blend-mode value reaching check and flush) is written but not
-measured: after the power cycle the card answers again and the probe reaches the connector, but no scanout
-buffer can be allocated — the GSP refuses the vidmem memory-list registration with `NV_ERR_INVALID_PARAMETER`
-while the sysmem registrations succeed, so no commit is staged and the flush path is never entered. The cause
-is not attributable from the open tree; record [tests/drm-composition-path.md](tests/drm-composition-path.md).
+composition path (a commit that carries a blend-mode value reaching check and flush) runs on both arms for
+all three entries. What is not yet measured is arm 1 *pushing* the methods: before the fix the commit was
+refused at DP link training, so the encoding never ran there. Re-measure after a rebuild of `nvidia_rs.ko`;
+record [tests/drm-composition-path.md](tests/drm-composition-path.md).
 
 ## Re-measuring
 
@@ -122,3 +144,10 @@ The pair runner needs `sudo -n` on this machine because the staged guest root is
   `BUS_GET_INFO` divergence — no regression.
 - 2026-12-11 — DRM-side item recorded (`docs/DRM_PLANE_PROPERTIES.md`); the "no RISC-V lane" line above was
   corrected, the lane is open and still cannot locate the region builder.
+- 2026-12-11 — `0x3b` closed: the RPC version the firmware answers (`0x300C0000`, `v30_0A`) selects the 0x40
+  record, and the scanout allocation succeeds. Commit path fixed to stock's rule — a link-training failure is a
+  log, not a commit error (`docs/DP_LINK_TRAINING.md`); force-retry flag and FRL params struct corrected.
+  Arm 1 not yet re-measured with the fix.
+- 2026-12-11 — Color properties implemented (`nv_rs_create_color_properties`): stock's masks, ranges, defaults
+and creation order, on every plane including cursor planes; inert for the model because its format lists have no
+YUV format. The probe tests `COLOR_ENCODING` and `COLOR_RANGE` on every plane; that run is not measured yet.

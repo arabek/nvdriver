@@ -62,7 +62,13 @@ struct prop {
 static struct prop props[PROP_SCAN_MAX];
 static unsigned int nprops;
 
-static const char *tested_names[] = { "alpha", "pixel blend mode", "rotation" };
+/* The two color properties are added for the COLOR_ENCODING / COLOR_RANGE parity check
+ * (stock creates them on every plane, nvidia-drm-crtc.c:3233-3243). A TEST_ONLY commit with no
+ * crtc and no fb does not reach the driver's plane check (the crtc loop in
+ * nv_drm_plane_atomic_check has no crtc in the state), so this does not re-run the scaling-taps
+ * divide-by-zero recorded in docs/tests/drm-plane-properties.md. */
+static const char *tested_names[] = { "alpha", "pixel blend mode", "rotation",
+                                       "COLOR_ENCODING", "COLOR_RANGE" };
 
 static void fourcc(unsigned int f, char *out)
 {

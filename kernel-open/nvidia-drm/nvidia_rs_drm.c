@@ -48,6 +48,9 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
+#ifdef NV_RS_HAVE_DRM_PLANE_CREATE_COLOR_PROPERTIES
+#include <drm/drm_color_mgmt.h>
+#endif
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -590,6 +593,28 @@ static u32 nv_rs_plane_rr_transforms(const struct nv_rs_kms_gpu_caps *caps, enum
 	return caps->layer_rr_transforms;
 }
 
+/* Stock's COLOR_ENCODING and COLOR_RANGE properties (nvidia-drm-crtc.c:3233-3243), created
+ * for every plane including cursor planes: encodings BT601|BT709|BT2020, ranges
+ * FULL|LIMITED, defaults BT709 and FULL. The values reach the NVKMS layer config only when
+ * the framebuffer format is YUV (nvidia-drm-crtc.c:1386-1397), which the model's single-plane
+ * format lists cannot carry, so here the properties are attached for parity and the values are
+ * inert; the model has no LUT or color-pipeline path, so stock's vendor properties
+ * (nv_drm_plane_install_properties, nvidia-drm-crtc.c:2928) are not implementable. */
+static void nv_rs_create_color_properties(struct drm_plane *plane)
+{
+#ifdef NV_RS_HAVE_DRM_PLANE_CREATE_COLOR_PROPERTIES
+	drm_plane_create_color_properties(plane,
+				(1U << DRM_COLOR_YCBCR_BT601) |
+				(1U << DRM_COLOR_YCBCR_BT709) |
+				(1U << DRM_COLOR_YCBCR_BT2020),
+				(1U << DRM_COLOR_YCBCR_LIMITED_RANGE) |
+				(1U << DRM_COLOR_YCBCR_FULL_RANGE),
+				DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_FULL_RANGE);
+#else
+	(void)plane;
+#endif
+}
+
 /* Stock's __nv_drm_plane_create_alpha_blending_properties (nvidia-drm-crtc.c:3065):
  * the alpha property is created only when the surface-alpha pair is supported, and a
  * blend-mode property alone only when the per-pixel-alpha pair is supported. A plane
@@ -658,6 +683,10 @@ static void nv_rs_create_rotation_property(struct drm_plane *plane, u32 valid_la
 
 static void nv_rs_setup_plane_properties(struct drm_plane *plane, const struct nv_rs_kms_gpu_caps *caps)
 {
+	/* Stock's order in nv_drm_plane_create (nvidia-drm-crtc.c:3233-3263): color properties,
+	 * then the vendor properties for non-cursor planes (not implementable here), then the
+	 * alpha/blend-mode pair, then rotation. */
+	nv_rs_create_color_properties(plane);
 	nv_rs_create_alpha_blending_properties(plane, nv_rs_plane_comp_modes(caps, plane->type));
 	nv_rs_create_rotation_property(plane, nv_rs_plane_rr_transforms(caps, plane->type));
 }

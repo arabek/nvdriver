@@ -8,13 +8,14 @@ These rules apply to every agent and subagent working in this directory. Put the
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
 - `docs/FABRIC_PROBE.md` — fabric probe facts and the `0x208001a3` reply (read before answering a host-side control as `NOT_SUPPORTED`, and when a control's parameter block differs between the 580 and 620 tables).
 - `docs/GSP_LARGE_RPC.md` — the record split for a GSP-RM control block bigger than one queue record (read before changing `pass_through_gmc`'s size guard, or before answering a diverging status for a large block).
-- `docs/GSP_RPC_RECORD_LAYOUTS.md` — which `ALLOC_MEMORY` record layout the encoder writes for an RPC interface version (read before changing `AllocMemoryHeader::encode` or the record size, and before answering a diverging status for a memory registration).
+- `docs/GSP_RPC_RECORD_LAYOUTS.md` — which `ALLOC_MEMORY` record layout the encoder writes for an RPC interface version, and the memory-list params struct the memory-list classes require (read before changing `AllocMemoryHeader::encode`, `MemoryListParams::encode`, or the record size, and before answering a diverging status for a memory registration).
 - `docs/NVLINK_STATUS.md` — the NVLink state captured at attach and the `0x20803002` field rules (read before answering a NVLink control, or before changing the CE sysmem-caps gate in `kernel_view`).
 - `docs/KERNEL_MODULE_GATE.md` — what `check_kernel_module.py` reads (object for the calls, linked module for the GOT relocations) and the LLVM inline-copy threshold that turns a big struct copy or fill into a `memcpy`/`memset` call (read before a struct grows past it, or before running the check on its own).
 - `docs/FB_STATS.md` — the `0x2080132f` layout, its write order and which block tags the model can establish (read before changing `rmapi/fb_stats.rs` or the `ga10x_mem` block log).
 - `docs/VFIO_GUEST_PARITY.md` — the guest-parity harness facts (read before running a QEMU/vfio guest, before changing the guest `/init` insmod order, or before changing QEMU's display/ROM options).
 - `docs/GA102_620_PARITY_STATUS.md` — closing status of the GA102 620.85.02 leg: what matches, what stays unattributed and why (read before answering a GA102 parity question or before re-attempting a firmware-side item).
-- `docs/DRM_PLANE_PROPERTIES.md` — the `blend mode not setup` check, the caps-derived plane format lists, stock's conditional property rule, the blend-mode -> composition mapping and what stays unattributed (read before answering a DRM-side parity question or before changing the format lists or plane properties in `kernel-open/nvidia-drm/nvidia_rs_drm.c`).
+- `docs/DP_LINK_TRAINING.md` — why a link-training failure is a log and not a commit error, the force-retry flag, and what the model cannot decide without the DP state machine (read before changing the link-training gate in `kms_hw_commit_head` or the `DP_CTRL` force retry).
+- `docs/DRM_PLANE_PROPERTIES.md` — the `blend mode not setup` check, the caps-derived plane format lists, stock's conditional property rule, the blend-mode -> composition mapping, the color properties and what stays unattributed (read before answering a DRM-side parity question or before changing the format lists or plane properties in `kernel-open/nvidia-drm/nvidia_rs_drm.c`).
 
 ---
 

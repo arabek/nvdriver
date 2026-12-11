@@ -77,6 +77,25 @@ that rule; the constants in `nv_rs_kms_abi.h` and the `NVKMS_BLEND_*` constants 
 Fixing the warning by dropping alpha formats from our lists would be wrong: it would silence the check while
 moving the format list further from stock's.
 
+## Color properties (implemented 2026-12-11)
+
+`nv_rs_create_color_properties` matches stock's call in `nv_drm_plane_create` (`nvidia-drm-crtc.c:3233-3243`):
+encodings BT601|BT709|BT2020, ranges FULL|LIMITED, defaults BT709 and FULL, created for every plane including
+cursor planes, before the alpha/blend-mode pair and rotation as stock's order does. In kernel 7.3 the property
+names are `COLOR_ENCODING` and `COLOR_RANGE` (`/usr/src/linux/drivers/gpu/drm/drm_color_mgmt.c:563`, `:582`);
+the enum values are 0,1,2 for the encodings and 0,1 for the ranges (`include/drm/drm_color_mgmt.h:103-113`).
+
+The values are inert here, and that is the invariant to keep: stock maps them into the layer config only when
+the framebuffer format is YUV (`nvidia-drm-crtc.c:1386-1397`), and the model's format lists are single-plane
+only, so no YUV format can reach the mapping. Stock's vendor properties (`nv_drm_plane_install_properties`,
+`nvidia-drm-crtc.c:2928`) — input colorspace, CTM, the LUT set, color pipelines — are not implementable: they
+need a color-management path the model does not have, which is why the measured counts stay 633 (stock) vs 42
+(ours, before this change); the run after it is not measured yet.
+
+The probe tests the two names on every plane. A `TEST_ONLY` commit with no crtc and no fb does not reach the
+driver's plane check, so it does not re-run the scaling-taps divide-by-zero recorded in
+[tests/drm-plane-properties.md](tests/drm-plane-properties.md). The measurement is pending.
+
 ## Applying the blend mode
 
 Composition is programmed on two paths, and the encoding is only valid for the KAPI shape.
@@ -108,8 +127,9 @@ The values are pinned by `nvdisp_pushbuf.rs::tests::composition_encoding_matches
 and cross-checked against the headers in [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md).
 The pushed method values are not readable from user space or from the guest, so the guest run cannot show
 them; the guest measurement stays the property attachment, plus the end-to-end run in
-[tests/drm-composition-path.md](tests/drm-composition-path.md): stock's arm reaches the commit for all three
-blend-mode entries, ours is blocked before it because no scanout buffer can be allocated.
+[tests/drm-composition-path.md](tests/drm-composition-path.md): both arms reach the commit for all three
+blend-mode entries; what is not yet measured on our arm is the push itself, because before the commit-path fix
+the commit was refused at DP link training.
 
 ## Overlay planes are not implementable here
 

@@ -199,6 +199,11 @@ completed their guest run with rc 0 in the measured run.
   layer can back, single-plane only (14). Unattributed.
 - The warning persists for the primary planes because the module has no `.load` hook, which is the
   deliberate choice: keeping the core validation running keeps the gap visible.
+- Color properties: implemented 2026-12-11 (`nv_rs_create_color_properties`, stock's masks and defaults from
+`nvidia-drm-crtc.c:3233-3243`), and the probe now tests `COLOR_ENCODING` and `COLOR_RANGE` on every plane, so
+the next run should show them attached on all 8 of our planes. Not measured yet. Stock's vendor properties
+(LUT, CTM, input colorspace, color pipelines) stay unimplemented: no color-management path. See
+`docs/DRM_PLANE_PROPERTIES.md`.
 - Composition is implemented and pinned offline by
   [drm-composition-encoding.md](drm-composition-encoding.md); the pushed method values cannot be read
   from user space or from the guest, so this probe cannot show them. The `xEmulatedSurfaceMemoryFormats
