@@ -67,15 +67,21 @@ The BAR1 query count: the capture shim records the control id and status only, s
 needed, and NVML's guard for that section is a global state (`FUN_0177dc80 == 1`) that no ioctl capture shows.
 Record: [tests/fb-info-entries.md](tests/fb-info-entries.md).
 
-## Open DRM-side item (not a firmware number)
+## DRM-side leg (closed for implementable items, 2026-12-11)
 
-`nvidia-rs-drm` warns at load with `pixel format with alpha exposed but blend mode not setup`: it exposes alpha
-formats on planes that have no blend mode property, and it creates no plane property at all. Stock's creation
-rule is conditional and its per-plane format list is the runtime nvkms layer caps, not a fixed table. This
-cannot move the FB region rows, because the DRM module issues no RM control call. Measured in the guests
-2026-12-11: our module warns on all 8 planes; stock's DRM module cannot be loaded on build #8 at all, so its
-plane setup never runs there - stock's silence is that, not a property difference. Details:
-[DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md), record [tests/drm-plane-properties.md](tests/drm-plane-properties.md).
+The plane-property rule is implemented and the blend mode now reaches hardware: formats per layer come from
+the caps mask, properties are created under stock's conditions, and the composition encoding is pushed on the
+window path (`NVC37E_SET_COMPOSITION_CONTROL`/`CONSTANT_ALPHA`/`FACTOR_SELECT`) and the cursor head method.
+Measured in the guests after the change: our module warns only on the 4 primary planes, cursor planes have
+alpha + pixel blend mode attached, 8 planes, 42 properties; stock's arm re-measured with the fixed run script
+and is unchanged (12 planes, 633 properties, primary rotation only, cursor and overlay alpha + blend mode).
+
+What stays open is not implementable from the model's sources: the overlay-plane count (netlist
+`numLayers`, no layer-to-window mapping, no window scaling), stock's 26-format netlist table vs the model's
+14 single-plane formats, and `validLayerRRTransforms` for rotation (netlist HV-flip). The primary-plane warning
+persists because the module has no `.load` hook, which is the deliberate choice. Details:
+[DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md), record [tests/drm-plane-properties.md](tests/drm-plane-properties.md),
+cross-check [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md).
 
 ## Re-measuring
 
