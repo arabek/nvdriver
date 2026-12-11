@@ -81,7 +81,10 @@ What stays open is not implementable from the model's sources: the overlay-plane
 14 single-plane formats, and `validLayerRRTransforms` for rotation (netlist HV-flip). The primary-plane warning
 persists because the module has no `.load` hook, which is the deliberate choice. Details:
 [DRM_PLANE_PROPERTIES.md](DRM_PLANE_PROPERTIES.md), record [tests/drm-plane-properties.md](tests/drm-plane-properties.md),
-cross-check [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md).
+cross-check [tests/drm-composition-encoding.md](tests/drm-composition-encoding.md). The end-to-end run of the
+composition path (a commit that carries a blend-mode value reaching check and flush) is written but not
+measured: the card stopped answering BAR0 reads in the guest, so the model never bound it — record
+[tests/drm-composition-path.md](tests/drm-composition-path.md).
 
 ## Re-measuring
 
