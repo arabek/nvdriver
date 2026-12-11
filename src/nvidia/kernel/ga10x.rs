@@ -566,11 +566,16 @@ impl Ga10xGpu {
         }
     }
 
+    /// The RPC interface version GSP-RM reported in the static config (`NVGMC_SC_VGX_VERSION`, key `0x210`).
+    pub(crate) fn rpc_version(&self) -> u32 {
+        unsafe { (*self.gsp).rpc_version }
+    }
+
     /// The record layout GSP-RM reads for `ALLOC_MEMORY`: the RPC version it reported in the static
     /// config (`NVGMC_SC_VGX_VERSION`), and the `v13_01` layout verified from the 580.178.04 binary when the
     /// static config carried no version or a version the dispatch covers no range for.
     pub(crate) fn alloc_memory_layout(&self) -> nv_rs_core::gpu::gsp_rpc::AllocMemoryLayout {
-        let v = unsafe { (*self.gsp).rpc_version };
+        let v = self.rpc_version();
         nv_rs_core::gpu::gsp_rpc::AllocMemoryLayout::from_rpc_version(v)
             .unwrap_or(nv_rs_core::gpu::gsp_rpc::AllocMemoryLayout::V13_01)
     }

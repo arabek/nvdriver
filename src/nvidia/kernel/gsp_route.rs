@@ -7174,10 +7174,11 @@ pub(crate) fn modeset_gsp_register_mem(
     // Map standard RM memory classes (`0x0040` / `0x003e`) to GSP-RM's `NV01_MEMORY_LIST_FBMEM`
     // (`0x0082`, LOCATION_VIDMEM 0x200) / `NV01_MEMORY_LIST_SYSTEM` (`0x0081`, LOCATION_PCI 0x0)
     // matching 580.178.04 `memRegisterWithGsp_IMPL` + `RmDeprecatedConvertOs32ToOs02Flags`.
-    let (rm_class, location, loc_flags) = match h_class {
-        0 | 0x0040 | 0x0082 => (0x0082u32, 0u32, 0x4000_0200u32), // VIDMEM
-        0x003e | 0x0081 => (0x0081u32, 1u32, 0x4000_1000u32),     // PCI / SYSMEM (cached)
-        other => (other, 0u32, 0x4000_0200u32),
+    // The OS02 flags word for the class; `attr` is derived from it by `attr_from_os02`.
+    let (rm_class, loc_flags) = match h_class {
+        0 | 0x0040 | 0x0082 => (0x0082u32, 0x4000_0200u32), // VIDMEM
+        0x003e | 0x0081 => (0x0081u32, 0x4000_1000u32),     // PCI / SYSMEM (cached)
+        other => (other, 0x4000_0200u32),
     };
     if find(h_client, h_memory).is_some() {
         if !record_modeset_mem(
@@ -7208,28 +7209,77 @@ pub(crate) fn modeset_gsp_register_mem(
         page_count: 1,
         layout: g.alloc_memory_layout(),
     };
-    let mut r = g.rm_alloc_memory_contiguous(&hdr, phys_addr);
-    if r != Ok(0) {
-        let p = scratch(128);
-        wr(p, 0x00, h_client);
-        wr(p, 0x04, 0);
-        // FLAG_FIXED (0x10) | FLAG_MAP_NOT_REQUIRED (0x8000), clearing FLAG_VIRTUAL (0x8_0000).
-        wr(p, 0x08, (flags & !0x0008_0000) | 0x0000_8010);
-        // PHYSICALITY_CONTIGUOUS (2 << 27) | LOCATION (location << 25) | PAGE_SIZE_BIG/64K (2 << 23).
-        wr(p, 0x18, (2u32 << 27) | (location << 25) | (2u32 << 23));
-        wr(p, 0x20, pte_kind);
-        let _ = fw::wr64(p, 0x40, size);
-        let _ = fw::wr64(p, 0x48, 0x1_0000);
-        let _ = fw::wr64(p, 0x50, phys_addr);
-        let _ = fw::wr64(p, 0x58, size.saturating_sub(1));
-        r = g.rm_alloc(h_client, h_device, h_memory, rm_class, p);
+    let record_status = g.rm_alloc_memory_contiguous(&hdr, phys_addr);
+    let mut params_status = record_status;
+    // 0 = the ALLOC_MEMORY record, 1 = GSP_RM_ALLOC with the memory-list params. Stock uses the record
+    // for a GSP client (`NV_RM_RPC_ALLOC_MEMORY` -> `rpcAllocMemory_HAL`), because the params carry the
+    // page list as an NvP64 the firmware cannot read (`rmapiParamsCopyIn` copies from it, `param_copy.c:36`).
+    let mut path = 0u32;
+    if record_status != Ok(0) {
+        path = 1;
+        let p = scratch(nv_rs_core::gpu::gsp_rpc::MEMORY_LIST_PARAMS_BYTES);
+        let mp = nv_rs_core::gpu::gsp_rpc::MemoryListParams {
+            client: h_client,
+            parent: 0,
+            object: 0, // NV01_NULL_OBJECT for LIST_SYSTEM / LIST_FBMEM
+            hw_res_client: 0,
+            hw_res_device: 0,
+            hw_res_handle: 0,
+            pte_adjust: (phys_addr & 0xfff) as u32,
+            mem_type: nv_rs_core::gpu::gsp_rpc::NVOS32_TYPE_DMA,
+            // FLAG_FIXED (0x10) | FLAG_MAP_NOT_REQUIRED (0x8000), clearing FLAG_VIRTUAL (0x8_0000).
+            flags: (flags & !0x0008_0000) | 0x0000_8010,
+            attr: nv_rs_core::gpu::gsp_rpc::MemoryListParams::attr_from_os02(loc_flags),
+            attr2: 0,
+            height: 0,
+            width: 0,
+            format: pte_kind,
+            compr_covg: 0,
+            zcull_covg: 0,
+            page_count: 1,
+            heap_owner: 0,
+            page_array_granularity: nv_rs_core::gpu::gsp_rpc::RM_PAGE_SIZE,
+            guest_id: 0,
+            range_begin: 0,
+            range_end: 0,
+            pitch: 0,
+            ctag_offset: 0,
+            size,
+            align: 0x1_0000,
+            // No page list can cross as a pointer for a GSP client, so the params route carries none.
+            page_number_list: 0,
+            limit: size.saturating_sub(1),
+            flags_os02: loc_flags,
+            numa_node: nv_rs_core::gpu::gsp_rpc::NO_NUMA_NODE,
+        };
+        let len = match mp.encode(p) {
+            Ok(len) => len,
+            Err(_) => return status(record_status),
+        };
+        params_status = g.rm_alloc(h_client, h_device, h_memory, rm_class, &mut p[..len]);
     }
+    let r = if path == 0 { record_status } else { params_status };
     trace(
         b"modeset gsp register_mem (client, mem, class, status)\0",
         h_client,
         h_memory,
         rm_class,
         err(r),
+    );
+    // Which path answered, and the RPC version the layout dispatch reads from the static config.
+    trace(
+        b"modeset gsp alloc path (path, class, status, record bytes)\0",
+        path,
+        rm_class,
+        err(r),
+        hdr.layout.record_bytes() as u32,
+    );
+    trace(
+        b"modeset gsp rpc version (version, path, record, params)\0",
+        g.rpc_version(),
+        path,
+        err(record_status),
+        err(params_status),
     );
     if r != Ok(0) {
         return status(r);

@@ -1000,6 +1000,10 @@ pub const RM_PAGE_SIZE: u32 = 4096;
 /// before overwriting it with `memdescGetNumaNode(pMemDesc)` for a GSP client (`rpc.c:3843`). The model's
 /// memory lists carry no NUMA node, so the constant is what that call gives them.
 pub const NO_NUMA_NODE: i32 = -1;
+/// `NVOS32_TYPE_DMA` (`nvos.h:898`): the memory type stock's display allocations request
+/// (`nvkms-kapi.c:860-891`), and the type the model's scanout buffers carry. It has to be under
+/// `NVOS32_NUM_MEM_TYPES` (`nvos.h:910`, 18) for `memlistConstruct_IMPL`'s FBMEM branch.
+pub const NVOS32_TYPE_DMA: u32 = 6;
 
 impl AllocMemoryLayout {
     /// The layout the dispatch installs for an interface version. `None` for a version outside every
@@ -1143,6 +1147,119 @@ impl AllocMemoryHeader {
             return Err(Error::BadLength);
         }
         Ok((hdr, num_ptes))
+    }
+}
+
+/// `sizeof(NV_MEMORY_LIST_ALLOCATION_PARAMS)` (`class/cl84a0.h`), the alloc params the memory-list
+/// classes require: `RS_REQUIRED(NV_MEMORY_LIST_ALLOCATION_PARAMS)` for `NV01_MEMORY_LIST_SYSTEM`
+/// (`0x0081`), `NV01_MEMORY_LIST_FBMEM` (`0x0082`) and `NV01_MEMORY_LIST_OBJECT` (`0x0083`)
+/// (`resource_list.h:691-711`), so `rmapiGetClassAllocParamSize` (`resource_desc.c:181`) answers 152 for
+/// them and `GSP_RM_ALLOC` carries `paramsSize = 152`. Offsets measured by compiling `offsetof` against
+/// `cl84a0.h` (`docs/GSP_RPC_RECORD_LAYOUTS.md`).
+///
+/// `page_number_list` is an `NvP64`, and FINN serializes no memory class, so the block crosses raw and the
+/// value has to be readable by GSP-RM. Stock only uses the pointer form when RM handles the alloc locally:
+/// `NV_RM_RPC_ALLOC_MEMORY` (`rpc.h:126-140`) builds these params for `IS_DCE_CLIENT` and calls
+/// `AllocWithHandle`, not an RPC; for a GSP client it sends the page array inline in the `ALLOC_MEMORY`
+/// record instead (`_issuePteDescRpc`, called from `rpcAllocMemory_v13_01`/`_v30_02`/`_v30_0A`). So a GSP
+/// client has no params route that can carry a page list, and `rmapiParamsCopyIn` answers
+/// `NV_ERR_INVALID_ARGUMENT` for a null one (`param_copy.c:36-44`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryListParams {
+    pub client: u32,                 // +0x00 hClient
+    pub parent: u32,                 // +0x04 hParent
+    pub object: u32,                 // +0x08 hObject (NV01_NULL_OBJECT for LIST_SYSTEM/LIST_FBMEM)
+    pub hw_res_client: u32,          // +0x0c
+    pub hw_res_device: u32,          // +0x10
+    pub hw_res_handle: u32,          // +0x14
+    pub pte_adjust: u32,             // +0x18, must be < RM_PAGE_SIZE
+    pub mem_type: u32,               // +0x20 type (NVOS32_TYPE_*, must be < 18)
+    pub flags: u32,                  // +0x24 NVOS32 flags
+    pub attr: u32,                   // +0x28 NVOS32 attr, LOCATION field 26:25
+    pub attr2: u32,                  // +0x2c
+    pub height: u32,                 // +0x30
+    pub width: u32,                  // +0x34
+    pub format: u32,                 // +0x38 pte kind
+    pub compr_covg: u32,             // +0x3c
+    pub zcull_covg: u32,             // +0x40
+    pub page_count: u32,             // +0x44
+    pub heap_owner: u32,             // +0x48
+    pub page_array_granularity: u32, // +0x4c
+    pub guest_id: u32,               // +0x50
+    pub range_begin: u64,            // +0x58
+    pub range_end: u64,              // +0x60
+    pub pitch: u32,                  // +0x68
+    pub ctag_offset: u32,            // +0x6c
+    pub size: u64,                   // +0x70
+    pub align: u64,                  // +0x78
+    pub page_number_list: u64,       // +0x80 NvP64
+    pub limit: u64,                  // +0x88, memSize = limit + 1
+    pub flags_os02: u32,             // +0x90
+    pub numa_node: i32,              // +0x94, read only when flags_os02 marks it valid
+}
+
+/// `sizeof(NV_MEMORY_LIST_ALLOCATION_PARAMS)`, measured by compiling `cl84a0.h`.
+pub const MEMORY_LIST_PARAMS_BYTES: usize = 152;
+
+impl MemoryListParams {
+    /// Encodes the block at the offsets measured from `cl84a0.h`. Fields the model has no value for stay 0.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if out.len() < MEMORY_LIST_PARAMS_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        zero_slice(&mut out[..MEMORY_LIST_PARAMS_BYTES]);
+        wr_u32(out, 0x00, self.client);
+        wr_u32(out, 0x04, self.parent);
+        wr_u32(out, 0x08, self.object);
+        wr_u32(out, 0x0c, self.hw_res_client);
+        wr_u32(out, 0x10, self.hw_res_device);
+        wr_u32(out, 0x14, self.hw_res_handle);
+        wr_u32(out, 0x18, self.pte_adjust);
+        wr_u32(out, 0x20, self.mem_type);
+        wr_u32(out, 0x24, self.flags);
+        wr_u32(out, 0x28, self.attr);
+        wr_u32(out, 0x2c, self.attr2);
+        wr_u32(out, 0x30, self.height);
+        wr_u32(out, 0x34, self.width);
+        wr_u32(out, 0x38, self.format);
+        wr_u32(out, 0x3c, self.compr_covg);
+        wr_u32(out, 0x40, self.zcull_covg);
+        wr_u32(out, 0x44, self.page_count);
+        wr_u32(out, 0x48, self.heap_owner);
+        wr_u32(out, 0x4c, self.page_array_granularity);
+        wr_u32(out, 0x50, self.guest_id);
+        wr_u64(out, 0x58, self.range_begin);
+        wr_u64(out, 0x60, self.range_end);
+        wr_u32(out, 0x68, self.pitch);
+        wr_u32(out, 0x6c, self.ctag_offset);
+        wr_u64(out, 0x70, self.size);
+        wr_u64(out, 0x78, self.align);
+        wr_u64(out, 0x80, self.page_number_list);
+        wr_u64(out, 0x88, self.limit);
+        wr_u32(out, 0x90, self.flags_os02);
+        wr_u32(out, 0x94, self.numa_node as u32);
+        Ok(MEMORY_LIST_PARAMS_BYTES)
+    }
+
+    /// `RmDeprecatedConvertOs32ToOs02Flags` in reverse (`rmapi_deprecated_utils.c`): the attr words the
+    /// params carry for an OS02 flags word. Only the fields that function reads are derived here —
+    /// `PHYSICALITY` (7:4), `LOCATION` (11:8), `COHERENCY` (15:12) — plus the `_MAPPING _NO_MAP` it always
+    /// sets, which the model already carries. `attr2` needs `GPU_CACHEABLE` and
+    /// `REGISTER_MEMDESC_TO_PHYS_RM`, which the model's display allocations do not set, so it stays 0.
+    pub const fn attr_from_os02(flags_os02: u32) -> u32 {
+        let mut attr = 0u32; // `DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _DEFAULT, ...)`
+        attr |= if (flags_os02 >> 4) & 0xf == 0 {
+            2 << 27 // PHYSICALITY_CONTIGUOUS
+        } else {
+            1 << 27 // PHYSICALITY_NONCONTIGUOUS
+        };
+        attr |= match (flags_os02 >> 8) & 0xf {
+            2 => 0,       // LOCATION_VIDMEM
+            0 => 1 << 25, // LOCATION_PCI
+            _ => 0,
+        };
+        attr |= ((flags_os02 >> 12) & 0xf) << 29; // COHERENCY field 31:29
+        attr
     }
 }
 
@@ -2025,6 +2142,86 @@ mod tests {
         assert_eq!(rd_u32(&buf, 0x2c), RM_PAGE_SIZE);
         assert_eq!(rd_u32(&buf, 0x30), 0x0001_0000);
         assert_eq!(rd_u64(&buf, 0x38), 0x0012_3456);
+    }
+    #[test]
+    fn memory_list_params_match_the_measured_cl84a0_offsets() {
+        // Every field value is its own measured offset, so a field written at the wrong offset fails.
+        let p = MemoryListParams {
+            client: 0xc1d0_0000,
+            parent: 0,
+            object: 0,
+            hw_res_client: 0x0c,
+            hw_res_device: 0x10,
+            hw_res_handle: 0x14,
+            pte_adjust: 0x18,
+            mem_type: 0x20,
+            flags: 0x24,
+            attr: 0x28,
+            attr2: 0x2c,
+            height: 0x30,
+            width: 0x34,
+            format: 0x38,
+            compr_covg: 0x3c,
+            zcull_covg: 0x40,
+            page_count: 0x44,
+            heap_owner: 0x48,
+            page_array_granularity: 0x4c,
+            guest_id: 0x50,
+            range_begin: 0x58,
+            range_end: 0x60,
+            pitch: 0x68,
+            ctag_offset: 0x6c,
+            size: 0x70,
+            align: 0x78,
+            page_number_list: 0x80,
+            limit: 0x88,
+            flags_os02: 0x90,
+            numa_node: 0x94,
+        };
+        let mut buf = [0u8; 176];
+        let n = p.encode(&mut buf).unwrap();
+        assert_eq!(n, MEMORY_LIST_PARAMS_BYTES);
+        assert_eq!(MEMORY_LIST_PARAMS_BYTES, 152);
+        for (off, want) in [
+            (0x00, 0xc1d0_0000u32),
+            (0x18, 0x18u32),
+            (0x20, 0x20u32),
+            (0x24, 0x24u32),
+            (0x28, 0x28u32),
+            (0x2c, 0x2cu32),
+            (0x30, 0x30u32),
+            (0x34, 0x34u32),
+            (0x38, 0x38u32),
+            (0x3c, 0x3cu32),
+            (0x40, 0x40u32),
+            (0x44, 0x44u32),
+            (0x48, 0x48u32),
+            (0x4c, 0x4cu32),
+            (0x50, 0x50u32),
+            (0x68, 0x68u32),
+            (0x6c, 0x6cu32),
+            (0x90, 0x90u32),
+            (0x94, 0x94u32),
+        ] {
+            assert_eq!(rd_u32(&buf, off), want);
+        }
+        for (off, want) in [
+            (0x58, 0x58u64),
+            (0x60, 0x60u64),
+            (0x70, 0x70u64),
+            (0x78, 0x78u64),
+            (0x80, 0x80u64),
+            (0x88, 0x88u64),
+        ] {
+            assert_eq!(rd_u64(&buf, off), want);
+        }
+
+        // attr as RmDeprecatedConvertOs02ToOs32Flags derives it: LOCATION_VIDMEM is field value 0.
+        assert_eq!(MemoryListParams::attr_from_os02(0x4000_0200), 2 << 27);
+        assert_eq!(
+            MemoryListParams::attr_from_os02(0x4000_1000),
+            (2 << 27) | (1 << 25) | (1 << 29)
+        );
     }
 
     #[test]
