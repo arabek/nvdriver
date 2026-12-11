@@ -37,7 +37,10 @@ event at the point the flip completes, which is stock's rule with the parameter 
 event is armed on the core vblank instead and was still delivered in five runs; the console-output path
 (`drm_fb_helper_fb_dirty`, `drm_fb_helper.c:327`) waits one vblank per output when the parameter is on,
 and that wait timed out once (WARN at `drm_crtc_wait_one_vblank`, `drm_vblank.c:1329`) and succeeded in
-the three runs after it. Cause of that one timeout not attributed. Stock with `vblank=1` logged no WARN.
+the three runs after it. Cause established: the vblank callback resolves the device from
+`nv_rs_drm_devices`, and the device is not on that list until after the fbdev setup, so no vblank can reach
+the core during the setup window — [../DRM_COMMIT_PATH.md](../DRM_COMMIT_PATH.md). Stock's callback gets the
+crtc from the KMS callback argument, so it does not depend on the list, and it logged no WARN.
 
 ## Measured 2026-12-11 — before the change
 

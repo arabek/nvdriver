@@ -58,8 +58,33 @@ Commit duration and event delivery, both arms: [tests/drm-flip-event.md](tests/d
 returns from an event commit in 0 ms and delivers `DRM_EVENT_FLIP_COMPLETE`; stock in 14 ms / 0 ms. No
 WARN on either arm. With `vblank=1` on our arm the event is armed on the core vblank and still delivered;
 the console-output path (`drm_fb_helper_fb_dirty`, `drm_fb_helper.c:327`) then waits one vblank per
-output, which timed out once with a WARN and succeeded in three later runs of the same command — the cause
-of that one timeout is not attributed. Stock with `vblank=1` logged no WARN.
+output, which timed out once with a WARN and succeeded in three later runs of the same command. The cause is
+established below. Stock with `vblank=1` logged no WARN.
+
+## Vblank delivery during the fbdev setup window — cause established 2026-12-11
+
+`nv_rs_drm_cb_vblank` resolves the DRM device from `nv_rs_drm_devices` by `gpu_id`, and
+`nv_rs_drm_register_gpu` adds the device to that list after `nv_rs_drm_setup_fbdev()`
+(`nvidia_rs_drm.c:3527`, after `:3524`). So during the fbdev setup the callback finds no device and
+delivers nothing, so the core vblank count cannot change, and the console-output wait
+(`drm_fb_helper_fb_dirty`, `drm_fb_helper.c:327`, which holds `helper->lock` across the wait) times out
+after 1 s and WARNs. The intermittency is the race between the damage work and the list add: a run where
+the wait begins after the list add succeeds, a run where it begins before it times out.
+
+Stock does not have this failure mode. Its vblank callback takes the crtc pointer from the KMS callback
+argument (`nv_drm_crtc_vblank_callback`, `nvidia-drm-crtc.c:3282`), so delivery does not depend on the
+device-list membership. Stock's own order is the same as ours — `drm_dev_register`, then the fbdev setup,
+then the list add (`nvidia-drm-drv.c:2236`, `:2286`, `:2302-2305`) — so the difference is the lookup path,
+not the order.
+
+Corroborating measurements: [tests/drm-vblank-cadence.md](tests/drm-vblank-cadence.md) — in a run that
+WARNed, the source delivered at mode cadence after registration while the wait inside the window timed out;
+stock's arm delivered during its window and logged no WARN. Arm 1 reproduction: 1 of 6, then 2 of 14, then
+3 of 8, all inside the insmod window; arm 2: 0. Control run (console output only after registration, so the
+device is already on the list): no WARN from those outputs.
+
+No code change was made to fit the measurement. The fix is a choice not yet taken: match stock's shape by
+resolving the crtc without the device list, or move the list add before the fbdev setup.
 
 ## Blocked
 
