@@ -131,6 +131,20 @@ them; the guest measurement stays the property attachment, plus the end-to-end r
 blend-mode entries; what is not yet measured on our arm is the push itself, because before the commit-path fix
 the commit was refused at DP link training.
 
+## The modifier check (recorded 2026-12-11, not changed)
+
+Stock's `nv_drm_plane_format_mod_supported` (`nvidia-drm-crtc.c:1830-1836`) returns true for every modifier,
+with the comment "All supported modifiers are compatible with all supported formats". Ours returns true for
+`LINEAR` and otherwise only for the modifiers the plane advertises. The core reaches this after the format has
+matched the plane's advertised format list (`drm_plane_has_format`, `/usr/src/linux-7.3.7-gentoo/drivers/gpu/drm/drm_plane.c:928`),
+so the difference is observable: a format the plane lists with a modifier it does not advertise is accepted by
+stock and refused by us.
+
+It is not implemented as stock's stub, because the model's surface layer can only back single-plane linear
+surfaces — accepting a modifier it cannot honor would report support the model does not have. Stock's rule is
+true for its hardware because the nvkms layer can back every modifier it advertises. Left as recorded; the
+probe does not measure it yet.
+
 ## VESA fallback modes: recorded, left as is by the user (2026-12-11)
 
 When no EDID is present stock builds the mode list from `VesaModesTable[]` (`nvkms-modepool.c:574`, 36
