@@ -16,6 +16,17 @@ looks compatible and fails at insmod on the MODVERSIONS CRCs. Both the stock arm
 `nvidia_rs.ko` must be rebuilt against the running kernel before a guest run, and `target/vm/vmlinuz` must
 be the refreshed `bzImage` from that build.
 
+## Host unload plan — a name the driver only aliases
+
+`plan_host_unload` reads `/sys/module/<name>`, and `nvidia_rs` publishes itself under the name
+`nvidia_uvm` as a sysfs **link** (`kernel-open/nvidia/uvm_node.c:718-724`). A link is not a loaded module,
+so the plan records it as `alias` and unloads nothing under it; the `refcnt` there is the aliasing driver's.
+Measured 2026-12-11: `lsmod` and `/proc/modules` show no `nvidia_uvm` while `/sys/module/nvidia_uvm` exists
+with `refcnt=1`, and the runner refused to pass the card. The DRM runs use `--no-unload`, which changes
+nothing on the host and is correct because the card is already on `vfio-pci`; `nvidia_rs` itself is still
+loaded (refcnt 1, held by `nvidia_rs_modeset`), so a run that tried to unload it would still refuse,
+correctly. That refusal is a host-state check, never a measurement.
+
 ## Guest boot order — invariants
 
 - The 9p shares ride on virtio, and busybox `insmod` resolves no dependencies, so `virtio_ring`, `virtio`,
