@@ -53,9 +53,13 @@ FS = OUT / "root"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 
 # Only needed when --extra-blk is used; missing (built-in) entries are skipped.
+# Dependency order (modinfo depends): virtio_ring -> virtio -> virtio_pci_modern_dev
+# -> virtio_pci; virtio_blk needs virtio+virtio_ring. Kernels that build these in
+# skip them; modular ones (e.g. Gentoo) need them staged in this order.
 OPTIONAL_KMODS = [
-    ("virtio", "kernel/drivers/virtio/virtio.ko"),
     ("virtio_ring", "kernel/drivers/virtio/virtio_ring.ko"),
+    ("virtio", "kernel/drivers/virtio/virtio.ko"),
+    ("virtio_pci_modern_dev", "kernel/drivers/virtio/virtio_pci_modern_dev.ko"),
     ("virtio_pci", "kernel/drivers/virtio/virtio_pci.ko"),
     ("virtio_blk", "kernel/drivers/block/virtio_blk.ko"),
 ]
@@ -1864,6 +1868,20 @@ def build_initramfs(
     builtin_file = kbase / "modules.builtin"
     builtin_lines = set(builtin_file.read_text().splitlines()) if builtin_file.exists() else set()
     staged_kmods: List[str] = []
+    # The guest's 9p mounts ride the virtio transport on every run; distro kernels
+    # build it in, modular ones (e.g. Gentoo CONFIG_VIRTIO=m) need it staged and
+    # loaded before 9pnet_virtio resolves its virtqueue symbols. Absent on kernels
+    # that build these in, which is why each is best-effort. Staged first so the
+    # transport is insmoded before the 9p modules below; virtio_blk is only needed
+    # for --extra-blk and keeps its insmod in the caller's mount_block.
+    for mod_name, rel in OPTIONAL_KMODS:
+        if mod_name == "virtio_blk" and not stage_virtio:
+            continue
+        kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
+        if kind not in ("builtin", "missing") and src is not None:
+            stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
+            if mod_name != "virtio_blk":
+                staged_kmods.append(f"{mod_name}.ko")
     for mod_name, rel, required in KMODS_ORDER:
         kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
         if kind == "builtin":
@@ -1884,14 +1902,6 @@ def build_initramfs(
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
-    if stage_virtio:
-        # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
-        # Absent on kernels that build these in, which is why each is best-effort.
-        for mod_name, rel in OPTIONAL_KMODS:
-            kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
-            if kind not in ("builtin", "missing") and src is not None:
-                stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
-
     shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
