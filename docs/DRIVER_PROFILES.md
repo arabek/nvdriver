@@ -11,8 +11,8 @@ The GMCAPI procedure is written once (`gpu/gsp_gmc.rs`, `gpu/msgq_gmc.rs`, `gpu/
 `gpu/fb_heap_gmc.rs`, `rmapi/abi.rs` with `Abi::Gmc`, the kernel's GA10x path). What one release differs in while
 that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`).
 
-580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x when
-`ga10x_gsp_rm` selects a profile ([Selecting a profile](#selecting-a-profile)).
+580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x and
+GA10x (Ampere) when `ga10x_gsp_rm` selects a profile ([Selecting a profile](#selecting-a-profile)).
 
 
 | Part | Source in the release |
@@ -50,8 +50,8 @@ and, for an explicit `<release>` / `<major>`, when its firmware is not installed
 firmware is loaded at the first open).
 
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
-is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x only. A machine with other GPUs
-keeps `ga10x_gsp_rm=580`.
+is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GA10x (Ampere); GA100
+carries no GMCAPI booters and stays on the 580 path. A machine with other GPUs keeps `ga10x_gsp_rm=580`.
 With a profile, `rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version,
 the firmware names and the RM API all follow it.
 

@@ -3559,9 +3559,16 @@ impl Ga10xGsp {
         );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        if self.gmc && self.fw_family != GspFirmwareChipFamily::Ad10x {
+        // The GMCAPI generation boots on AD10x and GA10x (Ampere); GA100 carries no
+        // GMCAPI booters (gsp_ucode::booters_for) and stays on the 580 path.
+        if self.gmc
+            && !matches!(
+                self.fw_family,
+                GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Ga10x
+            )
+        {
             self.error(
-                b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0",
+                b"gmc: a GMCAPI driver profile is for AD10x/GA10x only (PMC_BOOT_0)\0",
                 u64::from(boot0),
                 0,
                 0,
