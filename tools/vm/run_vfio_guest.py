@@ -2178,6 +2178,52 @@ def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64) -> str:
     return f"host,host-phys-bits=on,host-phys-bits-limit={limit_bits}"
 
 
+def amd_iommu_builtin(cfg: str) -> bool:
+    """Whether a kernel config carries CONFIG_AMD_IOMMU=y (built in). A modular driver (=m)
+    would not suffice: the guest initramfs stages no AMD IOMMU module."""
+    return any(line.strip() == "CONFIG_AMD_IOMMU=y" for line in cfg.splitlines())
+
+
+def host_kernel_config() -> Optional[str]:
+    """The config of the kernel the guest runs: the host kernel, copied unchanged from
+    /boot/vmlinuz-$(uname -r). Read from the installed config, the kernel build tree, or
+    /proc/config.gz; None when none of them is available."""
+    kver = os.uname().release
+    for cand in (Path(f"/boot/config-{kver}"), Path(f"/lib/modules/{kver}/config"),
+                 Path(f"/usr/lib/modules/{kver}/config")):
+        if cand.is_file():
+            return cand.read_text(errors="ignore")
+    build = Path(os.environ.get("KERNEL_OUTPUT", f"/lib/modules/{kver}/build")) / ".config"
+    if build.is_file():
+        return build.read_text(errors="ignore")
+    gz = Path("/proc/config.gz")
+    if gz.is_file():
+        try:
+            return gzip.decompress(gz.read_bytes()).decode("utf-8", "ignore")
+        except OSError:
+            pass
+    return None
+
+
+def guest_iommu_kernel_refusal() -> Optional[str]:
+    """--guest-iommu emulates an AMD-Vi IOMMU and forces a translated DMA domain. The guest
+    runs the host kernel; without CONFIG_AMD_IOMMU=y the emulated IOMMU is not driven and the
+    swiotlb-exhaustion path stays active while the run proceeds. Returns the refusal message,
+    or None when the guest kernel carries CONFIG_AMD_IOMMU=y."""
+    cfg = host_kernel_config()
+    if cfg is None:
+        return ("--guest-iommu needs the guest kernel's config, which could not be read "
+                f"(looked in /boot/config-{os.uname().release}, /lib/modules, the kernel build "
+                "tree, and /proc/config.gz)")
+    if not amd_iommu_builtin(cfg):
+        return ("--guest-iommu emulates an AMD-Vi IOMMU, but the guest kernel "
+                f"({os.uname().release}) does not carry CONFIG_AMD_IOMMU=y; the emulated IOMMU "
+                "would not be driven and the swiotlb-exhaustion path stays active. The guest "
+                "initramfs stages no AMD IOMMU module, so a modular driver (=m) would not "
+                "suffice: build the guest kernel with CONFIG_AMD_IOMMU=y.")
+    return None
+
+
 def build_qemu_cmd(
     bdfs: list[str],
     *,
@@ -3016,6 +3062,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.romfile:
         rom_copy = out_dir / "vbios.rom"
         rom_sha256 = stage_rom(args.romfile, rom_copy)
+    if args.guest_iommu:
+        why = guest_iommu_kernel_refusal()
+        if why:
+            ap.error(why)
     cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb)
     qemu_cmd = build_qemu_cmd(
         bdfs,
@@ -3053,6 +3103,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
             "pass_audio": bool(args.pass_audio),
+            "guest_iommu": bool(args.guest_iommu),  # whether the guest ran a translated (AMD-Vi) DMA domain
             "rombar_off": bool(args.rombar_off),
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
