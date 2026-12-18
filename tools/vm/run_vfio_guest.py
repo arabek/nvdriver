@@ -2195,6 +2195,7 @@ def build_qemu_cmd(
     companions: Optional[Dict[str, List[str]]] = None,
     qemu: str = "qemu-system-x86_64",
     pidfile: Optional[Path] = None,
+    guest_iommu: bool = False,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
 
@@ -2248,6 +2249,14 @@ def build_qemu_cmd(
                 "-device", rp_arg,
             ]
             qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile)
+    if guest_iommu:
+        # The guest kernel here carries CONFIG_AMD_IOMMU (not Intel), so emulate the AMD-Vi
+        # IOMMU and force a translated DMA domain: dma_map then programs the IOMMU instead of
+        # bounce-buffering high memory through swiotlb, which a 32-bit-mask boot path exhausts.
+        qemu_cmd += ["-device", "amd-iommu,dma-remap=on"]
+        append_iommu = " iommu.passthrough=0"
+    else:
+        append_iommu = ""
     qemu_cmd += [
         # Read-only on the QEMU side AND in the guest mount: the guest alone could remount rw.
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
@@ -2255,7 +2264,7 @@ def build_qemu_cmd(
         *extra_args,
         "-kernel", str(vmlinuz),
         "-initrd", str(initramfs),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc ignore_loglevel printk.devkmsg=on",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc ignore_loglevel printk.devkmsg=on" + append_iommu,
     ]
     return qemu_cmd
 
@@ -2851,6 +2860,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         default=DEFAULT_GUEST_CMD,
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
+    ap.add_argument(
+        "--guest-iommu",
+        action="store_true",
+        help="Emulate an AMD-Vi IOMMU in the guest and force a translated DMA domain "
+        "(iommu.passthrough=0), so a 32-bit-mask boot path does not exhaust swiotlb",
+    )
     args = ap.parse_args()
     if args.timeout <= 0:
         ap.error("--timeout must be a positive number of seconds")
@@ -3017,6 +3032,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         acpi_ssdt=acpi_ssdt,
         companions=companions,
         pidfile=pidfile,
+        guest_iommu=args.guest_iommu,
     )
     flag.check()
 
