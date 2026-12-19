@@ -55,3 +55,29 @@ dmesg during the run showed `nvidia_rs 0000:0e:00.0: ga10x: UVM page directory` 
 `UVM page tables at teardown` lines from the test process, confirming the UVM path
 was exercised. No D-state processes afterwards; `/proc/sys/kernel/tainted` = 4160
 (OOT + unsigned module only, no oops bits).
+
+## Deeper parity checks (same day, same host)
+
+- `tools/vm/ga10x_cuda_smoke.py` (bare metal, driver API via libcuda.so.1):
+  **7/7 lanes + 2-process, `GA10X_CUDA_SMOKE_PASS`, exit 0** — device identity,
+  vec-add + D2D event timing, atomics, pinned async, UVM managed, CUDA graphs,
+  VMM, multiproc.
+- Offline table check `cd src/nvidia && cargo test --test stock_capture_controls`:
+  **2/2 ok**.
+- `tools/ioctl_capture/replay_live.sh` (live replay gate, nvidia_rs loaded, no
+  driver swap): all three workloads exited 0 (`nvidia-smi -L`, `nvidia-smi`,
+  `cuda-basic`). First run rc=1 against the empty committed baseline; the
+  divergences are the known classes documented in
+  `docs/FIELD-REPORT-rtx-4090-ad102-620-r13-2.md` (0xc639 SMC-session alloc,
+  desktop-active 0x2080018e NVML queries) plus GA102-specific class swaps
+  (0xc9c0/0xc7c0, 0x503c, uvm nr=70) against the AD107/620.73.04 golden.
+  The user accepted them: `replay_live.sh --update` wrote
+  `captures/baseline/{nvidia-smi-L,nvidia-smi,cuda-basic}.json` (local, gitignored
+  per .gitignore line 34), and the verification run returned **gate_rc=0 with
+  0 new divergences** on all three workloads.
+- `tools/vm/ga10x_core_parity.py`: **skipped by user decision** — it refuses
+  bare metal (no `hypervisor` cpu flag) because its rc_ lane fires an
+  illegal-address fault and needs a disposable VFIO guest, which on this host
+  would take the A6000 away from the running Strata server.
+- Post-run health: Strata (PID 9846) alive, taint unchanged at 4160, no D-state
+  wedges, no new error lines in dmesg.
