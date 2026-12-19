@@ -20,6 +20,9 @@ typedef uint64_t resource_size_t;
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_D0 0
+#define PCI_D3hot 3
+#define PCI_D3cold 4
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x20
 #define U16_MAX UINT16_MAX
@@ -78,7 +81,7 @@ struct resource {struct resource *child; resource_size_t start,end; unsigned lon
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;int current_state;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
 u32 saved_config_space[16];
 unsigned int saves;
@@ -209,6 +212,10 @@ static resource_size_t pci_resource_len(struct pci_dev*p,int bar){(void)bar;retu
 #endif
 static int pci_enable_device_mem(struct pci_dev*p){if(fail_at==2)return -EIO;p->enables++;return 0;}
 static void pci_disable_device(struct pci_dev*p){assert(p->enables);p->enables--;}
+static int pci_enable_device(struct pci_dev*p){return pci_enable_device_mem(p);}
+static bool pci_is_enabled(struct pci_dev*p){return p->enables!=0;}
+static int pci_set_power_state(struct pci_dev*p,int state){p->current_state=state;return 0;}
+static int pci_reset_function(struct pci_dev*p){(void)p;return 0;}
 static int pci_request_region(struct pci_dev*p,int bar,const char*name){(void)bar;(void)name;if(fail_at==3||p->region)return -EBUSY;p->region=1;return 0;}
 static void pci_release_region(struct pci_dev*p,int bar){(void)bar;assert(p->region);p->region=0;}
 static int last_iomap_bar=-1;
